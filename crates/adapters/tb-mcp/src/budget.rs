@@ -59,15 +59,34 @@ impl ResponseBudget {
         }
         Self { max_bytes: bound }
     }
+    /// Tool-aware budget derivation: `tb_context` and `tb_wakeup` interpret `max_tokens`
+    /// natively as a content token budget, so the wire budgeter only overrides `DEFAULT_MAX_BYTES`
+    /// for those tools when explicit `max_bytes` is supplied.
+    #[must_use]
+    pub fn from_args_for_tool(name: &str, args: &Map<String, Value>) -> Self {
+        if matches!(name, "tb_context" | "tb_wakeup") {
+            match args.get("max_bytes").and_then(Value::as_i64) {
+                None => Self::default(),
+                Some(b) if b > 0 => Self {
+                    max_bytes: Some(usize::try_from(b).unwrap_or(usize::MAX)),
+                },
+                Some(_) => Self { max_bytes: None },
+            }
+        } else {
+            Self::from_args(args)
+        }
+    }
 }
 
-/// Tools whose payloads carry fail-closed integrity state or full-read proofs (SEM-02 / D08 / D10)
-/// and must NEVER be truncated by the generic response budgeter.
+/// Tools whose payloads carry fail-closed integrity state, full-read proofs, or self-budgeted
+/// content-addressed packs (SEM-02 / D08 / D10 / ETag) and must NEVER be post-trimmed by the
+/// generic response budgeter.
 #[must_use]
 pub fn is_budget_exempt_tool(name: &str) -> bool {
     matches!(
         name,
         "tb_content"
+            | "tb_context"
             | "tb_task_resume"
             | "tb_task_checkpoint"
             | "tb_task_list"
@@ -365,5 +384,23 @@ mod tests {
             "tiny neighbor list must remain untouched while heavy fragments are trimmed"
         );
         assert!(serde_json::to_string(&trimmed).unwrap().len() <= 1500);
+    }
+
+    #[test]
+    fn tb_context_is_exempt_and_wakeup_ignores_semantic_max_tokens_in_wire_budget() {
+        assert!(is_budget_exempt_tool("tb_context"));
+        assert!(is_budget_exempt_tool("tb_content"));
+        let mut args = Map::new();
+        args.insert("max_tokens".into(), json!(128));
+        // `tb_wakeup` interprets `max_tokens` natively, so wire budget stays at DEFAULT_MAX_BYTES.
+        assert_eq!(
+            ResponseBudget::from_args_for_tool("tb_wakeup", &args).max_bytes,
+            Some(DEFAULT_MAX_BYTES)
+        );
+        // Other tools still honor `max_tokens` as wire budget.
+        assert_eq!(
+            ResponseBudget::from_args_for_tool("tb_search", &args).max_bytes,
+            Some(128 * AVG_BYTES_PER_TOKEN)
+        );
     }
 }

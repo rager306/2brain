@@ -45,7 +45,8 @@ pub use experiment::{
     EXPERIMENT_SCHEMA_VERSION, ExperimentEvaluation, ExperimentPolicy, ExperimentVerdict,
     OrthogonalSlotCandidate, PairedTaskOutcome, PprConfig, PprRankEntry, PprSolverReport,
     SelectedSlot, SolverStopReason, edge_provenance_weight, evaluate_paired_experiment,
-    kernel_weights_iqr, run_bounded_ppr_solver, run_kernel_seeded_ppr, select_orthogonal_slots,
+    kernel_weights_iqr, run_bounded_ppr_solver, run_kernel_seeded_ppr,
+    run_kernel_seeded_ppr_scoped, select_orthogonal_slots,
 };
 pub use investigation::{
     CandidateRoute, ControllerDecision, InvestigationAttempt, InvestigationBudget,
@@ -272,6 +273,49 @@ pub fn brandes_betweenness(graph: &TypedLinkGraph, masked: Option<&[bool]>) -> V
         *v *= scale;
     }
     cb
+}
+
+/// Lightweight single-seed community assignment map `Locator -> community_id` in O(E)
+/// without running O(V(V+E)) Brandes betweenness or configuration null-model swaps.
+#[must_use]
+pub fn fast_community_map(graph: &TypedLinkGraph) -> BTreeMap<Locator, usize> {
+    fast_community_map_scoped(graph, None)
+}
+
+/// Repo-scoped variant of [`fast_community_map`] enforcing Rule #18 isolation:
+/// when `repo_filter` is `Some(allowed_repo)`, all nodes outside `allowed_repo` are masked out
+/// before community detection so edges through revoked repositories can neither influence
+/// community assignments nor leak into outputs.
+#[must_use]
+pub fn fast_community_map_scoped(
+    graph: &TypedLinkGraph,
+    repo_filter: Option<&str>,
+) -> BTreeMap<Locator, usize> {
+    let n = graph.node_count();
+    if n == 0 {
+        return BTreeMap::new();
+    }
+    let mask_buf: Option<Vec<bool>> = repo_filter.map(|allowed| {
+        (0..n)
+            .map(|u| {
+                !graph
+                    .locator(NodeId(u as u32))
+                    .is_some_and(|loc| loc.repo == allowed)
+            })
+            .collect()
+    });
+    let adj = build_masked_adj(graph, mask_buf.as_deref());
+    let (labels, _) = detect_connected_communities(&adj, 0x51a7_c0de);
+    let mut out = BTreeMap::new();
+    for (u, &cid) in labels.iter().enumerate() {
+        if mask_buf.as_ref().is_some_and(|m| m[u]) {
+            continue;
+        }
+        if let Some(loc) = graph.locator(NodeId(u as u32)) {
+            out.insert(loc.clone(), cid);
+        }
+    }
+    out
 }
 
 /// Lightweight single-seed connected community summary `(community_id, size, anchor_locator)`

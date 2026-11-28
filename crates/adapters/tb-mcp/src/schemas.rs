@@ -126,7 +126,10 @@ pub fn full_schema_for(name: &str) -> Arc<Map<String, Value>> {
                 "query": { "type": "string" },
                 "repo": { "type": "string" },
                 "max_notes": { "type": "integer", "minimum": 1, "maximum": 20 },
-                "max_chars_per_note": { "type": "integer", "minimum": 100, "maximum": 20000 }
+                "max_chars_per_note": { "type": "integer", "minimum": 100, "maximum": 4000 },
+                "max_tokens": { "type": "integer", "minimum": 128, "maximum": 32000, "description": "Optional overall token budget driving L0/L1/L2 graded-fidelity packing" },
+                "if_none_match": { "type": "string", "description": "Optional ETag from a prior tb_context call; returns compact not_modified delta when unchanged" },
+                "strategy": { "type": "string", "enum": ["v2", "baseline"], "default": "v2", "description": "v2 (kernel-seeded PPR + orthogonal slots + graded fidelity) or baseline (lexical only)" }
             }
         }),
         "tb_hubs" => json!({

@@ -493,6 +493,9 @@ enum ExperimentCommand {
         /// Semantic blend weight alpha in [0.0, 1.0].
         #[arg(long = "alpha", default_value_t = 0.25)]
         alpha: f64,
+        /// Derive continuous query-conditioned alpha from QueryClass instead of fixed alpha.
+        #[arg(long = "auto-alpha")]
+        auto_alpha: bool,
         /// BM25 candidate pool size to rerank.
         #[arg(long = "pool", default_value_t = 32)]
         pool: usize,
@@ -509,6 +512,30 @@ enum ExperimentCommand {
         #[arg(long = "max-ram-mib", default_value_t = 32)]
         max_ram_mib: usize,
         /// Emit machine-readable JSON report.
+        #[arg(long = "json")]
+        json: bool,
+    },
+    /// Run paired G5 evaluation of `tb_context` v2 (kernel-seeded PPR + orthogonal slots + graded fidelity)
+    /// against legacy lexical `baseline`, including null-graph Z-score control.
+    ContextEval {
+        /// Path to the workspace directory.
+        workspace: PathBuf,
+        /// Path to a paired query suite JSON (`tasks` with `expected_paths` and `forbidden_top1_paths`).
+        #[arg(long = "suite")]
+        suite: PathBuf,
+        /// Maximum notes per context pack.
+        #[arg(long = "max-notes", default_value_t = 6)]
+        max_notes: usize,
+        /// Maximum characters per note.
+        #[arg(long = "max-chars-per-note", default_value_t = 1200)]
+        max_chars_per_note: usize,
+        /// Optional overall token budget for v2 graded-fidelity packing.
+        #[arg(long = "max-tokens")]
+        max_tokens: Option<usize>,
+        /// Skip null-graph Z-score computation (faster iteration; omits `null_z_score`).
+        #[arg(long = "skip-null-z")]
+        skip_null_z: bool,
+        /// Emit machine-readable JSON report (compatible with `2brain experiment evaluate-arm`).
         #[arg(long = "json")]
         json: bool,
     },
@@ -1891,6 +1918,7 @@ fn run_experiment_command(command: ExperimentCommand) {
             suite,
             model_vectors,
             alpha,
+            auto_alpha,
             pool,
             top_k,
             min_should_match,
@@ -1902,6 +1930,7 @@ fn run_experiment_command(command: ExperimentCommand) {
             &suite,
             model_vectors.as_deref(),
             alpha,
+            auto_alpha,
             pool,
             top_k,
             min_should_match,
@@ -1909,6 +1938,224 @@ fn run_experiment_command(command: ExperimentCommand) {
             max_ram_mib,
             json,
         ),
+        ExperimentCommand::ContextEval {
+            workspace,
+            suite,
+            max_notes,
+            max_chars_per_note,
+            max_tokens,
+            skip_null_z,
+            json,
+        } => run_context_eval(
+            &workspace,
+            &suite,
+            max_notes,
+            max_chars_per_note,
+            max_tokens,
+            skip_null_z,
+            json,
+        ),
+    }
+}
+
+fn run_context_eval(
+    workspace: &std::path::Path,
+    suite: &std::path::Path,
+    max_notes: usize,
+    max_chars_per_note: usize,
+    max_tokens: Option<usize>,
+    skip_null_z: bool,
+    as_json: bool,
+) {
+    use crate::eval_common::{EvalSuite, matches_locator_spec};
+
+    let (store, snap) = match tb_fs_git::load_snapshot(workspace) {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!("error loading workspace '{}': {err}", workspace.display());
+            std::process::exit(1);
+        }
+    };
+    let suite_raw = match std::fs::read_to_string(suite) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("error reading suite '{}': {err}", suite.display());
+            std::process::exit(2);
+        }
+    };
+    let parsed_suite: EvalSuite = match serde_json::from_str(&suite_raw) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("error parsing context suite JSON: {err}");
+            std::process::exit(2);
+        }
+    };
+
+    let null_z_score = if skip_null_z {
+        None
+    } else {
+        let topo = tb_cognition::analyze_topology(&snap.graph, 5, 5);
+        Some(topo.communities.modularity_z_score)
+    };
+
+    let app = tb_app::App::new(store, snap);
+    let mut outcomes = Vec::with_capacity(parsed_suite.tasks.len());
+    let mut base_total_ms = 0.0f64;
+    let mut cand_total_ms = 0.0f64;
+    let mut bridges_total = 0usize;
+
+    let eval_ctx_payload = |task: &crate::eval_common::EvalTask, payload: &serde_json::Value| {
+        let frags = payload["context"]["fragments"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut best_rr = 0.0f64;
+        for (rank, f) in frags.iter().enumerate() {
+            let repo = f["repo"].as_str().unwrap_or("");
+            let path = f["path"].as_str().unwrap_or("");
+            if let Ok(loc) = tb_contracts::Locator::new(repo, path)
+                && task
+                    .expected_paths
+                    .iter()
+                    .any(|p| matches_locator_spec(p, &loc))
+            {
+                best_rr = 1.0 / ((rank + 1) as f64);
+                break;
+            }
+        }
+        let fulfilled = best_rr > 0.0;
+        let critical = frags.first().is_some_and(|top| {
+            let repo = top["repo"].as_str().unwrap_or("");
+            let path = top["path"].as_str().unwrap_or("");
+            tb_contracts::Locator::new(repo, path).is_ok_and(|loc| {
+                task.forbidden_top1_paths
+                    .iter()
+                    .any(|f| matches_locator_spec(f, &loc))
+            })
+        });
+        // Rule #20/#23: honest wire token accounting over returned fragments (0 when empty so
+        // zero-baseline overhead checks fail closed rather than fabricating 1 token).
+        let tokens = if frags.is_empty() {
+            0
+        } else {
+            let wire_bytes = serde_json::to_string(&payload["context"]["fragments"])
+                .map_or(0, |s| s.len())
+                .saturating_add(task.query.len());
+            wire_bytes.div_ceil(4) as u64
+        };
+        (fulfilled, critical, best_rr, tokens)
+    };
+
+    for task in &parsed_suite.tasks {
+        let t0 = Instant::now();
+        // Rule #20: match `max_tokens` symmetrically across Baseline and V2.
+        let base_val = match app.context_with_options(tb_app::ContextOptions {
+            query: &task.query,
+            repo: None,
+            max_notes,
+            max_chars_per_note,
+            max_tokens,
+            if_none_match: None,
+            strategy: tb_app::ContextStrategy::Baseline,
+        }) {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("baseline context error on '{}': {err}", task.task_id);
+                std::process::exit(1);
+            }
+        };
+        base_total_ms += t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        let cand_val = match app.context_with_options(tb_app::ContextOptions {
+            query: &task.query,
+            repo: None,
+            max_notes,
+            max_chars_per_note,
+            max_tokens,
+            if_none_match: None,
+            strategy: tb_app::ContextStrategy::V2,
+        }) {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("v2 context error on '{}': {err}", task.task_id);
+                std::process::exit(1);
+            }
+        };
+        cand_total_ms += t1.elapsed().as_secs_f64() * 1000.0;
+        bridges_total += cand_val["context"]["ppr"]["bridges_added"]
+            .as_u64()
+            .unwrap_or(0) as usize;
+
+        let (b_ok, b_crit, b_rr, b_tok) = eval_ctx_payload(task, &base_val);
+        let (c_ok, c_crit, c_rr, c_tok) = eval_ctx_payload(task, &cand_val);
+        outcomes.push(tb_cognition::PairedTaskOutcome {
+            task_id: task.task_id.clone(),
+            family: task.family.clone(),
+            budget_cap_tokens: task.budget_cap_tokens,
+            baseline_fulfilled: b_ok,
+            candidate_fulfilled: c_ok,
+            baseline_critical_violation: b_crit,
+            candidate_critical_violation: c_crit,
+            baseline_rank_score: b_rr,
+            candidate_rank_score: c_rr,
+            baseline_tokens: b_tok,
+            candidate_tokens: c_tok,
+        });
+    }
+
+    let policy = tb_cognition::ExperimentPolicy {
+        experiment_id: parsed_suite.experiment_id,
+        arm_name: format!(
+            "tb_context_v2(max_notes={max_notes},max_tokens={:?})",
+            max_tokens
+        ),
+        rollback_ref: parsed_suite.rollback_ref,
+        min_tasks: parsed_suite.min_tasks,
+        min_families: parsed_suite.min_families,
+        min_utility_gain: parsed_suite.min_utility_gain,
+        max_token_overhead_ratio: parsed_suite.max_token_overhead_ratio,
+        // Always require null-graph Z >= 2.0 for graph-based context evaluation so `--skip-null-z`
+        // reports `Inconclusive` and non-finite Z reports `RetainBaseline` (Rule #20).
+        min_null_z_score: Some(2.0),
+    };
+    let evaluation = tb_cognition::evaluate_paired_experiment(&policy, &outcomes, null_z_score);
+
+    if as_json {
+        let payload = serde_json::json!({
+            "feature": "tb_context_v2",
+            "max_notes": max_notes,
+            "max_chars_per_note": max_chars_per_note,
+            "max_tokens": max_tokens,
+            "bridges_added_total": bridges_total,
+            "baseline_mean_ms": base_total_ms / (parsed_suite.tasks.len().max(1) as f64),
+            "candidate_mean_ms": cand_total_ms / (parsed_suite.tasks.len().max(1) as f64),
+            "null_z_score": null_z_score,
+            "policy": policy,
+            "outcomes": outcomes,
+            "evaluation": evaluation,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).expect("json serialization")
+        );
+    } else {
+        println!(
+            "context-eval arm='{}' verdict={:?} tasks={} bridges={} base_rate={:?} cand_rate={:?} base_mrr={:?} cand_mrr={:?} overhead={:?} null_z={:?}",
+            evaluation.arm_name,
+            evaluation.verdict,
+            evaluation.task_count,
+            bridges_total,
+            evaluation.baseline_fulfillment_rate,
+            evaluation.candidate_fulfillment_rate,
+            evaluation.baseline_mean_rank,
+            evaluation.candidate_mean_rank,
+            evaluation.token_overhead_ratio,
+            evaluation.null_z_score,
+        );
+        for note in &evaluation.notes {
+            println!("  note: {note}");
+        }
     }
 }
 
@@ -1919,6 +2166,7 @@ fn run_hybrid_eval(
     _suite: &std::path::Path,
     _model_vectors: Option<&std::path::Path>,
     _alpha: f64,
+    _auto_alpha: bool,
     _pool: usize,
     _top_k: usize,
     _min_should_match: Option<usize>,
@@ -1939,6 +2187,7 @@ fn run_hybrid_eval(
     suite: &std::path::Path,
     model_vectors: Option<&std::path::Path>,
     alpha: f64,
+    auto_alpha: bool,
     pool: usize,
     top_k: usize,
     min_should_match: Option<usize>,
@@ -2053,6 +2302,7 @@ fn run_hybrid_eval(
         alpha,
         candidate_pool: pool,
         negation_guard,
+        auto_alpha,
         max_ram_bytes,
     };
     let k = top_k.max(1);
@@ -2100,10 +2350,17 @@ fn run_hybrid_eval(
 
     let policy = tb_cognition::ExperimentPolicy {
         experiment_id: parsed_suite.experiment_id,
-        arm_name: format!(
-            "hybrid-rerank(dim={},alpha={alpha:.2},neg_guard={negation_guard})",
-            model.dim()
-        ),
+        arm_name: if auto_alpha {
+            format!(
+                "hybrid-rerank(dim={},auto_alpha=true,neg_guard={negation_guard})",
+                model.dim()
+            )
+        } else {
+            format!(
+                "hybrid-rerank(dim={},alpha={alpha:.2},neg_guard={negation_guard})",
+                model.dim()
+            )
+        },
         rollback_ref: parsed_suite.rollback_ref,
         min_tasks: parsed_suite.min_tasks,
         min_families: parsed_suite.min_families,
@@ -2117,6 +2374,7 @@ fn run_hybrid_eval(
         let payload = serde_json::json!({
             "feature": "hybrid-rerank",
             "dim": model.dim(),
+            "auto_alpha": auto_alpha,
             "vocab_len": model.vocab_len(),
             "docs_indexed": doc_vecs.len(),
             "vector_build_ms": vector_build_ms,

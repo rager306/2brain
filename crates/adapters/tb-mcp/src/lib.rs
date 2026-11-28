@@ -904,7 +904,7 @@ impl TwoBrainMcp {
             && res.is_error != Some(true)
             && let Some(sc) = res.structured_content.take()
         {
-            let resp_budget = budget::ResponseBudget::from_args(args);
+            let resp_budget = budget::ResponseBudget::from_args_for_tool(name, args);
             let (bounded, was_trimmed) = budget::apply_response_budget(sc, resp_budget);
             if was_trimmed && let Ok(txt) = serde_json::to_string(&bounded) {
                 res.content = vec![ContentBlock::text(txt)];

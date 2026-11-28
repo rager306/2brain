@@ -1418,10 +1418,245 @@ impl SearchIndex {
         )
     }
 
-    /// Query BM25 with explicit type-aware freshness controls (`reference_days` and `apply_freshness`).
+    /// Query BM25 with explicit type-aware freshness controls (`reference_days` and `apply_freshness`),
+    /// adaptive `QueryClass::KeywordSoup` disjunctive branch fusion, and `QueryClass::Locator` exact-path lift.
+    ///
+    /// Strict SEM-09 guarantee: when `exact == true` or `min_should_match` is explicitly supplied,
+    /// `KeywordSoup` splitting is bypassed and exact/conjunctive semantics are preserved.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn query_with_options(
+        &self,
+        query: &str,
+        exact: bool,
+        min_should_match: Option<usize>,
+        repo_filter: Option<&str>,
+        reference_days: Option<i64>,
+        apply_freshness: bool,
+        limit: usize,
+    ) -> Vec<SearchHit> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        if !exact && min_should_match.is_none() {
+            match classify_query(query) {
+                QueryClass::KeywordSoup => {
+                    let branches: Vec<String> =
+                        split_keyword_soup(query).into_iter().take(16).collect();
+                    if branches.len() >= 2 {
+                        return self.query_keyword_soup(
+                            &branches,
+                            repo_filter,
+                            reference_days,
+                            apply_freshness,
+                            limit,
+                        );
+                    }
+                }
+                QueryClass::Locator => {
+                    return self.query_locator_lifted(
+                        query,
+                        repo_filter,
+                        reference_days,
+                        apply_freshness,
+                        limit,
+                    );
+                }
+                QueryClass::Symbol | QueryClass::Concept => {}
+            }
+        }
+        self.query_single_with_options(
+            query,
+            exact,
+            min_should_match,
+            repo_filter,
+            reference_days,
+            apply_freshness,
+            limit,
+        )
+    }
+
+    fn query_keyword_soup(
+        &self,
+        branches: &[String],
+        repo_filter: Option<&str>,
+        reference_days: Option<i64>,
+        apply_freshness: bool,
+        limit: usize,
+    ) -> Vec<SearchHit> {
+        // Track (best_score, matched_branches, max_matched_terms, any_strong, freshness_mult).
+        let mut fused: HashMap<Locator, (f64, usize, usize, bool, f64)> = HashMap::new();
+        for branch in branches {
+            let hits = self.query_single_with_options(
+                branch,
+                false,
+                None,
+                repo_filter,
+                reference_days,
+                apply_freshness,
+                usize::MAX,
+            );
+            for hit in hits {
+                fused
+                    .entry(hit.locator)
+                    .and_modify(|(best_score, count, terms, any_strong, fmult)| {
+                        if hit.score > *best_score {
+                            *best_score = hit.score;
+                            *fmult = hit.freshness_multiplier;
+                        }
+                        *count += 1;
+                        *terms = (*terms).max(hit.matched_terms);
+                        *any_strong |= !hit.weak;
+                    })
+                    .or_insert((
+                        hit.score,
+                        1,
+                        hit.matched_terms,
+                        !hit.weak,
+                        hit.freshness_multiplier,
+                    ));
+            }
+        }
+        let mut out: Vec<SearchHit> = fused
+            .into_iter()
+            .map(
+                |(locator, (best_score, count, matched_terms, any_strong, fmult))| {
+                    let multi_branch_bonus = 1.0 + 0.15 * (count.saturating_sub(1) as f64);
+                    SearchHit {
+                        locator,
+                        score: best_score * multi_branch_bonus,
+                        matched_terms,
+                        weak: !any_strong,
+                        freshness_multiplier: fmult,
+                    }
+                },
+            )
+            .collect();
+        out.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.locator.cmp(&b.locator))
+        });
+        out.truncate(limit);
+        out
+    }
+
+    fn query_locator_lifted(
+        &self,
+        query: &str,
+        repo_filter: Option<&str>,
+        reference_days: Option<i64>,
+        apply_freshness: bool,
+        limit: usize,
+    ) -> Vec<SearchHit> {
+        let mut hits = self.query_single_with_options(
+            query,
+            false,
+            None,
+            repo_filter,
+            reference_days,
+            apply_freshness,
+            usize::MAX,
+        );
+        let cleaned = query
+            .trim()
+            .trim_matches(|c: char| matches!(c, '[' | ']' | '"' | '\''));
+        let (want_repo, raw_path) = match cleaned.split_once("::") {
+            Some((r, p)) => (Some(r), p),
+            None => (None, cleaned),
+        };
+        let want_path = raw_path.trim_start_matches('/');
+        let want_path_lower = want_path.to_ascii_lowercase();
+        let want_path_md = if want_path_lower.ends_with(".md") {
+            want_path_lower.clone()
+        } else {
+            format!("{want_path_lower}.md")
+        };
+        let suffix_exact = format!("/{want_path_lower}");
+        let suffix_md = format!("/{want_path_md}");
+        let top_score = hits.first().map_or(10.0, |h| h.score.max(10.0));
+
+        let classify_path_match = |path_lower: &str| -> u8 {
+            if path_lower == want_path_lower || path_lower == want_path_md {
+                2 // exact full relative path match (highest priority)
+            } else if path_lower.ends_with(&suffix_exact) || path_lower.ends_with(&suffix_md) {
+                1 // directory-boundary suffix match
+            } else {
+                0
+            }
+        };
+
+        let mut hit_by_loc: HashMap<Locator, usize> = HashMap::with_capacity(hits.len());
+        for (idx, hit) in hits.iter_mut().enumerate() {
+            hit_by_loc.insert(hit.locator.clone(), idx);
+            let repo_ok = want_repo.is_none_or(|r| hit.locator.repo == r);
+            if !repo_ok {
+                continue;
+            }
+            let tier = classify_path_match(&hit.locator.path.to_ascii_lowercase());
+            let fmult = if apply_freshness {
+                hit.freshness_multiplier
+            } else {
+                1.0
+            };
+            if tier == 2 {
+                hit.score = (hit.score * 2.5).max(top_score * 2.5 * fmult);
+                hit.weak = false;
+            } else if tier == 1 {
+                hit.score = (hit.score * 1.5).max(top_score * 1.5 * fmult);
+                hit.weak = false;
+            }
+        }
+
+        // Always scan live indexed locators so a suffix match already in BM25 hits can never
+        // suppress a true exact-path note whose body missed BM25 (Rule #15).
+        for (doc_id, loc) in self.locators.iter().enumerate() {
+            if !self.index.docs.get(doc_id).is_some_and(|s| s.alive) {
+                continue;
+            }
+            if repo_filter.is_some_and(|r| loc.repo != r) {
+                continue;
+            }
+            if want_repo.is_some_and(|r| loc.repo != r) {
+                continue;
+            }
+            if hit_by_loc.contains_key(loc) {
+                continue;
+            }
+            let tier = classify_path_match(&loc.path.to_ascii_lowercase());
+            if tier == 0 {
+                continue;
+            }
+            let fmult = if apply_freshness {
+                self.freshness
+                    .get(doc_id)
+                    .copied()
+                    .unwrap_or_default()
+                    .multiplier_as_of_with_policy(reference_days, self.freshness_policy)
+            } else {
+                1.0
+            };
+            let mult = if tier == 2 { 2.5 } else { 1.5 };
+            hits.push(SearchHit {
+                locator: loc.clone(),
+                score: top_score * mult * fmult,
+                matched_terms: 1,
+                weak: false,
+                freshness_multiplier: fmult,
+            });
+        }
+
+        hits.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.locator.cmp(&b.locator))
+        });
+        hits.truncate(limit);
+        hits
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn query_single_with_options(
         &self,
         query: &str,
         exact: bool,
@@ -2124,5 +2359,70 @@ mod tests {
         let full_h = full_sparse.query("quorum consensus", false, None, None, 5);
         assert_eq!(inc_h.len(), 1);
         assert!((inc_h[0].score - full_h[0].score).abs() < 1e-12);
+    }
+
+    #[test]
+    fn adaptive_keyword_soup_splits_disjuncts_while_exact_stays_conjunctive_and_locator_lifts_exact_path()
+     {
+        let a = Locator::new("vault", "ops/runbook.md").unwrap();
+        let b = Locator::new("vault", "patterns/backoff.md").unwrap();
+        let c = Locator::new("vault", "notes/unrelated-runbook-mentions.md").unwrap();
+        let idx = SearchIndex::build([
+            (a.clone(), "Operational checklist for releases.", "Runbook"),
+            (b.clone(), "Exponential backoff with jitter.", "Retry"),
+            (
+                c.clone(),
+                "runbook runbook runbook runbook runbook overview.",
+                "Runbook mentions",
+            ),
+        ]);
+
+        // KeywordSoup OR query returns hits from BOTH branches (conjunctive BM25 would miss).
+        let soup = idx.query(
+            "checklist OR jitter OR nonexistent_term",
+            false,
+            None,
+            None,
+            5,
+        );
+        let locs: Vec<&Locator> = soup.iter().map(|h| &h.locator).collect();
+        assert!(locs.contains(&&a), "must find branch 1");
+        assert!(locs.contains(&&b), "must find branch 2");
+
+        // SEM-09 exact mode never splits KeywordSoup.
+        let exact = idx.query("checklist OR jitter", true, None, None, 5);
+        assert!(exact.is_empty());
+
+        // Locator query lifts exact matching path to #1 even when another doc repeats 'runbook'.
+        let loc_hits = idx.query("ops/runbook.md", false, None, None, 5);
+        assert!(!loc_hits.is_empty());
+        assert_eq!(loc_hits[0].locator, a);
+
+        // Repo-qualified locator query respects repo scoping.
+        let repo_loc = idx.query("vault::ops/runbook.md", false, None, Some("vault"), 5);
+        assert_eq!(repo_loc[0].locator, a);
+        let other_repo = idx.query("other::ops/runbook.md", false, None, Some("vault"), 5);
+        assert!(other_repo.iter().all(|h| h.locator.repo == "vault"));
+
+        // Regression (Blocking #5): suffix match in BM25 hits must NEVER suppress exact full path.
+        let exact_path = Locator::new("vault", "ops/runbook.md").unwrap();
+        let suffix_path = Locator::new("vault", "archive/ops/runbook.md").unwrap();
+        let idx2 = SearchIndex::build([
+            (
+                exact_path.clone(),
+                "Minimal checklist without filename token.",
+                "Checklist",
+            ),
+            (
+                suffix_path.clone(),
+                "runbook ops runbook archive runbook.",
+                "Archived copy",
+            ),
+        ]);
+        let res = idx2.query("ops/runbook.md", false, None, None, 5);
+        assert_eq!(
+            res[0].locator, exact_path,
+            "exact path must always outrank suffix match even when body missed BM25"
+        );
     }
 }

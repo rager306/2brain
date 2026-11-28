@@ -1,0 +1,1386 @@
+//! `tb_context` v2 — CPU-Memorilla++ query-conditioned context assembly with
+//! provenance-weighted kernel-seeded PPR, submodular orthogonal slot selection,
+//! Graded-Fidelity Packing (`L0`/`L1`/`L2`), live-disk SHA-256 verification,
+//! Rule #18 repo isolation, and generation-fenced content-addressed `ETag` deltas.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+use tb_cognition::{
+    ClaimRecord, OrthogonalSlotCandidate, PprConfig, SolverStopReason,
+    audit_contradictions as run_contradictions, fast_community_map_scoped,
+    run_kernel_seeded_ppr_scoped, select_orthogonal_slots,
+};
+use tb_contracts::{Assessment, Generation, Locator, RevisionDigest};
+use tb_graph::Direction;
+use tb_search::{
+    QueryClass, SearchHit, distinct_terms, excerpt, query_channel_profile, split_keyword_soup,
+};
+use tb_syntax::{Anchor, tokenize};
+
+use crate::{App, AppError, IndexedFile, VaultSnapshot, WorkspaceStore, extract_claims, file_stem};
+
+/// Context assembly strategy (`v2` default, `baseline` for legacy lexical-only paired G5 A/B).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
+pub enum ContextStrategy {
+    #[default]
+    V2,
+    Baseline,
+}
+
+impl ContextStrategy {
+    pub fn parse(raw: &str) -> Result<Self, AppError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "v2" | "" => Ok(Self::V2),
+            "baseline" | "v1" => Ok(Self::Baseline),
+            other => Err(AppError::InvalidArguments(format!(
+                "invalid context strategy '{other}' (expected 'v2' or 'baseline')"
+            ))),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::V2 => "v2",
+            Self::Baseline => "baseline",
+        }
+    }
+}
+
+/// Parameters for [`App::context_with_options`].
+#[derive(Clone, Debug)]
+pub struct ContextOptions<'a> {
+    pub query: &'a str,
+    pub repo: Option<&'a str>,
+    pub max_notes: usize,
+    pub max_chars_per_note: usize,
+    pub max_tokens: Option<usize>,
+    pub if_none_match: Option<&'a str>,
+    pub strategy: ContextStrategy,
+}
+
+struct SelectedCandidate {
+    locator: Locator,
+    score: f64,
+    weak: bool,
+    role: &'static str,
+    origin: &'static str,
+    community_id: Option<usize>,
+    marginal_gain: Option<f64>,
+}
+
+struct PprTelemetry {
+    used: bool,
+    tau_iqr: Option<f64>,
+    iterations: usize,
+    bridges_added: usize,
+}
+
+impl<W: WorkspaceStore> App<W> {
+    /// `tb_context` (Issue #7 D01–D06, KTD5 Release Admission Gate, KTD9 Honest Uncertainty,
+    /// CPU-Memorilla++ v2 default).
+    pub fn context(
+        &self,
+        query: &str,
+        repo: Option<&str>,
+        max_notes: usize,
+        max_chars_per_note: usize,
+    ) -> Result<Value, AppError> {
+        self.context_with_options(ContextOptions {
+            query,
+            repo,
+            max_notes,
+            max_chars_per_note,
+            max_tokens: None,
+            if_none_match: None,
+            strategy: ContextStrategy::V2,
+        })
+    }
+
+    /// `tb_context` with full v2 controls (`max_tokens`, `if_none_match` ETag delta, `strategy`).
+    pub fn context_with_options(&self, opts: ContextOptions<'_>) -> Result<Value, AppError> {
+        match self.assemble_context_once(&opts) {
+            Ok(v) => Ok(v),
+            Err(AppError::SnapshotStale) => {
+                let next_gen = self.generation().next();
+                if let Some(fresh) = self.store.reload_snapshot(next_gen)? {
+                    self.swap_snapshot(fresh);
+                    self.assemble_context_once(&opts)
+                } else {
+                    Err(AppError::SnapshotStale)
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn community_map_cached(
+        &self,
+        snap: &VaultSnapshot,
+        repo: Option<&str>,
+    ) -> Arc<BTreeMap<Locator, usize>> {
+        let gen_before = snap.generation;
+        let repo_key = repo.map(str::to_owned);
+        if let Ok(guard) = self.community_cache.lock()
+            && let Some((cached_gen, cached_repo, map)) = guard.as_ref()
+            && *cached_gen == gen_before
+            && *cached_repo == repo_key
+        {
+            return Arc::clone(map);
+        }
+        let computed = Arc::new(fast_community_map_scoped(&snap.graph, repo));
+        if self.snapshot.load().generation == gen_before
+            && let Ok(mut guard) = self.community_cache.lock()
+        {
+            *guard = Some((gen_before, repo_key, Arc::clone(&computed)));
+        }
+        computed
+    }
+
+    fn assemble_context_once(&self, opts: &ContextOptions<'_>) -> Result<Value, AppError> {
+        let snap = self.snapshot();
+        let gen_before = snap.generation;
+        let query = opts.query;
+        let repo = opts.repo;
+        let max_notes = opts.max_notes.clamp(1, 20);
+        let max_chars = opts.max_chars_per_note.clamp(100, 4000);
+        let max_tokens_clamped = opts.max_tokens.map(|t| t.clamp(128, 32_000));
+        let total_char_budget = max_tokens_clamped
+            .map(|t| t.saturating_mul(4))
+            .unwrap_or_else(|| max_notes.saturating_mul(max_chars));
+        let l0_cap = if max_tokens_clamped.is_some() {
+            (total_char_budget / 3).min(max_chars).max(160)
+        } else {
+            max_chars
+        };
+
+        let profile = query_channel_profile(query, true);
+        let terms = excerpt_terms_for_query(query, profile.class);
+
+        let (selected, truncated_by_limit, ratio12, low_confidence, ppr_info) = match opts.strategy
+        {
+            ContextStrategy::Baseline => {
+                let all_hits = snap.search.query(query, false, None, repo, max_notes + 1);
+                let trunc = all_hits.len() > max_notes;
+                let (r12, low_conf) = compute_confidence(&all_hits);
+                let picks: Vec<SelectedCandidate> = all_hits
+                    .into_iter()
+                    .take(max_notes)
+                    .map(|h| SelectedCandidate {
+                        locator: h.locator,
+                        score: h.score,
+                        weak: h.weak,
+                        role: "primary",
+                        origin: "lexical",
+                        community_id: None,
+                        marginal_gain: None,
+                    })
+                    .collect();
+                (
+                    picks,
+                    trunc,
+                    r12,
+                    low_conf,
+                    PprTelemetry {
+                        used: false,
+                        tau_iqr: None,
+                        iterations: 0,
+                        bridges_added: 0,
+                    },
+                )
+            }
+            ContextStrategy::V2 => self.select_context_v2(&snap, query, repo, max_notes, profile),
+        };
+
+        let mut any_note_truncated = truncated_by_limit;
+        let mut fragments: Vec<Value> = Vec::new();
+        let mut frag_chars: Vec<usize> = Vec::new();
+        let mut frag_locs: Vec<Locator> = Vec::new();
+        let mut etag_frags: Vec<(String, String, String, &'static str, &'static str)> = Vec::new();
+        let mut selected_locators: BTreeSet<Locator> = BTreeSet::new();
+        let mut neighbor_set: BTreeSet<Locator> = BTreeSet::new();
+        let mut used_chars = 0usize;
+
+        for (slot_idx, cand) in selected.into_iter().enumerate() {
+            let remaining = total_char_budget.saturating_sub(used_chars);
+            if max_tokens_clamped.is_some() && remaining < 64 && !fragments.is_empty() {
+                any_note_truncated = true;
+                break;
+            }
+            if let Some(file) = snap.files.get(&cand.locator) {
+                // Rule #2: Verify live disk revision before releasing fragment text (or ETag delta)
+                // so external edits cannot silently serve stale excerpts alongside live tb_content.
+                let (_, live_receipt) = self
+                    .store
+                    .read_exact(&file.locator)
+                    .map_err(|_| AppError::SnapshotStale)?;
+                if live_receipt.sha256 != file.sha256 {
+                    return Err(AppError::SnapshotStale);
+                }
+
+                let (fidelity_tier, window, was_trunc) = match opts.strategy {
+                    ContextStrategy::Baseline => {
+                        let cap = if max_tokens_clamped.is_some() {
+                            max_chars.min(remaining)
+                        } else {
+                            max_chars
+                        };
+                        let body = file.body();
+                        if body.chars().count() <= cap {
+                            ("L0", body.to_owned(), false)
+                        } else {
+                            let mut ex = excerpt(body, &terms, cap);
+                            if ex.chars().count() > cap {
+                                ex = ex.chars().take(cap).collect();
+                            }
+                            ("L0", ex, true)
+                        }
+                    }
+                    ContextStrategy::V2 => {
+                        pack_fragment_graded(file, &terms, slot_idx, max_chars, l0_cap, remaining)
+                    }
+                };
+                if was_trunc {
+                    any_note_truncated = true;
+                }
+                let wlen = window.chars().count();
+                used_chars = used_chars.saturating_add(wlen);
+                // NB4: collect a wider 1-hop neighborhood before repo-filtering so cross-repo
+                // neighbors cannot crowd out valid same-repo neighbors under the cap.
+                if let Some(sub) = snap
+                    .graph
+                    .neighborhood(&cand.locator, 1, Direction::Both, 32)
+                {
+                    for loc in sub
+                        .nodes
+                        .into_iter()
+                        .filter(|loc| loc != &cand.locator && repo.is_none_or(|r| loc.repo == r))
+                        .take(6)
+                    {
+                        neighbor_set.insert(loc);
+                    }
+                }
+                let sha_hex = file.sha256.to_hex();
+                selected_locators.insert(file.locator.clone());
+                frag_locs.push(file.locator.clone());
+                frag_chars.push(wlen);
+                etag_frags.push((
+                    file.locator.repo.clone(),
+                    file.locator.path.clone(),
+                    sha_hex.clone(),
+                    fidelity_tier,
+                    cand.role,
+                ));
+                fragments.push(json!({
+                    "repo": file.locator.repo,
+                    "path": file.locator.path,
+                    "sha256": sha_hex,
+                    "role": cand.role,
+                    "origin": cand.origin,
+                    "fidelity_tier": fidelity_tier,
+                    "score": cand.score,
+                    "marginal_gain": cand.marginal_gain,
+                    "community_id": cand.community_id,
+                    "weak": cand.weak,
+                    "description": file.description,
+                    "text": window,
+                }));
+            }
+        }
+
+        // Issue #7 D03/D04/R14 + Rule #18: scope claim extraction strictly to authorized `repo`
+        // so revoked/cross-repo paths never leak into companion discovery or conflict summaries.
+        let scoped_claims: Vec<ClaimRecord> = extract_claims(&snap)
+            .into_iter()
+            .filter(|c| repo.is_none_or(|r| c.locator.repo == r))
+            .map(|mut c| {
+                if let Some(r) = repo {
+                    c.conflicts_with.retain(|loc| loc.repo == r);
+                    c.supersedes.retain(|loc| loc.repo == r);
+                    c.ambiguous_references
+                        .retain(|amb| amb.candidates.iter().all(|loc| loc.repo == r));
+                }
+                c
+            })
+            .collect();
+
+        // Pass 1: discover claim keys and both ends of conflict/supersession relations touching
+        // selected fragments (plus opposite-polarity peers sharing a claim_key).
+        let mut selected_claim_keys: HashSet<String> = HashSet::new();
+        let mut companion_candidates: BTreeSet<Locator> = BTreeSet::new();
+        for claim in &scoped_claims {
+            let touches_selected = selected_locators.contains(&claim.locator)
+                || claim
+                    .conflicts_with
+                    .iter()
+                    .any(|c| selected_locators.contains(c))
+                || claim
+                    .supersedes
+                    .iter()
+                    .any(|s| selected_locators.contains(s));
+            if touches_selected {
+                if let Some(ref k) = claim.claim_key {
+                    selected_claim_keys.insert(k.clone());
+                }
+                if !selected_locators.contains(&claim.locator) {
+                    companion_candidates.insert(claim.locator.clone());
+                }
+                for c in &claim.conflicts_with {
+                    if !selected_locators.contains(c) {
+                        companion_candidates.insert(c.clone());
+                    }
+                }
+                for s in &claim.supersedes {
+                    if !selected_locators.contains(s) {
+                        companion_candidates.insert(s.clone());
+                    }
+                }
+            }
+        }
+        if !selected_claim_keys.is_empty() {
+            for claim in &scoped_claims {
+                if claim
+                    .claim_key
+                    .as_deref()
+                    .is_some_and(|k| selected_claim_keys.contains(k))
+                    && !selected_locators.contains(&claim.locator)
+                {
+                    companion_candidates.insert(claim.locator.clone());
+                }
+            }
+        }
+
+        // Pull in decisive companion notes (conflict poles / superseding notes) under max_notes
+        // and max_tokens. If PPR `graph_bridge` slots filled `max_notes`, evict the tail bridge
+        // slot first so peripheral bridges never starve contradicting/superseding poles (D03/D04).
+        let mut omitted_companions = 0usize;
+        for comp_loc in &companion_candidates {
+            if fragments.len() >= max_notes {
+                if let Some(evict_idx) = fragments
+                    .iter()
+                    .rposition(|f| f["role"].as_str() == Some("graph_bridge"))
+                {
+                    fragments.remove(evict_idx);
+                    etag_frags.remove(evict_idx);
+                    let removed_loc = frag_locs.remove(evict_idx);
+                    let removed_chars = frag_chars.remove(evict_idx);
+                    selected_locators.remove(&removed_loc);
+                    used_chars = used_chars.saturating_sub(removed_chars);
+                    any_note_truncated = true;
+                } else {
+                    omitted_companions += 1;
+                    any_note_truncated = true;
+                    continue;
+                }
+            }
+            let remaining = total_char_budget.saturating_sub(used_chars);
+            if max_tokens_clamped.is_some() && remaining < 64 {
+                omitted_companions += 1;
+                any_note_truncated = true;
+                continue;
+            }
+            if let Some(file) = snap.files.get(comp_loc) {
+                let (_, live_receipt) = self
+                    .store
+                    .read_exact(&file.locator)
+                    .map_err(|_| AppError::SnapshotStale)?;
+                if live_receipt.sha256 != file.sha256 {
+                    return Err(AppError::SnapshotStale);
+                }
+                let cap = if max_tokens_clamped.is_some() {
+                    max_chars.min(remaining)
+                } else {
+                    max_chars
+                };
+                let body = file.body();
+                let text_chars = body.chars().count();
+                let window = if text_chars <= cap {
+                    body.to_owned()
+                } else {
+                    any_note_truncated = true;
+                    let mut ex = excerpt(body, &terms, cap);
+                    if ex.chars().count() > cap {
+                        ex = ex.chars().take(cap).collect();
+                    }
+                    ex
+                };
+                let wlen = window.chars().count();
+                used_chars = used_chars.saturating_add(wlen);
+                let sha_hex = file.sha256.to_hex();
+                selected_locators.insert(file.locator.clone());
+                frag_locs.push(file.locator.clone());
+                frag_chars.push(wlen);
+                etag_frags.push((
+                    file.locator.repo.clone(),
+                    file.locator.path.clone(),
+                    sha_hex.clone(),
+                    "L0",
+                    "exception_or_pole",
+                ));
+                fragments.push(json!({
+                    "repo": file.locator.repo,
+                    "path": file.locator.path,
+                    "sha256": sha_hex,
+                    "role": "exception_or_pole",
+                    "origin": "claim_companion",
+                    "fidelity_tier": "L0",
+                    "score": 0.0,
+                    "weak": false,
+                    "description": file.description,
+                    "text": window,
+                }));
+            }
+        }
+
+        // Pass 2: assemble complete relevant claims from BOTH ends of resolved relations and
+        // matching claim_keys before running contradiction audit.
+        let relevant_claims: Vec<ClaimRecord> = scoped_claims
+            .into_iter()
+            .filter(|c| {
+                selected_locators.contains(&c.locator)
+                    || companion_candidates.contains(&c.locator)
+                    || c.claim_key
+                        .as_deref()
+                        .is_some_and(|k| selected_claim_keys.contains(k))
+            })
+            .collect();
+
+        let contradiction_report = run_contradictions(&relevant_claims, None, 25);
+        let conflict_summaries: Vec<String> = contradiction_report
+            .conflicts
+            .iter()
+            .map(|c| format!("[{}] ({:?}) {}", c.conflict_id, c.kind, c.explanation))
+            .collect();
+        let supersession_summaries: Vec<String> = relevant_claims
+            .iter()
+            .filter(|c| !c.supersedes.is_empty())
+            .map(|c| {
+                let targets: Vec<&str> = c.supersedes.iter().map(|l| l.path.as_str()).collect();
+                format!("{} supersedes [{}]", c.locator.path, targets.join(", "))
+            })
+            .collect();
+
+        let estimated_tokens = used_chars.div_ceil(4);
+        let etag = compute_context_etag(
+            gen_before,
+            query,
+            repo,
+            opts.strategy,
+            max_notes,
+            max_chars,
+            max_tokens_clamped,
+            &etag_frags,
+            &conflict_summaries,
+            &supersession_summaries,
+        );
+
+        // KTD5 / U5 / Rule #18 Release Admission Gate: final generation check immediately before
+        // returning either a full pack or a compact `not_modified: true` ETag delta.
+        if self.snapshot.load().generation != gen_before {
+            return Err(AppError::SnapshotStale);
+        }
+
+        if opts
+            .if_none_match
+            .is_some_and(|want| want.trim() == etag.as_str())
+        {
+            return Ok(json!({
+                "context": {
+                    "query": query,
+                    "generation": gen_before.0,
+                    "etag": etag,
+                    "not_modified": true,
+                    "strategy": opts.strategy.as_str(),
+                    "query_class": profile.class,
+                    "alpha": profile.alpha,
+                    "low_confidence": low_confidence,
+                    "ratio12": ratio12,
+                    "budget": {
+                        "max_notes": max_notes,
+                        "used_notes": 0,
+                        "max_chars_per_note": max_chars,
+                        "max_tokens": max_tokens_clamped,
+                        "used_chars": 0,
+                        "estimated_tokens": 0,
+                        "saved_tokens": estimated_tokens,
+                    },
+                    "fragments": [],
+                }
+            }));
+        }
+
+        let support_assessment: Assessment<usize> = if fragments.is_empty() {
+            Assessment::AssessedEmpty
+        } else {
+            Assessment::Available {
+                items: fragments.len(),
+            }
+        };
+        let missingness_assessment: Assessment<bool> = if any_note_truncated {
+            Assessment::Incomplete {
+                partial: true,
+                reason: if omitted_companions > 0 {
+                    format!(
+                        "bounded by max_notes/max_chars_per_note/max_tokens ({omitted_companions} claim companion note(s) omitted)"
+                    )
+                } else {
+                    "bounded by max_notes, max_chars_per_note, or max_tokens".to_owned()
+                },
+            }
+        } else {
+            Assessment::AssessedEmpty
+        };
+        let conflicts_assessment: Assessment<Vec<String>> = if !conflict_summaries.is_empty() {
+            if omitted_companions > 0 {
+                Assessment::Incomplete {
+                    partial: conflict_summaries,
+                    reason: format!(
+                        "{omitted_companions} companion claim note(s) exceeded max_notes"
+                    ),
+                }
+            } else {
+                Assessment::Available {
+                    items: conflict_summaries,
+                }
+            }
+        } else if omitted_companions > 0 {
+            Assessment::Incomplete {
+                partial: Vec::new(),
+                reason: format!("{omitted_companions} companion claim note(s) exceeded max_notes"),
+            }
+        } else {
+            Assessment::AssessedEmpty
+        };
+        let supersession_assessment: Assessment<Vec<String>> = if !supersession_summaries.is_empty()
+        {
+            if omitted_companions > 0 {
+                Assessment::Incomplete {
+                    partial: supersession_summaries,
+                    reason: format!(
+                        "{omitted_companions} companion claim note(s) exceeded max_notes/max_tokens"
+                    ),
+                }
+            } else {
+                Assessment::Available {
+                    items: supersession_summaries,
+                }
+            }
+        } else if omitted_companions > 0 {
+            Assessment::Incomplete {
+                partial: Vec::new(),
+                reason: format!(
+                    "{omitted_companions} companion claim note(s) exceeded max_notes/max_tokens"
+                ),
+            }
+        } else {
+            Assessment::AssessedEmpty
+        };
+
+        // NB3: scope projection_manifest counts to authorized `repo` when restricted (Rule #18).
+        let (manifest_files, manifest_nodes, manifest_edges) = match repo {
+            None => (
+                snap.files.len(),
+                snap.graph.node_count(),
+                snap.graph.edge_count(),
+            ),
+            Some(allowed) => {
+                let fc = snap.files.keys().filter(|l| l.repo == allowed).count();
+                let mut nc = 0usize;
+                let mut ec = 0usize;
+                for u in 0..snap.graph.node_count() {
+                    let nid = tb_contracts::NodeId(u as u32);
+                    if snap.graph.locator(nid).is_some_and(|l| l.repo == allowed) {
+                        nc += 1;
+                        let (outs, _) = snap.graph.out_neighbors(nid);
+                        ec += outs
+                            .iter()
+                            .filter(|&&v| snap.graph.locator(v).is_some_and(|l| l.repo == allowed))
+                            .count();
+                    }
+                }
+                (fc, nc, ec)
+            }
+        };
+
+        let criterion_satisfied = !fragments.is_empty();
+        Ok(json!({
+            "context": {
+                "query": query,
+                "generation": gen_before.0,
+                "etag": etag,
+                "not_modified": false,
+                "strategy": opts.strategy.as_str(),
+                "query_class": profile.class,
+                "alpha": profile.alpha,
+                "low_confidence": low_confidence,
+                "ratio12": ratio12,
+                "ppr": {
+                    "used": ppr_info.used,
+                    "tau_iqr": ppr_info.tau_iqr,
+                    "iterations": ppr_info.iterations,
+                    "bridges_added": ppr_info.bridges_added,
+                },
+                "projection_manifest": {
+                    "generation": gen_before.0,
+                    "indexed_files": manifest_files,
+                    "node_count": manifest_nodes,
+                    "edge_count": manifest_edges,
+                },
+                "budget": {
+                    "max_notes": max_notes,
+                    "used_notes": fragments.len(),
+                    "max_chars_per_note": max_chars,
+                    "max_tokens": max_tokens_clamped,
+                    "used_chars": used_chars,
+                    "estimated_tokens": estimated_tokens,
+                },
+                "criterion": {
+                    "version": "2brain.criterion/v1",
+                    "min_support": 1,
+                    "satisfied": criterion_satisfied,
+                    "omitted_companions": omitted_companions,
+                },
+                "fragments": fragments,
+                "related_neighbors": neighbor_set.into_iter().take(10).collect::<Vec<_>>(),
+                "why": {
+                    "support": support_assessment,
+                    "missingness": missingness_assessment,
+                    "conflicts": conflicts_assessment,
+                    "supersession": supersession_assessment,
+                },
+                "retention": { "retained": false },
+            }
+        }))
+    }
+
+    fn select_context_v2(
+        &self,
+        snap: &VaultSnapshot,
+        query: &str,
+        repo: Option<&str>,
+        max_notes: usize,
+        profile: tb_search::QueryChannelProfile,
+    ) -> (
+        Vec<SelectedCandidate>,
+        bool,
+        Option<f64>,
+        bool,
+        PprTelemetry,
+    ) {
+        let pool_limit = (max_notes.saturating_mul(4)).clamp(16, 48);
+        let lexical_hits = snap.search.query(query, false, None, repo, pool_limit);
+        let (ratio12, low_confidence) = compute_confidence(&lexical_hits);
+
+        if lexical_hits.is_empty() {
+            return (
+                Vec::new(),
+                false,
+                ratio12,
+                true,
+                PprTelemetry {
+                    used: false,
+                    tau_iqr: None,
+                    iterations: 0,
+                    bridges_added: 0,
+                },
+            );
+        }
+
+        let max_lex = lexical_hits
+            .iter()
+            .map(|h| if h.score.is_finite() { h.score } else { 0.0 })
+            .fold(0.0f64, f64::max)
+            .max(1e-9);
+        let lexical_map: HashMap<Locator, &SearchHit> = lexical_hits
+            .iter()
+            .map(|h| (h.locator.clone(), h))
+            .collect();
+        let lexical_top_set: BTreeSet<Locator> = lexical_hits
+            .iter()
+            .take(max_notes)
+            .map(|h| h.locator.clone())
+            .collect();
+
+        // Kernel-seeded provenance-weighted PPR strictly scoped to `repo` (Rule #18).
+        let scored_seeds: Vec<(Locator, f64)> = lexical_hits
+            .iter()
+            .take(16)
+            .filter(|h| {
+                snap.graph.node_id(&h.locator).is_some()
+                    && repo.is_none_or(|r| h.locator.repo == r)
+                    && h.score.is_finite()
+            })
+            .map(|h| (h.locator.clone(), h.score))
+            .collect();
+
+        let mut ppr_scores: HashMap<Locator, f64> = HashMap::new();
+        let mut ppr_used = false;
+        let mut ppr_tau = None;
+        let mut ppr_iters = 0usize;
+
+        if !scored_seeds.is_empty() && snap.graph.node_count() > 1 {
+            let ppr_cfg = PprConfig {
+                damping: 0.85,
+                tolerance: 1e-5,
+                max_iterations: 40,
+                deduplicate_origins: true,
+                top_k: pool_limit,
+            };
+            let (report, tau) =
+                run_kernel_seeded_ppr_scoped(&snap.graph, &scored_seeds, repo, &ppr_cfg);
+            if matches!(
+                report.stop_reason,
+                SolverStopReason::Converged | SolverStopReason::IterationCapReached
+            ) {
+                ppr_used = true;
+                ppr_tau = Some(tau);
+                ppr_iters = report.iterations_run;
+                let max_ppr = report
+                    .ranked
+                    .iter()
+                    .map(|r| if r.score.is_finite() { r.score } else { 0.0 })
+                    .fold(0.0f64, f64::max)
+                    .max(1e-12);
+                for entry in report.ranked {
+                    if repo.is_none_or(|r| entry.locator.repo == r) && entry.score > 1e-6 {
+                        ppr_scores.insert(entry.locator, (entry.score / max_ppr).clamp(0.0, 1.0));
+                    }
+                }
+            }
+        }
+
+        // Union lexical pool + PPR pool (Memorilla exact-match union guarantee).
+        let mut union_locs: BTreeSet<Locator> = BTreeSet::new();
+        for h in &lexical_hits {
+            union_locs.insert(h.locator.clone());
+        }
+        for loc in ppr_scores.keys() {
+            if snap.files.contains_key(loc) {
+                union_locs.insert(loc.clone());
+            }
+        }
+
+        let communities = self.community_map_cached(snap, repo);
+        let mut slot_candidates: Vec<OrthogonalSlotCandidate> =
+            Vec::with_capacity(union_locs.len());
+        let mut combined_map: HashMap<Locator, f64> = HashMap::with_capacity(union_locs.len());
+
+        for loc in &union_locs {
+            let Some(file) = snap.files.get(loc) else {
+                continue;
+            };
+            let norm_lex = lexical_map
+                .get(loc)
+                .map_or(0.0, |h| (h.score.max(0.0) / max_lex).clamp(0.0, 1.0));
+            let norm_ppr = ppr_scores.get(loc).copied().unwrap_or(0.0);
+            let combined = profile.bm25_mult * norm_lex + 0.65 * profile.ppr_mult * norm_ppr;
+            combined_map.insert(loc.clone(), combined);
+            let cid = communities.get(loc).copied().unwrap_or(0);
+            slot_candidates.push(OrthogonalSlotCandidate {
+                locator: loc.clone(),
+                relevance_score: combined,
+                community_id: cid,
+                terms: extract_slot_terms(file),
+            });
+        }
+
+        let total_candidates = slot_candidates.len();
+        let diversity_lambda = match profile.class {
+            QueryClass::Concept => 0.55,
+            QueryClass::KeywordSoup => 0.45,
+            QueryClass::Symbol => 0.30,
+            QueryClass::Locator => 0.20,
+        };
+        let chosen = select_orthogonal_slots(&slot_candidates, max_notes, diversity_lambda);
+
+        let mut bridges_added = 0usize;
+        let selected: Vec<SelectedCandidate> = chosen
+            .into_iter()
+            .map(|slot| {
+                let lex = lexical_map.get(&slot.locator).copied();
+                let is_bridge = !lexical_top_set.contains(&slot.locator)
+                    && ppr_scores.contains_key(&slot.locator);
+                if is_bridge {
+                    bridges_added += 1;
+                }
+                let role = if is_bridge { "graph_bridge" } else { "primary" };
+                let origin = if lex.is_some() && !is_bridge {
+                    "lexical"
+                } else {
+                    "ppr_bridge"
+                };
+                SelectedCandidate {
+                    score: lex.map_or_else(
+                        || combined_map.get(&slot.locator).copied().unwrap_or(0.0),
+                        |h| h.score,
+                    ),
+                    weak: lex.is_some_and(|h| h.weak),
+                    locator: slot.locator,
+                    role,
+                    origin,
+                    community_id: Some(slot.community_id),
+                    marginal_gain: Some(slot.marginal_gain),
+                }
+            })
+            .collect();
+
+        let truncated_by_limit = total_candidates > max_notes;
+        (
+            selected,
+            truncated_by_limit,
+            ratio12,
+            low_confidence,
+            PprTelemetry {
+                used: ppr_used,
+                tau_iqr: ppr_tau,
+                iterations: ppr_iters,
+                bridges_added,
+            },
+        )
+    }
+}
+
+pub(crate) fn excerpt_terms_for_query(query: &str, class: QueryClass) -> Vec<String> {
+    if class == QueryClass::KeywordSoup {
+        let mut terms = Vec::new();
+        for branch in split_keyword_soup(query).into_iter().take(16) {
+            for t in distinct_terms(&branch) {
+                if !terms.contains(&t) {
+                    terms.push(t);
+                }
+            }
+        }
+        if !terms.is_empty() {
+            return terms;
+        }
+    }
+    distinct_terms(query)
+}
+
+fn compute_confidence(hits: &[SearchHit]) -> (Option<f64>, bool) {
+    if hits.is_empty() {
+        return (None, true);
+    }
+    if hits.len() == 1 {
+        return (None, hits[0].weak);
+    }
+    let s1 = hits[0].score;
+    let s2 = hits[1].score;
+    if s1.is_finite() && s2.is_finite() && s2 > 1e-12 {
+        let ratio = s1 / s2;
+        (Some(ratio), ratio < 1.25)
+    } else {
+        (None, false)
+    }
+}
+
+fn extract_slot_terms(file: &IndexedFile) -> BTreeSet<String> {
+    let mut terms = BTreeSet::new();
+    let mut push_from = |text: &str| {
+        for tok in tokenize(text) {
+            if tok.term.chars().count() >= 3 {
+                terms.insert(tok.term);
+                if terms.len() >= 64 {
+                    break;
+                }
+            }
+        }
+    };
+    push_from(file_stem(&file.locator.path));
+    if let Some(ref desc) = file.description {
+        push_from(desc);
+    }
+    let prefix: String = file.body().chars().take(256).collect();
+    push_from(&prefix);
+    terms
+}
+
+fn pack_fragment_graded(
+    file: &IndexedFile,
+    terms: &[String],
+    slot_idx: usize,
+    max_chars: usize,
+    l0_cap: usize,
+    remaining_chars: usize,
+) -> (&'static str, String, bool) {
+    let body = file.body();
+    let body_chars = body.chars().count();
+
+    // Tier L0: primary focus slots (slots 0..2) get full body up to cap (re-clamped so
+    // whitespace-free punctuation text can never overshoot `remaining_chars`).
+    if slot_idx < 2 && remaining_chars >= 200 {
+        let cap = l0_cap.min(remaining_chars);
+        if body_chars <= cap {
+            return ("L0", body.to_owned(), false);
+        }
+        let mut ex = excerpt(body, terms, cap);
+        if ex.chars().count() > cap {
+            ex = ex.chars().take(cap).collect();
+        }
+        return ("L0", ex, true);
+    }
+
+    // Tier L1: supporting / bridge slots (slots 2..5) get headings outline + focused excerpt.
+    if slot_idx < 5 && remaining_chars >= 120 {
+        let cap = (max_chars / 2).min(480).min(remaining_chars);
+        let headings: Vec<String> = file
+            .doc
+            .anchors
+            .iter()
+            .filter_map(|a| match a {
+                Anchor::Heading { level, text, .. } => {
+                    let hashes = "#".repeat((*level).clamp(1, 4) as usize);
+                    Some(format!("{hashes} {}", text.trim()))
+                }
+                Anchor::Block { .. } => None,
+            })
+            .take(5)
+            .collect();
+        let header_line = if headings.is_empty() {
+            String::new()
+        } else {
+            format!("Headings: {}\n", headings.join(" | "))
+        };
+        let header_chars = header_line.chars().count();
+        let excerpt_budget = cap.saturating_sub(header_chars).max(60);
+        let snip = excerpt(body, terms, excerpt_budget);
+        let mut combined = format!("{header_line}{snip}");
+        if combined.chars().count() > cap {
+            combined = combined.chars().take(cap).collect();
+        }
+        let was_trunc = body_chars > combined.chars().count();
+        return ("L1", combined, was_trunc);
+    }
+
+    // Tier L2: peripheral slots get compact metadata + structural counts.
+    let cap = 180usize.min(remaining_chars.max(48));
+    let dtype = file.declared_type.as_deref().unwrap_or("note");
+    let desc = file
+        .description
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| file_stem(&file.locator.path));
+    let heading_count = file
+        .doc
+        .anchors
+        .iter()
+        .filter(|a| matches!(a, Anchor::Heading { .. }))
+        .count();
+    let link_count = file.doc.wikilinks.len();
+    let raw = format!("[{dtype}] {desc} (headings={heading_count}, links={link_count})");
+    let packed: String = raw.chars().take(cap).collect();
+    let was_trunc = body_chars > packed.chars().count();
+    ("L2", packed, was_trunc)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_context_etag(
+    generation: Generation,
+    query: &str,
+    repo: Option<&str>,
+    strategy: ContextStrategy,
+    max_notes: usize,
+    max_chars: usize,
+    max_tokens: Option<usize>,
+    frags: &[(String, String, String, &str, &str)],
+    conflicts: &[String],
+    supersessions: &[String],
+) -> String {
+    let mut buf = Vec::with_capacity(512);
+    let push_lp = |out: &mut Vec<u8>, s: &str| {
+        let bytes = s.as_bytes();
+        out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(bytes);
+    };
+    buf.extend_from_slice(&generation.0.to_le_bytes());
+    push_lp(&mut buf, query);
+    match repo {
+        Some(r) => {
+            buf.push(1);
+            push_lp(&mut buf, r);
+        }
+        None => buf.push(0),
+    }
+    push_lp(&mut buf, strategy.as_str());
+    buf.extend_from_slice(&(max_notes as u64).to_le_bytes());
+    buf.extend_from_slice(&(max_chars as u64).to_le_bytes());
+    match max_tokens {
+        Some(mt) => {
+            buf.push(1);
+            buf.extend_from_slice(&(mt as u64).to_le_bytes());
+        }
+        None => buf.push(0),
+    }
+    buf.extend_from_slice(&(frags.len() as u64).to_le_bytes());
+    for (r, p, sha, tier, role) in frags {
+        push_lp(&mut buf, r);
+        push_lp(&mut buf, p);
+        push_lp(&mut buf, sha);
+        push_lp(&mut buf, tier);
+        push_lp(&mut buf, role);
+    }
+    buf.extend_from_slice(&(conflicts.len() as u64).to_le_bytes());
+    for c in conflicts {
+        push_lp(&mut buf, c);
+    }
+    buf.extend_from_slice(&(supersessions.len() as u64).to_le_bytes());
+    for s in supersessions {
+        push_lp(&mut buf, s);
+    }
+    let hex = RevisionDigest::of_bytes(&buf).to_hex();
+    format!("\"g{}-{}\"", generation.0, &hex[..16])
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use tb_contracts::{CasVerified, EvidenceReceipt, WriteGuardHash, WriteIntent};
+    use tb_graph::TypedLinkGraph;
+    use tb_schema::SchemaRegistry;
+    use tb_search::SearchIndex;
+    use tb_syntax::parse_document;
+
+    use super::*;
+    use crate::{MemberMeta, StoreError};
+
+    struct MemStore {
+        files: Mutex<BTreeMap<Locator, Vec<u8>>>,
+    }
+
+    impl MemStore {
+        fn new(entries: Vec<(Locator, String)>) -> Self {
+            let map = entries
+                .into_iter()
+                .map(|(l, s)| (l, s.into_bytes()))
+                .collect();
+            Self {
+                files: Mutex::new(map),
+            }
+        }
+
+        fn build_snapshot(&self, generation: Generation) -> VaultSnapshot {
+            let guard = self.files.lock().unwrap();
+            let mut members = BTreeMap::new();
+            let mut files = BTreeMap::new();
+            let mut path_index = BTreeMap::new();
+            let mut stem_index: BTreeMap<(String, String), Vec<Locator>> = BTreeMap::new();
+            let mut nodes = Vec::new();
+            for (loc, bytes) in guard.iter() {
+                members
+                    .entry(loc.repo.clone())
+                    .or_insert_with(|| MemberMeta {
+                        repo: loc.repo.clone(),
+                        root: format!("/mem/{}", loc.repo),
+                        role: "primary".to_owned(),
+                        deps: Vec::new(),
+                    });
+                let raw_text = String::from_utf8(bytes.clone()).unwrap();
+                let doc = parse_document(bytes).unwrap();
+                let sha256 = RevisionDigest::of_bytes(bytes);
+                let short_hash = WriteGuardHash::of_bytes(bytes).to_hex();
+                let description = doc.description.clone();
+                let declared_type = doc.declared_type.clone();
+                path_index.insert((loc.repo.clone(), loc.path.clone()), loc.clone());
+                stem_index
+                    .entry((loc.repo.clone(), file_stem(&loc.path).to_ascii_lowercase()))
+                    .or_default()
+                    .push(loc.clone());
+                nodes.push(loc.clone());
+                files.insert(
+                    loc.clone(),
+                    IndexedFile {
+                        locator: loc.clone(),
+                        sha256,
+                        short_hash,
+                        size_bytes: bytes.len(),
+                        raw_text,
+                        doc,
+                        description,
+                        declared_type,
+                    },
+                );
+            }
+            let mut edges = Vec::new();
+            for (loc, file) in &files {
+                for w in &file.doc.wikilinks {
+                    let target_repo = w.repo.as_deref().unwrap_or(&loc.repo).to_owned();
+                    let target_stem = file_stem(&w.target).to_ascii_lowercase();
+                    if let Some(cands) = stem_index.get(&(target_repo, target_stem))
+                        && let Some(target) = cands.first()
+                    {
+                        edges.push((loc.clone(), target.clone(), w.kind));
+                    }
+                }
+            }
+            let graph = TypedLinkGraph::build(nodes, &edges);
+            let search = SearchIndex::build(
+                files
+                    .iter()
+                    .map(|(l, f)| (l.clone(), f.body(), f.description.as_deref().unwrap_or(""))),
+            );
+            VaultSnapshot {
+                generation,
+                members,
+                files,
+                registry: SchemaRegistry::default(),
+                graph,
+                search,
+                diagnostics: Vec::new(),
+                path_index,
+                stem_index,
+                indexed_symlinks: BTreeSet::new(),
+            }
+        }
+    }
+
+    impl WorkspaceStore for MemStore {
+        fn read_exact(&self, locator: &Locator) -> Result<(Vec<u8>, EvidenceReceipt), StoreError> {
+            let guard = self.files.lock().unwrap();
+            let bytes = guard
+                .get(locator)
+                .ok_or_else(|| StoreError::NotFound(locator.path.clone()))?
+                .clone();
+            let sha256 = RevisionDigest::of_bytes(&bytes);
+            let receipt = EvidenceReceipt {
+                locator: locator.clone(),
+                sha256,
+                write_guard: WriteGuardHash::of_bytes(&bytes),
+                total_bytes: bytes.len(),
+                byte_start: 0,
+                byte_end: bytes.len(),
+                truncated: false,
+                generation: Generation(1),
+            };
+            Ok((bytes, receipt))
+        }
+
+        fn commit_verified(&self, _intent: WriteIntent<CasVerified>) -> Result<String, StoreError> {
+            Err(StoreError::Unsupported("mem".into()))
+        }
+
+        fn reload_snapshot(
+            &self,
+            next_generation: Generation,
+        ) -> Result<Option<VaultSnapshot>, StoreError> {
+            Ok(Some(self.build_snapshot(next_generation)))
+        }
+    }
+
+    #[test]
+    fn context_v2_discovers_multihop_ppr_bridge_packs_graded_tiers_and_handles_etag_delta() {
+        let loc_a = Locator::new("vault", "entity-alpha.md").unwrap();
+        let loc_b = Locator::new("vault", "entity-beta.md").unwrap();
+        let loc_bridge = Locator::new("vault", "bridge-synthesis.md").unwrap();
+        let loc_extra1 = Locator::new("vault", "notes/extra-1.md").unwrap();
+        let loc_extra2 = Locator::new("vault", "notes/extra-2.md").unwrap();
+        let loc_extra3 = Locator::new("vault", "notes/extra-3.md").unwrap();
+        let loc_revoked = Locator::new("revoked", "secret-bridge.md").unwrap();
+
+        let entries = vec![
+            (
+                loc_a.clone(),
+                "---\ntype: concept\ndescription: \"Alpha protocol specification\"\n---\n# Alpha\nAlpha consensus connects to [[bridge-synthesis:grounds]] and [[secret-bridge::revoked]].\n".to_owned(),
+            ),
+            (
+                loc_b.clone(),
+                "---\ntype: concept\ndescription: \"Beta consensus specification\"\n---\n# Beta\nBeta quorum connects to [[bridge-synthesis:grounds]].\n".to_owned(),
+            ),
+            (
+                loc_bridge.clone(),
+                "---\ntype: pattern\ndescription: \"Unified cross-protocol bridge\"\n---\n# Unified Bridge\n## Architecture\nReconciles two distributed subsystems with deterministic ordering.\n".to_owned(),
+            ),
+            (
+                loc_extra1.clone(),
+                "---\ntype: note\ndescription: \"Supplementary alpha consensus notes\"\n---\n# Extra 1\n## Details\nAlpha consensus protocol discussion with operational notes.\n".to_owned(),
+            ),
+            (
+                loc_extra2.clone(),
+                "---\ntype: note\ndescription: \"Supplementary beta consensus notes\"\n---\n# Extra 2\n## Details\nBeta consensus protocol discussion with operational notes.\n".to_owned(),
+            ),
+            (
+                loc_extra3.clone(),
+                "---\ntype: note\ndescription: \"Peripheral archive\"\n---\n# Extra 3\nAlpha beta consensus historical log archive.\n".to_owned(),
+            ),
+            (
+                loc_revoked.clone(),
+                "---\ntype: secret\ndescription: \"Confidential revoked bridge\"\n---\n# Secret\nAlpha beta secret bridge.\n".to_owned(),
+            ),
+        ];
+
+        let store = MemStore::new(entries);
+        let snap = store.build_snapshot(Generation(1));
+        let app = App::new(store, snap);
+
+        // 1. Baseline misses `bridge-synthesis.md` (no lexical overlap with "alpha beta consensus").
+        let base = app
+            .context_with_options(ContextOptions {
+                query: "how do alpha and beta consensus reconcile",
+                repo: Some("vault"),
+                max_notes: 6,
+                max_chars_per_note: 1200,
+                max_tokens: None,
+                if_none_match: None,
+                strategy: ContextStrategy::Baseline,
+            })
+            .unwrap();
+        let base_paths: Vec<&str> = base["context"]["fragments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f["path"].as_str())
+            .collect();
+        assert!(
+            !base_paths.contains(&"bridge-synthesis.md"),
+            "baseline lexical search should not find zero-overlap bridge"
+        );
+
+        // 2. Context v2 discovers `bridge-synthesis.md` via kernel-seeded PPR, stays strictly in
+        // `vault` (never leaking `revoked/secret-bridge.md`), and packs L0/L1/L2 tiers!
+        let v2 = app
+            .context_with_options(ContextOptions {
+                query: "how do alpha and beta consensus reconcile",
+                repo: Some("vault"),
+                max_notes: 6,
+                max_chars_per_note: 1200,
+                max_tokens: Some(400),
+                if_none_match: None,
+                strategy: ContextStrategy::V2,
+            })
+            .unwrap();
+        let frags = v2["context"]["fragments"].as_array().unwrap();
+        assert!(
+            frags.iter().all(|f| f["repo"].as_str() == Some("vault")),
+            "Rule #18 violation: cross-repo note leaked into scoped tb_context v2"
+        );
+        assert!(
+            frags
+                .iter()
+                .any(|f| f["path"].as_str() == Some("bridge-synthesis.md")
+                    && f["role"].as_str() == Some("graph_bridge")),
+            "tb_context v2 must surface structural PPR bridge: {frags:?}"
+        );
+        assert_eq!(frags[0]["fidelity_tier"].as_str(), Some("L0"));
+        assert!(
+            frags
+                .iter()
+                .any(|f| f["fidelity_tier"].as_str() == Some("L1")),
+            "supporting slots should use L1 headings+excerpt fidelity"
+        );
+        assert!(
+            frags
+                .iter()
+                .any(|f| f["fidelity_tier"].as_str() == Some("L2")),
+            "peripheral slots should use L2 compact metadata fidelity"
+        );
+
+        // 3. ETag delta: unchanged call returns compact `not_modified: true`.
+        let etag = v2["context"]["etag"].as_str().unwrap().to_owned();
+        let delta = app
+            .context_with_options(ContextOptions {
+                query: "how do alpha and beta consensus reconcile",
+                repo: Some("vault"),
+                max_notes: 6,
+                max_chars_per_note: 1200,
+                max_tokens: Some(400),
+                if_none_match: Some(&etag),
+                strategy: ContextStrategy::V2,
+            })
+            .unwrap();
+        assert_eq!(delta["context"]["not_modified"], json!(true));
+        assert_eq!(delta["context"]["fragments"].as_array().unwrap().len(), 0);
+        assert!(delta["context"]["budget"]["saved_tokens"].as_u64().unwrap() > 0);
+
+        // 4. External disk mutation invalidates ETag via live-disk SHA-256 verification (Rule #2).
+        app.store.files.lock().unwrap().insert(
+            loc_a.clone(),
+            b"---\ntype: concept\ndescription: \"Alpha updated\"\n---\n# Alpha\nUpdated alpha consensus connects to [[bridge-synthesis:grounds]].\n".to_vec(),
+        );
+        let refreshed = app
+            .context_with_options(ContextOptions {
+                query: "how do alpha and beta consensus reconcile",
+                repo: Some("vault"),
+                max_notes: 6,
+                max_chars_per_note: 1200,
+                max_tokens: Some(400),
+                if_none_match: Some(&etag),
+                strategy: ContextStrategy::V2,
+            })
+            .unwrap();
+        assert_eq!(refreshed["context"]["not_modified"], json!(false));
+        assert_ne!(refreshed["context"]["etag"].as_str(), Some(etag.as_str()));
+
+        // 5. Invalid strategy fails closed.
+        assert!(ContextStrategy::parse("bogus").is_err());
+
+        // 6. Regression (Blocking #2): scoped community map never traverses revoked repo edges.
+        let iso_a = Locator::new("allowed", "a.md").unwrap();
+        let iso_b = Locator::new("allowed", "b.md").unwrap();
+        let iso_rev = Locator::new("revoked", "bridge.md").unwrap();
+        let iso_store = MemStore::new(vec![
+            (
+                iso_a.clone(),
+                "---\ntype: note\ndescription: \"A\"\n---\nAlpha links [[bridge::revoked]].\n"
+                    .to_owned(),
+            ),
+            (
+                iso_b.clone(),
+                "---\ntype: note\ndescription: \"B\"\n---\nBeta links [[bridge::revoked]].\n"
+                    .to_owned(),
+            ),
+            (
+                iso_rev.clone(),
+                "---\ntype: secret\ndescription: \"Revoked\"\n---\nBridge.\n".to_owned(),
+            ),
+        ]);
+        let iso_snap = iso_store.build_snapshot(Generation(1));
+        let scoped_comms = fast_community_map_scoped(&iso_snap.graph, Some("allowed"));
+        assert!(!scoped_comms.contains_key(&iso_rev));
+        assert_ne!(
+            scoped_comms.get(&iso_a),
+            scoped_comms.get(&iso_b),
+            "disconnected allowed nodes must not share a community through a revoked bridge"
+        );
+
+        // 7. Regression (Blocking #3): companion claim pole evicts peripheral PPR bridge under max_notes.
+        let c_pos = Locator::new("vault", "claim-pos.md").unwrap();
+        let c_neg = Locator::new("vault", "claim-neg.md").unwrap();
+        let c_br1 = Locator::new("vault", "bridge-1.md").unwrap();
+        let claim_store = MemStore::new(vec![
+            (
+                c_pos.clone(),
+                "---\ntype: claim\nclaim_key: tls-strict\npolarity: assert\nconflicts_with: \"[[claim-neg]]\"\ndescription: \"Strict TLS required\"\n---\nStrict TLS policy links [[bridge-1:grounds]].\n".to_owned(),
+            ),
+            (
+                c_neg.clone(),
+                "---\ntype: claim\nclaim_key: tls-strict\npolarity: negate\ndescription: \"Exception for loopback\"\n---\nLoopback exception overrides strict TLS.\n".to_owned(),
+            ),
+            (
+                c_br1.clone(),
+                "---\ntype: note\ndescription: \"Peripheral bridge\"\n---\nGeneral networking overview.\n".to_owned(),
+            ),
+        ]);
+        let claim_snap = claim_store.build_snapshot(Generation(1));
+        let claim_app = App::new(claim_store, claim_snap);
+        let claim_ctx = claim_app
+            .context_with_options(ContextOptions {
+                query: "strict tls policy",
+                repo: Some("vault"),
+                max_notes: 2,
+                max_chars_per_note: 1200,
+                max_tokens: Some(400),
+                if_none_match: None,
+                strategy: ContextStrategy::V2,
+            })
+            .unwrap();
+        let c_frags = claim_ctx["context"]["fragments"].as_array().unwrap();
+        assert!(
+            c_frags
+                .iter()
+                .any(|f| f["path"].as_str() == Some("claim-neg.md")),
+            "decisive contradicting claim pole must evict peripheral PPR bridge under max_notes=2: {c_frags:?}"
+        );
+    }
+}

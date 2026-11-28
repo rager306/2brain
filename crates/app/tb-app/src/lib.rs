@@ -7,11 +7,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Condvar, Mutex};
 
+pub mod context;
 pub mod enrich;
 pub mod ingest;
 pub mod mutations;
 pub mod procedures;
 pub mod search_doc;
+pub use context::{ContextOptions, ContextStrategy};
 pub use mutations::{
     BlockTarget, PromoteSource, WorkspaceMemberAction, validate_block_id, validate_member_role,
     validate_slug,
@@ -33,12 +35,13 @@ use tb_cognition::{
     fast_top_communities, is_claim_relevant,
 };
 use tb_contracts::{
-    Assessment, CasVerified, EvidenceReceipt, Generation, Locator, RevisionDigest, WriteIntent,
+    CasVerified, EvidenceReceipt, Generation, Locator, RevisionDigest, WriteIntent,
 };
 use tb_graph::{Direction, TypedLinkGraph};
 use tb_schema::{Diagnostic, SchemaRegistry};
 use tb_search::{
     EXCERPT_CHARS, SearchIndex, distinct_terms, excerpt, grep_text, parse_iso_date_exact,
+    query_channel_profile,
 };
 use tb_syntax::{Anchor, FrontmatterValue, ParsedDocument};
 use thiserror::Error;
@@ -477,6 +480,8 @@ pub struct ContentResult {
     pub payload: Value,
 }
 
+type CommunityCache = Mutex<Option<(Generation, Option<String>, Arc<BTreeMap<Locator, usize>>)>>;
+
 /// Application composition shell parameterized over static-dispatch driven ports.
 pub struct App<W: WorkspaceStore> {
     store: W,
@@ -484,6 +489,7 @@ pub struct App<W: WorkspaceStore> {
     outcomes: Arc<dyn OutcomePort>,
     orient_cache: Mutex<Option<(Generation, OrientHint)>>,
     topology_cache: Mutex<Option<(Generation, usize, usize, TopologyReport)>>,
+    community_cache: CommunityCache,
     watch_notify: (Mutex<u64>, Condvar),
 }
 
@@ -497,6 +503,7 @@ impl<W: WorkspaceStore> App<W> {
             outcomes: Arc::new(DisabledOutcomePort),
             orient_cache: Mutex::new(None),
             topology_cache: Mutex::new(None),
+            community_cache: Mutex::new(None),
             watch_notify: (Mutex::new(gen0), Condvar::new()),
         }
     }
@@ -510,6 +517,7 @@ impl<W: WorkspaceStore> App<W> {
             outcomes,
             orient_cache: Mutex::new(None),
             topology_cache: Mutex::new(None),
+            community_cache: Mutex::new(None),
             watch_notify: (Mutex::new(gen0), Condvar::new()),
         }
     }
@@ -1161,6 +1169,7 @@ impl<W: WorkspaceStore> App<W> {
                 .map(|d| (d.as_secs() / 86_400) as i64),
         };
         let snap = self.snapshot();
+        let profile = query_channel_profile(query, true);
         let all_hits = snap.search.query_with_options(
             query,
             exact,
@@ -1171,7 +1180,11 @@ impl<W: WorkspaceStore> App<W> {
             usize::MAX,
         );
         let total = all_hits.len();
-        let terms = distinct_terms(query);
+        let terms = if !exact && min_should_match.is_none() {
+            context::excerpt_terms_for_query(query, profile.class)
+        } else {
+            distinct_terms(query)
+        };
         let matches: Vec<Value> = all_hits
             .into_iter()
             .skip(offset)
@@ -1197,6 +1210,8 @@ impl<W: WorkspaceStore> App<W> {
         Ok(json!({
             "search": {
                 "query": query,
+                "query_class": profile.class,
+                "alpha": profile.alpha,
                 "exact": exact,
                 "as_of": as_of,
                 "ignore_freshness": ignore_freshness,
@@ -1425,317 +1440,6 @@ impl<W: WorkspaceStore> App<W> {
             .neighborhood(locator, depth as usize, Direction::Both, limit)
             .ok_or_else(|| AppError::NotFound(format!("{}/{}", locator.repo, locator.path)))?;
         Ok(json!({ "neighborhood": sub }))
-    }
-
-    /// `tb_context` (Issue #7 D01–D06, KTD5 Release Admission Gate, KTD9 Honest Uncertainty).
-    pub fn context(
-        &self,
-        query: &str,
-        repo: Option<&str>,
-        max_notes: usize,
-        max_chars_per_note: usize,
-    ) -> Result<Value, AppError> {
-        match self.assemble_context_once(query, repo, max_notes, max_chars_per_note) {
-            Ok(v) => Ok(v),
-            Err(AppError::SnapshotStale) => {
-                let next_gen = self.generation().next();
-                if let Some(fresh) = self.store.reload_snapshot(next_gen)? {
-                    self.swap_snapshot(fresh);
-                    self.assemble_context_once(query, repo, max_notes, max_chars_per_note)
-                } else {
-                    Err(AppError::SnapshotStale)
-                }
-            }
-            Err(err) => Err(err),
-        }
-    }
-
-    fn assemble_context_once(
-        &self,
-        query: &str,
-        repo: Option<&str>,
-        max_notes: usize,
-        max_chars_per_note: usize,
-    ) -> Result<Value, AppError> {
-        let snap = self.snapshot();
-        let gen_before = snap.generation;
-        let max_notes = max_notes.clamp(1, 20);
-        let max_chars = max_chars_per_note.clamp(100, 4000);
-
-        let all_hits = snap.search.query(query, false, None, repo, max_notes + 1);
-        let truncated_by_limit = all_hits.len() > max_notes;
-        let terms = distinct_terms(query);
-
-        let mut any_note_truncated = truncated_by_limit;
-        let mut fragments = Vec::new();
-        let mut selected_locators: BTreeSet<Locator> = BTreeSet::new();
-        let mut neighbor_set: BTreeSet<Locator> = BTreeSet::new();
-        let mut used_chars = 0usize;
-
-        for hit in all_hits.into_iter().take(max_notes) {
-            if let Some(file) = snap.files.get(&hit.locator) {
-                // Verify live disk revision before releasing fragment text so external
-                // edits cannot silently serve stale excerpts alongside live tb_content.
-                let (_, live_receipt) = self
-                    .store
-                    .read_exact(&file.locator)
-                    .map_err(|_| AppError::SnapshotStale)?;
-                if live_receipt.sha256 != file.sha256 {
-                    return Err(AppError::SnapshotStale);
-                }
-
-                let body = file.body();
-                let text_chars = body.chars().count();
-                let window = if text_chars <= max_chars {
-                    body.to_owned()
-                } else {
-                    any_note_truncated = true;
-                    excerpt(body, &terms, max_chars)
-                };
-                used_chars = used_chars.saturating_add(window.chars().count());
-                if let Some(sub) = snap.graph.neighborhood(&hit.locator, 1, Direction::Both, 6) {
-                    for loc in sub.nodes {
-                        if loc != hit.locator && repo.is_none_or(|r| loc.repo == r) {
-                            neighbor_set.insert(loc);
-                        }
-                    }
-                }
-                selected_locators.insert(file.locator.clone());
-                fragments.push(json!({
-                    "repo": file.locator.repo,
-                    "path": file.locator.path,
-                    "sha256": file.sha256.to_hex(),
-                    "role": "primary",
-                    "score": hit.score,
-                    "weak": hit.weak,
-                    "description": file.description,
-                    "text": window,
-                }));
-            }
-        }
-
-        // Issue #7 D03/D04/R14: scope claim extraction strictly to authorized `repo` (when set)
-        // so revoked/cross-repo paths never leak into companion discovery or conflict summaries.
-        let scoped_claims: Vec<ClaimRecord> = extract_claims(&snap)
-            .into_iter()
-            .filter(|c| repo.is_none_or(|r| c.locator.repo == r))
-            .map(|mut c| {
-                if let Some(r) = repo {
-                    c.conflicts_with.retain(|loc| loc.repo == r);
-                    c.supersedes.retain(|loc| loc.repo == r);
-                    c.ambiguous_references
-                        .retain(|amb| amb.candidates.iter().all(|loc| loc.repo == r));
-                }
-                c
-            })
-            .collect();
-
-        // Pass 1: discover claim keys and both ends of conflict/supersession relations touching
-        // selected fragments (plus opposite-polarity peers sharing a claim_key).
-        let mut selected_claim_keys: HashSet<String> = HashSet::new();
-        let mut companion_candidates: BTreeSet<Locator> = BTreeSet::new();
-        for claim in &scoped_claims {
-            let touches_selected = selected_locators.contains(&claim.locator)
-                || claim
-                    .conflicts_with
-                    .iter()
-                    .any(|c| selected_locators.contains(c))
-                || claim
-                    .supersedes
-                    .iter()
-                    .any(|s| selected_locators.contains(s));
-            if touches_selected {
-                if let Some(ref k) = claim.claim_key {
-                    selected_claim_keys.insert(k.clone());
-                }
-                if !selected_locators.contains(&claim.locator) {
-                    companion_candidates.insert(claim.locator.clone());
-                }
-                for c in &claim.conflicts_with {
-                    if !selected_locators.contains(c) {
-                        companion_candidates.insert(c.clone());
-                    }
-                }
-                for s in &claim.supersedes {
-                    if !selected_locators.contains(s) {
-                        companion_candidates.insert(s.clone());
-                    }
-                }
-            }
-        }
-        if !selected_claim_keys.is_empty() {
-            for claim in &scoped_claims {
-                if claim
-                    .claim_key
-                    .as_deref()
-                    .is_some_and(|k| selected_claim_keys.contains(k))
-                    && !selected_locators.contains(&claim.locator)
-                {
-                    companion_candidates.insert(claim.locator.clone());
-                }
-            }
-        }
-
-        // Pull in decisive companion notes (conflict poles / superseding notes) under the budget.
-        let mut omitted_companions = 0usize;
-        for comp_loc in &companion_candidates {
-            if fragments.len() >= max_notes {
-                omitted_companions += 1;
-                any_note_truncated = true;
-                continue;
-            }
-            if let Some(file) = snap.files.get(comp_loc) {
-                let (_, live_receipt) = self
-                    .store
-                    .read_exact(&file.locator)
-                    .map_err(|_| AppError::SnapshotStale)?;
-                if live_receipt.sha256 != file.sha256 {
-                    return Err(AppError::SnapshotStale);
-                }
-                let body = file.body();
-                let text_chars = body.chars().count();
-                let window = if text_chars <= max_chars {
-                    body.to_owned()
-                } else {
-                    any_note_truncated = true;
-                    excerpt(body, &terms, max_chars)
-                };
-                used_chars = used_chars.saturating_add(window.chars().count());
-                selected_locators.insert(file.locator.clone());
-                fragments.push(json!({
-                    "repo": file.locator.repo,
-                    "path": file.locator.path,
-                    "sha256": file.sha256.to_hex(),
-                    "role": "exception_or_pole",
-                    "score": 0.0,
-                    "weak": false,
-                    "description": file.description,
-                    "text": window,
-                }));
-            }
-        }
-
-        // Pass 2: assemble complete relevant claims from BOTH ends of resolved relations and
-        // matching claim_keys before running contradiction audit.
-        let relevant_claims: Vec<ClaimRecord> = scoped_claims
-            .into_iter()
-            .filter(|c| {
-                selected_locators.contains(&c.locator)
-                    || companion_candidates.contains(&c.locator)
-                    || c.claim_key
-                        .as_deref()
-                        .is_some_and(|k| selected_claim_keys.contains(k))
-            })
-            .collect();
-
-        let contradiction_report = run_contradictions(&relevant_claims, None, 25);
-        let conflict_summaries: Vec<String> = contradiction_report
-            .conflicts
-            .iter()
-            .map(|c| format!("[{}] ({:?}) {}", c.conflict_id, c.kind, c.explanation))
-            .collect();
-        let supersession_summaries: Vec<String> = relevant_claims
-            .iter()
-            .filter(|c| !c.supersedes.is_empty())
-            .map(|c| {
-                let targets: Vec<&str> = c.supersedes.iter().map(|l| l.path.as_str()).collect();
-                format!("{} supersedes [{}]", c.locator.path, targets.join(", "))
-            })
-            .collect();
-
-        let support_assessment: Assessment<usize> = if fragments.is_empty() {
-            Assessment::AssessedEmpty
-        } else {
-            Assessment::Available {
-                items: fragments.len(),
-            }
-        };
-        let missingness_assessment: Assessment<bool> = if any_note_truncated {
-            Assessment::Incomplete {
-                partial: true,
-                reason: if omitted_companions > 0 {
-                    format!(
-                        "bounded by max_notes/max_chars_per_note ({omitted_companions} claim companion note(s) omitted)"
-                    )
-                } else {
-                    "bounded by max_notes or max_chars_per_note".to_owned()
-                },
-            }
-        } else {
-            Assessment::AssessedEmpty
-        };
-        let conflicts_assessment: Assessment<Vec<String>> = if !conflict_summaries.is_empty() {
-            if omitted_companions > 0 {
-                Assessment::Incomplete {
-                    partial: conflict_summaries,
-                    reason: format!(
-                        "{omitted_companions} companion claim note(s) exceeded max_notes"
-                    ),
-                }
-            } else {
-                Assessment::Available {
-                    items: conflict_summaries,
-                }
-            }
-        } else if omitted_companions > 0 {
-            Assessment::Incomplete {
-                partial: Vec::new(),
-                reason: format!("{omitted_companions} companion claim note(s) exceeded max_notes"),
-            }
-        } else {
-            Assessment::AssessedEmpty
-        };
-        let supersession_assessment: Assessment<Vec<String>> = if !supersession_summaries.is_empty()
-        {
-            Assessment::Available {
-                items: supersession_summaries,
-            }
-        } else {
-            Assessment::AssessedEmpty
-        };
-
-        let estimated_tokens = used_chars.div_ceil(4);
-        let criterion_satisfied = !fragments.is_empty();
-        let payload = json!({
-            "context": {
-                "query": query,
-                "generation": gen_before.0,
-                "projection_manifest": {
-                    "generation": gen_before.0,
-                    "indexed_files": snap.files.len(),
-                    "node_count": snap.graph.node_count(),
-                    "edge_count": snap.graph.edge_count(),
-                },
-                "budget": {
-                    "max_notes": max_notes,
-                    "used_notes": fragments.len(),
-                    "max_chars_per_note": max_chars,
-                    "used_chars": used_chars,
-                    "estimated_tokens": estimated_tokens,
-                },
-                "criterion": {
-                    "version": "2brain.criterion/v1",
-                    "min_support": 1,
-                    "satisfied": criterion_satisfied,
-                    "omitted_companions": omitted_companions,
-                },
-                "fragments": fragments,
-                "related_neighbors": neighbor_set.into_iter().take(10).collect::<Vec<_>>(),
-                "why": {
-                    "support": support_assessment,
-                    "missingness": missingness_assessment,
-                    "conflicts": conflicts_assessment,
-                    "supersession": supersession_assessment,
-                },
-                "retention": { "retained": false },
-            }
-        });
-
-        // KTD5 / U5 Release Admission Gate: final generation check immediately before release.
-        if self.snapshot.load().generation != gen_before {
-            return Err(AppError::SnapshotStale);
-        }
-        Ok(payload)
     }
 
     /// `tb_mutation_outcome`
@@ -2600,12 +2304,24 @@ impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
                 opt_usize("depth", 1).clamp(1, 4) as u8,
                 opt_usize("limit", 30).clamp(1, 200),
             ),
-            "context" => self.context(
-                req_str("query")?,
-                opt_str("repo"),
-                opt_usize("max_notes", 5),
-                opt_usize("max_chars_per_note", 1200),
-            ),
+            "context" => {
+                let strategy = match opt_str("strategy") {
+                    Some(raw) => ContextStrategy::parse(raw)?,
+                    None => ContextStrategy::V2,
+                };
+                self.context_with_options(ContextOptions {
+                    query: req_str("query")?,
+                    repo: opt_str("repo"),
+                    max_notes: opt_usize("max_notes", 5),
+                    max_chars_per_note: opt_usize("max_chars_per_note", 1200),
+                    max_tokens: args
+                        .get("max_tokens")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize),
+                    if_none_match: opt_str("if_none_match"),
+                    strategy,
+                })
+            }
             "mutation_outcome" => self.mutation_outcome(req_str("request_id")?),
             "orient" => {
                 let suppressed = string_set_arg(args, "suppressed_question_ids");

@@ -65,6 +65,10 @@ pub struct HybridRerankConfig {
     pub candidate_pool: usize,
     /// Enable `SEM-48` negation/polarity guard (dampens semantic lift on polarity mismatch).
     pub negation_guard: bool,
+    /// Derive continuous `alpha` in `[0.15, 0.50]` from `QueryClass` (`query_channel_profile`)
+    /// instead of a fixed static `alpha`. Defaults to `false` to preserve exact alpha ablations.
+    #[serde(default)]
+    pub auto_alpha: bool,
     /// Hard RAM ceiling for model + cached document vectors (bytes).
     pub max_ram_bytes: usize,
 }
@@ -75,6 +79,7 @@ impl Default for HybridRerankConfig {
             alpha: 0.25,
             candidate_pool: 32,
             negation_guard: true,
+            auto_alpha: false,
             max_ram_bytes: DEFAULT_MAX_RAM_BYTES,
         }
     }
@@ -286,7 +291,11 @@ pub fn rerank_hits(
     if bm25_hits.is_empty() || limit == 0 {
         return Vec::new();
     }
-    let alpha = if cfg.alpha.is_finite() {
+    let alpha = if cfg.auto_alpha {
+        crate::query_channel_profile(query, true)
+            .alpha
+            .clamp(0.0, 1.0)
+    } else if cfg.alpha.is_finite() {
         cfg.alpha.clamp(0.0, 1.0)
     } else {
         0.0
@@ -575,5 +584,31 @@ mod tests {
         );
         assert_eq!(sanitized[0].locator, neg_loc);
         assert!(sanitized[0].score.is_finite() && sanitized[0].score > 0.0);
+
+        // Auto-alpha routes Locator queries with lower semantic weight (0.15) than Concept (0.50).
+        let auto_cfg = HybridRerankConfig {
+            alpha: 0.0,
+            auto_alpha: true,
+            negation_guard: true,
+            ..HybridRerankConfig::default()
+        };
+        let concept_res = rerank_hits(
+            "how does symlink confinement work",
+            &synthetic_hits,
+            &model,
+            &doc_vecs,
+            &auto_cfg,
+            2,
+        );
+        let locator_res = rerank_hits(
+            "policy-forbids-symlinks.md",
+            &synthetic_hits,
+            &model,
+            &doc_vecs,
+            &auto_cfg,
+            2,
+        );
+        assert_eq!(locator_res[0].locator, neg_loc);
+        assert!(concept_res[0].score.is_finite() && locator_res[0].score.is_finite());
     }
 }

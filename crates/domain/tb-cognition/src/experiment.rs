@@ -687,6 +687,20 @@ pub fn run_kernel_seeded_ppr(
     scored_seeds: &[(Locator, f64)],
     cfg: &PprConfig,
 ) -> (PprSolverReport, f64) {
+    run_kernel_seeded_ppr_scoped(graph, scored_seeds, None, cfg)
+}
+
+/// Repo-scoped variant of [`run_kernel_seeded_ppr`] enforcing Rule #18 isolation:
+/// when `repo_filter` is `Some(repo)`, traversal never crosses nodes outside `repo`,
+/// seeds outside `repo` fail closed as `UnresolvedSeeds`, and ranked outputs stay strictly
+/// inside `repo`.
+#[must_use]
+pub fn run_kernel_seeded_ppr_scoped(
+    graph: &TypedLinkGraph,
+    scored_seeds: &[(Locator, f64)],
+    repo_filter: Option<&str>,
+    cfg: &PprConfig,
+) -> (PprSolverReport, f64) {
     let make_err = |stop_reason: SolverStopReason| {
         (
             PprSolverReport {
@@ -724,7 +738,16 @@ pub fn run_kernel_seeded_ppr(
         return make_err(SolverStopReason::EmptyGraphOrSeeds);
     }
 
-    // Fail-closed on non-finite seed scores or unresolved locators (`CV4`, Rule #20).
+    let node_allowed: Vec<bool> = (0..n)
+        .map(|u| match repo_filter {
+            None => true,
+            Some(allowed_repo) => graph
+                .locator(NodeId(u as u32))
+                .is_some_and(|loc| loc.repo == allowed_repo),
+        })
+        .collect();
+
+    // Fail-closed on non-finite seed scores or unresolved/out-of-scope locators (`CV4`, Rule #18/#20).
     let mut missing = Vec::new();
     let mut best_by_idx: BTreeMap<usize, f64> = BTreeMap::new();
     for (loc, score) in scored_seeds {
@@ -736,7 +759,7 @@ pub fn run_kernel_seeded_ppr(
             continue;
         };
         let idx = nid.0 as usize;
-        if idx >= n {
+        if idx >= n || !node_allowed[idx] {
             missing.push(loc.clone());
             continue;
         }
@@ -765,16 +788,20 @@ pub fn run_kernel_seeded_ppr(
         teleport[*idx] = w;
     }
 
-    // Build provenance-weighted undirected adjacency (`max` weight when parallel edges exist).
+    // Build provenance-weighted undirected adjacency (`max` weight when parallel edges exist),
+    // strictly bounded to `node_allowed` when `repo_filter` is set.
     let mut adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
     let mut out_weight_sum = vec![0.0f64; n];
     for u in 0..n {
+        if !node_allowed[u] {
+            continue;
+        }
         let nid = NodeId(u as u32);
         let mut wmap: BTreeMap<usize, f64> = BTreeMap::new();
         let (outs, out_kinds) = graph.out_neighbors(nid);
         for (&v, &k) in outs.iter().zip(out_kinds.iter()) {
             let vi = v.0 as usize;
-            if vi < n && vi != u {
+            if vi < n && vi != u && node_allowed[vi] {
                 let w = edge_provenance_weight(k);
                 wmap.entry(vi)
                     .and_modify(|prev| *prev = prev.max(w))
@@ -784,7 +811,7 @@ pub fn run_kernel_seeded_ppr(
         let (ins, in_kinds) = graph.in_neighbors(nid);
         for (&v, &k) in ins.iter().zip(in_kinds.iter()) {
             let vi = v.0 as usize;
-            if vi < n && vi != u {
+            if vi < n && vi != u && node_allowed[vi] {
                 let w = edge_provenance_weight(k);
                 wmap.entry(vi)
                     .and_modify(|prev| *prev = prev.max(w))
@@ -808,6 +835,9 @@ pub fn run_kernel_seeded_ppr(
         let mut dangling_mass = 0.0f64;
 
         for (u, &ru) in rank.iter().enumerate() {
+            if !node_allowed[u] {
+                continue;
+            }
             if !ru.is_finite() {
                 return (
                     PprSolverReport {
@@ -820,7 +850,7 @@ pub fn run_kernel_seeded_ppr(
                         final_residual: None,
                         stop_reason: SolverStopReason::NonFiniteDetected,
                         unique_seed_origins: seed_entries.len(),
-                        unverified_seed_origins: 0,
+                        unverified_seed_origins,
                         ranked: Vec::new(),
                     },
                     tau,
@@ -839,6 +869,9 @@ pub fn run_kernel_seeded_ppr(
         let teleport_weight = (1.0 - cfg.damping) + cfg.damping * dangling_mass;
         let mut l1 = 0.0f64;
         for i in 0..n {
+            if !node_allowed[i] {
+                continue;
+            }
             next[i] += teleport_weight * teleport[i];
             if !next[i].is_finite() {
                 return (
@@ -889,6 +922,7 @@ pub fn run_kernel_seeded_ppr(
     let mut ranked: Vec<PprRankEntry> = rank
         .into_iter()
         .enumerate()
+        .filter(|(idx, _)| node_allowed[*idx])
         .filter_map(|(idx, score)| {
             let loc = graph.locator(NodeId(idx as u32))?.clone();
             Some(PprRankEntry {
@@ -1283,5 +1317,38 @@ mod tests {
         assert_eq!(fwd, rev);
         assert_eq!(fwd[0].locator.path, "a.md");
         assert!(fwd.iter().all(|s| s.relevance_score.is_finite()));
+
+        // Repo-scoped PPR never leaks or traverses cross-repo nodes (Rule #18).
+        let allow_a = Locator::new("allowed", "a.md").unwrap();
+        let allow_b = Locator::new("allowed", "b.md").unwrap();
+        let revoked_bridge = Locator::new("revoked", "secret.md").unwrap();
+        let scoped_graph = TypedLinkGraph::build(
+            vec![allow_a.clone(), allow_b.clone(), revoked_bridge.clone()],
+            &[
+                (allow_a.clone(), revoked_bridge.clone(), EdgeKind::Field),
+                (revoked_bridge.clone(), allow_b.clone(), EdgeKind::Field),
+            ],
+        );
+        let (scoped_rep, _) = run_kernel_seeded_ppr_scoped(
+            &scoped_graph,
+            &[(allow_a.clone(), 5.0)],
+            Some("allowed"),
+            &PprConfig::default(),
+        );
+        assert_eq!(scoped_rep.stop_reason, SolverStopReason::Converged);
+        assert!(
+            scoped_rep
+                .ranked
+                .iter()
+                .all(|r| r.locator.repo == "allowed"),
+            "revoked repo leaked into scoped PPR"
+        );
+        // Since the only bridge was in `revoked`, `allow_b` must get 0.0 mass.
+        let b_score = scoped_rep
+            .ranked
+            .iter()
+            .find(|r| r.locator == allow_b)
+            .map_or(0.0, |r| r.score);
+        assert_eq!(b_score, 0.0);
     }
 }
