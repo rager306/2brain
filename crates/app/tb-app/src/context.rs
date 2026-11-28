@@ -159,40 +159,43 @@ impl<W: WorkspaceStore> App<W> {
         let profile = query_channel_profile(query, true);
         let terms = excerpt_terms_for_query(query, profile.class);
 
-        let (selected, truncated_by_limit, ratio12, low_confidence, ppr_info) = match opts.strategy
-        {
-            ContextStrategy::Baseline => {
-                let all_hits = snap.search.query(query, false, None, repo, max_notes + 1);
-                let trunc = all_hits.len() > max_notes;
-                let (r12, low_conf) = compute_confidence(&all_hits);
-                let picks: Vec<SelectedCandidate> = all_hits
-                    .into_iter()
-                    .take(max_notes)
-                    .map(|h| SelectedCandidate {
-                        locator: h.locator,
-                        score: h.score,
-                        weak: h.weak,
-                        role: "primary",
-                        origin: "lexical",
-                        community_id: None,
-                        marginal_gain: None,
-                    })
-                    .collect();
-                (
-                    picks,
-                    trunc,
-                    r12,
-                    low_conf,
-                    PprTelemetry {
-                        used: false,
-                        tau_iqr: None,
-                        iterations: 0,
-                        bridges_added: 0,
-                    },
-                )
-            }
-            ContextStrategy::V2 => self.select_context_v2(&snap, query, repo, max_notes, profile),
-        };
+        let (selected, truncated_by_limit, ratio12, low_confidence, ppr_info, feedback_rev) =
+            match opts.strategy {
+                ContextStrategy::Baseline => {
+                    let all_hits = snap.search.query(query, false, None, repo, max_notes + 1);
+                    let trunc = all_hits.len() > max_notes;
+                    let (r12, low_conf) = compute_confidence(&all_hits);
+                    let picks: Vec<SelectedCandidate> = all_hits
+                        .into_iter()
+                        .take(max_notes)
+                        .map(|h| SelectedCandidate {
+                            locator: h.locator,
+                            score: h.score,
+                            weak: h.weak,
+                            role: "primary",
+                            origin: "lexical",
+                            community_id: None,
+                            marginal_gain: None,
+                        })
+                        .collect();
+                    (
+                        picks,
+                        trunc,
+                        r12,
+                        low_conf,
+                        PprTelemetry {
+                            used: false,
+                            tau_iqr: None,
+                            iterations: 0,
+                            bridges_added: 0,
+                        },
+                        0u64,
+                    )
+                }
+                ContextStrategy::V2 => {
+                    self.select_context_v2(&snap, query, repo, max_notes, profile)
+                }
+            };
 
         let mut any_note_truncated = truncated_by_limit;
         let mut fragments: Vec<Value> = Vec::new();
@@ -465,6 +468,7 @@ impl<W: WorkspaceStore> App<W> {
         let estimated_tokens = used_chars.div_ceil(4);
         let etag = compute_context_etag(
             gen_before,
+            feedback_rev,
             query,
             repo,
             opts.strategy,
@@ -668,12 +672,34 @@ impl<W: WorkspaceStore> App<W> {
         Option<f64>,
         bool,
         PprTelemetry,
+        u64,
     ) {
         let pool_limit = (max_notes.saturating_mul(4)).clamp(16, 48);
         let lexical_hits = snap.search.query(query, false, None, repo, pool_limit);
         let (ratio12, low_confidence) = compute_confidence(&lexical_hits);
 
-        if lexical_hits.is_empty() {
+        let fb_snapshot = self.feedback.lock().ok().and_then(|fb| {
+            if fb.is_empty() {
+                None
+            } else {
+                Some(fb.clone())
+            }
+        });
+        let feedback_rev = fb_snapshot
+            .as_ref()
+            .map_or(0, |fb| fb.stats().events_recorded);
+        let force_injected: BTreeSet<Locator> = fb_snapshot
+            .as_ref()
+            .map(|fb| {
+                fb.force_inject_candidates(query, repo, tb_search::MAX_FORCE_INJECT)
+                    .into_iter()
+                    .map(|(loc, _)| loc)
+                    .filter(|loc| snap.files.contains_key(loc))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if lexical_hits.is_empty() && force_injected.is_empty() {
             return (
                 Vec::new(),
                 false,
@@ -685,6 +711,7 @@ impl<W: WorkspaceStore> App<W> {
                     iterations: 0,
                     bridges_added: 0,
                 },
+                feedback_rev,
             );
         }
 
@@ -751,7 +778,7 @@ impl<W: WorkspaceStore> App<W> {
             }
         }
 
-        // Union lexical pool + PPR pool (Memorilla exact-match union guarantee).
+        // Union lexical pool + PPR pool + scoped feedback force-inject (cap <= 3, repo-scoped).
         let mut union_locs: BTreeSet<Locator> = BTreeSet::new();
         for h in &lexical_hits {
             union_locs.insert(h.locator.clone());
@@ -760,6 +787,9 @@ impl<W: WorkspaceStore> App<W> {
             if snap.files.contains_key(loc) {
                 union_locs.insert(loc.clone());
             }
+        }
+        for loc in &force_injected {
+            union_locs.insert(loc.clone());
         }
 
         let communities = self.community_map_cached(snap, repo);
@@ -775,7 +805,11 @@ impl<W: WorkspaceStore> App<W> {
                 .get(loc)
                 .map_or(0.0, |h| (h.score.max(0.0) / max_lex).clamp(0.0, 1.0));
             let norm_ppr = ppr_scores.get(loc).copied().unwrap_or(0.0);
-            let combined = profile.bm25_mult * norm_lex + 0.65 * profile.ppr_mult * norm_ppr;
+            let fb_boost = fb_snapshot
+                .as_ref()
+                .map_or(0.0, |fb| fb.boost_for(query, loc));
+            let combined =
+                profile.bm25_mult * norm_lex + 0.65 * profile.ppr_mult * norm_ppr + fb_boost;
             combined_map.insert(loc.clone(), combined);
             let cid = communities.get(loc).copied().unwrap_or(0);
             slot_candidates.push(OrthogonalSlotCandidate {
@@ -800,13 +834,18 @@ impl<W: WorkspaceStore> App<W> {
             .into_iter()
             .map(|slot| {
                 let lex = lexical_map.get(&slot.locator).copied();
+                let is_feedback_only = lex.is_none()
+                    && !ppr_scores.contains_key(&slot.locator)
+                    && force_injected.contains(&slot.locator);
                 let is_bridge = !lexical_top_set.contains(&slot.locator)
                     && ppr_scores.contains_key(&slot.locator);
                 if is_bridge {
                     bridges_added += 1;
                 }
                 let role = if is_bridge { "graph_bridge" } else { "primary" };
-                let origin = if lex.is_some() && !is_bridge {
+                let origin = if is_feedback_only {
+                    "feedback"
+                } else if lex.is_some() && !is_bridge {
                     "lexical"
                 } else {
                     "ppr_bridge"
@@ -838,6 +877,7 @@ impl<W: WorkspaceStore> App<W> {
                 iterations: ppr_iters,
                 bridges_added,
             },
+            feedback_rev,
         )
     }
 }
@@ -978,6 +1018,7 @@ fn pack_fragment_graded(
 #[allow(clippy::too_many_arguments)]
 fn compute_context_etag(
     generation: Generation,
+    feedback_rev: u64,
     query: &str,
     repo: Option<&str>,
     strategy: ContextStrategy,
@@ -995,6 +1036,7 @@ fn compute_context_etag(
         out.extend_from_slice(bytes);
     };
     buf.extend_from_slice(&generation.0.to_le_bytes());
+    buf.extend_from_slice(&feedback_rev.to_le_bytes());
     push_lp(&mut buf, query);
     match repo {
         Some(r) => {
@@ -1382,5 +1424,58 @@ mod tests {
                 .any(|f| f["path"].as_str() == Some("claim-neg.md")),
             "decisive contradicting claim pole must evict peripheral PPR bridge under max_notes=2: {c_frags:?}"
         );
+
+        // 8. Scoped feedback rescues zero-lexical-hit queries via force_inject (origin="feedback")
+        //    AND advances `tb_context` ETag so `if_none_match` never serves stale rankings (B6).
+        let before_fb = claim_app
+            .context_with_options(ContextOptions {
+                query: "completely unrelated zephyr query",
+                repo: Some("vault"),
+                max_notes: 3,
+                max_chars_per_note: 1200,
+                max_tokens: None,
+                if_none_match: None,
+                strategy: ContextStrategy::V2,
+            })
+            .unwrap();
+        assert_eq!(
+            before_fb["context"]["fragments"].as_array().unwrap().len(),
+            0
+        );
+        let etag_before_fb = before_fb["context"]["etag"].as_str().unwrap().to_owned();
+
+        let fb_res = claim_app
+            .record_feedback(
+                "completely unrelated zephyr query",
+                &c_br1,
+                std::slice::from_ref(&c_pos),
+            )
+            .unwrap();
+        assert_eq!(fb_res["record_feedback"]["recorded"], json!(true));
+        assert_eq!(
+            fb_res["record_feedback"]["stats"]["events_recorded"],
+            json!(1)
+        );
+
+        let after_fb = claim_app
+            .context_with_options(ContextOptions {
+                query: "completely unrelated zephyr query",
+                repo: Some("vault"),
+                max_notes: 3,
+                max_chars_per_note: 1200,
+                max_tokens: None,
+                if_none_match: Some(&etag_before_fb),
+                strategy: ContextStrategy::V2,
+            })
+            .unwrap();
+        assert_eq!(after_fb["context"]["not_modified"], json!(false));
+        assert_ne!(
+            after_fb["context"]["etag"].as_str(),
+            Some(etag_before_fb.as_str())
+        );
+        let fb_frags = after_fb["context"]["fragments"].as_array().unwrap();
+        assert_eq!(fb_frags.len(), 1);
+        assert_eq!(fb_frags[0]["path"].as_str(), Some("bridge-1.md"));
+        assert_eq!(fb_frags[0]["origin"].as_str(), Some("feedback"));
     }
 }

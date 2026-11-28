@@ -40,8 +40,8 @@ use tb_contracts::{
 use tb_graph::{Direction, TypedLinkGraph};
 use tb_schema::{Diagnostic, SchemaRegistry};
 use tb_search::{
-    EXCERPT_CHARS, SearchIndex, distinct_terms, excerpt, grep_text, parse_iso_date_exact,
-    query_channel_profile,
+    EXCERPT_CHARS, FeedbackLedger, SearchIndex, distinct_terms, excerpt, grep_text,
+    parse_iso_date_exact, query_channel_profile,
 };
 use tb_syntax::{Anchor, FrontmatterValue, ParsedDocument};
 use thiserror::Error;
@@ -490,6 +490,7 @@ pub struct App<W: WorkspaceStore> {
     orient_cache: Mutex<Option<(Generation, OrientHint)>>,
     topology_cache: Mutex<Option<(Generation, usize, usize, TopologyReport)>>,
     community_cache: CommunityCache,
+    feedback: Mutex<FeedbackLedger>,
     watch_notify: (Mutex<u64>, Condvar),
 }
 
@@ -504,6 +505,7 @@ impl<W: WorkspaceStore> App<W> {
             orient_cache: Mutex::new(None),
             topology_cache: Mutex::new(None),
             community_cache: Mutex::new(None),
+            feedback: Mutex::new(FeedbackLedger::new()),
             watch_notify: (Mutex::new(gen0), Condvar::new()),
         }
     }
@@ -518,8 +520,45 @@ impl<W: WorkspaceStore> App<W> {
             orient_cache: Mutex::new(None),
             topology_cache: Mutex::new(None),
             community_cache: Mutex::new(None),
+            feedback: Mutex::new(FeedbackLedger::new()),
             watch_notify: (Mutex::new(gen0), Condvar::new()),
         }
+    }
+
+    /// Record bounded, non-poisonable scoped retrieval feedback (`Combo` + `Keyword` + `skip-above`).
+    pub fn record_feedback(
+        &self,
+        query: &str,
+        selected: &Locator,
+        skipped_above: &[Locator],
+    ) -> Result<Value, AppError> {
+        if query.trim().is_empty() {
+            return Err(AppError::InvalidArguments(
+                "'query' must be non-empty".into(),
+            ));
+        }
+        let snap = self.snapshot();
+        if !snap.files.contains_key(selected) {
+            return Err(AppError::NotFound(format!(
+                "{}/{}",
+                selected.repo, selected.path
+            )));
+        }
+        let stats = if let Ok(mut fb) = self.feedback.lock() {
+            fb.record(query, selected, skipped_above);
+            fb.stats()
+        } else {
+            return Err(AppError::Io("feedback lock poisoned".into()));
+        };
+        Ok(json!({
+            "record_feedback": {
+                "recorded": true,
+                "query": query,
+                "selected": { "repo": selected.repo, "path": selected.path },
+                "skipped_count": skipped_above.len(),
+                "stats": stats,
+            }
+        }))
     }
 
     #[must_use]
@@ -2395,6 +2434,34 @@ impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
                 let max_tokens = opt_usize("max_tokens", 500).clamp(128, 4_000);
                 self.wakeup(max_tokens)
             }
+            "record_feedback" => {
+                let query = req_str("query")?;
+                let selected = self.parse_locator_arg(args)?;
+                let mut skipped = Vec::new();
+                if let Some(arr) = args.get("skipped_above").and_then(Value::as_array) {
+                    for item in arr.iter().take(16) {
+                        if let Some(obj) = item.as_object()
+                            && let Some(p) = obj.get("path").and_then(Value::as_str)
+                        {
+                            // Rule #18: default omitted repo strictly to `selected.repo`, NEVER `default_repo_name()`.
+                            let r = obj
+                                .get("repo")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(&selected.repo);
+                            if let Ok(loc) = Locator::new(r, p) {
+                                skipped.push(loc);
+                            }
+                        } else if let Some(s) = item.as_str() {
+                            let (r, p) = s.split_once("::").unwrap_or((&selected.repo, s));
+                            if let Ok(loc) = Locator::new(r, p) {
+                                skipped.push(loc);
+                            }
+                        }
+                    }
+                }
+                self.record_feedback(query, &selected, &skipped)
+            }
             other => Err(AppError::InvalidArguments(format!(
                 "unknown read verb '{other}'"
             ))),
@@ -2684,7 +2751,16 @@ impl<W: WorkspaceStore> App<W> {
             .get("allow_ambiguous_links")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let dedup_score_threshold = args.get("dedup_threshold").and_then(Value::as_f64);
+        let parse_opt_f64 = |key: &str| -> Result<Option<f64>, AppError> {
+            match args.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(v) => v.as_f64().map(Some).ok_or_else(|| {
+                    AppError::InvalidArguments(format!("'{key}' must be a finite number"))
+                }),
+            }
+        };
+        let dedup_score_threshold = parse_opt_f64("dedup_threshold")?;
+        let minhash_threshold = parse_opt_f64("minhash_threshold")?;
 
         let conv_opts = ingest::ConvertOptions {
             repo: target_repo.clone(),
@@ -2709,13 +2785,26 @@ impl<W: WorkspaceStore> App<W> {
             allow_ambiguous_links,
             refresh_existing: refresh,
             dedup_score_threshold,
+            minhash_threshold,
         };
 
         if dry_run {
+            let dedup_idx = tb_cognition::MinHashDedupIndex::build(
+                initial_snap
+                    .files
+                    .iter()
+                    .filter(|(l, _)| l.repo == target_repo)
+                    .map(|(l, f)| (l.clone(), f.body())),
+            );
             let mut reports = Vec::with_capacity(drafts.len());
             for d in &drafts {
-                let mut rep =
-                    ingest::evaluate_ingest_draft(&initial_snap, d, &batch_locators, &gate_opts);
+                let mut rep = ingest::evaluate_ingest_draft_with_dedup(
+                    &initial_snap,
+                    d,
+                    &batch_locators,
+                    &gate_opts,
+                    Some(&dedup_idx),
+                );
                 if duplicate_targets.contains(&d.locator) {
                     rep.admitted = false;
                     rep.errors.push(format!(
@@ -2765,9 +2854,21 @@ impl<W: WorkspaceStore> App<W> {
         // retries with the same `request_id` replay cleanly instead of failing on post-commit state.
         let run = || {
             let snap = self.snapshot();
+            let dedup_idx = tb_cognition::MinHashDedupIndex::build(
+                snap.files
+                    .iter()
+                    .filter(|(l, _)| l.repo == repo_for_commit)
+                    .map(|(l, f)| (l.clone(), f.body())),
+            );
             let mut reports = Vec::with_capacity(drafts.len());
             for d in &drafts {
-                let mut rep = ingest::evaluate_ingest_draft(&snap, d, &batch_locators, &gate_opts);
+                let mut rep = ingest::evaluate_ingest_draft_with_dedup(
+                    &snap,
+                    d,
+                    &batch_locators,
+                    &gate_opts,
+                    Some(&dedup_idx),
+                );
                 if duplicate_targets.contains(&d.locator) {
                     rep.admitted = false;
                     rep.errors.push(format!(

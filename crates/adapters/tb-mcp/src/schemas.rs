@@ -44,6 +44,7 @@ pub fn full_schema_for(name: &str) -> Arc<Map<String, Value>> {
                 "path": { "type": "string", "description": "Member-relative POSIX path to the markdown note" },
                 "offset_chars": { "type": "integer", "minimum": 0 },
                 "max_chars": { "type": "integer", "minimum": 1, "description": "Omit to perform a complete write-arming read (SEM-02)" },
+                "dedup": { "type": "boolean", "default": false, "description": "If true and this session already received this exact live-verified SHA-256 in ResponseRing, omit duplicate body text while still issuing a fresh read_receipt" },
                 "expected": {
                     "type": "object",
                     "properties": {
@@ -464,6 +465,31 @@ pub fn full_schema_for(name: &str) -> Arc<Map<String, Value>> {
                 "target_kind": { "type": "string", "enum": ["question", "conflict"] }
             }
         }),
+        "tb_record_feedback" => json!({
+            "type": "object",
+            "required": ["query", "path"],
+            "properties": {
+                "query": { "type": "string", "description": "Original retrieval query" },
+                "repo": { "type": "string", "description": "Repository slug of the selected note (required under repo restrictions)" },
+                "path": { "type": "string", "description": "Member-relative path of the note that fulfilled the query" },
+                "skipped_above": {
+                    "type": "array",
+                    "maxItems": 16,
+                    "description": "Notes ranked above the selected note that were skipped",
+                    "items": { "type": "object", "properties": { "repo": { "type": "string" }, "path": { "type": "string" } } }
+                }
+            }
+        }),
+        "tb_response_ring" => json!({
+            "type": "object",
+            "properties": {
+                "op": { "type": "string", "enum": ["peek", "slice", "grep"], "default": "peek" },
+                "ring_id": { "type": "integer", "minimum": 1, "description": "Required for slice and grep" },
+                "offset_chars": { "type": "integer", "minimum": 0 },
+                "max_chars": { "type": "integer", "minimum": 1, "maximum": 32000 },
+                "pattern": { "type": "string", "description": "Literal substring pattern for grep" }
+            }
+        }),
         "tb_ingest" => json!({
             "type": "object",
             "required": ["content", "stem"],
@@ -484,6 +510,7 @@ pub fn full_schema_for(name: &str) -> Arc<Map<String, Value>> {
                 "read_receipt": { "type": "string", "description": "Stateless MCP 2.0 HMAC read_receipt for single-target refresh" },
                 "read_receipts": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Map of target path -> read_receipt for multi-target refresh" },
                 "dedup_threshold": { "type": "number", "description": "Optional BM25 score threshold to reject near-duplicates" },
+                "minhash_threshold": { "type": "number", "minimum": 0.05, "maximum": 1.0, "description": "Optional 64-slot MinHash+CMS Jaccard threshold to reject structural clones" },
                 "dry_run": { "type": "boolean", "default": false },
                 "request_id": { "type": "string", "description": "Optional idempotency key for ADR-0009 outcome registry" }
             }

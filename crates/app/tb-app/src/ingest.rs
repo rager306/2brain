@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tb_cognition::MinHashDedupIndex;
 use tb_contracts::Locator;
 use tb_schema::{Diagnostic, Severity};
 use tb_search::distinct_terms;
@@ -244,6 +245,9 @@ pub struct IngestGateOptions {
     pub refresh_existing: bool,
     /// Optional BM25 score threshold above which near-duplicates block admission.
     pub dedup_score_threshold: Option<f64>,
+    /// Optional 64-slot MinHash+CMS Jaccard threshold in `(0.0, 1.0]` above which structural
+    /// near-duplicates block admission.
+    pub minhash_threshold: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -251,6 +255,8 @@ pub struct DuplicateCandidate {
     pub locator: Locator,
     pub score: f64,
     pub matched_terms: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minhash_jaccard: Option<f64>,
 }
 
 /// Typed verdict action for a single [`IngestDraft`] (serializes as `"create"`, `"refresh"`, `"conflict"`).
@@ -441,6 +447,19 @@ pub fn evaluate_ingest_draft(
     batch_locators: &BTreeSet<Locator>,
     opts: &IngestGateOptions,
 ) -> IngestGateReport {
+    evaluate_ingest_draft_with_dedup(snapshot, draft, batch_locators, opts, None)
+}
+
+/// Same as [`evaluate_ingest_draft`], accepting an optional prebuilt [`MinHashDedupIndex`] so
+/// multi-note batches amortize CMS + LSH index construction across all drafts.
+#[must_use]
+pub fn evaluate_ingest_draft_with_dedup(
+    snapshot: &VaultSnapshot,
+    draft: &IngestDraft,
+    batch_locators: &BTreeSet<Locator>,
+    opts: &IngestGateOptions,
+    prebuilt_dedup: Option<&MinHashDedupIndex>,
+) -> IngestGateReport {
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
     let mut unresolved_links = Vec::new();
@@ -591,11 +610,13 @@ pub fn evaluate_ingest_draft(
         warnings.push("missing frontmatter 'description' field".to_owned());
     }
 
-    // 5. Near-duplicate check via workspace BM25 search.
+    // 5. Near-duplicate check via workspace BM25 search (strictly repo-scoped, Rule #18).
     let probe = build_dedup_probe(body_slice, description.unwrap_or(""));
     if !probe.is_empty() && !snapshot.search.is_empty() {
         let small_corpus = snapshot.search.len() < 16;
-        let hits = snapshot.search.query(&probe, false, Some(2), None, 4);
+        let hits = snapshot
+            .search
+            .query(&probe, false, Some(2), Some(&draft.locator.repo), 4);
         for hit in hits {
             if hit.locator == draft.locator {
                 continue;
@@ -605,6 +626,7 @@ pub fn evaluate_ingest_draft(
                     locator: hit.locator,
                     score: hit.score,
                     matched_terms: hit.matched_terms,
+                    minhash_jaccard: None,
                 });
             }
         }
@@ -615,6 +637,65 @@ pub fn evaluate_ingest_draft(
             errors.push(format!(
                 "near_duplicate: '{}' matches existing '{}' (score={:.2} >= {:.2})",
                 draft.locator.path, top.locator.path, top.score, threshold
+            ));
+        }
+    }
+
+    // 6. Structural near-duplicate detection via 64-slot MinHash + CMS boilerplate filter + LSH.
+    // Validate `minhash_threshold` unconditionally before empty-body/empty-workspace guards (Rule #20/#24).
+    let valid_minhash_threshold = match opts.minhash_threshold {
+        Some(mthresh) if !mthresh.is_finite() || !(0.05..=1.0).contains(&mthresh) => {
+            errors.push(format!(
+                "invalid minhash_threshold {mthresh} (expected finite value in [0.05, 1.0])"
+            ));
+            None
+        }
+        other => other,
+    };
+
+    if !body_slice.trim().is_empty() && !snapshot.files.is_empty() {
+        let owned_dedup;
+        let dedup_idx = match prebuilt_dedup {
+            Some(idx) => idx,
+            None => {
+                // Rule #18: scope MinHash corpus strictly to `draft.locator.repo` so cross-repo
+                // or revoked repositories are never disclosed via near_duplicates.
+                owned_dedup = MinHashDedupIndex::build(
+                    snapshot
+                        .files
+                        .iter()
+                        .filter(|(l, _)| l.repo == draft.locator.repo)
+                        .map(|(l, f)| (l.clone(), f.body())),
+                );
+                &owned_dedup
+            }
+        };
+        let query_floor = valid_minhash_threshold.map_or(0.50, |t| t.min(0.50));
+        let mh_hits: Vec<_> = dedup_idx
+            .query(body_slice, query_floor, Some(&draft.locator), 8)
+            .into_iter()
+            .filter(|m| m.locator.repo == draft.locator.repo)
+            .take(4)
+            .collect();
+        for mh in &mh_hits {
+            if let Some(existing) = near_duplicates.iter_mut().find(|d| d.locator == mh.locator) {
+                existing.minhash_jaccard = Some(mh.jaccard);
+            } else {
+                near_duplicates.push(DuplicateCandidate {
+                    locator: mh.locator.clone(),
+                    score: 0.0,
+                    matched_terms: 0,
+                    minhash_jaccard: Some(mh.jaccard),
+                });
+            }
+        }
+        if let Some(mthresh) = valid_minhash_threshold
+            && let Some(top_mh) = mh_hits.first()
+            && top_mh.jaccard >= mthresh
+        {
+            errors.push(format!(
+                "near_duplicate_minhash: '{}' matches existing '{}' (jaccard={:.2} >= {:.2})",
+                draft.locator.path, top_mh.locator.path, top_mh.jaccard, mthresh
             ));
         }
     }
@@ -2418,5 +2499,103 @@ VERIFY: Run startup_race_test and confirm zero EADDRINUSE retries.
             convert_source("err", IngestFormat::ErrorFix, evil_alias, &opts).is_err(),
             "whitespace-aliased key must be rejected fail-closed"
         );
+    }
+
+    #[test]
+    fn minhash_lsh_gate_detects_and_rejects_structural_near_duplicate() {
+        let existing_loc = Locator::new("vault", "notes/orig.md").unwrap();
+        let existing_text = "---\ntype: note\ndescription: \"Socket lock startup guide\"\n---\nAcquire an exclusive flock on socket lock before unlinking any stale Unix domain socket path. Set directory permissions to 0700 and bound socket mode to 0600 so concurrent startups never clobber a live listener.\n";
+        let doc = parse_document(existing_text.as_bytes()).unwrap();
+        let sha = tb_contracts::RevisionDigest::of_bytes(existing_text.as_bytes());
+        let mut snap = VaultSnapshot::empty();
+        snap.members.insert(
+            "vault".to_owned(),
+            crate::MemberMeta {
+                repo: "vault".to_owned(),
+                root: "/mem/vault".to_owned(),
+                role: "primary".to_owned(),
+                deps: Vec::new(),
+            },
+        );
+        snap.files.insert(
+            existing_loc.clone(),
+            crate::IndexedFile {
+                locator: existing_loc.clone(),
+                sha256: sha,
+                short_hash: tb_contracts::WriteGuardHash::of_bytes(existing_text.as_bytes())
+                    .to_hex(),
+                size_bytes: existing_text.len(),
+                raw_text: existing_text.to_owned(),
+                doc,
+                description: Some("Socket lock startup guide".to_owned()),
+                declared_type: Some("note".to_owned()),
+            },
+        );
+
+        let clone_draft = IngestDraft {
+            locator: Locator::new("vault", "inbox/clone.md").unwrap(),
+            source_label: "clone.md".to_owned(),
+            format: IngestFormat::Markdown,
+            content: "---\ntype: note\ndescription: \"Copied socket lock guide\"\n---\nAcquire an exclusive flock on socket lock before unlinking any stale Unix domain socket path. Set directory permissions to 0700 and bound socket mode to 0600 so concurrent daemon startups never clobber a live listener.\n".to_owned(),
+        };
+        let batch = BTreeSet::from([clone_draft.locator.clone()]);
+        let opts = IngestGateOptions {
+            minhash_threshold: Some(0.65),
+            ..IngestGateOptions::default()
+        };
+        let rep = evaluate_ingest_draft(&snap, &clone_draft, &batch, &opts);
+        assert!(
+            !rep.admitted,
+            "near-duplicate must fail closed under minhash_threshold"
+        );
+        assert!(
+            rep.errors
+                .iter()
+                .any(|e| e.contains("near_duplicate_minhash")),
+            "expected near_duplicate_minhash error: {:?}",
+            rep.errors
+        );
+        assert!(
+            rep.near_duplicates
+                .iter()
+                .any(|d| d.locator == existing_loc && d.minhash_jaccard.is_some_and(|j| j >= 0.65))
+        );
+
+        // Regression (B3): cross-repo / revoked repo notes NEVER leak into near_duplicates.
+        let other_draft = IngestDraft {
+            locator: Locator::new("other", "inbox/clone.md").unwrap(),
+            source_label: "clone.md".to_owned(),
+            format: IngestFormat::Markdown,
+            content: clone_draft.content.clone(),
+        };
+        let other_batch = BTreeSet::from([other_draft.locator.clone()]);
+        let scoped_rep = evaluate_ingest_draft(&snap, &other_draft, &other_batch, &opts);
+        assert!(
+            scoped_rep.near_duplicates.is_empty(),
+            "cross-repo notes must never leak into near_duplicates: {:?}",
+            scoped_rep.near_duplicates
+        );
+
+        // Regression (B7): invalid minhash_threshold fails closed even on an empty workspace.
+        let empty_snap = VaultSnapshot::empty();
+        for bad in [f64::NAN, 0.01, 1.5] {
+            let bad_rep = evaluate_ingest_draft(
+                &empty_snap,
+                &clone_draft,
+                &batch,
+                &IngestGateOptions {
+                    minhash_threshold: Some(bad),
+                    ..IngestGateOptions::default()
+                },
+            );
+            assert!(
+                !bad_rep.admitted
+                    && bad_rep
+                        .errors
+                        .iter()
+                        .any(|e| e.contains("invalid minhash_threshold")),
+                "invalid minhash_threshold {bad} must fail closed on empty workspace"
+            );
+        }
     }
 }

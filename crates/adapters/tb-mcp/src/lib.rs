@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod budget;
+pub mod facade;
 pub mod http;
+pub mod ring;
 pub mod schemas;
 
 pub use http::{BoundHttpServer, HttpServerConfig};
@@ -183,6 +185,7 @@ fn is_cognitive_tool(name: &str) -> bool {
             | "tb_diff_graphs"
             | "tb_record_decision"
             | "tb_list_decisions"
+            | "tb_record_feedback"
     )
 }
 
@@ -286,6 +289,7 @@ pub struct LaunchPolicy {
     pub outcome_registry: bool,
     pub allow_cognitive: bool,
     pub full_schemas: bool,
+    pub facade_mode: bool,
     pub payload_mode: PayloadMode,
     pub principal: Option<String>,
     pub egress: Option<EgressPolicy>,
@@ -439,8 +443,10 @@ pub struct TwoBrainMcp {
     dispatcher: Arc<dyn AppDispatcher>,
     policy: LaunchPolicy,
     ledger: Arc<Mutex<ReadLedger>>,
+    ring: Arc<Mutex<ring::ResponseRing>>,
     signer: ReceiptSigner,
     tools: Arc<Vec<Tool>>,
+    underlying_tools: Arc<Vec<Tool>>,
     tasks: TaskManager,
     task_slots: Arc<Semaphore>,
     audit: Option<Arc<dyn AuditRecorder>>,
@@ -466,7 +472,12 @@ impl TwoBrainMcp {
         policy: LaunchPolicy,
         audit: Option<Arc<dyn AuditRecorder>>,
     ) -> Result<Self, McpServerError> {
-        let tools = Arc::new(build_tool_catalog(&policy));
+        let underlying_tools = Arc::new(build_tool_catalog(&policy));
+        let tools = if policy.facade_mode {
+            Arc::new(facade::build_facade_catalog(&policy))
+        } else {
+            Arc::clone(&underlying_tools)
+        };
         let signer = ReceiptSigner::try_ephemeral()?;
         let session_cancel = CancellationToken::new();
         let session_guard = Arc::new(session_cancel.clone().drop_guard());
@@ -474,8 +485,10 @@ impl TwoBrainMcp {
             dispatcher,
             policy,
             ledger: Arc::new(Mutex::new(ReadLedger::default())),
+            ring: Arc::new(Mutex::new(ring::ResponseRing::default())),
             signer,
             tools,
+            underlying_tools,
             tasks: TaskManager::new(),
             task_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_TASKS)),
             audit,
@@ -521,6 +534,7 @@ impl TwoBrainMcp {
         let session_cancel = CancellationToken::new();
         let session_guard = Arc::new(session_cancel.clone().drop_guard());
         let mut cloned = self.clone();
+        cloned.ring = Arc::new(Mutex::new(ring::ResponseRing::default()));
         cloned.legacy_subscriptions = Arc::new(Mutex::new(LegacySubscriptionStore::default()));
         cloned.legacy_fanout_started = Arc::new(AtomicBool::new(false));
         cloned.session_cancel = session_cancel;
@@ -741,13 +755,38 @@ impl TwoBrainMcp {
             if name != "tb_batch"
                 && !matches!(
                     name,
-                    "tb_run_procedure" | "tb_task_checkpoint" | "tb_task_resume" | "tb_task_list"
+                    "tb_run_procedure"
+                        | "tb_task_checkpoint"
+                        | "tb_task_resume"
+                        | "tb_task_list"
+                        | "tb_response_ring"
                 )
                 && opt_str(args, "repo").is_none()
             {
                 return Err(format!(
                     "policy/revoked: tool '{name}' requires an explicit allowed 'repo' while repository access restrictions are active"
                 ));
+            }
+            if name == "tb_record_feedback"
+                && let Some(arr) = args.get("skipped_above").and_then(Value::as_array)
+            {
+                for item in arr {
+                    let r_opt = item
+                        .as_object()
+                        .and_then(|o| o.get("repo"))
+                        .and_then(Value::as_str)
+                        .or_else(|| {
+                            item.as_str()
+                                .and_then(|s| s.split_once("::").map(|(r, _)| r))
+                        });
+                    if let Some(r) = r_opt
+                        && egress.is_repo_revoked(r)
+                    {
+                        return Err(format!(
+                            "policy/revoked: feedback skipped_above references revoked repository '{r}'"
+                        ));
+                    }
+                }
             }
         }
         if name == "tb_run_procedure"
@@ -845,6 +884,101 @@ impl TwoBrainMcp {
         audit.record(principal, name, repo, path, outcome, reason_code)
     }
 
+    /// Resolve facade router calls (`tb_query`, `tb_mutate`, `tb_analyze`, `tb_help`) BEFORE
+    /// SEP-2663 `async_task` dispatch so raw tool names can never bypass facade mode and
+    /// `tb_analyze(action="record_decision", args={async_task: true})` enters elicitation cleanly.
+    fn resolve_entrypoint(
+        &self,
+        name: &str,
+        args: &Map<String, Value>,
+    ) -> Result<(String, Map<String, Value>), CallToolResult> {
+        if !self.policy.facade_mode {
+            return Ok((name.to_owned(), args.clone()));
+        }
+        match name {
+            "tb_help" => Err(self.handle_facade_help(args)),
+            "tb_query" | "tb_mutate" | "tb_analyze" => {
+                let action = match req_str(args, "action") {
+                    Ok(a) => a,
+                    Err(e) => return Err(self.apply_payload_mode(err_text(e))),
+                };
+                let target = match facade::resolve_facade_action(name, action, &self.policy) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let denied = err_text(e);
+                        let _ = self.record_audit_if_needed(name, args, &denied);
+                        return Err(self.apply_payload_mode(denied));
+                    }
+                };
+                let inner_args = match args.get("args") {
+                    None | Some(Value::Null) => Map::new(),
+                    Some(Value::Object(map)) => map.clone(),
+                    Some(_) => {
+                        return Err(self.apply_payload_mode(err_text(
+                            "policy/arguments: 'args' must be a JSON object",
+                        )));
+                    }
+                };
+                Ok((target, inner_args))
+            }
+            other => {
+                let denied = err_text(format!(
+                    "unknown tool '{other}' (server is running in --tools facade mode; call tb_query, tb_mutate, tb_analyze, or tb_help)"
+                ));
+                let _ = self.record_audit_if_needed(other, args, &denied);
+                Err(self.apply_payload_mode(denied))
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn dispatch_entrypoint(&self, name: &str, args: &Map<String, Value>) -> CallToolResult {
+        match self.resolve_entrypoint(name, args) {
+            Ok((target, inner_args)) => self.dispatch_tool(&target, &inner_args),
+            Err(early) => early,
+        }
+    }
+
+    fn handle_facade_help(&self, args: &Map<String, Value>) -> CallToolResult {
+        let action = opt_str(args, "action").unwrap_or("capabilities");
+        // Consistent with non-facade `check_egress_and_revocation`: `describe_tool` / `search_tools`
+        // return static schema metadata even when egress is blocked, while `capabilities` checks egress.
+        if action == "capabilities"
+            && let Err(reason) = self.require_egress_allowed()
+        {
+            let denied = err_text(reason.message.into_owned());
+            let _ = self.record_audit_if_needed("tb_help", args, &denied);
+            return self.apply_payload_mode(denied);
+        }
+        let res = match action {
+            "capabilities" => {
+                let routers: Vec<&str> = self.tools.iter().map(|t| t.name.as_ref()).collect();
+                ok_json(json!({
+                    "capabilities": {
+                        "mode": "facade",
+                        "routers": routers,
+                        "underlying_tool_count": self.underlying_tools.len(),
+                        "grants": {
+                            "mutations": self.policy.allow_mutations,
+                            "composition": self.policy.allow_composition,
+                            "workspace_shape": self.policy.allow_workspace_shape,
+                            "ingest": self.policy.allow_ingest,
+                            "cognitive": self.policy.allow_cognitive,
+                            "workflows": self.policy.allow_workflows,
+                            "outcome_registry": self.policy.outcome_registry,
+                        }
+                    }
+                }))
+            }
+            "describe_tool" => self.dispatch_tool_inner("tb_describe_tool", args),
+            "search_tools" => self.dispatch_tool_inner("tb_search_tools", args),
+            other => err_text(format!(
+                "policy/arguments: invalid tb_help action '{other}' (expected capabilities|describe_tool|search_tools)"
+            )),
+        };
+        self.apply_payload_mode(res)
+    }
+
     fn dispatch_tool(&self, name: &str, args: &Map<String, Value>) -> CallToolResult {
         let pre_err = if let Err(reason) = self.check_egress_and_revocation(name, args) {
             Some(reason)
@@ -917,14 +1051,37 @@ impl TwoBrainMcp {
     fn dispatch_tool_inner(&self, name: &str, args: &Map<String, Value>) -> CallToolResult {
         match name {
             "tb_describe_tool" => match req_str(args, "name") {
-                Ok(tool_name) => match self.tools.iter().find(|t| t.name.as_ref() == tool_name) {
-                    Some(t) => {
+                Ok(tool_name) => {
+                    if let Some(t) = self
+                        .underlying_tools
+                        .iter()
+                        .find(|t| t.name.as_ref() == tool_name)
+                    {
                         let mut described = t.clone();
                         described.input_schema = schemas::full_schema_for(tool_name);
                         ok_json(json!({ "describe_tool": described }))
+                    } else if matches!(tool_name, "tb_response_ring")
+                        || (tool_name == "tb_record_feedback" && self.policy.allow_cognitive)
+                    {
+                        let desc = if tool_name == "tb_response_ring" {
+                            "Inspect, slice, or grep live-verified session ResponseRing entries."
+                        } else {
+                            "Record bounded, non-poisonable scoped retrieval feedback (Combo + Keyword + skip-above)."
+                        };
+                        let mut described = make_tool(
+                            if tool_name == "tb_response_ring" {
+                                "tb_response_ring"
+                            } else {
+                                "tb_record_feedback"
+                            },
+                            desc,
+                        );
+                        described.input_schema = schemas::full_schema_for(tool_name);
+                        ok_json(json!({ "describe_tool": described }))
+                    } else {
+                        err_text(format!("unknown tool '{tool_name}'"))
                     }
-                    None => err_text(format!("unknown tool '{tool_name}'")),
-                },
+                }
                 Err(e) => err_text(e),
             },
             "tb_search_tools" => match req_str(args, "query") {
@@ -932,7 +1089,7 @@ impl TwoBrainMcp {
                     let q_lower = q.to_lowercase();
                     let limit = opt_usize(args, "limit", 10).clamp(1, 54);
                     let matched: Vec<&Tool> = self
-                        .tools
+                        .underlying_tools
                         .iter()
                         .filter(|t| {
                             t.name.to_lowercase().contains(&q_lower)
@@ -946,6 +1103,7 @@ impl TwoBrainMcp {
                 }
                 Err(e) => err_text(e),
             },
+            "tb_response_ring" => self.handle_response_ring(args),
             "tb_content" => self.handle_content(args),
             "tb_create_file" => self.handle_create_file(args),
             "tb_write_file" => self.handle_guarded_mutation("write_file", args),
@@ -960,7 +1118,20 @@ impl TwoBrainMcp {
                 if !self.policy.allow_mutations {
                     return err_text("policy/launch_grant: mutations are disabled");
                 }
-                map_mutation(self.dispatcher.call_mutation("rename_type", args))
+                let res = self.dispatcher.call_mutation("rename_type", args);
+                if res.is_ok() {
+                    if let Some(repo) = opt_str(args, "repo") {
+                        if let Ok(mut ring) = self.ring.lock() {
+                            ring.invalidate_repo(repo);
+                        }
+                    } else if let Ok(mut ring) = self.ring.lock() {
+                        *ring = ring::ResponseRing::default();
+                    }
+                    if let Ok(mut ledger) = self.ledger.lock() {
+                        ledger.armed.clear();
+                    }
+                }
+                map_mutation(res)
             }
             "tb_batch" => self.handle_batch(args),
             "tb_ingest" => self.handle_ingest(args),
@@ -1012,7 +1183,8 @@ impl TwoBrainMcp {
             | "tb_audit_contradictions"
             | "tb_fragility_report"
             | "tb_diff_graphs"
-            | "tb_list_decisions" => {
+            | "tb_list_decisions"
+            | "tb_record_feedback" => {
                 if !self.policy.allow_cognitive {
                     return err_text(
                         "policy/launch_grant: cognitive analytics tools require --allow-cognitive",
@@ -1022,7 +1194,11 @@ impl TwoBrainMcp {
                 map_app(self.dispatcher.call_read(verb, args))
             }
             other => {
-                if !self.tools.iter().any(|t| t.name.as_ref() == other) {
+                if !self
+                    .underlying_tools
+                    .iter()
+                    .any(|t| t.name.as_ref() == other)
+                {
                     return err_text(format!("unknown tool '{other}'"));
                 }
                 let Some(verb) = other.strip_prefix("tb_") else {
@@ -1033,7 +1209,60 @@ impl TwoBrainMcp {
         }
     }
 
+    fn handle_response_ring(&self, args: &Map<String, Value>) -> CallToolResult {
+        let op = opt_str(args, "op").unwrap_or("peek");
+        let ring_id = args.get("ring_id").and_then(Value::as_u64);
+        let offset_chars = opt_usize(args, "offset_chars", 0);
+        let max_chars = opt_usize(args, "max_chars", 4000);
+        let pattern = opt_str(args, "pattern");
+
+        let repo_allowed = |repo: &str| {
+            self.policy
+                .egress
+                .as_ref()
+                .is_none_or(|p| !p.is_repo_revoked(repo))
+        };
+
+        // Rule #2: before returning cached text for `slice` or `grep`, verify live disk SHA-256
+        // so external edits or concurrent sessions can never silently serve stale content.
+        if matches!(op, "slice" | "grep")
+            && let Some(id) = ring_id
+        {
+            let meta = self.ring.lock().ok().and_then(|r| r.lookup_meta(id));
+            if let Some((repo, path, cached_sha)) = meta {
+                if !repo_allowed(&repo) {
+                    return err_text(format!("ring entry {id} not found"));
+                }
+                let mut check_args = Map::new();
+                check_args.insert("repo".into(), json!(repo));
+                check_args.insert("path".into(), json!(path));
+                check_args.insert("expected".into(), json!({ "sha256": cached_sha }));
+                let live_matches = match self.dispatcher.call_read("content", &check_args) {
+                    Ok(v) => v["content"]["sha256"].as_str() == Some(cached_sha.as_str()),
+                    Err(_) => false,
+                };
+                if !live_matches {
+                    if let Ok(mut ring) = self.ring.lock() {
+                        ring.invalidate(&repo, &path);
+                    }
+                    return err_text(format!(
+                        "snapshot_stale: cached ResponseRing entry {id} ({repo}/{path}) changed or was removed on disk; re-read via tb_content"
+                    ));
+                }
+            }
+        }
+
+        let Ok(ring) = self.ring.lock() else {
+            return err_text("internal: response ring lock poisoned");
+        };
+        match ring.inspect(op, ring_id, offset_chars, max_chars, pattern, repo_allowed) {
+            Ok(val) => ok_json(val),
+            Err(e) => err_text(e),
+        }
+    }
+
     fn handle_content(&self, args: &Map<String, Value>) -> CallToolResult {
+        let dedup = args.get("dedup").and_then(Value::as_bool).unwrap_or(false);
         match self.dispatcher.call_read("content", args) {
             Ok(mut payload) => {
                 let Some(content_obj) = payload.get_mut("content").and_then(Value::as_object_mut)
@@ -1069,7 +1298,28 @@ impl TwoBrainMcp {
                     let receipt = self.signer.sign(&repo, &path, &short_hash, &sha256);
                     content_obj.insert("read_receipt".into(), json!(receipt));
                     if let Ok(mut ledger) = self.ledger.lock() {
-                        ledger.record_whole_read(&repo, &path, short_hash, sha256);
+                        ledger.record_whole_read(&repo, &path, short_hash.clone(), sha256.clone());
+                    }
+                    if let Some(text) = content_obj
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        && let Ok(mut ring) = self.ring.lock()
+                    {
+                        if dedup && let Some(existing) = ring.find_exact(&repo, &path, &sha256) {
+                            let ring_id = existing.id;
+                            let saved_bytes = existing.content.len();
+                            content_obj.insert("text".into(), json!(""));
+                            content_obj.insert("deduplicated".into(), json!(true));
+                            content_obj.insert("ring_id".into(), json!(ring_id));
+                            content_obj.insert("saved_bytes".into(), json!(saved_bytes));
+                        } else {
+                            if let Some(id) = ring.record(&repo, &path, &sha256, &short_hash, &text)
+                            {
+                                content_obj.insert("ring_id".into(), json!(id));
+                            }
+                            content_obj.insert("deduplicated".into(), json!(false));
+                        }
                     }
                 }
                 ok_json(payload)
@@ -1082,7 +1332,14 @@ impl TwoBrainMcp {
         if !self.policy.allow_mutations {
             return err_text("policy/launch_grant: mutations are disabled");
         }
-        map_mutation(self.dispatcher.call_mutation("create_file", args))
+        let res = self.dispatcher.call_mutation("create_file", args);
+        if (res.is_ok() || matches!(res, Err(AppError::OutcomeUnknown(_))))
+            && let (Some(repo), Some(path)) = (opt_str(args, "repo"), opt_str(args, "path"))
+            && let Ok(mut ring) = self.ring.lock()
+        {
+            ring.invalidate(repo, path);
+        }
+        map_mutation(res)
     }
 
     fn handle_task_checkpoint(&self, args: &Map<String, Value>) -> CallToolResult {
@@ -1280,12 +1537,16 @@ impl TwoBrainMcp {
         fwd.insert("held_grants".to_owned(), json!(held_grants));
 
         let res = map_mutation(self.dispatcher.call_mutation("run_procedure", &fwd));
-        if !spec.dry_run
-            && !to_invalidate.is_empty()
-            && let Ok(mut ledger) = self.ledger.lock()
-        {
-            for (repo, path) in to_invalidate {
-                ledger.invalidate(&repo, &path);
+        if !spec.dry_run && !to_invalidate.is_empty() {
+            if let Ok(mut ledger) = self.ledger.lock() {
+                for (repo, path) in &to_invalidate {
+                    ledger.invalidate(repo, path);
+                }
+            }
+            if let Ok(mut ring) = self.ring.lock() {
+                for (repo, path) in &to_invalidate {
+                    ring.invalidate(repo, path);
+                }
             }
         }
         res
@@ -1341,14 +1602,28 @@ impl TwoBrainMcp {
                     return err_text("internal: read ledger lock poisoned");
                 }
                 to_invalidate.push((repo.to_owned(), path.to_owned()));
+                if verb == "rename"
+                    && let Some(new_p) = opt_str(obj, "new_path").or_else(|| opt_str(obj, "to"))
+                {
+                    to_invalidate.push((repo.to_owned(), new_p.to_owned()));
+                }
+            } else if verb == "create_file"
+                && let (Some(repo), Some(path)) = (opt_str(obj, "repo"), opt_str(obj, "path"))
+            {
+                to_invalidate.push((repo.to_owned(), path.to_owned()));
             }
         }
         let res = self.dispatcher.call_mutation("batch", args);
-        if res.is_ok()
-            && let Ok(mut ledger) = self.ledger.lock()
-        {
-            for (repo, path) in &to_invalidate {
-                ledger.invalidate(repo, path);
+        if res.is_ok() || matches!(res, Err(AppError::OutcomeUnknown(_))) {
+            if let Ok(mut ledger) = self.ledger.lock() {
+                for (repo, path) in &to_invalidate {
+                    ledger.invalidate(repo, path);
+                }
+            }
+            if let Ok(mut ring) = self.ring.lock() {
+                for (repo, path) in &to_invalidate {
+                    ring.invalidate(repo, path);
+                }
             }
         }
         map_mutation(res)
@@ -1473,12 +1748,22 @@ impl TwoBrainMcp {
         }
 
         let res = self.dispatcher.call_mutation("ingest", args);
-        if res.is_ok()
-            && !dry_run
-            && let Ok(mut ledger) = self.ledger.lock()
-        {
-            for (repo, path) in &to_invalidate {
-                ledger.invalidate(repo, path);
+        if (res.is_ok() || matches!(res, Err(AppError::OutcomeUnknown(_)))) && !dry_run {
+            if let Ok(mut ledger) = self.ledger.lock() {
+                for (repo, path) in &to_invalidate {
+                    ledger.invalidate(repo, path);
+                }
+            }
+            if let Ok(mut ring) = self.ring.lock() {
+                if to_invalidate.is_empty() {
+                    if let Some(repo) = opt_str(args, "repo") {
+                        ring.invalidate_repo(repo);
+                    }
+                } else {
+                    for (repo, path) in &to_invalidate {
+                        ring.invalidate(repo, path);
+                    }
+                }
             }
         }
         map_mutation(res)
@@ -1514,10 +1799,25 @@ impl TwoBrainMcp {
         }
 
         let res = self.dispatcher.call_mutation(verb, args);
-        if res.is_ok()
-            && let Ok(mut ledger) = self.ledger.lock()
-        {
-            ledger.invalidate(repo, path);
+        if res.is_ok() || matches!(res, Err(AppError::OutcomeUnknown(_))) {
+            let extra_path = opt_str(args, "new_path").or_else(|| opt_str(args, "to"));
+            if let Ok(mut ledger) = self.ledger.lock() {
+                ledger.invalidate(repo, path);
+                if let Some(np) = extra_path {
+                    ledger.invalidate(repo, np);
+                }
+            }
+            if let Ok(mut ring) = self.ring.lock() {
+                if matches!(verb, "rename" | "rename_block_id") {
+                    // Rename / block-id rename can rewrite inbound wikilinks across the repo.
+                    ring.invalidate_repo(repo);
+                } else {
+                    ring.invalidate(repo, path);
+                    if let Some(np) = extra_path {
+                        ring.invalidate(repo, np);
+                    }
+                }
+            }
         }
         map_mutation(res)
     }
@@ -1567,8 +1867,15 @@ impl ServerHandler for TwoBrainMcp {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         let empty = Map::new();
-        let args = request.arguments.as_ref().unwrap_or(&empty).clone();
-        let name = request.name.into_owned();
+        let raw_args = request.arguments.as_ref().unwrap_or(&empty).clone();
+        let raw_name = request.name.into_owned();
+
+        // Resolve facade routing FIRST so raw tool names can never bypass `--tools facade` via
+        // SEP-2663 `async_task` AND `tb_analyze` properly supports async tasks & elicitation.
+        let (name, args) = match self.resolve_entrypoint(&raw_name, &raw_args) {
+            Ok(pair) => pair,
+            Err(early) => return Ok(CallToolResponse::Complete(early)),
+        };
 
         let wants_async_task = args
             .get("async_task")
@@ -3072,5 +3379,113 @@ mod tests {
 
         drop(client_write);
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server_task).await;
+    }
+
+    #[test]
+    fn facade_mode_and_response_ring_enforce_effect_separation_and_sem02_dedup() {
+        let app = Arc::new(App::new(DummyStore, VaultSnapshot::empty()));
+        let mcp = TwoBrainMcp::new(
+            app,
+            LaunchPolicy {
+                facade_mode: true,
+                allow_mutations: true,
+                allow_cognitive: true,
+                ..LaunchPolicy::default()
+            },
+        );
+        // Facade advertises only 4 router tools while keeping full underlying catalog intact.
+        assert_eq!(mcp.tools.len(), 4);
+        assert!(mcp.underlying_tools.len() >= 58);
+
+        // Raw underlying tool calls are refused in facade mode.
+        let raw_call = mcp.dispatch_entrypoint("tb_overview", &Map::new());
+        assert_eq!(raw_call.is_error, Some(true));
+
+        // Read-only router refuses mutating actions (effect-class separation).
+        let mut bad_q = Map::new();
+        bad_q.insert("action".into(), json!("edit_file"));
+        let bad_q_res = mcp.dispatch_entrypoint("tb_query", &bad_q);
+        assert_eq!(bad_q_res.is_error, Some(true));
+
+        // tb_help returns capabilities & full schema of underlying tools.
+        let mut help_caps = Map::new();
+        help_caps.insert("action".into(), json!("capabilities"));
+        let caps_res = mcp.dispatch_entrypoint("tb_help", &help_caps);
+        assert_ne!(caps_res.is_error, Some(true));
+        assert_eq!(
+            caps_res.structured_content.as_ref().unwrap()["capabilities"]["mode"],
+            json!("facade")
+        );
+
+        let mut help_desc = Map::new();
+        help_desc.insert("action".into(), json!("describe_tool"));
+        help_desc.insert("name".into(), json!("tb_context"));
+        let desc_res = mcp.dispatch_entrypoint("tb_help", &help_desc);
+        assert_ne!(desc_res.is_error, Some(true));
+
+        // tb_mutate still enforces SEM-02 prior-read fail-closed gate.
+        let mut mut_args = Map::new();
+        mut_args.insert("action".into(), json!("edit_file"));
+        mut_args.insert(
+            "args".into(),
+            json!({
+                "repo": "vault",
+                "path": "a.md",
+                "expected_hash": "deadbeef",
+                "old_str": "x",
+                "new_str": "y"
+            }),
+        );
+        let mut_res = mcp.dispatch_entrypoint("tb_mutate", &mut_args);
+        assert_eq!(mut_res.is_error, Some(true));
+        let mut_msg = format!("{:?}", mut_res.content);
+        assert!(
+            mut_msg.contains("prior_read") || mut_msg.contains("tb_content"),
+            "facade tb_mutate must enforce SEM-02: {mut_msg}"
+        );
+
+        // ResponseRing inspect works through tb_query(action="response_ring") and session clones stay isolated.
+        let mut ring_q = Map::new();
+        ring_q.insert("action".into(), json!("response_ring"));
+        ring_q.insert("args".into(), json!({ "op": "peek" }));
+        let ring_res = mcp.dispatch_entrypoint("tb_query", &ring_q);
+        assert_ne!(ring_res.is_error, Some(true));
+        assert_eq!(
+            ring_res.structured_content.as_ref().unwrap()["response_ring"]["total_entries"],
+            json!(0)
+        );
+
+        // Regression (B2 & NB2): resolve_entrypoint rejects raw cognitive tools in facade mode,
+        // unwraps `tb_analyze` async_task cleanly, and `tb_help` describes `tb_response_ring` & `tb_record_feedback`.
+        let mut raw_async = Map::new();
+        raw_async.insert("async_task".into(), json!(true));
+        assert!(
+            mcp.resolve_entrypoint("tb_record_decision", &raw_async)
+                .is_err()
+        );
+
+        let mut facade_async = Map::new();
+        facade_async.insert("action".into(), json!("record_decision"));
+        facade_async.insert(
+            "args".into(),
+            json!({ "target_id": "q_1", "target_kind": "question", "async_task": true }),
+        );
+        let (resolved_name, resolved_args) = mcp
+            .resolve_entrypoint("tb_analyze", &facade_async)
+            .expect("tb_analyze unwraps cleanly");
+        assert_eq!(resolved_name, "tb_record_decision");
+        assert_eq!(resolved_args.get("async_task"), Some(&json!(true)));
+
+        for tool_name in ["tb_response_ring", "tb_record_feedback"] {
+            let mut desc_args = Map::new();
+            desc_args.insert("action".into(), json!("describe_tool"));
+            desc_args.insert("name".into(), json!(tool_name));
+            let res = mcp.dispatch_entrypoint("tb_help", &desc_args);
+            assert_ne!(
+                res.is_error,
+                Some(true),
+                "tb_help must describe {tool_name}"
+            );
+        }
     }
 }

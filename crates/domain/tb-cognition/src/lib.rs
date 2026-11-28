@@ -22,10 +22,13 @@ use tb_search::SearchIndex;
 use tb_syntax::tokenize;
 
 pub mod claims;
+pub mod dedup;
 pub mod evolution;
 pub mod experience;
 pub mod experiment;
 pub mod investigation;
+
+pub use dedup::{MINHASH_SLOTS, MinHashDedupIndex, MinHashSignature, NearDupMatch};
 
 pub use claims::{
     AmbiguousClaimRef, ClaimRecord, ContradictionAuditReport, ContradictionItem, ContradictionKind,

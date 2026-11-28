@@ -19,7 +19,7 @@ use rustix::fs::{Mode, OFlags, openat};
 use serde_json::json;
 use tb_app::ingest::{
     ConvertOptions, IngestAction, IngestDraft, IngestFormat, IngestGateOptions, IngestGateReport,
-    convert_source, evaluate_ingest_draft,
+    convert_source, evaluate_ingest_draft_with_dedup,
 };
 use tb_fs_git::IngestWriteOp;
 
@@ -160,11 +160,25 @@ pub fn run_ingest(args: IngestCliArgs) {
         allow_ambiguous_links: args.allow_ambiguous_links,
         refresh_existing: args.refresh,
         dedup_score_threshold: args.dedup_threshold,
+        minhash_threshold: None,
     };
 
+    let dedup_idx = tb_cognition::MinHashDedupIndex::build(
+        snapshot
+            .files
+            .iter()
+            .filter(|(l, _)| l.repo == target_repo)
+            .map(|(l, f)| (l.clone(), f.body())),
+    );
     let mut reports: Vec<IngestGateReport> = Vec::with_capacity(drafts.len());
     for draft in &drafts {
-        let mut rep = evaluate_ingest_draft(&snapshot, draft, &batch_locators, &gate_opts);
+        let mut rep = evaluate_ingest_draft_with_dedup(
+            &snapshot,
+            draft,
+            &batch_locators,
+            &gate_opts,
+            Some(&dedup_idx),
+        );
         if duplicate_targets.contains(&draft.locator) {
             rep.admitted = false;
             rep.errors.push(format!(

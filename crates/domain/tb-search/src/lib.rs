@@ -19,10 +19,14 @@ use serde::{Deserialize, Serialize};
 use tb_contracts::Locator;
 use tb_syntax::tokenize;
 
+pub mod feedback;
 #[cfg(feature = "hybrid-rerank")]
 pub mod hybrid;
 pub mod query_class;
 
+pub use feedback::{
+    FeedbackLedger, FeedbackStats, MAX_COMBO_BOOST, MAX_FORCE_INJECT, MAX_KEYWORD_BOOST,
+};
 pub use query_class::{
     QueryChannelProfile, QueryClass, classify_query, query_channel_profile, split_keyword_soup,
 };

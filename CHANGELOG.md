@@ -2,9 +2,14 @@
 
 All notable changes to `2brain` (clean-room MIT single-binary typed knowledge graph and MCP 2.0 server) are documented in this file.
 
-## [Unreleased]
+## [v0.5.4] - 2026-11-29
 
-### Added & Improved
+### Highlights
+- **Wave 11 — Compact Static MCP Facade, Live-Verified `ResponseRing`, Scoped Feedback & MinHash+CMS+LSH Ingest Dedup (`tb-mcp`, `tb-search`, `tb-cognition`, `tb-app`, `two-brain`):**
+  - **Static compact MCP facade (`--tools facade`, `tb-mcp/src/facade.rs`):** Collapses 38–68 individual tool schemas into 2–4 strict effect-partitioned domain routers (`tb_query` read-only, `tb_help` capabilities/schemas, `tb_mutate` for `--allow-mutations` / mutating workflows, `tb_analyze` for `--allow-cognitive`). Resolves facade routing before SEP-2663 `async_task`/elicitation dispatch while preserving default `38`/`54` core catalog counts under `--tools concise|full`.
+  - **Per-session `ResponseRing` (`tb-mcp/src/ring.rs`):** Bounded session-isolated read cache (`32` entries / `2 MiB`) enabling `tb_content(dedup: true)` body deduplication while still issuing fresh live-verified SEM-02 HMAC `read_receipt`s, plus live-SHA-256-verified `peek`/`slice`/`grep` inspection and full invalidation across all mutating operations.
+  - **Non-poisonable Scoped Feedback (`tb-search/src/feedback.rs`):** Pure-domain `Combo` + `Keyword` + `skip-above` feedback ledger with `max()` keyword merge, `>= 0.0` clamping (zero negative poisoning), repo-scoped `force_inject_candidates` (`cap <= 3`) rescuing zero-lexical-hit queries, and `feedback_rev` inclusion in `tb_context` `ETag` hashing.
+  - **64-slot MinHash + Count-Min Sketch + Length-Stratified LSH (`tb-cognition/src/dedup.rs`, `tb-app/src/ingest.rs`):** CPU-only structural clone detector with 64 KiB CMS boilerplate filtering and repo-scoped `minhash_threshold` fail-closed gating in `tb_ingest` and `2brain ingest`.
 - **Wave 10B & 10C — Adaptive `QueryClass` search, `tb_context` v2 & paired G5 multi-hop verification (`tb-search`, `tb-cognition`, `tb-app`, `tb-mcp`, `two-brain`):**
   - **Adaptive lexical & hybrid search (`tb-search`, `tb-app`):** Wired `QueryClass::KeywordSoup` disjunctive branch fusion (capped to 16 branches; bypassed when `exact=true` or `min_should_match` is explicit to preserve SEM-09) and exact-over-suffix `QueryClass::Locator` path lift into `SearchIndex::query_with_options`; added `query_class` and continuous `alpha` telemetry to `tb_search` and `auto_alpha` support (`--auto-alpha`) to `HybridRerankConfig` / `2brain experiment hybrid-eval`.
   - **`tb_context` v2 (`tb-app/src/context.rs`, `tb-cognition`, `tb-mcp`):** Upgraded `tb_context` with repo-isolated `run_kernel_seeded_ppr_scoped`, generation+repo-cached `fast_community_map_scoped`, submodular `select_orthogonal_slots`, Graded-Fidelity Packing (`L0` full / `L1` headings+excerpt / `L2` compact metadata under `max_tokens`), companion-pole priority eviction over peripheral PPR bridges, `ratio12`/`low_confidence`, live-disk SHA-256 verified content-addressed `ETag` / `if_none_match` delta (`not_modified: true`), and `strategy: "v2" | "baseline"` paired A/B switch. Exempted `tb_context` from post-hoc `ResponseBudget` trimming so `etag` and `why` assessments stay strictly consistent.

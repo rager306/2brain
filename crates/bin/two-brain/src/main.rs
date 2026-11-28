@@ -258,13 +258,13 @@ enum Command {
         /// Acknowledge durable outcome-registry tracking for request_id mutations.
         #[arg(long = "outcome-registry")]
         outcome_registry: bool,
-        /// Enable the 9 v2 cognitive & epistemic tools (tb_orient, tb_analyze_topology, tb_detect_gaps, tb_audit_bias, tb_audit_contradictions, tb_fragility_report, tb_diff_graphs, tb_record_decision, tb_list_decisions).
+        /// Enable the 10 v2 cognitive & epistemic tools (tb_orient, tb_wakeup, tb_analyze_topology, tb_detect_gaps, tb_audit_bias, tb_audit_contradictions, tb_fragility_report, tb_diff_graphs, tb_record_decision, tb_list_decisions).
         #[arg(long = "allow-cognitive")]
         allow_cognitive: bool,
         /// Optional audit principal label (accepted for client compatibility; not authentication).
         #[arg(long = "principal")]
         principal: Option<String>,
-        /// Tool list schema verbosity (`concise` or `full`).
+        /// Tool list schema verbosity (`concise`, `full`, or `facade` 2–4 router surface).
         #[arg(long = "tools", default_value = "concise")]
         tools: String,
         /// Tool payload representation (`both`, `text`, or `structured`).
@@ -831,6 +831,13 @@ fn main() {
                     log: tb_journal::FileAuditLog::new(p),
                 }) as Arc<dyn AuditRecorder>
             });
+            let tools_mode = tools.trim().to_ascii_lowercase();
+            if !matches!(tools_mode.as_str(), "concise" | "full" | "facade") {
+                eprintln!(
+                    "error: invalid --tools '{tools}' (expected 'concise', 'full', or 'facade')"
+                );
+                std::process::exit(2);
+            }
             let effective_mutations =
                 allow_mutations || allow_composition || allow_workspace_shape || allow_ingest;
             let policy = LaunchPolicy {
@@ -841,7 +848,8 @@ fn main() {
                 allow_workflows,
                 outcome_registry,
                 allow_cognitive,
-                full_schemas: tools.eq_ignore_ascii_case("full"),
+                full_schemas: tools_mode == "full",
+                facade_mode: tools_mode == "facade",
                 payload_mode,
                 principal,
                 egress,
@@ -852,7 +860,7 @@ fn main() {
                     env!("CARGO_PKG_VERSION")
                 );
                 println!(
-                    "  tools        54 core (38 read-only, 16 mutating) + 9 cognitive (--allow-cognitive) + 1 ingest (--allow-ingest) + 4 workflow (--allow-workflows)"
+                    "  tools        54 core (38 read-only, 16 mutating) + 10 cognitive (--allow-cognitive) + 1 ingest (--allow-ingest) + 4 workflow (--allow-workflows); modes: concise | full | facade"
                 );
                 println!(
                     "  protocol     MCP 2026-07-28 (stateless) + legacy + SEP-2640 skills + SEP-2663 tasks"
