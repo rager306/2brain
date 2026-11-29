@@ -26,9 +26,15 @@ pub mod dedup;
 pub mod evolution;
 pub mod experience;
 pub mod experiment;
+pub mod health;
 pub mod investigation;
 
 pub use dedup::{MINHASH_SLOTS, MinHashDedupIndex, MinHashSignature, NearDupMatch};
+pub use health::{
+    BlastRadiusEntry, BlastRadiusReport, HealthAxis, HealthGrade, HitsRow, KCoreNode, KCoreReport,
+    RISK_ACK_FAN_IN_THRESHOLD, RiskLevel, VaultHealthInput, VaultHealthReport,
+    compute_blast_radius, compute_health_grade, compute_hits, compute_k_core, gini_coefficient,
+};
 
 pub use claims::{
     AmbiguousClaimRef, ClaimRecord, ContradictionAuditReport, ContradictionItem, ContradictionKind,
@@ -185,10 +191,34 @@ pub struct OrientHint {
     pub fragile_hubs: Vec<FragileHub>,
 }
 
-/// Exact unweighted Brandes betweenness centrality on CSR undirected adjacency,
+/// Node count above which [`brandes_betweenness`] switches from exact $O(V(V+E))$ Brandes
+/// to deterministic sampled Brandes ([`SAMPLED_BRANDES_PIVOTS`] pivots).
+pub const SAMPLED_BRANDES_THRESHOLD: usize = 2_000;
+/// Deterministic pivot count used by sampled Brandes when `active_nodes > SAMPLED_BRANDES_THRESHOLD`.
+pub const SAMPLED_BRANDES_PIVOTS: usize = 256;
+
+/// Unweighted Brandes betweenness centrality on CSR undirected adjacency,
 /// respecting an optional `masked` node slice (Peel-the-Onion).
+///
+/// Exact for `active_nodes <= SAMPLED_BRANDES_THRESHOLD` (`2,000`); deterministically sampled
+/// with `SAMPLED_BRANDES_PIVOTS` (`256`) pivots above that threshold to bound worst-case latency.
 #[must_use]
 pub fn brandes_betweenness(graph: &TypedLinkGraph, masked: Option<&[bool]>) -> Vec<f64> {
+    let n = graph.node_count();
+    let active = (0..n)
+        .filter(|&u| !masked.is_some_and(|m| m.get(u).copied().unwrap_or(false)))
+        .count();
+    let max_pivots = (active > SAMPLED_BRANDES_THRESHOLD).then_some(SAMPLED_BRANDES_PIVOTS);
+    brandes_betweenness_with_pivots(graph, masked, max_pivots)
+}
+
+/// Brandes betweenness centrality with an explicit optional pivot cap (`None` = exact).
+#[must_use]
+pub fn brandes_betweenness_with_pivots(
+    graph: &TypedLinkGraph,
+    masked: Option<&[bool]>,
+    max_pivots: Option<usize>,
+) -> Vec<f64> {
     let n = graph.node_count();
     let mut cb = vec![0.0f64; n];
     if n < 3 {
@@ -196,6 +226,40 @@ pub fn brandes_betweenness(graph: &TypedLinkGraph, masked: Option<&[bool]>) -> V
     }
 
     let is_masked = |u: usize| masked.is_some_and(|m| m.get(u).copied().unwrap_or(false));
+    let active = (0..n).filter(|&u| !is_masked(u)).count();
+    if active < 3 {
+        return cb;
+    }
+
+    // Sample pivots strictly from connected unmasked nodes (degree >= 1 in the unmasked subgraph)
+    // so sparse/inbox-heavy vaults do not waste pivot budget on isolated degree-0 nodes.
+    let mut pivots: Vec<usize> = (0..n)
+        .filter(|&u| {
+            !is_masked(u)
+                && graph
+                    .undirected_neighbors(NodeId(u as u32))
+                    .iter()
+                    .any(|&w| !is_masked(w.0 as usize))
+        })
+        .collect();
+    if pivots.is_empty() {
+        return cb;
+    }
+
+    let connected_count = pivots.len();
+    let sample_scale = if let Some(limit) = max_pivots {
+        let k = limit.max(1);
+        if connected_count > k {
+            let mut rng = XorShift64::new(0x6b72_616e_6465_7331);
+            rng.shuffle(&mut pivots);
+            pivots.truncate(k);
+            (connected_count as f64) / (k as f64)
+        } else {
+            1.0
+        }
+    } else {
+        1.0
+    };
 
     let mut stack: Vec<u32> = Vec::with_capacity(n);
     let mut preds: Vec<Vec<u32>> = vec![Vec::new(); n];
@@ -205,14 +269,8 @@ pub fn brandes_betweenness(graph: &TypedLinkGraph, masked: Option<&[bool]>) -> V
     let mut queue: VecDeque<u32> = VecDeque::with_capacity(n);
     let mut touched: Vec<u32> = Vec::with_capacity(n);
 
-    for s in 0..n {
-        if is_masked(s) {
-            continue;
-        }
+    for s in pivots {
         let s_u32 = s as u32;
-        if graph.undirected_neighbors(NodeId(s_u32)).is_empty() {
-            continue;
-        }
 
         stack.clear();
         touched.clear();
@@ -266,12 +324,7 @@ pub fn brandes_betweenness(graph: &TypedLinkGraph, masked: Option<&[bool]>) -> V
     }
 
     // Undirected graph counts each shortest path twice; normalize by 0.5 and by (n-1)(n-2)/2.
-    let active = (0..n).filter(|&u| !is_masked(u)).count();
-    let scale = if active > 2 {
-        1.0 / ((active - 1) * (active - 2)) as f64
-    } else {
-        1.0
-    };
+    let scale = sample_scale / (((active - 1) as f64) * ((active - 2) as f64));
     for v in &mut cb {
         *v *= scale;
     }
@@ -1567,6 +1620,44 @@ mod tests {
             question_id(&a, &b_delim),
             question_id(&a_delim, &c),
             "length-prefixed encoding must prevent delimiter-ambiguity collisions"
+        );
+    }
+
+    #[test]
+    fn sampled_brandes_is_deterministic_and_surfaces_bridge_node() {
+        let mut nodes = Vec::new();
+        for i in 0..15 {
+            nodes.push(loc(&format!("n{i:02}.md")));
+        }
+        let bridge = nodes[7].clone();
+        let mut edges = Vec::new();
+        // Two 7-node cliques joined by bridge node 7.
+        for i in 0..7 {
+            for j in (i + 1)..7 {
+                edges.push((nodes[i].clone(), nodes[j].clone(), EdgeKind::Navigational));
+            }
+            edges.push((nodes[i].clone(), bridge.clone(), EdgeKind::Navigational));
+        }
+        for i in 8..15 {
+            for j in (i + 1)..15 {
+                edges.push((nodes[i].clone(), nodes[j].clone(), EdgeKind::Navigational));
+            }
+            edges.push((nodes[i].clone(), bridge.clone(), EdgeKind::Navigational));
+        }
+        let graph = TypedLinkGraph::build(nodes, &edges);
+        let sampled1 = brandes_betweenness_with_pivots(&graph, None, Some(6));
+        let sampled2 = brandes_betweenness_with_pivots(&graph, None, Some(6));
+        assert_eq!(sampled1, sampled2, "sampled Brandes must be deterministic");
+        let bridge_idx = graph.node_id(&bridge).unwrap().0 as usize;
+        let max_idx = sampled1
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0;
+        assert_eq!(
+            max_idx, bridge_idx,
+            "sampled Brandes must identify the highest-betweenness bridge node"
         );
     }
 }

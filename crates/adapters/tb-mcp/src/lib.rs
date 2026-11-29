@@ -182,6 +182,8 @@ fn is_cognitive_tool(name: &str) -> bool {
             | "tb_audit_bias"
             | "tb_audit_contradictions"
             | "tb_fragility_report"
+            | "tb_blast_radius"
+            | "tb_health_grade"
             | "tb_diff_graphs"
             | "tb_record_decision"
             | "tb_list_decisions"
@@ -691,7 +693,14 @@ impl TwoBrainMcp {
                 egress.destination_label()
             ));
         }
-        for key in ["repo", "from_repo", "to_repo", "source_repo", "target_repo"] {
+        for key in [
+            "repo",
+            "from_repo",
+            "to_repo",
+            "source_repo",
+            "target_repo",
+            "scope_repo",
+        ] {
             if let Some(repo) = opt_str(args, key)
                 && egress.is_repo_revoked(repo)
             {
@@ -1061,21 +1070,30 @@ impl TwoBrainMcp {
                         described.input_schema = schemas::full_schema_for(tool_name);
                         ok_json(json!({ "describe_tool": described }))
                     } else if matches!(tool_name, "tb_response_ring")
-                        || (tool_name == "tb_record_feedback" && self.policy.allow_cognitive)
+                        || (matches!(
+                            tool_name,
+                            "tb_record_feedback" | "tb_blast_radius" | "tb_health_grade"
+                        ) && self.policy.allow_cognitive)
                     {
-                        let desc = if tool_name == "tb_response_ring" {
-                            "Inspect, slice, or grep live-verified session ResponseRing entries."
-                        } else {
-                            "Record bounded, non-poisonable scoped retrieval feedback (Combo + Keyword + skip-above)."
+                        let (static_name, desc) = match tool_name {
+                            "tb_response_ring" => (
+                                "tb_response_ring",
+                                "Inspect, slice, or grep live-verified session ResponseRing entries.",
+                            ),
+                            "tb_blast_radius" => (
+                                "tb_blast_radius",
+                                "Compute reverse-reachability Epistemic Blast Radius with lower-bound risk clamping and fan-in risk-ack gating.",
+                            ),
+                            "tb_health_grade" => (
+                                "tb_health_grade",
+                                "Compute transparent multi-axis Vault Health Grade (A-F, Gini degree balance, K-Core depth, HITS authorities, missing-axis re-normalization).",
+                            ),
+                            _ => (
+                                "tb_record_feedback",
+                                "Record bounded, non-poisonable scoped retrieval feedback (Combo + Keyword + skip-above).",
+                            ),
                         };
-                        let mut described = make_tool(
-                            if tool_name == "tb_response_ring" {
-                                "tb_response_ring"
-                            } else {
-                                "tb_record_feedback"
-                            },
-                            desc,
-                        );
+                        let mut described = make_tool(static_name, desc);
                         described.input_schema = schemas::full_schema_for(tool_name);
                         ok_json(json!({ "describe_tool": described }))
                     } else {
@@ -1175,6 +1193,25 @@ impl TwoBrainMcp {
                 }
                 map_app(self.dispatcher.call_read("record_decision", &normalized))
             }
+            "tb_blast_radius" => {
+                if !self.policy.allow_cognitive {
+                    return err_text(
+                        "policy/launch_grant: cognitive analytics tools require --allow-cognitive",
+                    );
+                }
+                let mut scoped = args.clone();
+                if self
+                    .policy
+                    .egress
+                    .as_ref()
+                    .is_some_and(EgressPolicy::has_repo_restrictions)
+                    && let Some(repo) = opt_str(args, "repo")
+                {
+                    // Rule #18: confine traversal and epistemic caveats strictly to the validated repo.
+                    scoped.insert("scope_repo".into(), Value::String(repo.to_owned()));
+                }
+                map_app(self.dispatcher.call_read("blast_radius", &scoped))
+            }
             "tb_orient"
             | "tb_wakeup"
             | "tb_analyze_topology"
@@ -1182,6 +1219,7 @@ impl TwoBrainMcp {
             | "tb_audit_bias"
             | "tb_audit_contradictions"
             | "tb_fragility_report"
+            | "tb_health_grade"
             | "tb_diff_graphs"
             | "tb_list_decisions"
             | "tb_record_feedback" => {
@@ -3476,7 +3514,12 @@ mod tests {
         assert_eq!(resolved_name, "tb_record_decision");
         assert_eq!(resolved_args.get("async_task"), Some(&json!(true)));
 
-        for tool_name in ["tb_response_ring", "tb_record_feedback"] {
+        for tool_name in [
+            "tb_response_ring",
+            "tb_record_feedback",
+            "tb_blast_radius",
+            "tb_health_grade",
+        ] {
             let mut desc_args = Map::new();
             desc_args.insert("action".into(), json!("describe_tool"));
             desc_args.insert("name".into(), json!(tool_name));
@@ -3487,5 +3530,94 @@ mod tests {
                 "tb_help must describe {tool_name}"
             );
         }
+
+        // Wave 12C: facade tb_analyze routes blast_radius and health_grade cleanly.
+        let mut br_args = Map::new();
+        br_args.insert("action".into(), json!("health_grade"));
+        br_args.insert("args".into(), json!({}));
+        let hg_res = mcp.dispatch_entrypoint("tb_analyze", &br_args);
+        assert_ne!(hg_res.is_error, Some(true));
+        assert!(hg_res.structured_content.as_ref().unwrap()["health_grade"].is_object());
+
+        let mut bl_args = Map::new();
+        bl_args.insert("action".into(), json!("blast_radius"));
+        bl_args.insert("args".into(), json!({ "repo": "vault", "path": "a.md" }));
+        let bl_res = mcp.dispatch_entrypoint("tb_analyze", &bl_args);
+        assert_ne!(bl_res.is_error, Some(true));
+        assert!(bl_res.structured_content.as_ref().unwrap()["blast_radius"].is_object());
+    }
+
+    #[test]
+    fn blast_radius_and_health_grade_enforce_repo_revocation_isolation() {
+        struct RecordingDispatcher(Mutex<Vec<(String, Value)>>);
+        impl AppDispatcher for RecordingDispatcher {
+            fn call_read(
+                &self,
+                verb: &str,
+                args: &serde_json::Map<String, Value>,
+            ) -> Result<Value, tb_app::AppError> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((verb.to_owned(), Value::Object(args.clone())));
+                Ok(json!({ verb: { "ok": true } }))
+            }
+            fn call_mutation(
+                &self,
+                _verb: &str,
+                _args: &serde_json::Map<String, Value>,
+            ) -> Result<tb_app::IdempotentOutcome, tb_app::AppError> {
+                Err(tb_app::AppError::InvalidArguments("unused".into()))
+            }
+        }
+
+        let rec = Arc::new(RecordingDispatcher(Mutex::new(Vec::new())));
+        let mcp = TwoBrainMcp::new(
+            rec.clone(),
+            LaunchPolicy {
+                allow_cognitive: true,
+                egress: Some(EgressPolicy {
+                    allowed_repos: vec!["own".into()],
+                    revoked_repos: vec!["secret".into()],
+                    ..EgressPolicy::default()
+                }),
+                ..LaunchPolicy::default()
+            },
+        );
+
+        // Missing repo is rejected under repo restrictions.
+        let missing = mcp.dispatch_entrypoint("tb_health_grade", &Map::new());
+        assert_eq!(missing.is_error, Some(true));
+
+        // Revoked scope_repo is rejected.
+        let mut bad_scope = Map::new();
+        bad_scope.insert("repo".into(), json!("own"));
+        bad_scope.insert("path".into(), json!("core.md"));
+        bad_scope.insert("scope_repo".into(), json!("secret"));
+        assert_eq!(
+            mcp.dispatch_entrypoint("tb_blast_radius", &bad_scope)
+                .is_error,
+            Some(true)
+        );
+
+        // Allowed repo succeeds and forces scope_repo = "own" on blast_radius (Rule #18).
+        let mut ok_args = Map::new();
+        ok_args.insert("repo".into(), json!("own"));
+        ok_args.insert("path".into(), json!("core.md"));
+        let res = mcp.dispatch_entrypoint("tb_blast_radius", &ok_args);
+        assert_ne!(res.is_error, Some(true));
+
+        // Health grade scoped to `own` succeeds.
+        let mut hg_args = Map::new();
+        hg_args.insert("repo".into(), json!("own"));
+        let hg = mcp.dispatch_entrypoint("tb_health_grade", &hg_args);
+        assert_ne!(hg.is_error, Some(true));
+
+        let calls = rec.0.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "blast_radius");
+        assert_eq!(calls[0].1["scope_repo"], json!("own"));
+        assert_eq!(calls[1].0, "health_grade");
+        assert_eq!(calls[1].1["repo"], json!("own"));
     }
 }

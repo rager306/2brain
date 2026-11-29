@@ -84,6 +84,8 @@ pub const ANALYZE_ACTIONS: &[&str] = &[
     "audit_bias",
     "audit_contradictions",
     "fragility_report",
+    "blast_radius",
+    "health_grade",
     "diff_graphs",
     "record_decision",
     "list_decisions",

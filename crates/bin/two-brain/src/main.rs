@@ -103,6 +103,39 @@ enum Command {
         #[arg(long = "limit", default_value_t = 15)]
         limit: usize,
     },
+    /// Compute transparent multi-axis Vault Health Grade (A-F, Gini degree balance, K-Core depth, HITS authorities).
+    Health {
+        /// Path to the workspace directory.
+        path: PathBuf,
+        /// Optional repository slug to scope the grade.
+        #[arg(long = "repo")]
+        repo: Option<String>,
+        /// Emit machine-readable JSON output.
+        #[arg(long = "json")]
+        json: bool,
+    },
+    /// Compute reverse-reachability Epistemic Blast Radius for mutating/renaming/deleting a note.
+    BlastRadius {
+        /// Path to the workspace directory.
+        path: PathBuf,
+        /// Member-relative path of the target note.
+        target_path: String,
+        /// Optional repository slug of the target note (defaults to entry repo).
+        #[arg(long = "repo")]
+        repo: Option<String>,
+        /// Optional repository slug confining traversal and epistemic caveats strictly to one repo.
+        #[arg(long = "scope-repo")]
+        scope_repo: Option<String>,
+        /// Maximum reverse BFS hops (1..=6, default 3).
+        #[arg(long = "max-hops", default_value_t = 3)]
+        max_hops: usize,
+        /// Maximum dependent notes to display.
+        #[arg(long = "limit", default_value_t = 50)]
+        limit: usize,
+        /// Emit machine-readable JSON output.
+        #[arg(long = "json")]
+        json: bool,
+    },
     /// Compute structural & topological Difference Graph (`G(T1) -> G(T2)`) and Change-Driven Decay.
     Diff {
         /// Path to the workspace directory (must be a Git repository).
@@ -258,7 +291,7 @@ enum Command {
         /// Acknowledge durable outcome-registry tracking for request_id mutations.
         #[arg(long = "outcome-registry")]
         outcome_registry: bool,
-        /// Enable the 10 v2 cognitive & epistemic tools (tb_orient, tb_wakeup, tb_analyze_topology, tb_detect_gaps, tb_audit_bias, tb_audit_contradictions, tb_fragility_report, tb_diff_graphs, tb_record_decision, tb_list_decisions).
+        /// Enable v2 cognitive & epistemic tools (tb_orient, tb_wakeup, tb_analyze_topology, tb_detect_gaps, tb_audit_bias, tb_audit_contradictions, tb_fragility_report, tb_blast_radius, tb_health_grade, tb_diff_graphs, tb_record_decision, tb_list_decisions, tb_record_feedback).
         #[arg(long = "allow-cognitive")]
         allow_cognitive: bool,
         /// Optional audit principal label (accepted for client compatibility; not authentication).
@@ -618,6 +651,24 @@ fn main() {
             run_audit_claims(&path, as_of.as_deref(), limit);
         }
         Command::Fragility { path, limit } => run_fragility(&path, limit),
+        Command::Health { path, repo, json } => run_health(&path, repo.as_deref(), json),
+        Command::BlastRadius {
+            path,
+            target_path,
+            repo,
+            scope_repo,
+            max_hops,
+            limit,
+            json,
+        } => run_blast_radius(
+            &path,
+            &target_path,
+            repo.as_deref(),
+            scope_repo.as_deref(),
+            max_hops,
+            limit,
+            json,
+        ),
         Command::Diff {
             path,
             from_ref,
@@ -1081,6 +1132,157 @@ fn run_fragility(path: &std::path::Path, limit: usize) {
             h.largest_detached_island,
             h.recommended_action,
             hints.join(", ")
+        );
+    }
+}
+
+fn run_health(path: &std::path::Path, repo: Option<&str>, json_out: bool) {
+    let started = Instant::now();
+    let (_, snap) = match tb_fs_git::load_snapshot(path) {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!("error loading workspace: {err}");
+            std::process::exit(1);
+        }
+    };
+    let report = tb_app::compute_snapshot_health(&snap, repo);
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "health_grade": report,
+                "elapsed_ms": elapsed_ms,
+            }))
+            .expect("json serialization")
+        );
+        return;
+    }
+    println!(
+        "2brain health: Grade {:?} ({:.1}/100) in {elapsed_ms:.1} ms",
+        report.grade, report.score
+    );
+    println!(
+        "  graph        nodes={} edges={} isolated={} broken_links={} ambiguous_links={} schema_errors={} gini={:.3} max_core={}",
+        report.node_count,
+        report.edge_count,
+        report.isolated_count,
+        report.broken_links,
+        report.ambiguous_links,
+        report.schema_errors,
+        report.gini_degree,
+        report.max_core,
+    );
+    for ax in &report.axes {
+        println!(
+            "  axis         {:<18} score={:.1}% weight={:.0}% ({})",
+            ax.name,
+            ax.score * 100.0,
+            ax.effective_weight * 100.0,
+            ax.detail
+        );
+    }
+    if !report.omitted_axes.is_empty() {
+        println!("  omitted      {}", report.omitted_axes.join(", "));
+    }
+    if !report.top_authorities.is_empty() {
+        println!("  authorities  (HITS auth/(1+hub)):");
+        for a in &report.top_authorities {
+            println!(
+                "    {}::{} ratio={:.3} auth={:.3} hub={:.3} in={} out={}",
+                a.locator.repo,
+                a.locator.path,
+                a.authority_ratio,
+                a.authority,
+                a.hub,
+                a.in_degree,
+                a.out_degree
+            );
+        }
+    }
+}
+
+fn run_blast_radius(
+    path: &std::path::Path,
+    target_path: &str,
+    repo: Option<&str>,
+    scope_repo: Option<&str>,
+    max_hops: usize,
+    limit: usize,
+    json_out: bool,
+) {
+    let started = Instant::now();
+    let (_, snap) = match tb_fs_git::load_snapshot(path) {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!("error loading workspace: {err}");
+            std::process::exit(1);
+        }
+    };
+    let resolved_repo = match repo {
+        Some(r) => r.to_owned(),
+        None => match snap.members.keys().next() {
+            Some(r) => r.clone(),
+            None => {
+                eprintln!("error: workspace has no members");
+                std::process::exit(1);
+            }
+        },
+    };
+    let target = match tb_contracts::Locator::new(&resolved_repo, target_path) {
+        Ok(loc) => loc,
+        Err(err) => {
+            eprintln!("error: invalid target locator: {err}");
+            std::process::exit(2);
+        }
+    };
+    let (broken_refs, ambiguous_stems, _) = tb_app::snapshot_link_health_counts(&snap, scope_repo);
+    let report = tb_cognition::compute_blast_radius(
+        &snap.graph,
+        &target,
+        max_hops,
+        broken_refs,
+        ambiguous_stems,
+        scope_repo,
+        limit.clamp(1, 200),
+    );
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "blast_radius": report,
+                "elapsed_ms": elapsed_ms,
+            }))
+            .expect("json serialization")
+        );
+        return;
+    }
+    let presence_note = if report.target_present {
+        ""
+    } else {
+        " (target not found)"
+    };
+    println!(
+        "2brain blast-radius {}::{}{} ({elapsed_ms:.1} ms)",
+        report.target.repo, report.target.path, presence_note
+    );
+    println!(
+        "  risk         {:?} (lower_bound={}, requires_risk_ack={}, fan_in={}, transitive={}, total={})",
+        report.risk_level,
+        report.lower_bound,
+        report.requires_risk_ack,
+        report.fan_in,
+        report.transitive_dependents,
+        report.total_affected,
+    );
+    if !report.epistemic_caveats.is_empty() {
+        println!("  caveats      {}", report.epistemic_caveats.join(", "));
+    }
+    for d in &report.dependents {
+        println!(
+            "    hop={} {:?} {}::{}",
+            d.hop, d.edge_kind, d.locator.repo, d.locator.path
         );
     }
 }

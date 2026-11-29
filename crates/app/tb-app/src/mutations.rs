@@ -127,79 +127,66 @@ impl<W: WorkspaceStore + 'static> App<W> {
                 }
             }
             "write_file" => {
-                let Some(file) = existing else {
-                    issues.push(format!("not_found: {}/{}", loc.repo, loc.path));
-                    return Ok(json!({
-                        "preview_mutation": {
-                            "op": op,
-                            "repo": loc.repo,
-                            "path": loc.path,
-                            "would_succeed": false,
-                            "precondition_issues": issues,
-                            "generation": snap.generation.0,
+                if let Some(file) = existing {
+                    if let Some(exp) = args.get("expected_hash").and_then(Value::as_str) {
+                        let norm = exp.strip_prefix("sha256:").unwrap_or(exp);
+                        if norm != file.short_hash
+                            && !norm.eq_ignore_ascii_case(&file.sha256.to_hex())
+                        {
+                            issues.push(format!(
+                                "expected_hash_mismatch: expected {exp}, snapshot has {}",
+                                file.short_hash
+                            ));
                         }
-                    }));
-                };
-                if let Some(exp) = args.get("expected_hash").and_then(Value::as_str) {
-                    let norm = exp.strip_prefix("sha256:").unwrap_or(exp);
-                    if norm != file.short_hash && !norm.eq_ignore_ascii_case(&file.sha256.to_hex())
-                    {
-                        issues.push(format!(
-                            "expected_hash_mismatch: expected {exp}, snapshot has {}",
-                            file.short_hash
-                        ));
                     }
-                }
-                if let Some(c) = args.get("content").and_then(Value::as_str) {
-                    candidate_content = Some(c.to_owned());
+                    if let Some(c) = args.get("content").and_then(Value::as_str) {
+                        candidate_content = Some(c.to_owned());
+                    } else {
+                        issues.push("'content' is required for write_file".to_owned());
+                    }
                 } else {
-                    issues.push("'content' is required for write_file".to_owned());
+                    issues.push(format!("not_found: {}/{}", loc.repo, loc.path));
                 }
             }
             "edit_file" => {
-                let Some(file) = existing else {
+                if let Some(file) = existing {
+                    if let Some(exp) = args.get("expected_hash").and_then(Value::as_str) {
+                        let norm = exp.strip_prefix("sha256:").unwrap_or(exp);
+                        if norm != file.short_hash
+                            && !norm.eq_ignore_ascii_case(&file.sha256.to_hex())
+                        {
+                            issues.push(format!(
+                                "expected_hash_mismatch: expected {exp}, snapshot has {}",
+                                file.short_hash
+                            ));
+                        }
+                    }
+                    let old_str = args
+                        .get("old_str")
+                        .or_else(|| args.get("old_string"))
+                        .and_then(Value::as_str);
+                    let new_str = args
+                        .get("new_str")
+                        .or_else(|| args.get("new_string"))
+                        .and_then(Value::as_str);
+                    match (old_str, new_str) {
+                        (Some(old_s), Some(new_s)) => {
+                            let matches = file.raw_text.matches(old_s).count();
+                            if matches == 0 {
+                                issues.push("old_str not found in file".to_owned());
+                            } else if matches > 1 {
+                                issues
+                                    .push(format!("old_str is ambiguous ({matches} occurrences)"));
+                            } else {
+                                candidate_content = Some(file.raw_text.replacen(old_s, new_s, 1));
+                            }
+                        }
+                        _ => {
+                            issues.push("'old_str' and 'new_str' are required for edit_file".into())
+                        }
+                    }
+                } else {
                     issues.push(format!("not_found: {}/{}", loc.repo, loc.path));
-                    return Ok(json!({
-                        "preview_mutation": {
-                            "op": op,
-                            "repo": loc.repo,
-                            "path": loc.path,
-                            "would_succeed": false,
-                            "precondition_issues": issues,
-                            "generation": snap.generation.0,
-                        }
-                    }));
-                };
-                if let Some(exp) = args.get("expected_hash").and_then(Value::as_str) {
-                    let norm = exp.strip_prefix("sha256:").unwrap_or(exp);
-                    if norm != file.short_hash && !norm.eq_ignore_ascii_case(&file.sha256.to_hex())
-                    {
-                        issues.push(format!(
-                            "expected_hash_mismatch: expected {exp}, snapshot has {}",
-                            file.short_hash
-                        ));
-                    }
-                }
-                let old_str = args
-                    .get("old_str")
-                    .or_else(|| args.get("old_string"))
-                    .and_then(Value::as_str);
-                let new_str = args
-                    .get("new_str")
-                    .or_else(|| args.get("new_string"))
-                    .and_then(Value::as_str);
-                match (old_str, new_str) {
-                    (Some(old_s), Some(new_s)) => {
-                        let matches = file.raw_text.matches(old_s).count();
-                        if matches == 0 {
-                            issues.push("old_str not found in file".to_owned());
-                        } else if matches > 1 {
-                            issues.push(format!("old_str is ambiguous ({matches} occurrences)"));
-                        } else {
-                            candidate_content = Some(file.raw_text.replacen(old_s, new_s, 1));
-                        }
-                    }
-                    _ => issues.push("'old_str' and 'new_str' are required for edit_file".into()),
                 }
             }
             "delete_file" | "rename" => {
@@ -259,6 +246,17 @@ impl<W: WorkspaceStore + 'static> App<W> {
             })
             .unwrap_or_default();
 
+        let (broken_refs, ambiguous_stems, _) = crate::snapshot_link_health_counts(&snap, None);
+        let blast_radius = tb_cognition::compute_blast_radius(
+            &snap.graph,
+            &loc,
+            3,
+            broken_refs,
+            ambiguous_stems,
+            None,
+            50,
+        );
+
         let (bytes_after, after_diagnostics, next_hash) =
             if let Some(ref content) = candidate_content {
                 let bytes = content.as_bytes();
@@ -284,6 +282,7 @@ impl<W: WorkspaceStore + 'static> App<W> {
                 "next_hash": next_hash,
                 "after_diagnostics": after_diagnostics,
                 "inbound_references_affected": inbound_affected,
+                "blast_radius": blast_radius,
                 "generation": snap.generation.0,
             }
         }))

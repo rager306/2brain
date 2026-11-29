@@ -2,6 +2,22 @@
 
 All notable changes to `2brain` (clean-room MIT single-binary typed knowledge graph and MCP 2.0 server) are documented in this file.
 
+## [v0.5.5] - 2026-11-29
+
+### Highlights
+- **Wave 12A — Epistemic Blast Radius, Vault Health Grade (A–F), HITS, K-Core & Sampled Brandes (`tb-cognition`, `tb-app`):**
+  - Added pure-domain `tb-cognition::health` (`0` I/O, Miri-clean, repo-isolated):
+    - **Epistemic Blast Radius (`compute_blast_radius`):** reverse-reachability dependent analysis with `fan_in` risk-ack gating (`>= 8`) and the hard epistemic lower-bound invariant (`lower_bound == true` on broken links, ambiguous stems, or depth truncation forbids `RiskLevel::Low`, clamping minimum risk to `Medium`).
+    - **Vault Health Grade (`compute_health_grade`):** transparent multi-axis `A`–`F` grade with exact degree Gini inequality, linear-time $O(V+E)$ Batagelj-Zaveršnik K-Core decomposition (`compute_k_core`), directed HITS canonical authority separation (`authority / (1 + hub)` via `compute_hits`), ambiguous-link accounting, fail-closed `0`-note schema-error grading (`Grade F`), and missing-axis re-normalization.
+    - **Zero-oracle scoped link classification (`tb-app::snapshot_link_health_counts`):** resolves wikilinks directly via `VaultSnapshot::resolve_link` while skipping cross-repo links outside `repo_filter` so revoked repositories can never be probed as an existence oracle (Rule #18).
+  - Upgraded `brandes_betweenness` to automatically switch to deterministic 256-pivot sampled Brandes (`brandes_betweenness_with_pivots`, sampling strictly over connected unmasked nodes) above `2,000` active nodes while remaining exact below that threshold.
+- **Wave 12B — F16 Resident Static Embeddings (`tb-search::hybrid`):**
+  - Replaced `Vec<f32>` storage in `StaticEmbeddingModel` and `HybridDocVectors` with packed IEEE-754 binary16 (`Vec<u16>`, pure-Rust round-to-nearest-even `f32_to_f16`/`f16_to_f32` with post-rounding overflow clamp to `±65504.0`, zero external dependencies, Miri-clean), halving resident vector RAM with on-the-fly `f16 -> f32` cosine scoring and upfront RAM-budget enforcement.
+- **Wave 12C — MCP, Facade, `preview_mutation` & CLI Wiring (`tb-app`, `tb-mcp`, `two-brain`):**
+  - Enriched `tb_preview_mutation` with live `blast_radius` payloads across all operations (including missing-target dry-runs).
+  - Exposed `tb_blast_radius` and `tb_health_grade` under `--allow-cognitive` and on the `--tools facade` `tb_analyze` router with strict Rule #18 `scope_repo` enforcement under `--policy` revocation, while preserving default `38`/`54`/`48` catalog counts.
+  - Added `2brain health` and `2brain blast-radius` (`--repo`, `--scope-repo`, `--max-hops`, `--json`) CLI subcommands and recorded Wave 12 defect classes as Rule #28 in `CODING_STANDARDS.md`.
+
 ## [v0.5.4] - 2026-11-29
 
 ### Highlights

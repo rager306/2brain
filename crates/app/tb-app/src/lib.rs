@@ -29,9 +29,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tb_cognition::{
     AmbiguousClaimRef, ClaimRecord, Modality, OrientHint, Polarity, SnapshotNodeMeta,
-    TopologyReport, analyze_fragility as run_fragility, analyze_topology as run_topology,
-    audit_contradictions as run_contradictions, audit_response_bias as run_bias_audit,
-    build_orient_hint, detect_structural_gaps as run_gaps, diff_snapshots as run_diff,
+    TopologyReport, VaultHealthInput, analyze_fragility as run_fragility,
+    analyze_topology as run_topology, audit_contradictions as run_contradictions,
+    audit_response_bias as run_bias_audit, build_orient_hint, compute_blast_radius,
+    compute_health_grade, detect_structural_gaps as run_gaps, diff_snapshots as run_diff,
     fast_top_communities, is_claim_relevant,
 };
 use tb_contracts::{
@@ -1772,6 +1773,52 @@ impl<W: WorkspaceStore> App<W> {
         }))
     }
 
+    /// `tb_blast_radius`: Epistemic Blast Radius (`LowerBound=true` forbids `RiskLevel::Low`),
+    /// strictly scoped to `repo_filter` when provided (Rule #18).
+    pub fn blast_radius(
+        &self,
+        target: &Locator,
+        max_hops: usize,
+        repo_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Value, AppError> {
+        let snap = self.snapshot();
+        let gen_before = snap.generation;
+        let (broken_refs, ambiguous_stems, _) = snapshot_link_health_counts(&snap, repo_filter);
+        let report = compute_blast_radius(
+            &snap.graph,
+            target,
+            max_hops,
+            broken_refs,
+            ambiguous_stems,
+            repo_filter,
+            limit.clamp(1, 200),
+        );
+        if self.snapshot.load().generation != gen_before {
+            return Err(AppError::SnapshotStale);
+        }
+        Ok(json!({
+            "blast_radius": report,
+            "generation": gen_before.0,
+        }))
+    }
+
+    /// `tb_health_grade`: Multi-axis Vault Health Grade (`A`–`F`, Gini degree inequality,
+    /// K-Core depth, HITS canonical authorities, and missing-axis re-normalization),
+    /// strictly scoped to `repo_filter` when provided (Rule #18).
+    pub fn health_grade(&self, repo_filter: Option<&str>) -> Result<Value, AppError> {
+        let snap = self.snapshot();
+        let gen_before = snap.generation;
+        let report = compute_snapshot_health(&snap, repo_filter);
+        if self.snapshot.load().generation != gen_before {
+            return Err(AppError::SnapshotStale);
+        }
+        Ok(json!({
+            "health_grade": report,
+            "generation": gen_before.0,
+        }))
+    }
+
     /// `tb_diff_graphs`: structural & topological Difference Graph (`G(T1) -> G(T2)`)
     /// plus Change-Driven Decay candidates (never decays durable types by age alone).
     pub fn diff_graphs(
@@ -2398,6 +2445,14 @@ impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
                 self.audit_contradictions(opt_str("as_of"), opt_usize("limit", 50))
             }
             "fragility_report" => self.fragility_report(opt_usize("limit", 20)),
+            "blast_radius" => {
+                let loc = self.parse_locator_arg(args)?;
+                let max_hops = opt_usize("max_hops", 3);
+                let limit = opt_usize("limit", 50);
+                let scope_repo = opt_str("scope_repo");
+                self.blast_radius(&loc, max_hops, scope_repo, limit)
+            }
+            "health_grade" => self.health_grade(opt_str("repo")),
             "diff_graphs" => self.diff_graphs(
                 req_str("from_ref")?,
                 opt_str("to_ref"),
@@ -3194,6 +3249,105 @@ fn resolve_fm_targets(
     out
 }
 
+/// Count `(broken_links, ambiguous_links, total_resolved_links)` strictly within `repo_filter`.
+///
+/// Uses [`VaultSnapshot::resolve_link`] directly (never relying on diagnostic presence) and
+/// skips cross-repo links targeting repositories outside `repo_filter` so revoked repositories
+/// can never be probed as an existence oracle (Rule #18).
+#[must_use]
+pub fn snapshot_link_health_counts(
+    snap: &VaultSnapshot,
+    repo_filter: Option<&str>,
+) -> (usize, usize, usize) {
+    let mut resolved = 0usize;
+    let mut ambiguous = 0usize;
+    let mut broken = 0usize;
+    for (loc, file) in &snap.files {
+        if let Some(allowed) = repo_filter
+            && loc.repo != allowed
+        {
+            continue;
+        }
+        for link in &file.doc.wikilinks {
+            let target_repo = link.repo.as_deref().unwrap_or(loc.repo.as_str());
+            if let Some(allowed) = repo_filter
+                && target_repo != allowed
+            {
+                // Rule #18: never probe out-of-scope or revoked repositories.
+                continue;
+            }
+            match snap.resolve_link(&loc.repo, &link.target, link.repo.as_deref()) {
+                LinkResolution::Resolved(_) => resolved = resolved.saturating_add(1),
+                LinkResolution::Ambiguous(_) => ambiguous = ambiguous.saturating_add(1),
+                LinkResolution::Unresolved => broken = broken.saturating_add(1),
+            }
+        }
+    }
+    (broken, ambiguous, resolved)
+}
+
+fn is_degraded_freshness_label(val: &str) -> bool {
+    matches!(
+        val.trim().to_ascii_lowercase().as_str(),
+        "stale" | "superseded" | "deprecated" | "archived" | "rejected"
+    )
+}
+
+/// Compute a transparent multi-axis [`tb_cognition::VaultHealthReport`] over `snap`,
+/// strictly confined to `repo_filter` when provided.
+#[must_use]
+pub fn compute_snapshot_health(
+    snap: &VaultSnapshot,
+    repo_filter: Option<&str>,
+) -> tb_cognition::VaultHealthReport {
+    let (broken_links, ambiguous_links, total_resolved_links) =
+        snapshot_link_health_counts(snap, repo_filter);
+    let schema_errors = snap
+        .diagnostics
+        .iter()
+        .filter(|d| {
+            repo_filter.is_none_or(|allowed| d.repo == allowed)
+                && d.severity == tb_schema::Severity::Error
+                && !matches!(
+                    d.code.as_str(),
+                    "unresolved-link" | "ambiguous-link" | "unresolved-qualified-link"
+                )
+        })
+        .count();
+
+    let mut notes_with_freshness = 0usize;
+    let mut stale_or_superseded_notes = 0usize;
+    for (loc, file) in &snap.files {
+        if let Some(allowed) = repo_filter
+            && loc.repo != allowed
+        {
+            continue;
+        }
+        if let Some(fm) = file.doc.frontmatter.as_ref() {
+            let status = search_doc::frontmatter_str(fm, &["status"]);
+            let freshness = search_doc::frontmatter_str(fm, &["freshness"]);
+            if status.is_some() || freshness.is_some() {
+                notes_with_freshness += 1;
+                if status.is_some_and(is_degraded_freshness_label)
+                    || freshness.is_some_and(is_degraded_freshness_label)
+                {
+                    stale_or_superseded_notes += 1;
+                }
+            }
+        }
+    }
+
+    let input = VaultHealthInput {
+        broken_links,
+        ambiguous_links,
+        total_resolved_links,
+        schema_errors,
+        notes_with_freshness,
+        stale_or_superseded_notes,
+    };
+    compute_health_grade(&snap.graph, &input, repo_filter)
+}
+
 fn file_stem(rel_path: &str) -> &str {
     let file = rel_path.rsplit('/').next().unwrap_or(rel_path);
     file.strip_suffix(".md").unwrap_or(file)
@@ -3239,5 +3393,145 @@ fn json_to_fm_value(v: &Value) -> FrontmatterValue {
             }
             FrontmatterValue::Map(m)
         }
+    }
+}
+
+#[cfg(test)]
+mod wave12_tests {
+    use super::*;
+
+    struct NoopStore;
+    impl WorkspaceStore for NoopStore {
+        fn read_exact(&self, _locator: &Locator) -> Result<(Vec<u8>, EvidenceReceipt), StoreError> {
+            Err(StoreError::NotFound("noop".into()))
+        }
+        fn commit_verified(&self, _intent: WriteIntent<CasVerified>) -> Result<String, StoreError> {
+            Err(StoreError::Unsupported("noop".into()))
+        }
+    }
+
+    #[test]
+    fn app_blast_radius_health_grade_and_preview_mutation_enforce_repo_scope() {
+        let mut snap = VaultSnapshot::empty();
+        for repo in ["own", "secret"] {
+            snap.members.insert(
+                repo.to_owned(),
+                MemberMeta {
+                    repo: repo.to_owned(),
+                    root: format!("/{repo}"),
+                    role: "own".into(),
+                    deps: Vec::new(),
+                },
+            );
+        }
+        let own_core = Locator::new("own", "core.md").unwrap();
+        let own_dep = Locator::new("own", "dep.md").unwrap();
+        let rev_dep = Locator::new("secret", "leak.md").unwrap();
+        for (loc, raw) in [
+            (own_core.clone(), "---\nstatus: current\n---\n# Core\n"),
+            // Includes a cross-repo link `[[classified::secret]]` targeting a revoked repo:
+            // under `repo_filter = Some("own")`, this MUST NOT act as an existence oracle!
+            (
+                own_dep.clone(),
+                "---\nstatus: deprecated\n---\nSee [[core]] and [[classified::secret]].\n",
+            ),
+            (
+                rev_dep.clone(),
+                "See [[core::own]] and [[broken-secret]].\n",
+            ),
+        ] {
+            let doc = tb_syntax::parse_document(raw.as_bytes()).unwrap();
+            let stem = file_stem(&loc.path).to_owned();
+            snap.path_index
+                .insert((loc.repo.clone(), loc.path.clone()), loc.clone());
+            snap.stem_index
+                .entry((loc.repo.clone(), stem))
+                .or_default()
+                .push(loc.clone());
+            snap.files.insert(
+                loc.clone(),
+                IndexedFile {
+                    locator: loc,
+                    sha256: RevisionDigest::of_bytes(raw.as_bytes()),
+                    short_hash: "abcd1234".into(),
+                    size_bytes: raw.len(),
+                    raw_text: raw.to_owned(),
+                    doc,
+                    description: None,
+                    declared_type: None,
+                },
+            );
+        }
+        snap.graph = TypedLinkGraph::build(
+            vec![own_core.clone(), own_dep.clone(), rev_dep.clone()],
+            &[
+                (
+                    own_dep.clone(),
+                    own_core.clone(),
+                    tb_syntax::EdgeKind::Navigational,
+                ),
+                (
+                    rev_dep.clone(),
+                    own_core.clone(),
+                    tb_syntax::EdgeKind::Navigational,
+                ),
+            ],
+        );
+
+        let app = App::new(NoopStore, snap);
+
+        // Scoped to `own`: sees only own/dep.md (fan_in=1), 0 broken links (revoked cross-repo target
+        // `classified::secret` is NOT probed as an existence oracle!).
+        let br = app
+            .blast_radius(&own_core, 3, Some("own"), 50)
+            .expect("scoped blast_radius");
+        assert_eq!(br["blast_radius"]["fan_in"], json!(1));
+        assert_eq!(br["blast_radius"]["lower_bound"], json!(false));
+        assert_eq!(br["blast_radius"]["risk_level"], json!("low"));
+
+        // Unscoped workspace-wide blast radius sees both dependents AND unresolved links -> lower_bound=true -> medium.
+        let br_all = app
+            .blast_radius(&own_core, 3, None, 50)
+            .expect("unscoped blast_radius");
+        assert_eq!(br_all["blast_radius"]["fan_in"], json!(2));
+        assert_eq!(br_all["blast_radius"]["lower_bound"], json!(true));
+        assert_eq!(br_all["blast_radius"]["risk_level"], json!("medium"));
+
+        // Scoped health grade counts only 2 nodes in `own`, 0 broken links, 1/2 degraded (`deprecated`) freshness.
+        let hg = app.health_grade(Some("own")).expect("scoped health_grade");
+        assert_eq!(hg["health_grade"]["node_count"], json!(2));
+        assert_eq!(hg["health_grade"]["broken_links"], json!(0));
+        let fresh_axis = hg["health_grade"]["axes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == "freshness_hygiene")
+            .unwrap();
+        assert_eq!(fresh_axis["score"], json!(0.5));
+
+        // preview_mutation includes blast_radius payload both on existing and missing targets.
+        let mut p_args = serde_json::Map::new();
+        p_args.insert("op".into(), json!("delete_file"));
+        p_args.insert("repo".into(), json!("own"));
+        p_args.insert("path".into(), json!("core.md"));
+        let prev = app.preview_mutation(&p_args).expect("preview_mutation");
+        assert_eq!(prev["preview_mutation"]["blast_radius"]["fan_in"], json!(2));
+
+        let mut missing_w = serde_json::Map::new();
+        missing_w.insert("op".into(), json!("write_file"));
+        missing_w.insert("repo".into(), json!("own"));
+        missing_w.insert("path".into(), json!("missing.md"));
+        missing_w.insert("content".into(), json!("hi"));
+        let prev_missing = app
+            .preview_mutation(&missing_w)
+            .expect("missing write_file");
+        assert_eq!(
+            prev_missing["preview_mutation"]["would_succeed"],
+            json!(false)
+        );
+        assert_eq!(
+            prev_missing["preview_mutation"]["blast_radius"]["target_present"],
+            json!(false)
+        );
     }
 }

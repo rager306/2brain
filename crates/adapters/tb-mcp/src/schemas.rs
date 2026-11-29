@@ -435,6 +435,25 @@ pub fn full_schema_for(name: &str) -> Arc<Map<String, Value>> {
                 "async_task": { "type": "boolean" }
             }
         }),
+        "tb_blast_radius" => json!({
+            "type": "object",
+            "required": ["path"],
+            "properties": {
+                "repo": { "type": "string", "description": "Repository slug of the target note (required under repo restrictions)" },
+                "path": { "type": "string", "description": "Member-relative path of the target note" },
+                "max_hops": { "type": "integer", "minimum": 1, "maximum": 6, "default": 3 },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 },
+                "scope_repo": { "type": "string", "description": "Optional repository slug confining traversal and diagnostic caveats" },
+                "async_task": { "type": "boolean" }
+            }
+        }),
+        "tb_health_grade" => json!({
+            "type": "object",
+            "properties": {
+                "repo": { "type": "string", "description": "Optional repository slug (required under repo restrictions)" },
+                "async_task": { "type": "boolean" }
+            }
+        }),
         "tb_diff_graphs" => json!({
             "type": "object",
             "required": ["from_ref"],

@@ -85,11 +85,12 @@ impl Default for HybridRerankConfig {
     }
 }
 
-/// Pure-domain Model2Vec-compatible static embedding table (`token -> [f32; dim]`).
+/// Pure-domain Model2Vec-compatible static embedding table stored in packed IEEE-754 binary16
+/// (`token -> [u16; dim]`) to halve resident RAM with on-the-fly `f16 -> f32` decoding.
 #[derive(Clone, Debug)]
 pub struct StaticEmbeddingModel {
     dim: usize,
-    vocab: HashMap<String, Vec<f32>>,
+    vocab: HashMap<String, Vec<u16>>,
     use_char_ngram_fallback: bool,
 }
 
@@ -97,7 +98,7 @@ impl StaticEmbeddingModel {
     /// Load a validated static embedding vocabulary (e.g., exported from Model2Vec `potion-*`).
     ///
     /// Fails closed on zero dimension, mismatched vector lengths, non-finite weights, or
-    /// exceeding `max_ram_bytes`.
+    /// exceeding `max_ram_bytes`. Vectors are L2-normalized and stored in packed IEEE-754 f16.
     pub fn from_vectors(
         dim: usize,
         vectors: BTreeMap<String, Vec<f32>>,
@@ -111,7 +112,7 @@ impl StaticEmbeddingModel {
         }
         let est_bytes = vectors
             .len()
-            .saturating_mul(dim.saturating_mul(std::mem::size_of::<f32>()) + 48);
+            .saturating_mul(dim.saturating_mul(std::mem::size_of::<u16>()) + 48);
         if est_bytes > max_ram_bytes {
             return Err(format!(
                 "static embedding table ({est_bytes} bytes) exceeds RAM budget ({max_ram_bytes} bytes)"
@@ -130,7 +131,8 @@ impl StaticEmbeddingModel {
                     "token '{tok}' contains non-finite embedding weight"
                 ));
             }
-            vocab.insert(tok.to_ascii_lowercase(), l2_normalize(&vec));
+            let norm = l2_normalize(&vec);
+            vocab.insert(tok.to_ascii_lowercase(), pack_f16_slice(&norm));
         }
         Ok(Self {
             dim,
@@ -145,7 +147,7 @@ impl StaticEmbeddingModel {
     #[must_use]
     pub fn deterministic_subword(dim: usize, synonym_clusters: &[&[&str]]) -> Self {
         let d = dim.clamp(16, MAX_EMBEDDING_DIM);
-        let mut vocab: HashMap<String, Vec<f32>> = HashMap::new();
+        let mut vocab: HashMap<String, Vec<u16>> = HashMap::new();
         for (cluster_idx, cluster) in synonym_clusters.iter().enumerate() {
             let mut proto = vec![0.0f32; d];
             // Deterministic orthogonal-like cluster basis vector via splitmix64 PRNG.
@@ -157,9 +159,9 @@ impl StaticEmbeddingModel {
                 let signed = ((state >> 40) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0;
                 *slot = signed;
             }
-            let norm_proto = l2_normalize(&proto);
+            let packed = pack_f16_slice(&l2_normalize(&proto));
             for &word in *cluster {
-                vocab.insert(word.to_ascii_lowercase(), norm_proto.clone());
+                vocab.insert(word.to_ascii_lowercase(), packed.clone());
             }
         }
         Self {
@@ -179,10 +181,12 @@ impl StaticEmbeddingModel {
         self.vocab.len()
     }
 
-    /// Estimated heap footprint of the static vocabulary table in bytes.
+    /// Estimated heap footprint of the packed f16 static vocabulary table in bytes.
     #[must_use]
     pub fn estimated_ram_bytes(&self) -> usize {
-        self.vocab.len() * (self.dim * std::mem::size_of::<f32>() + 48)
+        self.vocab
+            .len()
+            .saturating_mul(self.dim.saturating_mul(std::mem::size_of::<u16>()) + 48)
     }
 
     /// Encode arbitrary text via Model2Vec static mean-pooling + L2 normalization.
@@ -193,8 +197,8 @@ impl StaticEmbeddingModel {
 
         for tok in tokenize(text) {
             if let Some(vec) = self.vocab.get(&tok.term) {
-                for (a, &v) in acc.iter_mut().zip(vec.iter()) {
-                    *a += v;
+                for (a, &bits) in acc.iter_mut().zip(vec.iter()) {
+                    *a += f16_to_f32(bits);
                 }
                 count += 1;
             } else if self.use_char_ngram_fallback && tok.term.chars().count() >= 3 {
@@ -221,11 +225,12 @@ impl StaticEmbeddingModel {
     }
 }
 
-/// Precomputed per-document dense embedding cache for fast hybrid reranking.
+/// Precomputed per-document dense embedding cache stored in packed IEEE-754 f16 (`[]u16`)
+/// for fast low-RAM hybrid reranking.
 #[derive(Clone, Debug)]
 pub struct HybridDocVectors {
     dim: usize,
-    vectors: HashMap<Locator, Vec<f32>>,
+    vectors: HashMap<Locator, Vec<u16>>,
     negation_flags: HashMap<Locator, bool>,
 }
 
@@ -238,8 +243,16 @@ impl HybridDocVectors {
     ) -> Result<Self, String> {
         let mut vectors = HashMap::new();
         let mut negation_flags = HashMap::new();
-        let per_doc_bytes = model.dim() * std::mem::size_of::<f32>() + 64;
+        let per_doc_bytes = model
+            .dim()
+            .saturating_mul(std::mem::size_of::<u16>())
+            .saturating_add(64);
         let mut total_bytes = model.estimated_ram_bytes();
+        if total_bytes > max_ram_bytes {
+            return Err(format!(
+                "hybrid doc vector index ({total_bytes} bytes) exceeds RAM budget ({max_ram_bytes} bytes)"
+            ));
+        }
 
         for (loc, text) in docs {
             total_bytes = total_bytes.saturating_add(per_doc_bytes);
@@ -248,7 +261,7 @@ impl HybridDocVectors {
                     "hybrid doc vector index ({total_bytes} bytes) exceeds RAM budget ({max_ram_bytes} bytes)"
                 ));
             }
-            let vec = model.encode(text);
+            let vec = pack_f16_slice(&model.encode(text));
             let has_neg = contains_negation_cue(text);
             vectors.insert(loc.clone(), vec);
             negation_flags.insert(loc, has_neg);
@@ -263,7 +276,9 @@ impl HybridDocVectors {
 
     #[must_use]
     pub fn estimated_ram_bytes(&self) -> usize {
-        self.vectors.len() * (self.dim * std::mem::size_of::<f32>() + 64)
+        self.vectors
+            .len()
+            .saturating_mul(self.dim.saturating_mul(std::mem::size_of::<u16>()) + 64)
     }
 
     #[must_use]
@@ -334,7 +349,7 @@ pub fn rerank_hits(
             0.0
         };
         let raw_cos = doc_vectors.vectors.get(&hit.locator).map_or(0.0, |dv| {
-            let c = dot(&q_vec, dv);
+            let c = dot_f32_f16(&q_vec, dv);
             if c.is_finite() {
                 c.clamp(0.0, 1.0)
             } else {
@@ -400,10 +415,98 @@ pub fn contains_negation_cue(text: &str) -> bool {
     false
 }
 
-fn dot(a: &[f32], b: &[f32]) -> f64 {
+/// Encode an IEEE-754 `f32` into IEEE-754 binary16 (`u16`) with round-to-nearest-even.
+#[must_use]
+pub fn f32_to_f16(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+
+    if exp == 255 {
+        // Inf or NaN
+        return if mant == 0 {
+            sign | 0x7c00
+        } else {
+            sign | 0x7e00 | ((mant >> 13) as u16)
+        };
+    }
+
+    let unbiased = exp - 127 + 15;
+    if unbiased >= 31 {
+        // Clamp finite overflow to max finite f16 (65504.0) to avoid introducing Inf into dot products.
+        return sign | 0x7bff;
+    }
+    if unbiased <= 0 {
+        if unbiased < -10 {
+            return sign;
+        }
+        // Subnormal f16
+        let full_mant = mant | 0x0080_0000;
+        let shift = (14 - unbiased) as u32;
+        let half_mant = full_mant >> shift;
+        let remainder = full_mant & ((1u32 << shift) - 1);
+        let halfway = 1u32 << (shift - 1);
+        let rounded = if remainder > halfway || (remainder == halfway && (half_mant & 1) != 0) {
+            half_mant + 1
+        } else {
+            half_mant
+        };
+        return sign | (rounded as u16);
+    }
+
+    let half_mant = mant >> 13;
+    let remainder = mant & 0x1fff;
+    let mut result = sign | ((unbiased as u16) << 10) | (half_mant as u16);
+    if remainder > 0x1000 || (remainder == 0x1000 && (half_mant & 1) != 0) {
+        result = result.wrapping_add(1);
+    }
+    // Guard against mantissa carry from max finite f16 (`0x7bff`) overflowing into +/-Inf (`0x7c00`).
+    if (result & 0x7fff) >= 0x7c00 {
+        return sign | 0x7bff;
+    }
+    result
+}
+
+/// Decode an IEEE-754 binary16 (`u16`) back to `f32`.
+#[must_use]
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exp = u32::from((bits >> 10) & 0x1f);
+    let mant = u32::from(bits & 0x03ff);
+
+    let f32_bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            // Subnormal binary16 -> normal f32
+            let mut m = mant;
+            let mut e: i32 = -14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03ff;
+            let f_exp = ((e + 127) as u32) << 23;
+            sign | f_exp | (m << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7f80_0000 | (mant << 13)
+    } else {
+        let f_exp = (exp + 127 - 15) << 23;
+        sign | f_exp | (mant << 13)
+    };
+    f32::from_bits(f32_bits)
+}
+
+fn pack_f16_slice(v: &[f32]) -> Vec<u16> {
+    v.iter().map(|&x| f32_to_f16(x)).collect()
+}
+
+fn dot_f32_f16(a: &[f32], b: &[u16]) -> f64 {
     let mut sum = 0.0f64;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        sum += f64::from(x) * f64::from(y);
+    for (&x, &y_bits) in a.iter().zip(b.iter()) {
+        sum += f64::from(x) * f64::from(f16_to_f32(y_bits));
     }
     sum
 }
@@ -610,5 +713,59 @@ mod tests {
         );
         assert_eq!(locator_res[0].locator, neg_loc);
         assert!(concept_res[0].score.is_finite() && locator_res[0].score.is_finite());
+    }
+
+    #[test]
+    fn f16_codec_roundtrip_and_halved_ram_accounting() {
+        let samples: &[f32] = &[
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            0.5,
+            -0.25,
+            0.1234,
+            -0.70710677,
+            1e-4,
+            -1e-4,
+            1e-6,
+            65504.0,
+        ];
+        for &x in samples {
+            let bits = f32_to_f16(x);
+            let y = f16_to_f32(bits);
+            assert!(y.is_finite(), "decoded {x} -> {bits:#x} -> {y}");
+            let tol = (x.abs() * 1e-3).max(1e-4);
+            assert!(
+                (y - x).abs() <= tol,
+                "f16 error too large for {x}: got {y} (tol {tol})"
+            );
+        }
+        // Finite overflow AND rounding-carry overflow `[65520.0, 65536.0)` clamp safely instead of emitting Inf.
+        for &ov in &[
+            65520.0f32, -65520.0, 65535.0, -65535.0, 100_000.0, -100_000.0,
+        ] {
+            let bits = f32_to_f16(ov);
+            let decoded = f16_to_f32(bits);
+            assert!(
+                decoded.is_finite()
+                    && decoded.abs() == 65504.0
+                    && decoded.is_sign_negative() == ov.is_sign_negative(),
+                "overflow {ov} produced {bits:#x} -> {decoded}"
+            );
+        }
+        // Subnormal-to-normal carry (`0x03ff` -> `0x0400` = 2^-14).
+        let sub_carry = f16_to_f32(f32_to_f16(6.103_515_6e-5f32));
+        assert!((sub_carry - 6.103_515_6e-5f32).abs() < 1e-7);
+
+        // Verify packed u16 storage uses 2 bytes/dim rather than 4 bytes/dim,
+        // and empty docs still fail closed when model alone exceeds max_ram_bytes.
+        let mut vecs = BTreeMap::new();
+        vecs.insert("alpha".to_owned(), vec![0.1f32; 256]);
+        let model = StaticEmbeddingModel::from_vectors(256, vecs, false, 4096).unwrap();
+        assert_eq!(model.estimated_ram_bytes(), 256 * 2 + 48);
+        assert!(
+            HybridDocVectors::build(&model, std::iter::empty::<(Locator, &str)>(), 128).is_err()
+        );
     }
 }
