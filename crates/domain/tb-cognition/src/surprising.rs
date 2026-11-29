@@ -6,10 +6,10 @@
 //! 2. `UnexpectedTwoHopBridge`: non-adjacent cross-community note pairs linked exclusively through
 //!    a low-degree mediator node bridging two otherwise disconnected communities.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use tb_contracts::{Locator, NodeId};
+use tb_contracts::{FxHashMap, Locator, NodeId, fx_hash_map};
 use tb_graph::TypedLinkGraph;
 use tb_syntax::EdgeKind;
 
@@ -88,7 +88,7 @@ pub fn find_surprising_connections_scoped(
 
     // 1. Mask unauthorized repositories and collect per-node community IDs + unmasked adjacency.
     let mut node_comm: Vec<Option<usize>> = vec![None; n];
-    let mut comm_sizes: HashMap<usize, usize> = HashMap::new();
+    let mut comm_sizes: FxHashMap<usize, usize> = fx_hash_map();
     let mut active_nodes = 0usize;
 
     for (u, slot) in node_comm.iter_mut().enumerate() {
@@ -122,8 +122,8 @@ pub fn find_surprising_connections_scoped(
 
     // Build sorted unmasked undirected neighbor sets and strongest directed EdgeKind per undirected pair.
     let mut unmasked_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let mut pair_edge_kind: HashMap<(usize, usize), EdgeKind> = HashMap::new();
-    let mut inter_comm_counts: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut pair_edge_kind: FxHashMap<(usize, usize), EdgeKind> = fx_hash_map();
+    let mut inter_comm_counts: FxHashMap<(usize, usize), usize> = fx_hash_map();
     let mut cross_edges: Vec<(usize, usize, EdgeKind)> = Vec::new();
 
     for u in 0..n {

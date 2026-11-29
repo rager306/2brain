@@ -12,7 +12,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+pub mod fxhash;
 pub mod task;
+pub use fxhash::{
+    FxBuildHasher, FxHashMap, FxHashSet, FxHasher, fx_hash_map, fx_hash_map_with_capacity,
+    fx_hash_set, fx_hash_set_with_capacity,
+};
 pub use task::{
     PendingOperationRef, TASK_PACKET_SCHEMA_VERSION, TaskBudget, TaskObligation, TaskPacket,
     TaskStatus,

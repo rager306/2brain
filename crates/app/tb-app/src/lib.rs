@@ -10,6 +10,8 @@ use std::sync::{Arc, Condvar, Mutex};
 pub mod context;
 pub mod doctor;
 pub mod enrich;
+#[cfg(feature = "hybrid-rerank")]
+pub mod hybrid;
 pub mod ingest;
 pub mod mutations;
 pub mod overlay;
@@ -539,6 +541,8 @@ pub struct App<W: WorkspaceStore> {
     ppr_cache: Mutex<tb_cognition::PprWalkCache>,
     cochange_cache: CochangeCache,
     feedback: Mutex<FeedbackLedger>,
+    #[cfg(feature = "hybrid-rerank")]
+    hybrid_runtime: Mutex<Option<hybrid::HybridRerankRuntime>>,
     watch_notify: (Mutex<u64>, Condvar),
 }
 
@@ -556,6 +560,8 @@ impl<W: WorkspaceStore> App<W> {
             ppr_cache: Mutex::new(tb_cognition::PprWalkCache::default()),
             cochange_cache: Mutex::new(None),
             feedback: Mutex::new(FeedbackLedger::new()),
+            #[cfg(feature = "hybrid-rerank")]
+            hybrid_runtime: Mutex::new(None),
             watch_notify: (Mutex::new(gen0), Condvar::new()),
         }
     }
@@ -573,6 +579,8 @@ impl<W: WorkspaceStore> App<W> {
             ppr_cache: Mutex::new(tb_cognition::PprWalkCache::default()),
             cochange_cache: Mutex::new(None),
             feedback: Mutex::new(FeedbackLedger::new()),
+            #[cfg(feature = "hybrid-rerank")]
+            hybrid_runtime: Mutex::new(None),
             watch_notify: (Mutex::new(gen0), Condvar::new()),
         }
     }
@@ -626,6 +634,12 @@ impl<W: WorkspaceStore> App<W> {
     pub fn swap_snapshot(&self, next: VaultSnapshot) {
         let next_gen = next.generation.0;
         self.snapshot.store(Arc::new(next));
+        #[cfg(feature = "hybrid-rerank")]
+        if let Ok(mut guard) = self.hybrid_runtime.lock()
+            && let Some(rt) = guard.as_mut()
+        {
+            rt.clear_for_generation(next_gen);
+        }
         let (lock, cvar) = &self.watch_notify;
         if let Ok(mut guard) = lock.lock() {
             *guard = next_gen;

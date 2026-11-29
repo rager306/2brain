@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tb_contracts::Locator;
+use tb_contracts::{FxHashSet, Locator, fx_hash_set};
 
 /// Epistemic polarity of a claim.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
@@ -307,7 +307,7 @@ pub fn audit_contradictions(
 
     // Second pass: active supersession edges mark targets as Superseded, while tracking anomalies.
     let mut effective_status = base_status.clone();
-    let mut supersedes_pairs: HashSet<(usize, usize)> = HashSet::new();
+    let mut supersedes_pairs: FxHashSet<(usize, usize)> = fx_hash_set();
     let mut conflicts: Vec<ContradictionItem> = Vec::new();
     let mut seen_conflict_ids: HashSet<String> = HashSet::new();
 
@@ -627,7 +627,7 @@ fn pole_of(c: &ClaimRecord, temporal_status: TemporalStatus) -> ContradictionPol
 }
 
 /// Deterministic iterative cycle detector over `supersedes` edges (SCCs of size >= 2).
-fn find_supersession_cycles(n: usize, edges: &HashSet<(usize, usize)>) -> Vec<Vec<usize>> {
+fn find_supersession_cycles(n: usize, edges: &FxHashSet<(usize, usize)>) -> Vec<Vec<usize>> {
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
     for &(u, v) in edges {
         if u < n && v < n && u != v {

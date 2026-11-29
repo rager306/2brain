@@ -11,6 +11,7 @@
 //! - Preserves freshness multipliers and deterministic canonical `Locator` tie-breaking.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tb_contracts::Locator;
@@ -19,7 +20,13 @@ use tb_syntax::tokenize;
 use crate::SearchHit;
 
 const DEFAULT_MAX_RAM_BYTES: usize = 32 * 1024 * 1024; // 32 MiB default hard ceiling
+/// Default idle eviction TTL for resident packed f16 document vectors (`30m` = `1800s`).
+pub const DEFAULT_HYBRID_IDLE_TTL_SECS: u64 = 30 * 60;
 pub const MAX_EMBEDDING_DIM: usize = 1024;
+
+fn default_idle_ttl_secs() -> u64 {
+    DEFAULT_HYBRID_IDLE_TTL_SECS
+}
 
 const NEGATION_TOKENS: &[&str] = &[
     "not",
@@ -71,6 +78,9 @@ pub struct HybridRerankConfig {
     pub auto_alpha: bool,
     /// Hard RAM ceiling for model + cached document vectors (bytes).
     pub max_ram_bytes: usize,
+    /// Idle TTL in seconds before resident f16 document vectors are evicted (`0` disables eviction; default `1800` = 30m).
+    #[serde(default = "default_idle_ttl_secs")]
+    pub idle_ttl_secs: u64,
 }
 
 impl Default for HybridRerankConfig {
@@ -81,6 +91,7 @@ impl Default for HybridRerankConfig {
             negation_guard: true,
             auto_alpha: false,
             max_ram_bytes: DEFAULT_MAX_RAM_BYTES,
+            idle_ttl_secs: DEFAULT_HYBRID_IDLE_TTL_SECS,
         }
     }
 }
@@ -289,6 +300,201 @@ impl HybridDocVectors {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.vectors.is_empty()
+    }
+}
+
+/// Telemetry for [`ResidentHybridVectors`] idle-TTL lifecycle.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HybridCacheStats {
+    pub resident: bool,
+    pub generation: Option<u64>,
+    pub doc_count: usize,
+    pub estimated_ram_bytes: usize,
+    pub idle_ttl_secs: Option<u64>,
+    pub idle_for_secs: u64,
+    pub hits: u64,
+    pub reloads: u64,
+    pub evictions: u64,
+}
+
+/// Pure-domain idle-TTL controller for resident f16 [`HybridDocVectors`] (0 I/O, Miri-clean).
+///
+/// Uses caller-injected monotonic `now_secs` ticks so the domain crate never touches system clocks.
+/// After `idle_ttl_secs` of semantic inactivity (default `1800s` = `30m`), resident `Vec<u16>`
+/// matrices are dropped to reclaim RAM and lazily rebuilt on the next semantic query.
+#[derive(Clone, Debug)]
+pub struct ResidentHybridVectors {
+    vectors: Option<Arc<HybridDocVectors>>,
+    generation: u64,
+    last_access_secs: u64,
+    idle_ttl_secs: Option<u64>,
+    hits: u64,
+    reloads: u64,
+    evictions: u64,
+}
+
+impl Default for ResidentHybridVectors {
+    fn default() -> Self {
+        Self::with_default_ttl()
+    }
+}
+
+impl ResidentHybridVectors {
+    /// Create a controller with the default `30m` (`1800s`) idle TTL.
+    #[must_use]
+    pub fn with_default_ttl() -> Self {
+        Self::new(Some(DEFAULT_HYBRID_IDLE_TTL_SECS))
+    }
+
+    /// Create a controller from a config value where `0` disables idle eviction.
+    #[must_use]
+    pub fn from_config_ttl(idle_ttl_secs: u64) -> Self {
+        Self::new((idle_ttl_secs > 0).then_some(idle_ttl_secs))
+    }
+
+    /// Create a controller with an explicit optional idle TTL (`None` disables idle eviction).
+    #[must_use]
+    pub fn new(idle_ttl_secs: Option<u64>) -> Self {
+        Self {
+            vectors: None,
+            generation: 0,
+            last_access_secs: 0,
+            idle_ttl_secs,
+            hits: 0,
+            reloads: 0,
+            evictions: 0,
+        }
+    }
+
+    #[must_use]
+    pub fn is_resident(&self) -> bool {
+        self.vectors.is_some()
+    }
+
+    #[must_use]
+    pub fn idle_ttl_secs(&self) -> Option<u64> {
+        self.idle_ttl_secs
+    }
+
+    /// Evict resident f16 matrices if idle duration reached or exceeded `idle_ttl_secs`.
+    /// Returns `true` iff a resident table was dropped.
+    pub fn evict_if_idle(&mut self, now_secs: u64) -> bool {
+        let Some(ttl) = self.idle_ttl_secs else {
+            return false;
+        };
+        if self.vectors.is_some() && now_secs.saturating_sub(self.last_access_secs) >= ttl {
+            self.vectors = None;
+            self.evictions = self.evictions.saturating_add(1);
+            return true;
+        }
+        false
+    }
+
+    /// Return a cloned `Arc` handle to the resident vector table if still within idle TTL and
+    /// matching `generation`, allowing callers to drop locks before running cosine reranking.
+    pub fn get_if_fresh(
+        &mut self,
+        generation: u64,
+        now_secs: u64,
+    ) -> Option<Arc<HybridDocVectors>> {
+        let _ = self.evict_if_idle(now_secs);
+        if self.generation == generation
+            && let Some(ref v) = self.vectors
+        {
+            self.last_access_secs = self.last_access_secs.max(now_secs);
+            self.hits = self.hits.saturating_add(1);
+            return Some(Arc::clone(v));
+        }
+        None
+    }
+
+    /// Install a freshly built vector table for `generation`.
+    /// Refuses to regress below the high-water `self.generation` even when currently evicted
+    /// or cleared (Rule #31 monotonic generation watermark).
+    pub fn install(
+        &mut self,
+        generation: u64,
+        now_secs: u64,
+        vectors: Arc<HybridDocVectors>,
+    ) -> bool {
+        if generation < self.generation {
+            return false;
+        }
+        self.vectors = Some(vectors);
+        self.generation = generation;
+        self.last_access_secs = self.last_access_secs.max(now_secs);
+        self.reloads = self.reloads.saturating_add(1);
+        true
+    }
+
+    /// Return cached vectors for `generation` or lazily rebuild them via `build` after cold start,
+    /// generation change, or idle TTL eviction. Fails closed if `generation < self.generation`.
+    pub fn get_or_build<F>(
+        &mut self,
+        generation: u64,
+        now_secs: u64,
+        build: F,
+    ) -> Result<&HybridDocVectors, String>
+    where
+        F: FnOnce() -> Result<HybridDocVectors, String>,
+    {
+        if generation < self.generation {
+            return Err(format!(
+                "stale generation {generation} < resident watermark {}",
+                self.generation
+            ));
+        }
+        let _ = self.evict_if_idle(now_secs);
+        if self.generation == generation && self.vectors.is_some() {
+            self.last_access_secs = self.last_access_secs.max(now_secs);
+            self.hits = self.hits.saturating_add(1);
+            if let Some(ref v) = self.vectors {
+                return Ok(v.as_ref());
+            }
+        }
+        let built = Arc::new(build()?);
+        self.generation = generation;
+        self.last_access_secs = self.last_access_secs.max(now_secs);
+        self.reloads = self.reloads.saturating_add(1);
+        let slot = self.vectors.insert(built);
+        Ok(&**slot)
+    }
+
+    /// Immediately drop resident f16 matrices (e.g. on snapshot swap) without incrementing idle
+    /// evictions, while preserving the current generation watermark.
+    pub fn clear(&mut self) {
+        self.vectors = None;
+    }
+
+    /// Immediately drop resident f16 matrices and advance the monotonic generation watermark to
+    /// `next_gen` so in-flight older builds cannot repopulate the cache after a swap (Rule #31).
+    pub fn clear_for_generation(&mut self, next_gen: u64) {
+        self.vectors = None;
+        self.generation = self.generation.max(next_gen);
+    }
+
+    #[must_use]
+    pub fn stats(&self, now_secs: u64) -> HybridCacheStats {
+        let (doc_count, estimated_ram_bytes, generation, idle_for_secs) = match &self.vectors {
+            Some(v) => (
+                v.len(),
+                v.estimated_ram_bytes(),
+                Some(self.generation),
+                now_secs.saturating_sub(self.last_access_secs),
+            ),
+            None => (0, 0, None, 0),
+        };
+        HybridCacheStats {
+            resident: self.vectors.is_some(),
+            generation,
+            doc_count,
+            estimated_ram_bytes,
+            idle_ttl_secs: self.idle_ttl_secs,
+            idle_for_secs,
+            hits: self.hits,
+            reloads: self.reloads,
+            evictions: self.evictions,
+        }
     }
 }
 
@@ -767,5 +973,73 @@ mod tests {
         assert!(
             HybridDocVectors::build(&model, std::iter::empty::<(Locator, &str)>(), 128).is_err()
         );
+    }
+
+    #[test]
+    fn resident_hybrid_vectors_idle_ttl_30m_eviction_and_lazy_reload() {
+        let model = StaticEmbeddingModel::deterministic_subword(32, &[&["cache", "ttl"]]);
+        let a = Locator::new("vault", "a.md").unwrap();
+        let build =
+            || HybridDocVectors::build(&model, [(a.clone(), "cache ttl note")], 1024 * 1024);
+
+        let mut resident = ResidentHybridVectors::with_default_ttl();
+        assert_eq!(resident.idle_ttl_secs(), Some(DEFAULT_HYBRID_IDLE_TTL_SECS));
+        assert!(!resident.is_resident());
+
+        // Cold load at t = 100s
+        let v1 = resident.get_or_build(1, 100, build).unwrap();
+        assert_eq!(v1.len(), 1);
+        let st1 = resident.stats(100);
+        assert!(st1.resident && st1.reloads == 1 && st1.hits == 0 && st1.evictions == 0);
+        assert!(st1.estimated_ram_bytes > 0);
+
+        // Warm hit at t = 1000s (idle = 900s < 1800s) advances last_access to 1000s
+        let _ = resident.get_or_build(1, 1000, build).unwrap();
+        assert!(!resident.evict_if_idle(2799));
+        assert!(resident.is_resident());
+
+        // At t = 2800s (idle = 1800s == 30m), resident f16 matrices are evicted to reclaim RAM.
+        assert!(resident.evict_if_idle(2800));
+        let st_evicted = resident.stats(2800);
+        assert!(
+            !st_evicted.resident
+                && st_evicted.estimated_ram_bytes == 0
+                && st_evicted.evictions == 1
+                && st_evicted.hits == 1
+        );
+
+        // Next semantic query at t = 2801s transparently reloads.
+        let v2 = resident.get_or_build(1, 2801, build).unwrap();
+        assert_eq!(v2.len(), 1);
+        assert_eq!(resident.stats(2801).reloads, 2);
+
+        // Generation advance triggers rebuild; installing or building stale older generation is
+        // rejected even AFTER idle eviction or clear_for_generation (Rule #31 watermark).
+        let _ = resident.get_or_build(5, 2805, build).unwrap();
+        let stale = Arc::new(build().unwrap());
+        assert!(!resident.install(4, 2806, Arc::clone(&stale)));
+        assert_eq!(resident.stats(2806).generation, Some(5));
+
+        assert!(resident.evict_if_idle(2805 + DEFAULT_HYBRID_IDLE_TTL_SECS));
+        assert!(!resident.install(
+            4,
+            2805 + DEFAULT_HYBRID_IDLE_TTL_SECS + 1,
+            Arc::clone(&stale)
+        ));
+        assert!(
+            resident
+                .get_or_build(4, 2805 + DEFAULT_HYBRID_IDLE_TTL_SECS + 1, build)
+                .is_err()
+        );
+        // Reloading the same generation 5 after eviction succeeds cleanly.
+        assert!(resident.install(
+            5,
+            2805 + DEFAULT_HYBRID_IDLE_TTL_SECS + 2,
+            Arc::clone(&stale)
+        ));
+
+        resident.clear_for_generation(7);
+        assert!(!resident.install(6, 5000, stale));
+        assert!(resident.get_or_build(7, 5001, build).is_ok());
     }
 }

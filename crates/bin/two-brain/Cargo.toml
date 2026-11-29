@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [features]
 default = []
-hybrid-rerank = ["tb-search/hybrid-rerank"]
+hybrid-rerank = ["tb-search/hybrid-rerank", "tb-app/hybrid-rerank"]
 
 [dependencies]
 tb-contracts = { workspace = true }

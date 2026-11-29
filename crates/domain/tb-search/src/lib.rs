@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
-use tb_contracts::Locator;
+use tb_contracts::{FxHashMap, Locator, fx_hash_map, fx_hash_map_with_capacity};
 use tb_syntax::tokenize;
 
 pub mod feedback;
@@ -652,8 +652,8 @@ impl<const N: usize> Bm25Index<N> {
             self.doc_terms.resize(doc_id + 1, Vec::new());
         }
 
-        let mut counts: HashMap<u32, [u32; N]> = HashMap::new();
-        let mut positions: HashMap<u32, [Vec<u32>; N]> = HashMap::new();
+        let mut counts: FxHashMap<u32, [u32; N]> = fx_hash_map();
+        let mut positions: FxHashMap<u32, [Vec<u32>; N]> = fx_hash_map();
         let mut lens = [0u32; N];
         for (field, text) in fields.iter().enumerate() {
             for (at, tok) in tokenize(text).into_iter().enumerate() {
@@ -731,7 +731,7 @@ impl<const N: usize> Bm25Index<N> {
             .iter()
             .map(|&term_id| self.postings[term_id as usize].posting_count())
             .sum();
-        let mut accumulator: HashMap<u32, Accumulator> = HashMap::with_capacity(bound);
+        let mut accumulator: FxHashMap<u32, Accumulator> = fx_hash_map_with_capacity(bound);
         for &term_id in &term_ids {
             let postings = &self.postings[term_id as usize];
             let idf = self.idf(postings.posting_count());

@@ -9,10 +9,10 @@
 //! - **5 Length-Stratified LSH tables:** `16` bands x `4` rows per stratum with `MAX_BUCKET_SIZE`
 //!   anti-DoS cap so candidate lookup stays sub-millisecond on thousands of notes.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
-use tb_contracts::Locator;
+use tb_contracts::{FxHashMap, Locator, fx_hash_map};
 use tb_syntax::tokenize;
 
 pub const MINHASH_SLOTS: usize = 64;
@@ -115,7 +115,9 @@ pub struct MinHashDedupIndex {
     cms: CountMinSketch,
     signatures: BTreeMap<Locator, MinHashSignature>,
     /// `[stratum][band] -> band_hash -> doc locators` (capped at `MAX_BUCKET_SIZE`).
-    buckets: Vec<Vec<HashMap<u64, Vec<Locator>>>>,
+    /// Note: `band_hash` is a deterministic `u64` over local vault shingles (`MAX_BUCKET_SIZE = 256`
+    /// bounds exact collisions); switch to a keyed hasher if serving untrusted multi-tenant ingest.
+    buckets: Vec<Vec<FxHashMap<u64, Vec<Locator>>>>,
 }
 
 impl MinHashDedupIndex {
@@ -133,8 +135,8 @@ impl MinHashDedupIndex {
             cms.increment_doc(shingles);
         }
 
-        let mut buckets: Vec<Vec<HashMap<u64, Vec<Locator>>>> = (0..LENGTH_STRATA)
-            .map(|_| (0..LSH_BANDS).map(|_| HashMap::new()).collect())
+        let mut buckets: Vec<Vec<FxHashMap<u64, Vec<Locator>>>> = (0..LENGTH_STRATA)
+            .map(|_| (0..LSH_BANDS).map(|_| fx_hash_map()).collect())
             .collect();
         let mut signatures = BTreeMap::new();
 

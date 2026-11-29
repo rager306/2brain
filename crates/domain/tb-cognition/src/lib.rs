@@ -16,7 +16,7 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tb_contracts::{Locator, NodeId};
+use tb_contracts::{FxHashMap, FxHashSet, Locator, NodeId, fx_hash_map, fx_hash_set_with_capacity};
 use tb_graph::TypedLinkGraph;
 use tb_search::SearchIndex;
 use tb_syntax::tokenize;
@@ -31,6 +31,7 @@ pub mod experience;
 pub mod experiment;
 pub mod health;
 pub mod investigation;
+pub mod replay;
 pub mod surprising;
 
 pub use cache::{
@@ -54,6 +55,13 @@ pub use health::{
     BlastRadiusEntry, BlastRadiusReport, HealthAxis, HealthGrade, HitsRow, KCoreNode, KCoreReport,
     RISK_ACK_FAN_IN_THRESHOLD, RiskLevel, VaultHealthInput, VaultHealthReport,
     compute_blast_radius, compute_health_grade, compute_hits, compute_k_core, gini_coefficient,
+};
+pub use replay::{
+    AdvisoryAction, DEFAULT_RATIO12_LOW_CONFIDENCE_THRESHOLD, MAX_RATIO12_CAP,
+    REPLAY_SCHEMA_VERSION, RankerConfigSnapshot, RankerReplayConfig, RankerReplayReport,
+    RankerReplaySummary, ReplayRankedItem, ReplayTaskInput, TaskReplayMetrics,
+    WeightRecommendation, compute_ratio12, evaluate_ranker_replay, kendall_tau_b_rankings,
+    matches_replay_spec, mrr_at_k, ndcg_at_k,
 };
 pub use surprising::{
     SURPRISING_SCHEMA_VERSION, SurprisingConnection, SurprisingConnectionKind,
@@ -711,7 +719,7 @@ pub fn detect_structural_gaps<'a>(
     }
 
     // 3. Accumulate candidate pairs sharing >= 2 rare signature terms (zero String cloning until top-K).
-    let mut pair_dots: HashMap<(usize, usize), (f64, Vec<&str>)> = HashMap::new();
+    let mut pair_dots: FxHashMap<(usize, usize), (f64, Vec<&str>)> = fx_hash_map();
     for (&term, list) in &postings {
         // Bound hub-term pair explosion deterministically.
         if list.len() > 40 {
@@ -1215,8 +1223,8 @@ fn compute_modularity(adj: &SimpleAdj, labels: &[usize]) -> f64 {
         return 0.0;
     }
     let two_m = (2 * adj.total_edges) as f64;
-    let mut comm_in: HashMap<usize, usize> = HashMap::new();
-    let mut comm_tot: HashMap<usize, usize> = HashMap::new();
+    let mut comm_in: FxHashMap<usize, usize> = fx_hash_map();
+    let mut comm_tot: FxHashMap<usize, usize> = fx_hash_map();
     for (u, nbrs) in adj.neighbors.iter().enumerate() {
         let cu = labels[u];
         *comm_tot.entry(cu).or_insert(0) += nbrs.len();
@@ -1242,9 +1250,9 @@ fn normalized_mutual_information(a: &[usize], b: &[usize]) -> f64 {
         return 1.0;
     }
     let n_f = n as f64;
-    let mut ca: HashMap<usize, usize> = HashMap::new();
-    let mut cb: HashMap<usize, usize> = HashMap::new();
-    let mut joint: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut ca: FxHashMap<usize, usize> = fx_hash_map();
+    let mut cb: FxHashMap<usize, usize> = fx_hash_map();
+    let mut joint: FxHashMap<(usize, usize), usize> = fx_hash_map();
 
     for (&la, &lb) in a.iter().zip(b.iter()) {
         *ca.entry(la).or_insert(0) += 1;
@@ -1286,7 +1294,7 @@ fn normalized_mutual_information(a: &[usize], b: &[usize]) -> f64 {
 fn randomize_degree_preserving(adj: &SimpleAdj, seed: u64) -> SimpleAdj {
     let n = adj.neighbors.len();
     let mut edges: Vec<(usize, usize)> = Vec::with_capacity(adj.total_edges);
-    let mut edge_set: HashSet<(usize, usize)> = HashSet::with_capacity(adj.total_edges * 2);
+    let mut edge_set: FxHashSet<(usize, usize)> = fx_hash_set_with_capacity(adj.total_edges * 2);
     for (u, nbrs) in adj.neighbors.iter().enumerate() {
         for &v in nbrs {
             if u < v {
@@ -1515,7 +1523,7 @@ fn analyze_communities(
 }
 
 fn count_active_communities(labels: &[usize], masked: Option<&[bool]>) -> usize {
-    let mut counts: HashMap<usize, usize> = HashMap::new();
+    let mut counts: FxHashMap<usize, usize> = fx_hash_map();
     for (u, &c) in labels.iter().enumerate() {
         if masked.is_some_and(|m| m.get(u).copied().unwrap_or(false)) {
             continue;

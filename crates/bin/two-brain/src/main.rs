@@ -628,6 +628,40 @@ enum ExperimentCommand {
         #[arg(long = "json")]
         json: bool,
     },
+    /// Offline deterministic ranker replay (`Kendall tau_b`, `NDCG@K`, `MRR@K`, `Ratio12`)
+    /// comparing baseline vs candidate `SearchWeights` / `FreshnessPolicy` under the G5 gate.
+    /// Strictly advisory-only: never mutates `workspace.yaml` or `.2brain/repo.yaml`.
+    ReplayRanker {
+        /// Path to the workspace directory.
+        workspace: PathBuf,
+        /// Path to a holdout/feedback task suite JSON (`EvalSuite` format).
+        #[arg(long = "tasks", alias = "suite")]
+        tasks: PathBuf,
+        /// Optional JSON file overriding candidate BM25 field weights (`{body, description, keywords, search_questions}`).
+        #[arg(long = "candidate-weights")]
+        candidate_weights: Option<PathBuf>,
+        /// Optional JSON file overriding candidate freshness policy (`{transient_half_life_days, min_transient_time_factor}`).
+        #[arg(long = "candidate-freshness")]
+        candidate_freshness: Option<PathBuf>,
+        /// Optional member repository filter (Rule #18 isolation).
+        #[arg(long = "repo")]
+        repo: Option<String>,
+        /// Optional reference date (`YYYY-MM-DD`) for deterministic transient freshness decay.
+        #[arg(long = "as-of")]
+        as_of: Option<String>,
+        /// Top-K cutoff for Kendall tau_b, NDCG@K, and MRR@K.
+        #[arg(long = "k", default_value_t = 10)]
+        k: usize,
+        /// Optional explicit BM25 `min_should_match` applied symmetrically to both arms.
+        #[arg(long = "min-should-match")]
+        min_should_match: Option<usize>,
+        /// Ratio12 low-confidence threshold (`score_1 / score_2 < threshold`, default `1.25`).
+        #[arg(long = "ratio12-threshold", default_value_t = tb_cognition::DEFAULT_RATIO12_LOW_CONFIDENCE_THRESHOLD)]
+        ratio12_threshold: f64,
+        /// Emit machine-readable `2brain.ranker-replay/v1` JSON report.
+        #[arg(long = "json")]
+        json: bool,
+    },
 }
 
 fn main() {
@@ -2324,6 +2358,29 @@ fn run_experiment_command(command: ExperimentCommand) {
             skip_null_z,
             json,
         ),
+        ExperimentCommand::ReplayRanker {
+            workspace,
+            tasks,
+            candidate_weights,
+            candidate_freshness,
+            repo,
+            as_of,
+            k,
+            min_should_match,
+            ratio12_threshold,
+            json,
+        } => run_replay_ranker(ReplayRankerArgs {
+            workspace: &workspace,
+            tasks_path: &tasks,
+            candidate_weights_path: candidate_weights.as_deref(),
+            candidate_freshness_path: candidate_freshness.as_deref(),
+            repo: repo.as_deref(),
+            as_of: as_of.as_deref(),
+            k,
+            min_should_match,
+            ratio12_threshold,
+            as_json: json,
+        }),
     }
 }
 
@@ -2548,6 +2605,342 @@ fn run_context_eval(
     }
 }
 
+struct ReplayRankerArgs<'a> {
+    workspace: &'a std::path::Path,
+    tasks_path: &'a std::path::Path,
+    candidate_weights_path: Option<&'a std::path::Path>,
+    candidate_freshness_path: Option<&'a std::path::Path>,
+    repo: Option<&'a str>,
+    as_of: Option<&'a str>,
+    k: usize,
+    min_should_match: Option<usize>,
+    ratio12_threshold: f64,
+    as_json: bool,
+}
+
+fn run_replay_ranker(args: ReplayRankerArgs<'_>) {
+    use crate::eval_common::{EvalSuite, evaluate_search_hits};
+
+    let ReplayRankerArgs {
+        workspace,
+        tasks_path,
+        candidate_weights_path,
+        candidate_freshness_path,
+        repo,
+        as_of,
+        k,
+        min_should_match,
+        ratio12_threshold,
+        as_json,
+    } = args;
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct PartialSearchWeights {
+        body: Option<f64>,
+        description: Option<f64>,
+        keywords: Option<f64>,
+        search_questions: Option<f64>,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct PartialFreshnessPolicy {
+        transient_half_life_days: Option<f64>,
+        min_transient_time_factor: Option<f64>,
+    }
+
+    if k == 0 {
+        eprintln!("error: --k must be >= 1");
+        std::process::exit(2);
+    }
+    if !ratio12_threshold.is_finite() || ratio12_threshold <= 1.0 {
+        eprintln!("error: --ratio12-threshold must be finite and > 1.0");
+        std::process::exit(2);
+    }
+    let ref_days = match as_of {
+        Some(raw) => match tb_search::parse_iso_date_exact(raw) {
+            Some(d) => Some(d),
+            None => {
+                eprintln!("error: invalid --as-of date '{raw}' (expected YYYY-MM-DD)");
+                std::process::exit(2);
+            }
+        },
+        None => None,
+    };
+
+    let (_, snap) = match tb_fs_git::load_snapshot(workspace) {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!("error loading workspace '{}': {err}", workspace.display());
+            std::process::exit(1);
+        }
+    };
+    if let Some(r) = repo
+        && !snap.members.contains_key(r)
+    {
+        eprintln!("error: unknown --repo '{r}' in workspace");
+        std::process::exit(2);
+    }
+
+    let suite_raw = match std::fs::read_to_string(tasks_path) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!(
+                "error reading tasks suite '{}': {err}",
+                tasks_path.display()
+            );
+            std::process::exit(2);
+        }
+    };
+    let parsed_suite: EvalSuite = match serde_json::from_str(&suite_raw) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("error parsing tasks suite JSON: {err}");
+            std::process::exit(2);
+        }
+    };
+
+    let base_weights = snap.search.weights();
+    let base_freshness = snap.search.freshness_policy();
+
+    let mut cand_weights = base_weights;
+    if let Some(path) = candidate_weights_path {
+        let raw = match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!(
+                    "error reading --candidate-weights '{}': {err}",
+                    path.display()
+                );
+                std::process::exit(2);
+            }
+        };
+        let patch: PartialSearchWeights = match serde_json::from_str(&raw) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("error parsing --candidate-weights JSON: {err}");
+                std::process::exit(2);
+            }
+        };
+        for (name, val) in [
+            ("body", patch.body),
+            ("description", patch.description),
+            ("keywords", patch.keywords),
+            ("search_questions", patch.search_questions),
+        ] {
+            if let Some(w) = val
+                && (!w.is_finite() || w < 0.0)
+            {
+                eprintln!("error: candidate weight '{name}' must be finite and >= 0.0");
+                std::process::exit(2);
+            }
+        }
+        if let Some(v) = patch.body {
+            cand_weights.body = v;
+        }
+        if let Some(v) = patch.description {
+            cand_weights.description = v;
+        }
+        if let Some(v) = patch.keywords {
+            cand_weights.keywords = v;
+        }
+        if let Some(v) = patch.search_questions {
+            cand_weights.search_questions = v;
+        }
+    }
+
+    let mut cand_freshness = base_freshness;
+    if let Some(path) = candidate_freshness_path {
+        let raw = match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!(
+                    "error reading --candidate-freshness '{}': {err}",
+                    path.display()
+                );
+                std::process::exit(2);
+            }
+        };
+        let patch: PartialFreshnessPolicy = match serde_json::from_str(&raw) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("error parsing --candidate-freshness JSON: {err}");
+                std::process::exit(2);
+            }
+        };
+        if let Some(hl) = patch.transient_half_life_days {
+            if !hl.is_finite() || hl <= 0.0 {
+                eprintln!("error: transient_half_life_days must be finite and > 0.0");
+                std::process::exit(2);
+            }
+            cand_freshness.transient_half_life_days = hl;
+        }
+        if let Some(floor) = patch.min_transient_time_factor {
+            if !floor.is_finite() || !(0.01..=1.0).contains(&floor) {
+                eprintln!("error: min_transient_time_factor must be finite in [0.01, 1.0]");
+                std::process::exit(2);
+            }
+            cand_freshness.min_transient_time_factor = floor;
+        }
+    }
+
+    let effective_ref_days = ref_days.or_else(|| snap.search.default_reference_days());
+    let enrich_buf: Vec<(&tb_contracts::Locator, &tb_app::IndexedFile, String, String)> = snap
+        .files
+        .iter()
+        .map(|(loc, file)| {
+            let (kw, sq) = tb_app::search_doc::extract_enrichment_fields(file);
+            (loc, file, kw, sq)
+        })
+        .collect();
+    let mut cand_index = tb_search::SearchIndex::build_rich_with_weights(
+        enrich_buf
+            .iter()
+            .map(|(loc, file, kw, sq)| tb_search::SearchDocInput {
+                locator: (*loc).clone(),
+                body: file.body(),
+                description: file.description.as_deref().unwrap_or(""),
+                keywords: kw.as_str(),
+                search_questions: sq.as_str(),
+                freshness: tb_app::search_doc::extract_freshness_meta(file),
+            }),
+        effective_ref_days,
+        cand_weights,
+    );
+    cand_index.set_freshness_policy(cand_freshness);
+
+    let fetch_limit = k.max(2);
+    let mut replay_tasks = Vec::with_capacity(parsed_suite.tasks.len());
+    for task in &parsed_suite.tasks {
+        let base_hits = snap.search.query_with_options(
+            &task.query,
+            false,
+            min_should_match,
+            repo,
+            effective_ref_days,
+            true,
+            fetch_limit,
+        );
+        let cand_hits = cand_index.query_with_options(
+            &task.query,
+            false,
+            min_should_match,
+            repo,
+            effective_ref_days,
+            true,
+            fetch_limit,
+        );
+        // Token accounting stays strictly bounded to top-k while passing fetch_limit (>= 2)
+        // hits so Ratio12 remains accurate even when `--k 1`.
+        let base_top_k = &base_hits[..base_hits.len().min(k)];
+        let cand_top_k = &cand_hits[..cand_hits.len().min(k)];
+        let (_, _, _, b_tok) = evaluate_search_hits(&snap, task, base_top_k);
+        let (_, _, _, c_tok) = evaluate_search_hits(&snap, task, cand_top_k);
+
+        replay_tasks.push(tb_cognition::ReplayTaskInput {
+            task_id: task.task_id.clone(),
+            family: task.family.clone(),
+            query: task.query.clone(),
+            expected_paths: task.expected_paths.clone(),
+            forbidden_top1_paths: task.forbidden_top1_paths.clone(),
+            budget_cap_tokens: task.budget_cap_tokens,
+            baseline_hits: base_hits
+                .into_iter()
+                .map(|h| tb_cognition::ReplayRankedItem {
+                    locator: h.locator,
+                    score: h.score,
+                })
+                .collect(),
+            candidate_hits: cand_hits
+                .into_iter()
+                .map(|h| tb_cognition::ReplayRankedItem {
+                    locator: h.locator,
+                    score: h.score,
+                })
+                .collect(),
+            baseline_tokens: b_tok,
+            candidate_tokens: c_tok,
+        });
+    }
+
+    let cfg = tb_cognition::RankerReplayConfig {
+        k,
+        ratio12_low_confidence_threshold: ratio12_threshold,
+        policy: tb_cognition::ExperimentPolicy {
+            experiment_id: parsed_suite.experiment_id,
+            arm_name: "replay-ranker".to_owned(),
+            rollback_ref: parsed_suite.rollback_ref,
+            min_tasks: parsed_suite.min_tasks,
+            min_families: parsed_suite.min_families,
+            min_utility_gain: parsed_suite.min_utility_gain,
+            max_token_overhead_ratio: parsed_suite.max_token_overhead_ratio,
+            min_null_z_score: None,
+        },
+        baseline_config: tb_cognition::RankerConfigSnapshot {
+            weights: base_weights,
+            freshness: base_freshness,
+        },
+        candidate_config: tb_cognition::RankerConfigSnapshot {
+            weights: cand_weights,
+            freshness: cand_freshness,
+        },
+    };
+    let report = tb_cognition::evaluate_ranker_replay(&cfg, &replay_tasks);
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).expect("json serialization")
+        );
+    } else {
+        println!(
+            "replay-ranker verdict={:?} action={:?} advisory_only={} auto_applied={} tasks={} k={}",
+            report.g5_evaluation.verdict,
+            report.recommendation.action,
+            report.advisory_only,
+            report.auto_applied,
+            report.summary.task_count,
+            report.summary.k,
+        );
+        println!(
+            "  kendall_tau_b  mean={:.4} min={:.4}",
+            report.summary.mean_kendall_tau_b, report.summary.min_kendall_tau_b
+        );
+        println!(
+            "  ndcg@{:<2}        base={:.4} cand={:.4} delta={:+.4}",
+            report.summary.k,
+            report.summary.baseline_mean_ndcg,
+            report.summary.candidate_mean_ndcg,
+            report.summary.ndcg_delta
+        );
+        println!(
+            "  mrr@{:<2}         base={:.4} cand={:.4} delta={:+.4}",
+            report.summary.k,
+            report.summary.baseline_mean_mrr,
+            report.summary.candidate_mean_mrr,
+            report.summary.mrr_delta
+        );
+        println!(
+            "  low_conf(<{:.2}) base={:.1}% cand={:.1}% (mean_ratio12 base={:?} cand={:?})",
+            report.summary.ratio12_threshold,
+            report.summary.baseline_low_confidence_rate * 100.0,
+            report.summary.candidate_low_confidence_rate * 100.0,
+            report.summary.baseline_mean_ratio12,
+            report.summary.candidate_mean_ratio12,
+        );
+        for line in &report.recommendation.rationale {
+            println!("  rationale: {line}");
+        }
+        for note in &report.g5_evaluation.notes {
+            println!("  g5_note: {note}");
+        }
+        if report.recommendation.action == tb_cognition::AdvisoryAction::RecommendManualUpdate {
+            println!("\n{}", report.recommendation.proposed_yaml_snippet);
+        }
+    }
+}
+
 #[cfg(not(feature = "hybrid-rerank"))]
 #[allow(clippy::too_many_arguments)]
 fn run_hybrid_eval(
@@ -2693,6 +3086,7 @@ fn run_hybrid_eval(
         negation_guard,
         auto_alpha,
         max_ram_bytes,
+        idle_ttl_secs: tb_search::hybrid::DEFAULT_HYBRID_IDLE_TTL_SECS,
     };
     let k = top_k.max(1);
 

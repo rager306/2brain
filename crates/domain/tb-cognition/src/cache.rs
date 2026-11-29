@@ -1,11 +1,11 @@
 //! Pure-domain Merkle PPR Walk Cache (`LazyCull`) and Incremental Leiden community maintenance
 //! (0 I/O, Miri-clean, Rule #18 repo-isolated, length-prefixed SHA-256 digests).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tb_contracts::{Generation, Locator, NodeId};
+use tb_contracts::{FxHashMap, Generation, Locator, NodeId, fx_hash_map};
 use tb_graph::TypedLinkGraph;
 use tb_syntax::EdgeKind;
 
@@ -355,7 +355,7 @@ pub struct PprWalkCache {
     misses: u64,
     lazy_evictions: u64,
     capacity_evictions: u64,
-    entries: HashMap<[u8; 32], CachedPprWalk>,
+    entries: FxHashMap<[u8; 32], CachedPprWalk>,
 }
 
 impl Default for PprWalkCache {
@@ -375,7 +375,7 @@ impl PprWalkCache {
             misses: 0,
             lazy_evictions: 0,
             capacity_evictions: 0,
-            entries: HashMap::new(),
+            entries: fx_hash_map(),
         }
     }
 
@@ -724,7 +724,7 @@ fn run_incremental_frozen_leiden(
     let m = adj.neighbors.len();
     let deg: Vec<usize> = adj.neighbors.iter().map(Vec::len).collect();
 
-    let mut prev_remap: HashMap<usize, usize> = HashMap::new();
+    let mut prev_remap: FxHashMap<usize, usize> = fx_hash_map();
     let mut next_comm = 0usize;
     let mut labels = vec![0usize; m];
     for (cu, &orig_u) in orig_nodes.iter().enumerate() {
