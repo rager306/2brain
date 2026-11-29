@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use notify::{RecursiveMode, Watcher};
 use tb_app::{App, AppDispatcher, ProcedureSpec, TaskStorePort};
 use tb_contracts::{
@@ -359,10 +359,52 @@ enum Command {
         /// Optional hash-chained JSONL audit log path for mutations and policy refusals.
         #[arg(long = "audit-log")]
         audit_log: Option<PathBuf>,
+        /// Optional hybrid static-embedding reranker flags (only valid with `--in-process` and `--features hybrid-rerank`).
+        #[command(flatten)]
+        hybrid: HybridCliArgs,
         /// Print MCP protocol surface and launch information, then exit.
         #[arg(long = "info")]
         info: bool,
     },
+}
+
+/// Optional CLI flags enabling the resident F16 hybrid reranker with idle-TTL eviction
+/// (`--features hybrid-rerank`, off by default).
+#[derive(Debug, Clone, Default, Args)]
+struct HybridCliArgs {
+    /// Path to a JSON static embedding table (`{dim, vectors: {token: [f32; dim]}}`).
+    #[arg(long = "hybrid-model")]
+    model: Option<PathBuf>,
+    /// Semantic blend weight alpha in `[0.0, 1.0]` (default: `0.25`).
+    #[arg(long = "hybrid-alpha")]
+    alpha: Option<f64>,
+    /// Derive continuous query-conditioned alpha from `QueryClass` instead of fixed alpha.
+    #[arg(long = "hybrid-auto-alpha")]
+    auto_alpha: bool,
+    /// BM25 candidate pool size to rerank (default: `32`).
+    #[arg(long = "hybrid-pool")]
+    pool: Option<usize>,
+    /// Idle TTL in seconds before resident F16 document vectors are evicted (`0` disables eviction; default: `1800` = 30m).
+    #[arg(long = "hybrid-idle-ttl-secs")]
+    idle_ttl_secs: Option<u64>,
+    /// Hard RAM ceiling in MiB for static vocabulary + packed F16 document vectors (default: `32`).
+    #[arg(long = "hybrid-max-ram-mib")]
+    max_ram_mib: Option<usize>,
+    /// Disable the `SEM-48` negation polarity guard (ablation only).
+    #[arg(long = "hybrid-no-negation-guard")]
+    no_negation_guard: bool,
+}
+
+impl HybridCliArgs {
+    fn has_any_flag(&self) -> bool {
+        self.model.is_some()
+            || self.alpha.is_some()
+            || self.auto_alpha
+            || self.pool.is_some()
+            || self.idle_ttl_secs.is_some()
+            || self.max_ram_mib.is_some()
+            || self.no_negation_guard
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -371,6 +413,9 @@ enum DaemonCommand {
     Start {
         /// Path to the workspace directory.
         workspace: PathBuf,
+        /// Optional hybrid static-embedding reranker flags (`--features hybrid-rerank`).
+        #[command(flatten)]
+        hybrid: HybridCliArgs,
     },
     /// Print the expected socket path and connectivity status for a workspace.
     Status {
@@ -800,7 +845,7 @@ fn main() {
             limit,
         } => run_diff(&path, &from_ref, to_ref.as_deref(), limit),
         Command::Daemon { command } => match command {
-            DaemonCommand::Start { workspace } => run_daemon_start(&workspace),
+            DaemonCommand::Start { workspace, hybrid } => run_daemon_start(&workspace, &hybrid),
             DaemonCommand::Status { workspace } => run_daemon_status(&workspace),
         },
         Command::Outcomes { command } => match command {
@@ -977,6 +1022,7 @@ fn main() {
             payload,
             policy: policy_file,
             audit_log,
+            hybrid,
             info,
         } => {
             let payload_mode = match PayloadMode::parse(&payload) {
@@ -1032,6 +1078,10 @@ fn main() {
                 egress,
             };
             if info {
+                if hybrid.has_any_flag() {
+                    eprintln!("error: --hybrid-* flags cannot be combined with --info");
+                    std::process::exit(2);
+                }
                 println!(
                     "2brain {} (clean-room MIT single binary)",
                     env!("CARGO_PKG_VERSION")
@@ -1068,8 +1118,14 @@ fn main() {
                 None => None,
             };
             if let Some(workspace) = in_process {
-                run_mcp_in_process(&workspace, policy, http_cfg, audit);
+                run_mcp_in_process(&workspace, policy, http_cfg, audit, &hybrid);
             } else if let Some(target) = socket {
+                if hybrid.has_any_flag() {
+                    eprintln!(
+                        "error: --hybrid-* flags apply to '2brain daemon start' or '2brain mcp --in-process' (not socket proxy mode)"
+                    );
+                    std::process::exit(2);
+                }
                 let (resolved_sock, task_store) = if target.is_dir() {
                     match std::fs::canonicalize(&target) {
                         Ok(canonical) => (
@@ -1717,7 +1773,192 @@ impl AppDispatcher for EventNotifyingDispatcher {
     }
 }
 
-fn run_daemon_start(workspace: &std::path::Path) {
+#[cfg(feature = "hybrid-rerank")]
+struct PreparedHybridConfig {
+    model: Arc<tb_search::hybrid::StaticEmbeddingModel>,
+    config: tb_search::hybrid::HybridRerankConfig,
+}
+
+#[cfg(not(feature = "hybrid-rerank"))]
+struct PreparedHybridConfig;
+
+#[cfg(feature = "hybrid-rerank")]
+fn prepare_hybrid_cli_config(
+    hybrid: &HybridCliArgs,
+) -> Result<Option<PreparedHybridConfig>, String> {
+    use tb_search::hybrid::{
+        DEFAULT_HYBRID_IDLE_TTL_SECS, HybridRerankConfig, StaticEmbeddingModel,
+    };
+
+    const MAX_HYBRID_MODEL_FILE_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB bounded file cap (Rule #16)
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ModelVectorsJson {
+        dim: usize,
+        vectors: std::collections::BTreeMap<String, Vec<f32>>,
+        #[serde(default = "default_true_hybrid")]
+        use_char_ngram_fallback: bool,
+    }
+    fn default_true_hybrid() -> bool {
+        true
+    }
+
+    if !hybrid.has_any_flag() {
+        return Ok(None);
+    }
+    let Some(model_path) = hybrid.model.as_deref() else {
+        return Err("--hybrid-* flags require --hybrid-model <path>".to_owned());
+    };
+    if hybrid.alpha.is_some() && hybrid.auto_alpha {
+        return Err("--hybrid-alpha and --hybrid-auto-alpha cannot be combined".to_owned());
+    }
+    let alpha = hybrid.alpha.unwrap_or(0.25);
+    if !alpha.is_finite() || !(0.0..=1.0).contains(&alpha) {
+        return Err(format!(
+            "invalid --hybrid-alpha '{alpha}' (must be finite in [0.0, 1.0])"
+        ));
+    }
+    let pool = hybrid.pool.unwrap_or(32);
+    if pool == 0 {
+        return Err("invalid --hybrid-pool '0' (must be >= 1)".to_owned());
+    }
+    let max_ram_mib = hybrid.max_ram_mib.unwrap_or(32);
+    if max_ram_mib == 0 {
+        return Err("invalid --hybrid-max-ram-mib '0' (must be >= 1)".to_owned());
+    }
+    let max_ram_bytes = max_ram_mib
+        .checked_mul(1024 * 1024)
+        .ok_or_else(|| format!("--hybrid-max-ram-mib '{max_ram_mib}' overflows usize"))?;
+    let idle_ttl_secs = hybrid.idle_ttl_secs.unwrap_or(DEFAULT_HYBRID_IDLE_TTL_SECS);
+
+    let meta = std::fs::metadata(model_path).map_err(|err| {
+        format!(
+            "error reading --hybrid-model '{}': {err}",
+            model_path.display()
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(format!(
+            "--hybrid-model '{}' must be a regular file",
+            model_path.display()
+        ));
+    }
+    if meta.len() > MAX_HYBRID_MODEL_FILE_BYTES {
+        return Err(format!(
+            "--hybrid-model '{}' ({} bytes) exceeds 128 MiB file size cap",
+            model_path.display(),
+            meta.len()
+        ));
+    }
+
+    let raw = std::fs::read_to_string(model_path).map_err(|err| {
+        format!(
+            "error reading --hybrid-model '{}': {err}",
+            model_path.display()
+        )
+    })?;
+    let mv: ModelVectorsJson = serde_json::from_str(&raw)
+        .map_err(|err| format!("error parsing --hybrid-model JSON: {err}"))?;
+    let model = StaticEmbeddingModel::from_vectors(
+        mv.dim,
+        mv.vectors,
+        mv.use_char_ngram_fallback,
+        max_ram_bytes,
+    )
+    .map_err(|err| format!("--hybrid-model validation error: {err}"))?;
+
+    Ok(Some(PreparedHybridConfig {
+        model: Arc::new(model),
+        config: HybridRerankConfig {
+            alpha,
+            candidate_pool: pool,
+            negation_guard: !hybrid.no_negation_guard,
+            auto_alpha: hybrid.auto_alpha,
+            max_ram_bytes,
+            idle_ttl_secs,
+        },
+    }))
+}
+
+#[cfg(not(feature = "hybrid-rerank"))]
+fn prepare_hybrid_cli_config(
+    hybrid: &HybridCliArgs,
+) -> Result<Option<PreparedHybridConfig>, String> {
+    if hybrid.has_any_flag() {
+        return Err(
+            "--hybrid-model / --hybrid-* flags require building with `--features hybrid-rerank`"
+                .to_owned(),
+        );
+    }
+    Ok(None)
+}
+
+#[cfg(feature = "hybrid-rerank")]
+fn apply_prepared_hybrid(
+    app: &App<tb_fs_git::FsWorkspaceStore>,
+    prepared: Option<PreparedHybridConfig>,
+) -> Result<Option<u64>, String> {
+    let Some(prep) = prepared else {
+        return Ok(None);
+    };
+    let snap = app.snapshot();
+    let est =
+        tb_search::hybrid::HybridDocVectors::estimated_total_bytes(&prep.model, snap.files.len());
+    if est > prep.config.max_ram_bytes {
+        return Err(format!(
+            "hybrid model + {} workspace notes estimate {est} bytes, exceeding --hybrid-max-ram-mib budget ({} bytes)",
+            snap.files.len(),
+            prep.config.max_ram_bytes
+        ));
+    }
+    let ttl = prep.config.idle_ttl_secs;
+    app.configure_hybrid_reranker(prep.model, prep.config);
+    Ok((ttl > 0).then_some(ttl))
+}
+
+#[cfg(not(feature = "hybrid-rerank"))]
+fn apply_prepared_hybrid(
+    _app: &App<tb_fs_git::FsWorkspaceStore>,
+    _prepared: Option<PreparedHybridConfig>,
+) -> Result<Option<u64>, String> {
+    Ok(None)
+}
+
+#[cfg(feature = "hybrid-rerank")]
+fn spawn_hybrid_idle_sweeper(
+    app: Arc<App<tb_fs_git::FsWorkspaceStore>>,
+    idle_ttl_secs: u64,
+) -> tokio::task::JoinHandle<()> {
+    let interval_secs = (idle_ttl_secs / 4).clamp(1, 60);
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let _ = app.evict_idle_hybrid_vectors();
+        }
+    })
+}
+
+#[cfg(not(feature = "hybrid-rerank"))]
+fn spawn_hybrid_idle_sweeper(
+    _app: Arc<App<tb_fs_git::FsWorkspaceStore>>,
+    _idle_ttl_secs: u64,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async {})
+}
+
+fn run_daemon_start(workspace: &std::path::Path, hybrid: &HybridCliArgs) {
+    // Validate CLI flags & model JSON BEFORE any disk side effects or workspace load.
+    let prepared_hybrid = match prepare_hybrid_cli_config(hybrid) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("error: {err}");
+            std::process::exit(2);
+        }
+    };
     let canonical = match std::fs::canonicalize(workspace) {
         Ok(c) => c,
         Err(err) => {
@@ -1740,6 +1981,13 @@ fn run_daemon_start(workspace: &std::path::Path) {
     };
     let outcomes = Arc::new(FileOutcomeStore::for_workspace(&canonical));
     let app = Arc::new(App::with_outcomes(store, snapshot, outcomes));
+    let hybrid_sweep_ttl = match apply_prepared_hybrid(&app, prepared_hybrid) {
+        Ok(ttl) => ttl,
+        Err(err) => {
+            eprintln!("error: {err}");
+            std::process::exit(2);
+        }
+    };
     let sock_path = tb_ipc::socket_path_for(&canonical);
     let event_hub = tb_ipc::IpcEventHub::new();
     let last_published = Arc::new(std::sync::Mutex::new(app.snapshot()));
@@ -1757,12 +2005,17 @@ fn run_daemon_start(workspace: &std::path::Path) {
                 publish_snapshot_delta(&watch_app, &watch_last, &watch_hub);
             })),
         );
+        let hybrid_sweep_task =
+            hybrid_sweep_ttl.map(|ttl| spawn_hybrid_idle_sweeper(Arc::clone(&app), ttl));
         let disp: Arc<dyn AppDispatcher> = Arc::new(EventNotifyingDispatcher {
             app,
             last_published,
             events: event_hub.clone(),
         });
         let res = tb_ipc::serve_unix_socket_with_events(&sock_path, disp, Some(event_hub)).await;
+        if let Some(task) = hybrid_sweep_task {
+            task.abort();
+        }
         refresh_task.abort();
         res
     });
@@ -3270,7 +3523,16 @@ fn run_mcp_in_process(
     policy: LaunchPolicy,
     http_cfg: Option<HttpServerConfig>,
     audit: Option<Arc<dyn AuditRecorder>>,
+    hybrid: &HybridCliArgs,
 ) {
+    // Validate CLI flags & model JSON BEFORE any disk side effects or workspace load.
+    let prepared_hybrid = match prepare_hybrid_cli_config(hybrid) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("error: {err}");
+            std::process::exit(2);
+        }
+    };
     let canonical = match std::fs::canonicalize(workspace) {
         Ok(c) => c,
         Err(err) => {
@@ -3288,6 +3550,13 @@ fn run_mcp_in_process(
     };
     let outcomes = Arc::new(FileOutcomeStore::for_workspace(&canonical));
     let app = Arc::new(App::with_outcomes(store, snapshot, outcomes));
+    let hybrid_sweep_ttl = match apply_prepared_hybrid(&app, prepared_hybrid) {
+        Ok(ttl) => ttl,
+        Err(err) => {
+            eprintln!("error: {err}");
+            std::process::exit(2);
+        }
+    };
     let disp: Arc<dyn AppDispatcher> = Arc::clone(&app) as Arc<dyn AppDispatcher>;
     let task_store: Arc<dyn TaskStorePort> = Arc::new(FileTaskStore::for_workspace(&canonical));
     let egress_blocked = policy
@@ -3317,10 +3586,15 @@ fn run_mcp_in_process(
             }) as LocatorNotifyCallback
         });
         let (_watcher, refresh_task) = spawn_watcher(canonical, Arc::clone(&app), watcher_cb);
+        let hybrid_sweep_task =
+            hybrid_sweep_ttl.map(|ttl| spawn_hybrid_idle_sweeper(Arc::clone(&app), ttl));
         let res = match http_cfg {
             Some(cfg) => server.serve_http(cfg).await,
             None => server.serve_stdio().await,
         };
+        if let Some(task) = hybrid_sweep_task {
+            task.abort();
+        }
         refresh_task.abort();
         res
     });

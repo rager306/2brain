@@ -246,6 +246,19 @@ pub struct HybridDocVectors {
 }
 
 impl HybridDocVectors {
+    /// Exact O(1) RAM estimate (`model + doc_count * per_doc_bytes`) used by callers to check
+    /// `max_ram_bytes` before allocating corpus texts or building full-vault vector caches.
+    #[must_use]
+    pub fn estimated_total_bytes(model: &StaticEmbeddingModel, doc_count: usize) -> usize {
+        let per_doc_bytes = model
+            .dim()
+            .saturating_mul(std::mem::size_of::<u16>())
+            .saturating_add(64);
+        model
+            .estimated_ram_bytes()
+            .saturating_add(doc_count.saturating_mul(per_doc_bytes))
+    }
+
     /// Build per-document static vectors for a corpus under the configured RAM cap.
     pub fn build<'a>(
         model: &StaticEmbeddingModel,
@@ -590,6 +603,72 @@ pub fn rerank_hits(
     });
     reranked.truncate(limit);
     reranked
+}
+
+/// Rerank the top `candidate_pool` prefix of `bm25_hits` and project any remaining tail hits
+/// (`bm25_hits[pool_len..]`) onto the exact same normalized lexical scale
+/// `(1.0 - effective_alpha) * (hit.score / max_raw_bm25)` so scores remain in `[0.0, 1.0]`
+/// and monotonically non-increasing across pagination boundaries.
+#[must_use]
+pub fn rerank_hits_preserving_tail(
+    query: &str,
+    bm25_hits: &[SearchHit],
+    model: &StaticEmbeddingModel,
+    doc_vectors: &HybridDocVectors,
+    cfg: &HybridRerankConfig,
+) -> Vec<SearchHit> {
+    if bm25_hits.is_empty() {
+        return Vec::new();
+    }
+    let pool_len = cfg.candidate_pool.max(1).min(bm25_hits.len());
+    let mut out = rerank_hits(query, bm25_hits, model, doc_vectors, cfg, pool_len);
+    if bm25_hits.len() <= pool_len {
+        return out;
+    }
+
+    let alpha = if cfg.auto_alpha {
+        crate::query_channel_profile(query, true)
+            .alpha
+            .clamp(0.0, 1.0)
+    } else if cfg.alpha.is_finite() {
+        cfg.alpha.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let safe_fmult = |f: f64| {
+        if f.is_finite() {
+            f.clamp(0.01, 1.0)
+        } else {
+            1.0
+        }
+    };
+    let max_raw_bm25 = bm25_hits[..pool_len]
+        .iter()
+        .filter_map(|h| {
+            if !h.score.is_finite() || h.score <= 0.0 {
+                return None;
+            }
+            let f = safe_fmult(h.freshness_multiplier);
+            let raw = h.score / f;
+            raw.is_finite().then_some(raw)
+        })
+        .fold(0.0f64, f64::max)
+        .max(1e-9);
+
+    let mut ceiling = out.last().map_or(1.0, |h| h.score);
+    out.reserve(bm25_hits.len() - pool_len);
+    for hit in &bm25_hits[pool_len..] {
+        let mut next = hit.clone();
+        let scaled = if hit.score.is_finite() && hit.score > 0.0 {
+            ((1.0 - alpha) * (hit.score / max_raw_bm25)).clamp(0.0, ceiling)
+        } else {
+            0.0
+        };
+        next.score = if scaled.is_finite() { scaled } else { 0.0 };
+        ceiling = next.score;
+        out.push(next);
+    }
+    out
 }
 
 #[must_use]

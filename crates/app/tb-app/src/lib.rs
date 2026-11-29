@@ -1284,6 +1284,17 @@ impl<W: WorkspaceStore> App<W> {
             !ignore_freshness,
             usize::MAX,
         );
+        // Optional hybrid static-embedding reranker (U14): strictly bypassed for `exact = true`
+        // (SEM-09), `QueryClass::Locator` (Rule #26 exact-path priority), and when unconfigured
+        // (single-lock fast exit preserving bit-exact default BM25 wire parity).
+        #[cfg(feature = "hybrid-rerank")]
+        let all_hits =
+            if !exact && profile.class != tb_search::QueryClass::Locator && !all_hits.is_empty() {
+                self.try_hybrid_rerank_hits_on_snapshot(&snap, query, &all_hits)
+                    .unwrap_or(all_hits)
+            } else {
+                all_hits
+            };
         let total = all_hits.len();
         let terms = if !exact && min_should_match.is_none() {
             context::excerpt_terms_for_query(query, profile.class)

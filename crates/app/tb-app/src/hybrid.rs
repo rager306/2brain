@@ -11,7 +11,7 @@ use std::time::Instant;
 use tb_search::SearchHit;
 use tb_search::hybrid::{
     HybridCacheStats, HybridDocVectors, HybridRerankConfig, ResidentHybridVectors,
-    StaticEmbeddingModel, rerank_hits,
+    StaticEmbeddingModel, rerank_hits, rerank_hits_preserving_tail,
 };
 
 use crate::{App, AppError, WorkspaceStore, search_doc};
@@ -107,6 +107,46 @@ impl<W: WorkspaceStore> App<W> {
         Some(rt.cache.stats(now_secs))
     }
 
+    /// Return `true` when an optional hybrid reranker is currently configured.
+    #[must_use]
+    pub fn hybrid_rerank_configured(&self) -> bool {
+        self.hybrid_runtime
+            .lock()
+            .ok()
+            .is_some_and(|guard| guard.is_some())
+    }
+
+    /// Single-lock fast-exit helper for `App::search_with_options`: returns `None` immediately
+    /// when no hybrid reranker is configured (preserving bit-exact BM25 wire parity), or
+    /// `Some(reranked)` using the exact same `snap`, preserving normalized monotonic tail scores
+    /// across `candidate_pool` boundaries, and falling back to O(pool) on-the-fly encoding if
+    /// runtime vault growth exceeds `max_ram_bytes` (eliminating Rule #18 cross-repo RAM oracles
+    /// and per-query O(N) rebuild storms).
+    pub(crate) fn try_hybrid_rerank_hits_on_snapshot(
+        &self,
+        snap: &crate::VaultSnapshot,
+        query: &str,
+        bm25_hits: &[SearchHit],
+    ) -> Option<Vec<SearchHit>> {
+        match self.hybrid_rerank_hits_on_snapshot_impl(snap, query, bm25_hits, None, None) {
+            Ok(reranked) => Some(reranked),
+            Err(AppError::Unsupported(_)) => None,
+            Err(_) => None,
+        }
+    }
+
+    /// Rerank BM25 [`SearchHit`]s computed from a specific `snap` (avoiding snapshot TOCTOU
+    /// between lexical search and vector lookup), preserving normalized monotonic tail scores
+    /// beyond `candidate_pool` so `total` and pagination remain intact.
+    pub fn hybrid_rerank_hits_on_snapshot(
+        &self,
+        snap: &crate::VaultSnapshot,
+        query: &str,
+        bm25_hits: &[SearchHit],
+    ) -> Result<Vec<SearchHit>, AppError> {
+        self.hybrid_rerank_hits_on_snapshot_impl(snap, query, bm25_hits, None, None)
+    }
+
     /// Rerank BM25 [`SearchHit`]s using the configured hybrid model, lazily rebuilding resident
     /// f16 document vectors if cold, expired by idle TTL, or invalidated by a snapshot swap.
     pub fn hybrid_rerank_hits(
@@ -115,7 +155,8 @@ impl<W: WorkspaceStore> App<W> {
         bm25_hits: &[SearchHit],
         limit: usize,
     ) -> Result<Vec<SearchHit>, AppError> {
-        self.hybrid_rerank_hits_impl(query, bm25_hits, limit, None)
+        let snap = self.snapshot();
+        self.hybrid_rerank_hits_on_snapshot_impl(&snap, query, bm25_hits, Some(limit), None)
     }
 
     /// Rerank BM25 [`SearchHit`]s using an explicit monotonic second tick for idle-TTL accounting.
@@ -126,17 +167,24 @@ impl<W: WorkspaceStore> App<W> {
         limit: usize,
         now_secs: u64,
     ) -> Result<Vec<SearchHit>, AppError> {
-        self.hybrid_rerank_hits_impl(query, bm25_hits, limit, Some(now_secs))
+        let snap = self.snapshot();
+        self.hybrid_rerank_hits_on_snapshot_impl(
+            &snap,
+            query,
+            bm25_hits,
+            Some(limit),
+            Some(now_secs),
+        )
     }
 
-    fn hybrid_rerank_hits_impl(
+    fn hybrid_rerank_hits_on_snapshot_impl(
         &self,
+        snap: &crate::VaultSnapshot,
         query: &str,
         bm25_hits: &[SearchHit],
-        limit: usize,
+        limit: Option<usize>,
         explicit_now: Option<u64>,
     ) -> Result<Vec<SearchHit>, AppError> {
-        let snap = self.snapshot();
         let gen_before = snap.generation;
 
         // Fast path: read runtime_id + epoch-consistent timestamp inside the lock, clone Arc
@@ -160,11 +208,47 @@ impl<W: WorkspaceStore> App<W> {
                 cached,
             )
         };
+
+        let apply_rerank = |dv: &HybridDocVectors| -> Vec<SearchHit> {
+            match limit {
+                Some(lim) => rerank_hits(query, bm25_hits, &model, dv, &config, lim),
+                None => rerank_hits_preserving_tail(query, bm25_hits, &model, dv, &config),
+            }
+        };
+
         if let Some(dv) = cached {
-            return Ok(rerank_hits(query, bm25_hits, &model, &dv, &config, limit));
+            return Ok(apply_rerank(&dv));
         }
 
-        // Slow path: build packed f16 vectors outside the mutex so readers never block.
+        // O(1) RAM budget pre-check BEFORE copying all snapshot texts: if runtime vault growth
+        // (including in any revoked repository, Rule #18) exceeds `max_ram_bytes`, encode ONLY the
+        // already-scoped top `candidate_pool` hits on the fly (bounded O(pool), zero cache install).
+        if HybridDocVectors::estimated_total_bytes(&model, snap.files.len()) > config.max_ram_bytes
+        {
+            let pool_len = match limit {
+                Some(lim) => config.candidate_pool.max(lim).min(bm25_hits.len()),
+                None => config.candidate_pool.max(1).min(bm25_hits.len()),
+            };
+            let pool_docs: Vec<(tb_contracts::Locator, String)> = bm25_hits[..pool_len]
+                .iter()
+                .filter_map(|h| {
+                    snap.files
+                        .get(&h.locator)
+                        .map(|f| (h.locator.clone(), search_doc::render_hybrid_doc_text(f)))
+                })
+                .collect();
+            let on_the_fly = HybridDocVectors::build(
+                &model,
+                pool_docs
+                    .iter()
+                    .map(|(loc, text)| (loc.clone(), text.as_str())),
+                usize::MAX,
+            )
+            .map_err(AppError::InvalidArguments)?;
+            return Ok(apply_rerank(&on_the_fly));
+        }
+
+        // Slow path: build full resident packed f16 vectors outside the mutex so readers never block.
         let rich_docs: Vec<(tb_contracts::Locator, String)> = snap
             .files
             .iter()
@@ -181,11 +265,10 @@ impl<W: WorkspaceStore> App<W> {
             .map_err(AppError::InvalidArguments)?,
         );
 
-        let reranked = rerank_hits(query, bm25_hits, &model, &built, &config, limit);
+        let reranked = apply_rerank(&built);
 
-        // Lock-inside Generation & runtime_id fence (Rule #9 / Rule #31): acquire mutex BEFORE
-        // checking live generation, verify runtime_id matches (eliminating cross-epoch TTL
-        // poisoning and NaN-alpha PartialEq misses), and sample install timestamp from the same epoch.
+        // Lock-inside Generation & runtime_id fence (Rule #9 / Rule #31 / Rule #32): acquire mutex
+        // BEFORE checking live generation, verify runtime_id matches, and sample timestamp from the same epoch.
         if let Ok(mut guard) = self.hybrid_runtime.lock()
             && self.snapshot.load().generation == gen_before
             && let Some(rt) = guard.as_mut()
@@ -391,5 +474,149 @@ mod tests {
         let nan_stats = app.hybrid_cache_stats_at(15).unwrap();
         assert_eq!(nan_stats.reloads, 1);
         assert_eq!(nan_stats.hits, 1);
+    }
+
+    #[test]
+    fn app_search_with_options_applies_hybrid_rerank_preserves_monotonic_tail_and_guards() {
+        // Corpus has 15+ unrelated filler docs so IDF("network") > 1.0 and raw BM25 scores > 1.0,
+        // exercising score-scale continuity across `candidate_pool = 2` and pagination boundaries.
+        let mut docs: Vec<(&str, &str)> = vec![
+            (
+                "a-generic.md",
+                "Network status overview covering network general diagnostics.",
+            ),
+            (
+                "b-backoff.md",
+                "Network exponential backoff with jitter prevents thundering herds.",
+            ),
+            (
+                "c-tail.md",
+                "Network logging archive for unrelated verbose legacy diagnostics tracing output and metrics collection.",
+            ),
+            (
+                "d-negated.md",
+                "Network policy: never follow symlink escapes outside root directory.",
+            ),
+        ];
+        let fillers: Vec<(String, String)> = (0..18)
+            .map(|i| {
+                (
+                    format!("filler-{i:02}.md"),
+                    format!("Unrelated culinary botany astronomy topic number {i}."),
+                )
+            })
+            .collect();
+        for (p, b) in &fillers {
+            docs.push((p.as_str(), b.as_str()));
+        }
+        let snap = make_snapshot(1, &docs);
+        // Verify raw BM25 exceeds 1.0 on this corpus so scale-discontinuity bug would trigger.
+        let raw_bm25 = snap.search.query("network retry", false, Some(1), None, 10);
+        assert!(raw_bm25[0].score > 1.0, "expected raw BM25 > 1.0");
+        assert_eq!(raw_bm25[0].locator.path, "a-generic.md");
+
+        let app = App::new(DummyStore, snap);
+        let model = Arc::new(StaticEmbeddingModel::deterministic_subword(
+            64,
+            &[
+                &["backoff", "retry", "exponential", "jitter"],
+                &["symlink", "escape", "root"],
+            ],
+        ));
+        app.configure_hybrid_reranker(
+            Arc::clone(&model),
+            HybridRerankConfig {
+                alpha: 0.45,
+                candidate_pool: 2,
+                negation_guard: true,
+                auto_alpha: false,
+                ..HybridRerankConfig::default()
+            },
+        );
+
+        // 1. Hybrid lifts paraphrase `b-backoff.md` to rank 1, preserves all 4 matching docs,
+        //    and keeps scores strictly in [0, 1] and monotonically non-increasing across pool=2.
+        let res = app
+            .search_with_options("network retry", None, false, Some(1), None, false, 10, 0)
+            .unwrap();
+        let matches = res["search"]["matches"].as_array().unwrap();
+        assert_eq!(res["total"].as_u64(), Some(4));
+        assert_eq!(matches.len(), 4);
+        assert_eq!(matches[0]["path"].as_str(), Some("b-backoff.md"));
+        let scores: Vec<f64> = matches
+            .iter()
+            .map(|m| m["score"].as_f64().unwrap())
+            .collect();
+        for &s in &scores {
+            assert!((0.0..=1.0).contains(&s), "score out of [0,1]: {scores:?}");
+        }
+        for w in scores.windows(2) {
+            assert!(
+                w[0] >= w[1],
+                "scores must be monotonically non-increasing across candidate_pool boundary: {scores:?}"
+            );
+        }
+
+        // 2. Pagination across candidate_pool boundary matches full slice identically.
+        let page2 = app
+            .search_with_options("network retry", None, false, Some(1), None, false, 2, 1)
+            .unwrap();
+        assert_eq!(page2["next_offset"].as_u64(), Some(3));
+        let p2_paths: Vec<&str> = page2["search"]["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            p2_paths,
+            vec![
+                matches[1]["path"].as_str().unwrap(),
+                matches[2]["path"].as_str().unwrap()
+            ]
+        );
+
+        // 3. SEM-09: `exact = true` bypasses hybrid reranker.
+        let before_hits = app.hybrid_cache_stats().unwrap().hits;
+        let exact_res = app
+            .search_with_options("network retry", None, true, None, None, false, 10, 0)
+            .unwrap();
+        assert_eq!(exact_res["total"].as_u64(), Some(0));
+        assert_eq!(app.hybrid_cache_stats().unwrap().hits, before_hits);
+
+        // 4. QueryClass::Locator exact-path queries bypass hybrid reranker (Rule #26).
+        let before_loc_hits = app.hybrid_cache_stats().unwrap().hits;
+        let loc_res = app
+            .search_with_options("d-negated.md", None, false, None, None, false, 5, 0)
+            .unwrap();
+        assert_eq!(
+            loc_res["search"]["matches"][0]["path"].as_str(),
+            Some("d-negated.md")
+        );
+        assert_eq!(app.hybrid_cache_stats().unwrap().hits, before_loc_hits);
+
+        // 5. Runtime vault growth past max_ram_bytes falls back to bounded O(pool) on-the-fly
+        //    encoding (never falling back to raw BM25 > 1.0 or crashing).
+        app.configure_hybrid_reranker(
+            model,
+            HybridRerankConfig {
+                alpha: 0.45,
+                candidate_pool: 2,
+                negation_guard: true,
+                auto_alpha: false,
+                max_ram_bytes: 512, // smaller than full 22-doc vault, larger than 0
+                idle_ttl_secs: DEFAULT_HYBRID_IDLE_TTL_SECS,
+            },
+        );
+        let otf_res = app
+            .search_with_options("network retry", None, false, Some(1), None, false, 10, 0)
+            .unwrap();
+        let otf_matches = otf_res["search"]["matches"].as_array().unwrap();
+        assert_eq!(otf_matches[0]["path"].as_str(), Some("b-backoff.md"));
+        assert!(otf_matches[0]["score"].as_f64().unwrap() <= 1.0);
+        assert!(
+            !app.hybrid_cache_stats().unwrap().resident,
+            "on-the-fly fallback must not cache partial pool vectors as full-vault cache"
+        );
     }
 }
