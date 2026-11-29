@@ -21,14 +21,14 @@ STAGES = ("specified", "implemented", "wired", "tested", "rehearsed", "enabled")
 
 def collect_test_symbols(repo_root: Path) -> set[str]:
     symbols: set[str] = set()
-    # Require an actual #[test] or #[tokio::test(...)] attribute above Rust test functions
-    # rather than matching arbitrary non-test helper functions.
+    # Require an active #[test] or #[tokio::test(...)] attribute without #[ignore]
+    # so ignored or non-test functions never satisfy capability test claims (R23).
     rust_test_re = re.compile(
-        r"#\[(?:tokio::)?test(?:\([^)]*\))?\](?:\s*#\[[^\]]*\])*\s*(?:pub\s+)?(?:async\s+)?fn\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(",
+        r"#\[(?:tokio::)?test(?:\([^)]*\))?\](?:(?!#\[ignore\b)\s*#\[[^\]]*\])*\s*(?:pub\s+)?(?:async\s+)?fn\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(",
         re.MULTILINE,
     )
     py_fn_re = re.compile(r"\bdef\s+(test_[a-zA-Z0-9_]*)\s*\(")
-    case_id_re = re.compile(r'"((?:SEM-\d+|AE\d+(?:-\d+)?|ADR-\d+))"')
+    case_id_re = re.compile(r'"case_id"\s*:\s*"((?:SEM-\d+|AE\d+(?:-\d+)?|ADR-\d+))"|CaseAssessment\(\s*"((?:SEM-\d+|AE\d+(?:-\d+)?|ADR-\d+))"')
 
     for rs_path in (repo_root / "crates").rglob("*.rs"):
         text = rs_path.read_text(encoding="utf-8", errors="ignore")
@@ -42,7 +42,7 @@ def collect_test_symbols(repo_root: Path) -> set[str]:
             for m in py_fn_re.finditer(text):
                 symbols.add(m.group(1))
             for m in case_id_re.finditer(text):
-                symbols.add(m.group(1))
+                symbols.add(m.group(1) or m.group(2))
 
     return symbols
 
@@ -112,6 +112,13 @@ def validate_capabilities(repo_root: Path, cap_file: Path) -> list[str]:
         for sym in tests:
             if sym not in known_symbols:
                 errors.append(f"{uid}: claimed test symbol '{sym}' not found in repository")
+
+        # Issue #7 R23/AE23: every capability record must explicitly declare its known limits.
+        limits = unit.get("limits")
+        if not isinstance(limits, list) or not limits or not all(
+            isinstance(item, str) and item.strip() for item in limits
+        ):
+            errors.append(f"{uid}: 'limits' must be a non-empty list of non-empty strings (R23)")
 
     return errors
 

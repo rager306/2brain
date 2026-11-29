@@ -120,19 +120,68 @@ pub fn full_schema_for(name: &str) -> Arc<Map<String, Value>> {
                 "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
             }
         }),
-        "tb_context" => json!({
-            "type": "object",
-            "required": ["query"],
-            "properties": {
-                "query": { "type": "string" },
-                "repo": { "type": "string" },
-                "max_notes": { "type": "integer", "minimum": 1, "maximum": 20 },
-                "max_chars_per_note": { "type": "integer", "minimum": 100, "maximum": 4000 },
-                "max_tokens": { "type": "integer", "minimum": 128, "maximum": 32000, "description": "Optional overall token budget driving L0/L1/L2 graded-fidelity packing" },
-                "if_none_match": { "type": "string", "description": "Optional ETag from a prior tb_context call; returns compact not_modified delta when unchanged" },
-                "strategy": { "type": "string", "enum": ["v2", "v2_cochange", "baseline"], "default": "v2", "description": "v2 (kernel-seeded PPR + orthogonal slots + graded fidelity), v2_cochange (adds offline Git co-change edges), or baseline (lexical only)" }
-            }
-        }),
+        "tb_context" => {
+            let quantity_schema = json!({
+                "type": "object",
+                "required": ["value", "unit", "comparator"],
+                "properties": {
+                    "value": { "type": "number" },
+                    "unit": { "type": "string" },
+                    "comparator": { "type": "string", "enum": ["eq", "lt", "lte", "gt", "gte"] }
+                }
+            });
+            let atom_schema = json!({
+                "type": "object",
+                "required": ["id", "text"],
+                "properties": {
+                    "id": { "type": "string" },
+                    "text": { "type": "string" },
+                    "effect": { "type": "string", "enum": ["require", "exclude"], "default": "require" },
+                    "quantity": quantity_schema
+                }
+            });
+            let criterion_schema = json!({
+                "type": "object",
+                "description": "Optional typed D04/R7/R26 task criterion (1-8 OR alternatives, each 1-8 AND require/exclude phrase atoms with optional quantity {value, unit, comparator})",
+                "required": ["id", "revision", "alternatives"],
+                "properties": {
+                    "id": { "type": "string" },
+                    "revision": { "type": "string" },
+                    "alternatives": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 8,
+                        "items": {
+                            "type": "object",
+                            "required": ["id", "atoms"],
+                            "properties": {
+                                "id": { "type": "string" },
+                                "atoms": {
+                                    "type": "array",
+                                    "minItems": 1,
+                                    "maxItems": 8,
+                                    "items": atom_schema
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            json!({
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                    "query": { "type": "string" },
+                    "repo": { "type": "string" },
+                    "max_notes": { "type": "integer", "minimum": 1, "maximum": 20 },
+                    "max_chars_per_note": { "type": "integer", "minimum": 100, "maximum": 4000 },
+                    "max_tokens": { "type": "integer", "minimum": 128, "maximum": 32000, "description": "Optional overall token budget driving L0/L1/L2 graded-fidelity packing" },
+                    "if_none_match": { "type": "string", "description": "Optional ETag from a prior tb_context call; returns compact not_modified delta when unchanged" },
+                    "strategy": { "type": "string", "enum": ["v2", "v2_cochange", "baseline"], "default": "v2", "description": "v2 (kernel-seeded PPR + orthogonal slots + graded fidelity), v2_cochange (adds offline Git co-change edges), or baseline (lexical only)" },
+                    "criterion": criterion_schema
+                }
+            })
+        }
         "tb_hubs" => json!({
             "type": "object",
             "properties": {
@@ -504,6 +553,7 @@ pub fn full_schema_for(name: &str) -> Arc<Map<String, Value>> {
                 "decision": { "type": "string", "enum": ["accept", "dismiss", "defer"], "description": "Optional when async_task=true with elicitation" },
                 "rationale": { "type": "string" },
                 "principal": { "type": "string" },
+                "evidence_fingerprint": { "type": "string", "description": "Optional 16-hex content fingerprint from tb_detect_gaps; when recorded, editing either endpoint note reopens the question (R12/AE12)" },
                 "async_task": { "type": "boolean", "description": "If true and decision/rationale omitted, pauses in MCP SEP-2663 input_required elicitation" }
             }
         }),

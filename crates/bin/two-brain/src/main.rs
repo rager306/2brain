@@ -539,6 +539,29 @@ enum TaskCommand {
         #[arg(long = "json")]
         json: bool,
     },
+    /// Run the U8/R13/CV1 bounded investigation controller (`InvestigationSession`) on a persisted
+    /// D08 TaskPacket against candidate routes and live scoped workspace content revisions.
+    NextStep {
+        /// Path to the workspace directory.
+        workspace: PathBuf,
+        /// Task identifier.
+        id: String,
+        /// Path to a JSON file containing an array of CandidateRoute objects.
+        #[arg(long = "candidates")]
+        candidates_file: PathBuf,
+        /// Optional explicit source generation override (defaults to content-bound scoped workspace hash).
+        #[arg(long = "source-generation")]
+        source_generation: Option<u64>,
+        /// Optional scope/policy digest bound into route-exhaustion fingerprints.
+        #[arg(long = "policy-digest", default_value = "local")]
+        policy_digest: String,
+        /// Signal explicit user cancellation (`TerminationReason::UserCancelled`).
+        #[arg(long = "cancelled")]
+        cancelled: bool,
+        /// Emit machine-readable JSON output.
+        #[arg(long = "json")]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1247,6 +1270,16 @@ fn run_analyze(path: &std::path::Path, peel_top_k: usize, limit: usize) {
 }
 
 fn run_audit_claims(path: &std::path::Path, as_of: Option<&str>, limit: usize) {
+    let validated_as_of = match as_of {
+        None => None,
+        Some(raw) => match tb_cognition::parse_iso_date_prefix(raw) {
+            Some(valid) => Some(valid),
+            None => {
+                eprintln!("error: invalid --as-of date '{raw}' (expected ISO-8601 YYYY-MM-DD)");
+                std::process::exit(2);
+            }
+        },
+    };
     let started = Instant::now();
     let (_, snap) = match tb_fs_git::load_snapshot(path) {
         Ok(pair) => pair,
@@ -1256,15 +1289,16 @@ fn run_audit_claims(path: &std::path::Path, as_of: Option<&str>, limit: usize) {
         }
     };
     let claims = tb_app::extract_claims(&snap);
-    let report = tb_cognition::audit_contradictions(&claims, as_of, limit);
+    let report = tb_cognition::audit_contradictions(&claims, validated_as_of, limit);
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     println!("2brain audit-claims ({elapsed_ms:.1} ms)");
     println!(
-        "  claims       total={} active={} expired={} not_yet_valid={} superseded={} unknown_window={} as_of={}",
+        "  claims       total={} active={} expired={} not_yet_valid={} not_yet_known={} superseded={} unknown_window={} as_of={}",
         report.temporal_summary.total_claims,
         report.temporal_summary.active,
         report.temporal_summary.expired,
         report.temporal_summary.not_yet_valid,
+        report.temporal_summary.not_yet_known,
         report.temporal_summary.superseded,
         report.temporal_summary.unknown_window,
         report.temporal_summary.as_of.as_deref().unwrap_or("none"),
@@ -2284,6 +2318,216 @@ fn run_task_command(command: TaskCommand) {
                 }
             }
         }
+        TaskCommand::NextStep {
+            workspace,
+            id,
+            candidates_file,
+            source_generation,
+            policy_digest,
+            cancelled,
+            json,
+        } => {
+            let store = FileTaskStore::for_workspace(&workspace);
+            let pkt = match store.load_task(&id) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("error loading task '{id}': {err}");
+                    std::process::exit(1);
+                }
+            };
+            const MAX_CANDIDATES_BYTES: u64 = 4 * 1024 * 1024;
+            let cand_meta = match std::fs::symlink_metadata(&candidates_file) {
+                Ok(m) => m,
+                Err(err) => {
+                    eprintln!(
+                        "error stating candidates '{}': {err}",
+                        candidates_file.display()
+                    );
+                    std::process::exit(2);
+                }
+            };
+            if !cand_meta.file_type().is_file() || cand_meta.len() > MAX_CANDIDATES_BYTES {
+                eprintln!(
+                    "error: candidates file '{}' must be a regular file <= {} bytes",
+                    candidates_file.display(),
+                    MAX_CANDIDATES_BYTES
+                );
+                std::process::exit(2);
+            }
+            let raw_cands = match std::fs::read_to_string(&candidates_file) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!(
+                        "error reading candidates '{}': {err}",
+                        candidates_file.display()
+                    );
+                    std::process::exit(2);
+                }
+            };
+            let candidates: Vec<tb_cognition::CandidateRoute> =
+                match serde_json::from_str(&raw_cands) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        eprintln!("error parsing candidates JSON: {err}");
+                        std::process::exit(2);
+                    }
+                };
+            if let Some((idx, _)) = candidates
+                .iter()
+                .enumerate()
+                .find(|(_, c)| c.route_kind.trim().is_empty())
+            {
+                eprintln!("error: candidates[{idx}].route_kind must be non-empty");
+                std::process::exit(2);
+            }
+            let resolved_gen = match source_generation {
+                Some(g) => g,
+                None => match std::fs::canonicalize(&workspace)
+                    .map_err(|e| e.to_string())
+                    .and_then(|canonical| {
+                        tb_fs_git::load_snapshot(&canonical).map_err(|e| e.to_string())
+                    }) {
+                    Ok((_, snap)) => {
+                        for repo in &pkt.scope_repos {
+                            if !snap.members.contains_key(repo) {
+                                eprintln!(
+                                    "error: task scope_repo '{repo}' does not exist in workspace"
+                                );
+                                std::process::exit(2);
+                            }
+                        }
+                        let mut buf = Vec::with_capacity(256);
+                        buf.extend_from_slice(b"2brain.task-scope-gen/v1\0");
+                        for (loc, file) in &snap.files {
+                            if !pkt.scope_repos.is_empty()
+                                && !pkt.scope_repos.iter().any(|r| r == &loc.repo)
+                            {
+                                continue;
+                            }
+                            buf.extend_from_slice(&(loc.repo.len() as u64).to_le_bytes());
+                            buf.extend_from_slice(loc.repo.as_bytes());
+                            buf.extend_from_slice(&(loc.path.len() as u64).to_le_bytes());
+                            buf.extend_from_slice(loc.path.as_bytes());
+                            let hex = file.sha256.to_hex();
+                            buf.extend_from_slice(hex.as_bytes());
+                        }
+                        let digest = tb_contracts::RevisionDigest::of_bytes(&buf).to_hex();
+                        u64::from_str_radix(&digest[..16], 16).unwrap_or(1)
+                    }
+                    Err(err) => {
+                        eprintln!("error loading workspace snapshot for source generation: {err}");
+                        std::process::exit(1);
+                    }
+                },
+            };
+
+            // Bind sorted `pkt.scope_repos` into `scope_policy_digest` so scope changes always
+            // invalidate `rejected_routes` even with explicit `--source-generation` (B7).
+            let mut sorted_scope = pkt.scope_repos.clone();
+            sorted_scope.sort();
+            sorted_scope.dedup();
+            let effective_policy_digest = if sorted_scope.is_empty() {
+                policy_digest
+            } else {
+                format!("{policy_digest}|scope={}", sorted_scope.join(","))
+            };
+
+            let mut mandatory: Vec<String> = Vec::new();
+            mandatory.extend(pkt.unchecked_steps.iter().cloned());
+            mandatory.extend(pkt.completed_steps.iter().cloned());
+            if mandatory.is_empty() {
+                mandatory.extend(
+                    pkt.obligations
+                        .iter()
+                        .map(|o| format!("{}={}", o.key, o.value)),
+                );
+            }
+            // TaskBudget tracks actions and tokens, not raw RPC call counts; keep calls unbounded
+            // so `estimated_calls > remaining_actions` does not trigger false `BudgetExhausted` (B7).
+            let budget = tb_cognition::InvestigationBudget {
+                max_actions: pkt.budget.max_actions,
+                max_calls: u32::MAX,
+                max_tokens: pkt.budget.max_tokens,
+                spent_actions: pkt.budget.spent_actions,
+                spent_calls: 0,
+                spent_tokens: pkt.budget.spent_tokens,
+            };
+            let mut session = tb_cognition::InvestigationSession::new(
+                pkt.task_id.clone(),
+                pkt.criterion_revision.clone(),
+                effective_policy_digest,
+                resolved_gen,
+                mandatory,
+                budget,
+            );
+            let unchecked_set: std::collections::HashSet<&str> =
+                pkt.unchecked_steps.iter().map(String::as_str).collect();
+            for step in &pkt.completed_steps {
+                if !unchecked_set.contains(step.as_str()) {
+                    session.resolved_obligations.insert(step.clone());
+                }
+            }
+            for fp in &pkt.rejected_routes {
+                session.exhausted_routes.insert(fp.clone());
+            }
+            session.pending_reconciliation = pkt.pending_operations.iter().any(|op| {
+                !matches!(
+                    op.state.trim().to_ascii_lowercase().as_str(),
+                    "committed" | "rejected" | "reconciled"
+                )
+            });
+
+            let effective_cancelled = cancelled || pkt.status == TaskStatus::Cancelled;
+            let decision = if session.pending_reconciliation {
+                session.decide_next(&candidates, effective_cancelled)
+            } else if pkt.status == TaskStatus::Completed && !effective_cancelled {
+                tb_cognition::ControllerDecision::Stop(
+                    tb_cognition::TerminationReason::CriterionMet,
+                )
+            } else {
+                session.decide_next(&candidates, effective_cancelled)
+            };
+            let payload = match &decision {
+                tb_cognition::ControllerDecision::Execute { route, fingerprint } => {
+                    serde_json::json!({
+                        "schema_version": "2brain.investigation-step/v1",
+                        "task_id": pkt.task_id,
+                        "task_revision": pkt.revision,
+                        "source_generation": resolved_gen,
+                        "decision": "execute",
+                        "route": route,
+                        "fingerprint": fingerprint,
+                        "unmet_obligations": session.unmet_obligations(),
+                        "budget": session.budget,
+                    })
+                }
+                tb_cognition::ControllerDecision::Stop(reason) => {
+                    serde_json::json!({
+                        "schema_version": "2brain.investigation-step/v1",
+                        "task_id": pkt.task_id,
+                        "task_revision": pkt.revision,
+                        "source_generation": resolved_gen,
+                        "decision": "stop",
+                        "stop_reason": reason,
+                        "unmet_obligations": session.unmet_obligations(),
+                        "budget": session.budget,
+                    })
+                }
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).expect("json serialization")
+                );
+            } else {
+                println!(
+                    "task '{}' gen={:#x} decision={}",
+                    pkt.task_id,
+                    resolved_gen,
+                    payload["decision"].as_str().unwrap_or("unknown")
+                );
+            }
+        }
     }
 }
 
@@ -2754,6 +2998,7 @@ fn run_context_eval(
             max_tokens,
             if_none_match: None,
             strategy: base_strat,
+            criterion: None,
         }) {
             Ok(v) => v,
             Err(err) => {
@@ -2772,6 +3017,7 @@ fn run_context_eval(
             max_tokens,
             if_none_match: None,
             strategy: cand_strat,
+            criterion: None,
         }) {
             Ok(v) => v,
             Err(err) => {

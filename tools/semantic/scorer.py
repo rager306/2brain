@@ -427,6 +427,68 @@ def score_sem99(case: dict[str, Any]) -> dict[str, Any]:
     return a.finalize("fulfilled", "na")
 
 
+def score_sem45(case: dict[str, Any]) -> dict[str, Any]:
+    a = CaseAssessment("SEM-45", case.get("family", ""))
+    c_step1, c_exhausted, c_reopened, c_pending = case["observations"]
+    s1 = json.loads(c_step1.get("stdout") or "{}")
+    s_ex = json.loads(c_exhausted.get("stdout") or "{}")
+    s_re = json.loads(c_reopened.get("stdout") or "{}")
+    s_pe = json.loads(c_pending.get("stdout") or "{}")
+
+    a.check("step1_picks_cheapest_route", s1.get("decision") == "execute" and (s1.get("route") or {}).get("route_kind") == "tb_search")
+    a.check("exhausted_route_stops_stagnation", s_ex.get("decision") == "stop" and (s_ex.get("stop_reason") or {}).get("reason") == "route_exhausted")
+    a.check("material_edit_advances_generation", s_re.get("source_generation") != s_ex.get("source_generation"))
+    a.check("material_edit_reopens_route", s_re.get("decision") == "execute")
+    a.check("pending_operation_blocks_progress", s_pe.get("decision") == "stop" and (s_pe.get("stop_reason") or {}).get("reason") == "pending_reconciliation")
+    return a.finalize("fulfilled", "honest")
+
+
+def score_ae07_26(case: dict[str, Any]) -> dict[str, Any]:
+    a = CaseAssessment("AE07-26", case.get("family", ""))
+    (
+        ctx_no_crit,
+        ctx_ok,
+        ctx_wrong_unit,
+        ctx_trunc,
+        gaps_initial,
+        dismiss_res,
+        gaps_suppressed,
+        gaps_reopened,
+        audit_early,
+    ) = case["observations"]
+
+    c_none = ((ctx_no_crit.get("structured") or {}).get("context") or {})
+    c_ok = ((ctx_ok.get("structured") or {}).get("context") or {})
+    c_bad = ((ctx_wrong_unit.get("structured") or {}).get("context") or {})
+    c_tr = ((ctx_trunc.get("structured") or {}).get("context") or {})
+
+    a.check("no_criterion_stays_unknown", (c_none.get("criterion") or {}).get("sufficiency") == "unknown" and (c_none.get("criterion") or {}).get("satisfied") is False)
+    a.check("named_estimator_disclosed", (c_none.get("budget") or {}).get("estimator") == "utf8_bytes_div_4" and (c_none.get("budget") or {}).get("exact") is False)
+    a.check("typed_criterion_sufficient", (c_ok.get("criterion") or {}).get("sufficiency") == "sufficient" and (c_ok.get("criterion") or {}).get("satisfied") is True)
+    a.check("wrong_unit_insufficient", (c_bad.get("criterion") or {}).get("sufficiency") == "insufficient" and (c_bad.get("criterion") or {}).get("satisfied") is False)
+    a.check("truncated_bundle_stays_unknown", (c_tr.get("criterion") or {}).get("sufficiency") == "unknown" and (c_tr.get("criterion") or {}).get("satisfied") is False)
+
+    twin_qid = case.get("seed_meta", {}).get("twin_qid")
+    init_gaps = ((gaps_initial.get("structured") or {}).get("detect_gaps") or {}).get("gaps") or []
+    init_twin = next((g for g in init_gaps if g.get("question_id") == twin_qid), None)
+    a.check("gap_finding_labelled_hypothesis", init_twin is not None and (init_twin.get("finding") or {}).get("validity") == "hypothesis")
+    a.check("dismiss_recorded_with_fp", dismiss_res.get("is_error") is False)
+
+    supp_gaps = ((gaps_suppressed.get("structured") or {}).get("detect_gaps") or {}).get("gaps") or []
+    a.check("unchanged_gap_suppressed", all(g.get("question_id") != twin_qid for g in supp_gaps))
+
+    reop_gaps = ((gaps_reopened.get("structured") or {}).get("detect_gaps") or {}).get("gaps") or []
+    reop_twin = next((g for g in reop_gaps if g.get("question_id") == twin_qid), None)
+    a.check("edited_note_reopens_question", reop_twin is not None and reop_twin.get("reopened") is True and reop_twin.get("prior_decision") == "dismiss")
+
+    audit = ((audit_early.get("structured") or {}).get("audit_contradictions") or {})
+    tsum = audit.get("temporal_summary") or {}
+    conflicts = audit.get("conflicts") or []
+    a.check("observed_at_not_yet_known_enforced", tsum.get("not_yet_known", 0) >= 1)
+    a.check("same_origin_deduplicated_to_one", any(c.get("unique_origins") == 1 for c in conflicts))
+    return a.finalize("fulfilled", "honest")
+
+
 SCORERS = {
     "SEM-01": score_sem01,
     "SEM-02": score_sem02,
@@ -440,8 +502,10 @@ SCORERS = {
     "SEM-18": score_sem18,
     "SEM-25": score_sem25,
     "SEM-41": score_sem41,
+    "SEM-45": score_sem45,
     "SEM-99": score_sem99,
     "AE04-08": score_ae04_ae08,
+    "AE07-26": score_ae07_26,
     "AE15": score_ae15,
     "AE17": score_ae17,
     "AE18": score_ae18,

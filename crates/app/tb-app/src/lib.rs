@@ -41,9 +41,8 @@ use tb_cognition::{
     AmbiguousClaimRef, ClaimRecord, Modality, OrientHint, Polarity, SnapshotNodeMeta,
     TopologyReport, VaultHealthInput, analyze_fragility as run_fragility,
     analyze_topology as run_topology, audit_contradictions as run_contradictions,
-    audit_response_bias as run_bias_audit, build_orient_hint, compute_blast_radius,
-    compute_health_grade, detect_structural_gaps as run_gaps, diff_snapshots as run_diff,
-    fast_top_communities, is_claim_relevant,
+    audit_response_bias as run_bias_audit, compute_blast_radius, compute_health_grade,
+    diff_snapshots as run_diff, fast_top_communities, is_claim_relevant,
 };
 use tb_contracts::{
     CasVerified, EvidenceReceipt, Generation, Locator, RevisionDigest, WriteIntent,
@@ -162,6 +161,9 @@ pub struct ReviewDecision {
     pub rationale: String,
     pub decided_at: String,
     pub principal: Option<String>,
+    /// Optional content-bound endpoint fingerprint captured at review time (`R12`/`AE12` reopening).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_fingerprint: Option<String>,
 }
 
 /// Driven port for workspace filesystem and Git access.
@@ -1564,33 +1566,27 @@ impl<W: WorkspaceStore> App<W> {
         Ok(json!({ "mutation_outcome": obs }))
     }
 
-    /// Merge caller-supplied suppressed question IDs with persisted `D07`/`D11` Negative Memory.
-    fn merged_suppressed_questions(
+    /// Load latest persisted `question` review decisions mapped to `(decision, evidence_fingerprint)`.
+    fn load_latest_question_decisions(
         &self,
-        caller_suppressed: &HashSet<String>,
-    ) -> Result<HashSet<String>, AppError> {
-        let mut merged = caller_suppressed.clone();
-        // Keep only the latest decision per question id so an `accept` can supersede an earlier `dismiss`.
-        let mut latest: BTreeMap<String, String> = BTreeMap::new();
+    ) -> Result<BTreeMap<String, (String, Option<String>)>, AppError> {
+        let mut latest: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
         for d in self.store.load_review_decisions()? {
             if d.target_kind == "question" {
-                latest.insert(d.id, d.decision);
+                latest.insert(d.id, (d.decision, d.evidence_fingerprint));
             }
         }
-        for (qid, dec) in latest {
-            if matches!(dec.as_str(), "dismiss" | "defer") {
-                merged.insert(qid);
-            }
-        }
-        Ok(merged)
+        Ok(latest)
     }
 
-    /// `tb_orient`: generation-fenced ~400-token Structural Contextual Hint.
+    /// `tb_orient`: generation-fenced ~400-token Structural Contextual Hint with content-bound
+    /// `evidence_fingerprint`s and `R12`/`AE12` reopening parity with `tb_detect_gaps`.
     pub fn orient(&self, suppressed_question_ids: &HashSet<String>) -> Result<Value, AppError> {
         let snap = self.snapshot();
         let gen_before = snap.generation;
-        let effective_suppressed = self.merged_suppressed_questions(suppressed_question_ids)?;
-        if effective_suppressed.is_empty()
+        let prior_decisions = self.load_latest_question_decisions()?;
+        let can_cache = suppressed_question_ids.is_empty() && prior_decisions.is_empty();
+        if can_cache
             && let Ok(guard) = self.orient_cache.lock()
             && let Some((cached_gen, hint)) = guard.as_ref()
             && *cached_gen == gen_before
@@ -1600,18 +1596,26 @@ impl<W: WorkspaceStore> App<W> {
             }
             return Ok(json!({ "orient": hint, "generation": gen_before.0, "cached": true }));
         }
-        let hint = build_orient_hint(
+        let doc_digests: BTreeMap<Locator, String> = snap
+            .files
+            .iter()
+            .map(|(loc, f)| (loc.clone(), f.sha256.to_hex()))
+            .collect();
+        let hint = tb_cognition::build_orient_hint_with_evidence(
             &snap.graph,
             &snap.search,
             snap.files.iter().map(|(loc, f)| (loc, f.body())),
-            &effective_suppressed,
+            &doc_digests,
+            suppressed_question_ids,
+            &prior_decisions,
         );
         // Generation fence: refuse to cache or release analytics computed against a superseded snapshot.
         if self.snapshot.load().generation != gen_before {
             return Err(AppError::SnapshotStale);
         }
-        if effective_suppressed.is_empty()
+        if can_cache
             && let Ok(mut guard) = self.orient_cache.lock()
+            && self.snapshot.load().generation == gen_before
         {
             *guard = Some((gen_before, hint.clone()));
         }
@@ -1790,7 +1794,8 @@ impl<W: WorkspaceStore> App<W> {
         }))
     }
 
-    /// `tb_detect_gaps`: Dual-Layer Link ⊕ Rare-IDF Discrepancy with Anti-Tautology & Negative Memory.
+    /// `tb_detect_gaps`: Dual-Layer Link ⊕ Rare-IDF Discrepancy with Anti-Tautology, Negative Memory,
+    /// `U7/R11` hypothesis cause envelopes, and `R12/AE12` evidence-fingerprint reopening.
     pub fn detect_gaps(
         &self,
         suppressed_question_ids: &HashSet<String>,
@@ -1798,12 +1803,19 @@ impl<W: WorkspaceStore> App<W> {
     ) -> Result<Value, AppError> {
         let snap = self.snapshot();
         let gen_before = snap.generation;
-        let effective_suppressed = self.merged_suppressed_questions(suppressed_question_ids)?;
-        let report = run_gaps(
+        let prior_decisions = self.load_latest_question_decisions()?;
+        let doc_digests: BTreeMap<Locator, String> = snap
+            .files
+            .iter()
+            .map(|(loc, f)| (loc.clone(), f.sha256.to_hex()))
+            .collect();
+        let report = tb_cognition::detect_structural_gaps_with_evidence(
             &snap.graph,
             &snap.search,
             snap.files.iter().map(|(loc, f)| (loc, f.body())),
-            &effective_suppressed,
+            &doc_digests,
+            suppressed_question_ids,
+            &prior_decisions,
             limit.clamp(1, 30),
         );
         if self.snapshot.load().generation != gen_before {
@@ -1840,10 +1852,22 @@ impl<W: WorkspaceStore> App<W> {
         as_of: Option<&str>,
         limit: usize,
     ) -> Result<Value, AppError> {
+        // Fail closed on malformed `as_of` dates instead of silently disabling temporal checks (B4).
+        let validated_as_of = match as_of {
+            None => None,
+            Some(raw) => match tb_cognition::parse_iso_date_prefix(raw) {
+                Some(valid) => Some(valid),
+                None => {
+                    return Err(AppError::InvalidArguments(format!(
+                        "invalid 'as_of' date '{raw}': expected ISO-8601 YYYY-MM-DD"
+                    )));
+                }
+            },
+        };
         let snap = self.snapshot();
         let gen_before = snap.generation;
         let claims = extract_claims(&snap);
-        let report = run_contradictions(&claims, as_of, limit);
+        let report = run_contradictions(&claims, validated_as_of, limit);
         if self.snapshot.load().generation != gen_before {
             return Err(AppError::SnapshotStale);
         }
@@ -2002,12 +2026,38 @@ impl<W: WorkspaceStore> App<W> {
         rationale: &str,
         principal: Option<&str>,
     ) -> Result<Value, AppError> {
+        self.record_decision_with_evidence(id, target_kind, decision, rationale, principal, None)
+    }
+
+    /// `tb_record_decision` carrying an optional content-bound `evidence_fingerprint` (`R12`/`AE12`).
+    pub fn record_decision_with_evidence(
+        &self,
+        id: &str,
+        target_kind: &str,
+        decision: &str,
+        rationale: &str,
+        principal: Option<&str>,
+        evidence_fingerprint: Option<&str>,
+    ) -> Result<Value, AppError> {
         let id = id.trim();
         if id.is_empty() || id.len() > 128 {
             return Err(AppError::InvalidArguments(
                 "decision 'id' must be 1..=128 characters".into(),
             ));
         }
+        // Fail closed on empty/non-hex `evidence_fingerprint` and normalize hex to lowercase (B3/Rule #29).
+        let evidence_fp = match evidence_fingerprint {
+            None => None,
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.len() != 16 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(AppError::InvalidArguments(format!(
+                        "decision 'evidence_fingerprint' must be a 16-hex digest (got '{raw}')"
+                    )));
+                }
+                Some(trimmed.to_ascii_lowercase())
+            }
+        };
         let target_kind = match target_kind.trim().to_ascii_lowercase().as_str() {
             "question" => "question",
             "conflict" => "conflict",
@@ -2038,6 +2088,7 @@ impl<W: WorkspaceStore> App<W> {
             rationale: rationale.trim().to_owned(),
             decided_at: format!("unix:{unix_secs}"),
             principal: principal.map(str::to_owned),
+            evidence_fingerprint: evidence_fp,
         };
         let saved = self.store.record_review_decision(rec)?;
         if let Ok(mut guard) = self.orient_cache.lock() {
@@ -2520,6 +2571,13 @@ impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
                     Some(raw) => ContextStrategy::parse(raw)?,
                     None => ContextStrategy::V2,
                 };
+                let parsed_criterion: Option<tb_cognition::CriterionSpec> =
+                    match args.get("criterion") {
+                        None | Some(Value::Null) => None,
+                        Some(raw) => Some(serde_json::from_value(raw.clone()).map_err(|e| {
+                            AppError::InvalidArguments(format!("invalid 'criterion' object: {e}"))
+                        })?),
+                    };
                 self.context_with_options(ContextOptions {
                     query: req_str("query")?,
                     repo: opt_str("repo"),
@@ -2531,6 +2589,7 @@ impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
                         .map(|n| n as usize),
                     if_none_match: opt_str("if_none_match"),
                     strategy,
+                    criterion: parsed_criterion.as_ref(),
                 })
             }
             "mutation_outcome" => self.mutation_outcome(req_str("request_id")?),
@@ -2635,12 +2694,13 @@ impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
                 opt_usize("limit", 20),
             ),
             "list_decisions" => self.list_decisions(opt_str("target_kind")),
-            "record_decision" => self.record_decision(
+            "record_decision" => self.record_decision_with_evidence(
                 req_str("target_id").or_else(|_| req_str("id"))?,
                 req_str("target_kind")?,
                 req_str("decision")?,
                 opt_str("rationale").unwrap_or(""),
                 opt_str("principal"),
+                opt_str("evidence_fingerprint"),
             ),
             "preview_mutation" => self.preview_mutation(args),
             "reconcile" => {
@@ -3296,7 +3356,20 @@ pub fn extract_claims_scoped(snap: &VaultSnapshot, repo_filter: Option<&str>) ->
             })
             .map(str::to_owned);
         let observed_at = fm
-            .and_then(|m| m.get("observed_at").or_else(|| m.get("observed_time")))
+            .and_then(|m| {
+                m.get("observed_at")
+                    .or_else(|| m.get("observed_time"))
+                    .or_else(|| m.get("known_time"))
+            })
+            .and_then(fm_as_str)
+            .map(str::to_owned);
+        let origin = fm
+            .and_then(|m| {
+                m.get("origin")
+                    .or_else(|| m.get("source_origin"))
+                    .or_else(|| m.get("source_family"))
+                    .or_else(|| m.get("source"))
+            })
             .and_then(fm_as_str)
             .map(str::to_owned);
 
@@ -3337,7 +3410,7 @@ pub fn extract_claims_scoped(snap: &VaultSnapshot, repo_filter: Option<&str>) ->
         let relevant = is_claim_relevant(
             kind.as_deref(),
             raw_polarity.is_some(),
-            valid_from.is_some() || valid_to.is_some(),
+            valid_from.is_some() || valid_to.is_some() || observed_at.is_some(),
             !supersedes.is_empty()
                 || !conflicts_with.is_empty()
                 || !ambiguous_references.is_empty(),
@@ -3360,6 +3433,7 @@ pub fn extract_claims_scoped(snap: &VaultSnapshot, repo_filter: Option<&str>) ->
             valid_from,
             valid_to,
             observed_at,
+            origin,
             supersedes,
             conflicts_with,
             ambiguous_references,
@@ -3914,6 +3988,7 @@ mod wave12_tests {
                 rationale: "Keep core.md write.lock ordering as canonical.".into(),
                 decided_at: "unix:1700000000".into(),
                 principal: Some("architect".into()),
+                evidence_fingerprint: None,
             }],
             commits: vec![
                 vec![loc_core.clone(), loc_co.clone()],
@@ -4042,6 +4117,7 @@ mod wave12_tests {
                 max_tokens: None,
                 if_none_match: None,
                 strategy: ContextStrategy::V2,
+                criterion: None,
             })
             .expect("v2 context");
         assert!(
@@ -4062,6 +4138,7 @@ mod wave12_tests {
                 max_tokens: None,
                 if_none_match: None,
                 strategy: ContextStrategy::V2Cochange,
+                criterion: None,
             })
             .expect("v2_cochange context");
         assert_eq!(ctx_all["context"]["ppr"]["cochange_edges_used"], json!(1));
@@ -4087,6 +4164,7 @@ mod wave12_tests {
                 max_tokens: None,
                 if_none_match: None,
                 strategy: ContextStrategy::V2,
+                criterion: None,
             })
             .expect("scoped v2 context");
         let hints_scoped = ctx_scoped["context"]["rationale_hints"].as_array().unwrap();

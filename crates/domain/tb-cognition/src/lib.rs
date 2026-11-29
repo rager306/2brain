@@ -24,6 +24,7 @@ use tb_syntax::tokenize;
 pub mod cache;
 pub mod claims;
 pub mod cochange;
+pub mod criterion;
 pub mod dedup;
 pub mod doctor;
 pub mod evolution;
@@ -71,7 +72,13 @@ pub use surprising::{
 pub use claims::{
     AmbiguousClaimRef, ClaimRecord, ContradictionAuditReport, ContradictionItem, ContradictionKind,
     ContradictionPole, Modality, Polarity, TemporalStatus, TemporalSummary, audit_contradictions,
-    conflict_id, is_claim_relevant, parse_iso_date_prefix,
+    canonical_pole_origin, conflict_id, is_claim_relevant, parse_iso_date_prefix,
+};
+pub use criterion::{
+    AlternativeAssessment, AlternativeStatus, AtomAssessment, AtomEffect, AtomEvidence, AtomStatus,
+    CRITERION_SCHEMA_VERSION, CriterionAlternative, CriterionAssessment, CriterionAtom,
+    CriterionFragment, CriterionSpec, QuantityComparator, QuantityConstraint, SufficiencyVerdict,
+    evaluate_criterion,
 };
 pub use evolution::{
     BetweennessMover, DecayCandidate, EdgeDiffEntry, FragilityReport, HubFragilityEntry,
@@ -168,6 +175,33 @@ pub struct FragileHub {
     pub degree: usize,
 }
 
+/// Explicit finding cause & validity envelope (`Issue #7 U7/R11`: a structural gap is always a
+/// hypothesis, never proof of missing knowledge or task relevance).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GapFinding {
+    pub cause_kind: String,
+    pub cause_label: String,
+    pub validity: String,
+    pub not_checked: Vec<String>,
+    pub next_step: String,
+}
+
+impl Default for GapFinding {
+    fn default() -> Self {
+        Self {
+            cause_kind: "structural_opportunity".to_owned(),
+            cause_label: "lexical_bridge".to_owned(),
+            validity: "hypothesis".to_owned(),
+            not_checked: vec![
+                "task_relevance".to_owned(),
+                "answerability".to_owned(),
+                "source_dependence".to_owned(),
+            ],
+            next_step: "review_or_record_decision".to_owned(),
+        }
+    }
+}
+
 /// One candidate structural gap from Dual-Layer Discrepancy (`TypedLinkGraph ⊕ Rare-IDF`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StructuralGap {
@@ -178,6 +212,19 @@ pub struct StructuralGap {
     pub lexical_similarity: f64,
     pub shared_terms: Vec<String>,
     pub tautology_filtered: bool,
+    /// Content-bound digest over `(from, to)` endpoint revisions (`R12`/`AE12` reopening key).
+    #[serde(default)]
+    pub evidence_fingerprint: String,
+    /// `true` when any prior decision (`dismiss`/`defer`/`accept`) was recorded on a different
+    /// `evidence_fingerprint` (material premise change reopens review per `R12`/`AE12`).
+    #[serde(default)]
+    pub reopened: bool,
+    /// Prior decision (`dismiss`/`defer`/`accept`) preserved when reopened (`AE12`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_decision: Option<String>,
+    /// Explicit structural cause and `hypothesis` validity envelope (`U7`/`R11`).
+    #[serde(default)]
+    pub finding: GapFinding,
 }
 
 /// Full structural gap detection report (`tb_detect_gaps`).
@@ -185,6 +232,8 @@ pub struct StructuralGap {
 pub struct GapReport {
     pub candidate_pairs_evaluated: usize,
     pub suppressed_by_negative_memory: usize,
+    #[serde(default)]
+    pub reopened_questions: usize,
     pub filtered_by_anti_tautology: usize,
     pub template_terms_filtered: usize,
     pub gaps: Vec<StructuralGap>,
@@ -582,6 +631,33 @@ pub fn detect_structural_gaps<'a>(
     suppressed_question_ids: &HashSet<String>,
     limit: usize,
 ) -> GapReport {
+    let empty_digests: BTreeMap<Locator, String> = BTreeMap::new();
+    let empty_prior: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
+    detect_structural_gaps_with_evidence(
+        graph,
+        search,
+        docs,
+        &empty_digests,
+        suppressed_question_ids,
+        &empty_prior,
+        limit,
+    )
+}
+
+/// Dual-Layer Discrepancy with content-bound `evidence_fingerprint` and `R12`/`AE12` reopening:
+/// if a previously `dismiss`ed or `defer`red question carries a recorded `evidence_fingerprint`
+/// that no longer matches the current `(from, to)` content revisions, it is surfaced with
+/// `reopened = true` and `prior_decision = Some(...)` instead of staying suppressed.
+#[must_use]
+pub fn detect_structural_gaps_with_evidence<'a>(
+    graph: &TypedLinkGraph,
+    search: &SearchIndex,
+    docs: impl IntoIterator<Item = (&'a Locator, &'a str)>,
+    doc_digests: &BTreeMap<Locator, String>,
+    caller_suppressed_ids: &HashSet<String>,
+    prior_decisions: &BTreeMap<String, (String, Option<String>)>,
+    limit: usize,
+) -> GapReport {
     let mut doc_list: Vec<(&Locator, &str)> = docs.into_iter().collect();
     doc_list.sort_by(|a, b| a.0.cmp(b.0));
     let n_docs = doc_list.len();
@@ -589,6 +665,7 @@ pub fn detect_structural_gaps<'a>(
         return GapReport {
             candidate_pairs_evaluated: 0,
             suppressed_by_negative_memory: 0,
+            reopened_questions: 0,
             filtered_by_anti_tautology: 0,
             template_terms_filtered: 0,
             gaps: Vec::new(),
@@ -763,8 +840,10 @@ pub fn detect_structural_gaps<'a>(
             .then_with(|| doc_list[a.1].0.cmp(doc_list[b.1].0))
     });
 
-    // 4. Filter by graph distance > 2 (Dual-Layer Discrepancy), Negative Memory, and Anti-Tautology.
+    // 4. Filter by graph distance > 2 (Dual-Layer Discrepancy), Negative Memory (with R12
+    //    evidence-fingerprint reopening), and Anti-Tautology.
     let mut suppressed_by_negative_memory = 0usize;
+    let mut reopened_questions = 0usize;
     let mut filtered_by_anti_tautology = 0usize;
     let mut gaps = Vec::new();
 
@@ -781,9 +860,51 @@ pub fn detect_structural_gaps<'a>(
         }
 
         let qid = question_id(loc_a, loc_b);
-        if suppressed_question_ids.contains(&qid) {
+        let fp = gap_evidence_fingerprint(
+            loc_a,
+            doc_digests
+                .get(loc_a)
+                .map(String::as_str)
+                .unwrap_or(doc_list[i].1),
+            loc_b,
+            doc_digests
+                .get(loc_b)
+                .map(String::as_str)
+                .unwrap_or(doc_list[j].1),
+        );
+
+        if caller_suppressed_ids.contains(&qid) {
             suppressed_by_negative_memory += 1;
             continue;
+        }
+
+        let mut reopened = false;
+        let mut prior_decision = None;
+        if let Some((dec, recorded_fp)) = prior_decisions.get(&qid) {
+            let is_suppressive = matches!(dec.as_str(), "dismiss" | "defer");
+            let norm_recorded = recorded_fp
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase());
+            match norm_recorded.as_deref() {
+                // Legacy decision without recorded fingerprint stays suppressed (backward compatible).
+                None if is_suppressive => {
+                    suppressed_by_negative_memory += 1;
+                    continue;
+                }
+                // Matching fingerprint means premise is unchanged -> honor suppression.
+                Some(prev_fp) if prev_fp == fp && is_suppressive => {
+                    suppressed_by_negative_memory += 1;
+                    continue;
+                }
+                // Changed fingerprint reopens review while preserving prior decision (`R12`/`AE12`).
+                Some(prev_fp) if prev_fp != fp => {
+                    reopened = true;
+                    prior_decision = Some(dec.clone());
+                }
+                _ => {
+                    prior_decision = Some(dec.clone());
+                }
+            }
         }
 
         // Anti-Tautology: if a third existing note already scores top-3 on all shared signature
@@ -804,6 +925,14 @@ pub fn detect_structural_gaps<'a>(
             continue;
         }
 
+        if reopened {
+            reopened_questions += 1;
+        }
+        let cause_label = if dist.is_none() {
+            "island_pair"
+        } else {
+            "lexical_bridge"
+        };
         gaps.push(StructuralGap {
             question_id: qid,
             from: loc_a.clone(),
@@ -816,12 +945,27 @@ pub fn detect_structural_gaps<'a>(
                 .map(str::to_owned)
                 .collect(),
             tautology_filtered: false,
+            evidence_fingerprint: fp,
+            reopened,
+            prior_decision,
+            finding: GapFinding {
+                cause_kind: "structural_opportunity".to_owned(),
+                cause_label: cause_label.to_owned(),
+                validity: "hypothesis".to_owned(),
+                not_checked: vec![
+                    "task_relevance".to_owned(),
+                    "answerability".to_owned(),
+                    "source_dependence".to_owned(),
+                ],
+                next_step: "review_or_record_decision".to_owned(),
+            },
         });
     }
 
     GapReport {
         candidate_pairs_evaluated,
         suppressed_by_negative_memory,
+        reopened_questions,
         filtered_by_anti_tautology,
         template_terms_filtered,
         gaps,
@@ -915,8 +1059,39 @@ pub fn build_orient_hint<'a>(
     docs: impl IntoIterator<Item = (&'a Locator, &'a str)>,
     suppressed_question_ids: &HashSet<String>,
 ) -> OrientHint {
+    let empty_digests: BTreeMap<Locator, String> = BTreeMap::new();
+    let empty_prior: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
+    build_orient_hint_with_evidence(
+        graph,
+        search,
+        docs,
+        &empty_digests,
+        suppressed_question_ids,
+        &empty_prior,
+    )
+}
+
+/// Build the compact Structural Contextual Hint (`tb_orient`) with content-bound
+/// `evidence_fingerprint`s and `R12`/`AE12` reopening parity with `tb_detect_gaps`.
+#[must_use]
+pub fn build_orient_hint_with_evidence<'a>(
+    graph: &TypedLinkGraph,
+    search: &SearchIndex,
+    docs: impl IntoIterator<Item = (&'a Locator, &'a str)>,
+    doc_digests: &BTreeMap<Locator, String>,
+    caller_suppressed_ids: &HashSet<String>,
+    prior_decisions: &BTreeMap<String, (String, Option<String>)>,
+) -> OrientHint {
     let topo = analyze_topology(graph, 5, 5);
-    let gaps = detect_structural_gaps(graph, search, docs, suppressed_question_ids, 5);
+    let gaps = detect_structural_gaps_with_evidence(
+        graph,
+        search,
+        docs,
+        doc_digests,
+        caller_suppressed_ids,
+        prior_decisions,
+        5,
+    );
     OrientHint {
         node_count: topo.node_count,
         edge_count: topo.edge_count,
@@ -946,6 +1121,36 @@ pub fn question_id(a: &Locator, b: &Locator) -> String {
         first.path.as_bytes(),
         second.repo.as_bytes(),
         second.path.as_bytes(),
+    ] {
+        hasher.update((field.len() as u64).to_le_bytes());
+        hasher.update(field);
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(16);
+    for byte in &digest[..8] {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Deterministic, order-independent 16-hex content fingerprint over a question's two endpoint
+/// revisions (`R12`/`AE12`: allows reopening a reviewed question when either note changes).
+#[must_use]
+pub fn gap_evidence_fingerprint(a: &Locator, a_rev: &str, b: &Locator, b_rev: &str) -> String {
+    let ((l1, r1), (l2, r2)) = if a <= b {
+        ((a, a_rev), (b, b_rev))
+    } else {
+        ((b, b_rev), (a, a_rev))
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(b"2brain.gap-evidence-fp/v1\0");
+    for field in [
+        l1.repo.as_bytes(),
+        l1.path.as_bytes(),
+        r1.as_bytes(),
+        l2.repo.as_bytes(),
+        l2.path.as_bytes(),
+        r2.as_bytes(),
     ] {
         hasher.update((field.len() as u64).to_le_bytes());
         hasher.update(field);

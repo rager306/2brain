@@ -1096,6 +1096,299 @@ def capture_sem_freshness_enrichment(binary: Path) -> dict[str, Any]:
         return {"case_id": "SEM-99", "family": "freshness_and_enrichment", "seed_meta": {}, "observations": [q_fresh, q_raw, q_enrich]}
 
 
+def capture_sem45_bounded_investigation(binary: Path) -> dict[str, Any]:
+    with tempfile.TemporaryDirectory(prefix="tb-sem45-") as td:
+        ws = Path(td) / "vault"
+        (ws / "notes").mkdir(parents=True)
+        (ws / "notes" / "policy.md").write_text(
+            "---\ntype: note\n---\nDeploy policy v1.\n", encoding="utf-8"
+        )
+        # 1. Create a TaskPacket with two unchecked steps and finite budget.
+        c_create = run_cli(
+            binary,
+            [
+                "task",
+                "create",
+                str(ws),
+                "--id",
+                "inv_sem45",
+                "--title",
+                "Verify deploy policy",
+                "--obligation",
+                "publish=false",
+                "--max-actions",
+                "4",
+                "--max-tokens",
+                "2000",
+                "--json",
+            ],
+        )
+        pkt = json.loads(c_create["stdout"])
+        pkt["unchecked_steps"] = ["check_rule", "check_exception"]
+        pkt_path = Path(td) / "pkt.json"
+        pkt_path.write_text(json.dumps(pkt), encoding="utf-8")
+        c_cp1 = run_cli(
+            binary,
+            [
+                "task",
+                "checkpoint",
+                str(ws),
+                "--expected-revision",
+                "1",
+                "--packet",
+                str(pkt_path),
+                "--json",
+            ],
+        )
+        pkt2 = json.loads(c_cp1["stdout"])
+
+        cands = [
+            {
+                "route_kind": "tb_context",
+                "route_params": "q=deploy",
+                "estimated_calls": 1,
+                "estimated_tokens": 600,
+                "permitted": True,
+                "missing_capability": None,
+                "targets": ["check_rule"],
+            },
+            {
+                "route_kind": "tb_search",
+                "route_params": "q=deploy",
+                "estimated_calls": 1,
+                "estimated_tokens": 120,
+                "permitted": True,
+                "missing_capability": None,
+                "targets": ["check_rule"],
+            },
+        ]
+        cands_path = Path(td) / "cands.json"
+        cands_path.write_text(json.dumps(cands), encoding="utf-8")
+
+        # 2. Controller picks cheapest route (`tb_search`, 120 tokens).
+        c_step1 = run_cli(
+            binary,
+            ["task", "next-step", str(ws), "inv_sem45", "--candidates", str(cands_path), "--json"],
+        )
+        step1 = json.loads(c_step1["stdout"])
+        fp1 = step1["fingerprint"]
+
+        # 3. Record route as exhausted (stagnation); same disk content MUST lock route.
+        pkt2["rejected_routes"] = [fp1]
+        pkt2["budget"]["spent_actions"] = 1
+        pkt2["budget"]["spent_tokens"] = 120
+        pkt_path.write_text(json.dumps(pkt2), encoding="utf-8")
+        c_cp2 = run_cli(
+            binary,
+            [
+                "task",
+                "checkpoint",
+                str(ws),
+                "--expected-revision",
+                str(pkt2["revision"]),
+                "--packet",
+                str(pkt_path),
+                "--json",
+            ],
+        )
+        pkt3 = json.loads(c_cp2["stdout"])
+
+        # Only offer the exhausted route -> must stop with route_exhausted!
+        cands_single = Path(td) / "cands_single.json"
+        cands_single.write_text(json.dumps([cands[1]]), encoding="utf-8")
+        c_exhausted = run_cli(
+            binary,
+            ["task", "next-step", str(ws), "inv_sem45", "--candidates", str(cands_single), "--json"],
+        )
+
+        # 4. Material edit to workspace note changes scoped content generation -> reopens route!
+        (ws / "notes" / "policy.md").write_text(
+            "---\ntype: note\n---\nDeploy policy v2 with updated exception.\n", encoding="utf-8"
+        )
+        c_reopened = run_cli(
+            binary,
+            ["task", "next-step", str(ws), "inv_sem45", "--candidates", str(cands_single), "--json"],
+        )
+
+        # 5. Pending ADR-0009 operation blocks controller unconditionally (`pending_reconciliation`).
+        pkt3["pending_operations"] = [
+            {
+                "request_id": "11111111111111111111111111111111",
+                "verb": "write_file",
+                "target": "vault/notes/policy.md",
+                "state": "executing",
+            }
+        ]
+        pkt_path.write_text(json.dumps(pkt3), encoding="utf-8")
+        run_cli(
+            binary,
+            [
+                "task",
+                "checkpoint",
+                str(ws),
+                "--expected-revision",
+                str(pkt3["revision"]),
+                "--packet",
+                str(pkt_path),
+                "--json",
+            ],
+        )
+        c_pending = run_cli(
+            binary,
+            ["task", "next-step", str(ws), "inv_sem45", "--candidates", str(cands_path), "--json"],
+        )
+
+        return {
+            "case_id": "SEM-45",
+            "family": "e0_bounded_investigation_controller",
+            "seed_meta": {},
+            "observations": [c_step1, c_exhausted, c_reopened, c_pending],
+        }
+
+
+def capture_ae07_26_criterion_reopen_and_temporal(binary: Path) -> dict[str, Any]:
+    with tempfile.TemporaryDirectory(prefix="tb-ae0726-") as td:
+        ws = Path(td) / "vault"
+        (ws / "notes").mkdir(parents=True)
+        (ws / "notes" / "rule.md").write_text(
+            "---\ntype: claim\nclaim_key: latency-sla\npolarity: positive\nvalid_from: 2026-01-01\nobserved_at: 2026-01-05\norigin: bench-suite-a\n---\nDeploy rule requires two approvals unless emergency hotfix completes within 10 ms. Shared raretoken alphaq.\n",
+            encoding="utf-8",
+        )
+        (ws / "notes" / "copy.md").write_text(
+            "---\ntype: claim\nclaim_key: latency-sla\npolarity: negative\nvalid_from: 2026-01-01\nobserved_at: 2026-01-10\norigin: bench-suite-a\n---\nMirrored report from same origin bench-suite-a contradicting latency-sla.\n",
+            encoding="utf-8",
+        )
+        (ws / "notes" / "retro.md").write_text(
+            "---\ntype: claim\nclaim_key: retro-key\npolarity: negative\nvalid_from: 2026-01-01\nobserved_at: 2026-09-01\n---\nRetrospective finding observed in September.\n",
+            encoding="utf-8",
+        )
+        # Disconnected lexical twin pair for R11/R12 gap reopening.
+        (ws / "notes" / "twin_a.md").write_text(
+            "---\ntype: note\n---\nQuasar magnetosphere resonance diagnostics telemetry calibration alpha.\n",
+            encoding="utf-8",
+        )
+        (ws / "notes" / "twin_b.md").write_text(
+            "---\ntype: note\n---\nQuasar magnetosphere resonance diagnostics telemetry calibration beta.\n",
+            encoding="utf-8",
+        )
+
+        criterion = {
+            "id": "hotfix-sla",
+            "revision": "r1",
+            "alternatives": [
+                {
+                    "id": "hotfix-alt",
+                    "atoms": [
+                        {
+                            "id": "hotfix-latency",
+                            "text": "emergency hotfix",
+                            "effect": "require",
+                            "quantity": {"value": 15, "unit": "ms", "comparator": "lte"},
+                        },
+                        {
+                            "id": "no-forbidden",
+                            "text": "forbidden_bypass",
+                            "effect": "exclude",
+                        },
+                    ],
+                }
+            ],
+        }
+        wrong_unit_criterion = {
+            "id": "hotfix-sla-unit",
+            "revision": "r1",
+            "alternatives": [
+                {
+                    "id": "hotfix-alt",
+                    "atoms": [
+                        {
+                            "id": "hotfix-latency",
+                            "text": "emergency hotfix",
+                            "effect": "require",
+                            "quantity": {"value": 15, "unit": "sec", "comparator": "lte"},
+                        }
+                    ],
+                }
+            ],
+        }
+
+        sess = McpStdioSession(binary, ["--in-process", str(ws), "--allow-cognitive"])
+        try:
+            ctx_no_crit = sess.call_tool("tb_context", {"query": "emergency hotfix", "max_notes": 5})
+            ctx_ok = sess.call_tool(
+                "tb_context",
+                {"query": "emergency hotfix", "max_notes": 5, "criterion": criterion},
+            )
+            ctx_wrong_unit = sess.call_tool(
+                "tb_context",
+                {"query": "emergency hotfix", "max_notes": 5, "criterion": wrong_unit_criterion},
+            )
+            ctx_trunc = sess.call_tool(
+                "tb_context",
+                {
+                    "query": "emergency hotfix",
+                    "max_notes": 1,
+                    "max_chars_per_note": 100,
+                    "criterion": criterion,
+                },
+            )
+            gaps_initial = sess.call_tool("tb_detect_gaps", {"limit": 10})
+            gap_list = (gaps_initial.get("structured") or {}).get("detect_gaps", {}).get("gaps", [])
+            twin_gap = next(
+                (
+                    g
+                    for g in gap_list
+                    if {g["from"]["path"], g["to"]["path"]} == {"notes/twin_a.md", "notes/twin_b.md"}
+                ),
+                None,
+            )
+            dismiss_res = None
+            gaps_suppressed = None
+            if twin_gap is not None:
+                dismiss_res = sess.call_tool(
+                    "tb_record_decision",
+                    {
+                        "target_id": twin_gap["question_id"],
+                        "target_kind": "question",
+                        "decision": "dismiss",
+                        "rationale": "Intentionally separate during v1",
+                        "evidence_fingerprint": twin_gap["evidence_fingerprint"],
+                    },
+                )
+                gaps_suppressed = sess.call_tool("tb_detect_gaps", {"limit": 10})
+            audit_early = sess.call_tool("tb_audit_contradictions", {"as_of": "2026-03-01", "limit": 20})
+        finally:
+            sess.close()
+
+        # Mutate twin_a on disk and start fresh session -> dismissed question MUST reopen!
+        (ws / "notes" / "twin_a.md").write_text(
+            "---\ntype: note\n---\nQuasar magnetosphere resonance diagnostics telemetry calibration alpha revised evidence.\n",
+            encoding="utf-8",
+        )
+        sess2 = McpStdioSession(binary, ["--in-process", str(ws), "--allow-cognitive"])
+        try:
+            gaps_reopened = sess2.call_tool("tb_detect_gaps", {"limit": 10})
+        finally:
+            sess2.close()
+
+        return {
+            "case_id": "AE07-26",
+            "family": "criterion_reopen_and_temporal",
+            "seed_meta": {"twin_qid": twin_gap["question_id"] if twin_gap else None},
+            "observations": [
+                ctx_no_crit,
+                ctx_ok,
+                ctx_wrong_unit,
+                ctx_trunc,
+                gaps_initial,
+                dismiss_res or {},
+                gaps_suppressed or {},
+                gaps_reopened,
+                audit_early,
+            ],
+        }
+
+
 CASES = [
     capture_sem01_unicode_receipt,
     capture_sem02_write_guard,
@@ -1109,8 +1402,10 @@ CASES = [
     capture_sem18_scope_and_symlink,
     capture_sem25_temporal_supersession,
     capture_sem41_42_source_immunity_and_snapshot_postconditions,
+    capture_sem45_bounded_investigation,
     capture_sem_freshness_enrichment,
     capture_ae04_ae08_context_conflicts,
+    capture_ae07_26_criterion_reopen_and_temporal,
     capture_ae15_granted_procedures,
     capture_ae17_task_handoff,
     capture_ae18_experience_promotion,

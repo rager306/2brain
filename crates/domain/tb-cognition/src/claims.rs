@@ -71,6 +71,8 @@ pub enum TemporalStatus {
     Active,
     Expired,
     NotYetValid,
+    /// Claim was observed (`observed_at` / `known_time`) strictly after `as_of` (`R14`/`AE14`).
+    NotYetKnown,
     Superseded,
     UnknownWindow,
 }
@@ -98,6 +100,10 @@ pub struct ClaimRecord {
     pub valid_from: Option<String>,
     pub valid_to: Option<String>,
     pub observed_at: Option<String>,
+    /// Optional explicit provenance origin/source family (`R14`/`AE14` ten-copy dedup).
+    /// When omitted, origin deduplication falls back to `content_sha256:<sha256>`.
+    #[serde(default)]
+    pub origin: Option<String>,
     pub supersedes: Vec<Locator>,
     pub conflicts_with: Vec<Locator>,
     #[serde(default)]
@@ -137,6 +143,8 @@ pub struct ContradictionPole {
     pub polarity: Polarity,
     pub modality: Modality,
     pub temporal_status: TemporalStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
     pub summary: Option<String>,
 }
 
@@ -148,6 +156,12 @@ pub struct ContradictionItem {
     pub severity: String,
     pub claim_key: Option<String>,
     pub poles: Vec<ContradictionPole>,
+    /// Count of independent provenance origins across `poles` (`AE14`: 10 copies = 1 origin).
+    #[serde(default)]
+    pub unique_origins: usize,
+    /// Multiplicity per canonical origin key across `poles`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub origin_counts: BTreeMap<String, usize>,
     pub explanation: String,
 }
 
@@ -158,6 +172,8 @@ pub struct TemporalSummary {
     pub active: usize,
     pub expired: usize,
     pub not_yet_valid: usize,
+    #[serde(default)]
+    pub not_yet_known: usize,
     pub superseded: usize,
     pub unknown_window: usize,
     pub as_of: Option<String>,
@@ -172,10 +188,16 @@ pub struct ContradictionAuditReport {
 }
 
 /// Validate and extract a canonical `YYYY-MM-DD` prefix from an ISO-8601 date/timestamp.
+///
+/// Accepts either exact 10-byte `YYYY-MM-DD` or `YYYY-MM-DD` followed by an ISO-8601 time
+/// separator (`T`, `t`, or space); rejects arbitrary trailing garbage (`2026-03-01foo`).
 #[must_use]
 pub fn parse_iso_date_prefix(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
     if trimmed.len() < 10 {
+        return None;
+    }
+    if trimmed.len() > 10 && !matches!(trimmed.as_bytes()[10], b'T' | b't' | b' ') {
         return None;
     }
     let prefix = trimmed.get(..10)?;
@@ -277,6 +299,16 @@ pub fn audit_contradictions(
             },
             None => None,
         };
+        let observed_parsed = match c.observed_at.as_deref() {
+            Some(s) => match parse_iso_date_prefix(s) {
+                Some(d) => Some(d),
+                None => {
+                    base_status[idx] = TemporalStatus::UnknownWindow;
+                    continue;
+                }
+            },
+            None => None,
+        };
         if let (Some(f), Some(t)) = (from_parsed, to_parsed)
             && f > t
         {
@@ -284,6 +316,14 @@ pub fn audit_contradictions(
             continue;
         }
         if let Some(now) = valid_as_of {
+            // Retrospective knowledge (`known_time` > `as_of`) cannot participate in an as-of
+            // evaluation (`R14`/`AE14`).
+            if let Some(obs) = observed_parsed
+                && obs > now
+            {
+                base_status[idx] = TemporalStatus::NotYetKnown;
+                continue;
+            }
             if let Some(t) = to_parsed
                 && t < now
             {
@@ -312,9 +352,17 @@ pub fn audit_contradictions(
     let mut seen_conflict_ids: HashSet<String> = HashSet::new();
 
     for (src_idx, c) in claims.iter().enumerate() {
+        // Retrospective claims observed strictly after `as_of` (`NotYetKnown`) cannot
+        // participate in supersession, cycles, or missing-target anomalies as of `as_of` (B5).
+        if base_status[src_idx] == TemporalStatus::NotYetKnown {
+            continue;
+        }
         for target in &c.supersedes {
             match by_loc.get(target).copied() {
                 Some(dst_idx) => {
+                    if base_status[dst_idx] == TemporalStatus::NotYetKnown {
+                        continue;
+                    }
                     supersedes_pairs.insert((src_idx, dst_idx));
                     if src_idx == dst_idx {
                         let cid = conflict_id(
@@ -329,6 +377,8 @@ pub fn audit_contradictions(
                                 severity: "warning".to_owned(),
                                 claim_key: c.claim_key.clone(),
                                 poles: vec![pole_of(c, effective_status[src_idx])],
+                                unique_origins: 0,
+                                origin_counts: BTreeMap::new(),
                                 explanation: format!(
                                     "Claim '{}' declares self-supersession",
                                     c.locator.path
@@ -353,6 +403,8 @@ pub fn audit_contradictions(
                                 severity: "warning".to_owned(),
                                 claim_key: c.claim_key.clone(),
                                 poles: vec![pole_of(c, effective_status[src_idx])],
+                                unique_origins: 0,
+                                origin_counts: BTreeMap::new(),
                                 explanation: format!(
                                     "Active claim '{}' supersedes missing target '{}/{}'",
                                     c.locator.path, target.repo, target.path
@@ -385,6 +437,8 @@ pub fn audit_contradictions(
                 severity: "error".to_owned(),
                 claim_key: None,
                 poles,
+                unique_origins: 0,
+                origin_counts: BTreeMap::new(),
                 explanation: format!(
                     "Cyclic supersedes chain across {} claims; cannot determine canonical successor",
                     cyc.len()
@@ -428,6 +482,8 @@ pub fn audit_contradictions(
                         pole_of(&claims[a], effective_status[a]),
                         pole_of(&claims[b], effective_status[b]),
                     ],
+                    unique_origins: 0,
+                    origin_counts: BTreeMap::new(),
                     explanation: format!(
                         "Active conflict between '{}' ({}) and '{}' ({}); both poles preserved",
                         claims[a].locator.path,
@@ -491,6 +547,8 @@ pub fn audit_contradictions(
                             pole_of(&claims[a], effective_status[a]),
                             pole_of(&claims[b], effective_status[b]),
                         ],
+                        unique_origins: 0,
+                        origin_counts: BTreeMap::new(),
                         explanation: format!(
                             "Opposing active claims on '{key}': '{}' ({}) vs '{}' ({}) without supersession",
                             claims[a].locator.path,
@@ -523,6 +581,8 @@ pub fn audit_contradictions(
                     severity: "warning".to_owned(),
                     claim_key: c.claim_key.clone(),
                     poles: vec![pole_of(c, effective_status[idx])],
+                    unique_origins: 0,
+                    origin_counts: BTreeMap::new(),
                     explanation: format!(
                         "Claim '{}' is still marked status=active past valid_to={} (as_of={})",
                         c.locator.path,
@@ -535,11 +595,26 @@ pub fn audit_contradictions(
     }
 
     // Sixth pass: surface ambiguous `conflicts_with` / `supersedes` stem references explicitly
-    // so contradiction poles are never silently lost.
+    // so contradiction poles are never silently lost (excluding retrospective `NotYetKnown` claims).
     for (idx, c) in claims.iter().enumerate() {
+        if base_status[idx] == TemporalStatus::NotYetKnown {
+            continue;
+        }
         for amb in &c.ambiguous_references {
+            let visible_cands: Vec<&Locator> = amb
+                .candidates
+                .iter()
+                .filter(|cand| {
+                    by_loc
+                        .get(cand)
+                        .is_none_or(|&ci| base_status[ci] != TemporalStatus::NotYetKnown)
+                })
+                .collect();
+            if visible_cands.is_empty() {
+                continue;
+            }
             let mut key_locs = vec![c.locator.clone()];
-            key_locs.extend(amb.candidates.iter().cloned());
+            key_locs.extend(visible_cands.iter().map(|&l| l.clone()));
             let extra = format!("{}:{}", amb.field, amb.raw_target);
             let cid = conflict_id(
                 ContradictionKind::AmbiguousReference,
@@ -548,13 +623,12 @@ pub fn audit_contradictions(
             );
             if seen_conflict_ids.insert(cid.clone()) {
                 let mut poles = vec![pole_of(c, effective_status[idx])];
-                for cand in &amb.candidates {
+                for cand in &visible_cands {
                     if let Some(&cand_idx) = by_loc.get(cand) {
                         poles.push(pole_of(&claims[cand_idx], effective_status[cand_idx]));
                     }
                 }
-                let cand_list: Vec<String> = amb
-                    .candidates
+                let cand_list: Vec<String> = visible_cands
                     .iter()
                     .map(|l| format!("{}/{}", l.repo, l.path))
                     .collect();
@@ -564,6 +638,8 @@ pub fn audit_contradictions(
                     severity: "warning".to_owned(),
                     claim_key: c.claim_key.clone(),
                     poles,
+                    unique_origins: 0,
+                    origin_counts: BTreeMap::new(),
                     explanation: format!(
                         "Ambiguous {} target '{}' in '{}' matches {} notes: [{}]; qualify by path to preserve contradiction poles",
                         amb.field,
@@ -578,6 +654,11 @@ pub fn audit_contradictions(
     }
 
     // Deterministic ordering: errors before warnings, then kind, then conflict_id.
+    for item in &mut conflicts {
+        let (unique_origins, origin_counts) = summarize_pole_origins(&item.poles);
+        item.unique_origins = unique_origins;
+        item.origin_counts = origin_counts;
+    }
     conflicts.sort_by(|a, b| {
         let rank = |sev: &str| if sev == "error" { 0u8 } else { 1u8 };
         rank(&a.severity)
@@ -591,6 +672,7 @@ pub fn audit_contradictions(
         active: 0,
         expired: 0,
         not_yet_valid: 0,
+        not_yet_known: 0,
         superseded: 0,
         unknown_window: 0,
         as_of: valid_as_of.map(str::to_owned),
@@ -600,6 +682,7 @@ pub fn audit_contradictions(
             TemporalStatus::Active => summary.active += 1,
             TemporalStatus::Expired => summary.expired += 1,
             TemporalStatus::NotYetValid => summary.not_yet_valid += 1,
+            TemporalStatus::NotYetKnown => summary.not_yet_known += 1,
             TemporalStatus::Superseded => summary.superseded += 1,
             TemporalStatus::UnknownWindow => summary.unknown_window += 1,
         }
@@ -615,6 +698,26 @@ pub fn audit_contradictions(
     }
 }
 
+/// Canonical provenance origin key for a claim pole (`AE14` ten-copy deduplication).
+#[must_use]
+pub fn canonical_pole_origin(pole: &ContradictionPole) -> String {
+    if let Some(ref orig) = pole.origin {
+        let norm = orig.trim().to_ascii_lowercase();
+        if !norm.is_empty() {
+            return norm;
+        }
+    }
+    format!("content_sha256:{}", pole.sha256.trim().to_ascii_lowercase())
+}
+
+fn summarize_pole_origins(poles: &[ContradictionPole]) -> (usize, BTreeMap<String, usize>) {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for p in poles {
+        *counts.entry(canonical_pole_origin(p)).or_insert(0) += 1;
+    }
+    (counts.len(), counts)
+}
+
 fn pole_of(c: &ClaimRecord, temporal_status: TemporalStatus) -> ContradictionPole {
     ContradictionPole {
         locator: c.locator.clone(),
@@ -622,6 +725,7 @@ fn pole_of(c: &ClaimRecord, temporal_status: TemporalStatus) -> ContradictionPol
         polarity: c.polarity,
         modality: c.modality,
         temporal_status,
+        origin: c.origin.clone(),
         summary: c.summary.clone(),
     }
 }
@@ -743,6 +847,7 @@ mod tests {
                 valid_from: Some("2026-01-01".into()),
                 valid_to: Some("2026-12-31".into()),
                 observed_at: None,
+                origin: None,
                 supersedes: vec![],
                 conflicts_with: vec![],
                 ambiguous_references: vec![],
@@ -759,6 +864,7 @@ mod tests {
                 valid_from: Some("2026-02-01".into()),
                 valid_to: None,
                 observed_at: None,
+                origin: None,
                 supersedes: vec![],
                 conflicts_with: vec![],
                 ambiguous_references: vec![],
@@ -775,6 +881,7 @@ mod tests {
                 valid_from: Some("2025-01-01".into()),
                 valid_to: Some("2025-12-31".into()),
                 observed_at: None,
+                origin: None,
                 supersedes: vec![],
                 conflicts_with: vec![],
                 ambiguous_references: vec![],
@@ -810,6 +917,7 @@ mod tests {
                 valid_from: None,
                 valid_to: None,
                 observed_at: None,
+                origin: None,
                 supersedes: vec![],
                 conflicts_with: vec![],
                 ambiguous_references: vec![],
@@ -826,6 +934,7 @@ mod tests {
                 valid_from: None,
                 valid_to: None,
                 observed_at: None,
+                origin: None,
                 supersedes: vec![loc("claims/v1.md")],
                 conflicts_with: vec![],
                 ambiguous_references: vec![],
@@ -861,5 +970,105 @@ mod tests {
         let id2 = conflict_id(ContradictionKind::ExplicitConflict, &[b, a], None);
         assert_eq!(id1, id2);
         assert!(id1.starts_with("c_"));
+    }
+
+    #[test]
+    fn observed_at_blocks_retrospective_claims_and_deduplicates_ten_copy_origins() {
+        let claims = vec![
+            ClaimRecord {
+                locator: loc("claims/old.md"),
+                sha256: "aaa".into(),
+                kind: Some("claim".into()),
+                status: Some("active".into()),
+                claim_key: Some("deploy-window".into()),
+                polarity: Polarity::Positive,
+                modality: Modality::Fact,
+                valid_from: Some("2026-01-01".into()),
+                valid_to: None,
+                observed_at: Some("2026-01-05".into()),
+                origin: Some("sensor-alpha".into()),
+                supersedes: vec![],
+                conflicts_with: vec![],
+                ambiguous_references: vec![],
+                summary: None,
+            },
+            ClaimRecord {
+                locator: loc("claims/retro.md"),
+                sha256: "bbb".into(),
+                kind: Some("claim".into()),
+                status: Some("active".into()),
+                claim_key: Some("deploy-window".into()),
+                polarity: Polarity::Negative,
+                modality: Modality::Fact,
+                valid_from: Some("2026-01-01".into()),
+                valid_to: None,
+                observed_at: Some("2026-06-01".into()),
+                origin: Some("sensor-alpha".into()),
+                supersedes: vec![loc("claims/old.md")],
+                conflicts_with: vec![],
+                ambiguous_references: vec![],
+                summary: None,
+            },
+            ClaimRecord {
+                locator: loc("claims/bad-obs.md"),
+                sha256: "ccc".into(),
+                kind: Some("claim".into()),
+                status: Some("active".into()),
+                claim_key: None,
+                polarity: Polarity::Neutral,
+                modality: Modality::Fact,
+                valid_from: None,
+                valid_to: None,
+                observed_at: Some("not-a-date".into()),
+                origin: None,
+                supersedes: vec![],
+                conflicts_with: vec![],
+                ambiguous_references: vec![],
+                summary: None,
+            },
+        ];
+
+        // As of 2026-03-01: retro.md is NotYetKnown and must NOT supersede old.md!
+        let early = audit_contradictions(&claims, Some("2026-03-01"), 50);
+        assert_eq!(early.temporal_summary.active, 1);
+        assert_eq!(early.temporal_summary.not_yet_known, 1);
+        assert_eq!(early.temporal_summary.unknown_window, 1);
+        assert_eq!(early.temporal_summary.superseded, 0);
+
+        // As of 2026-07-01: retro.md is known and supersedes old.md.
+        let late = audit_contradictions(&claims, Some("2026-07-01"), 50);
+        assert_eq!(late.temporal_summary.active, 1);
+        assert_eq!(late.temporal_summary.superseded, 1);
+        assert_eq!(late.temporal_summary.not_yet_known, 0);
+
+        // Ten-copy origin dedup: two opposing claims sharing the exact same origin report unique_origins == 1.
+        let mut same_origin = vec![claims[0].clone(), claims[1].clone()];
+        same_origin[1].supersedes.clear();
+        let clash = audit_contradictions(&same_origin, Some("2026-07-01"), 50);
+        assert_eq!(clash.conflicts.len(), 1);
+        assert_eq!(clash.conflicts[0].unique_origins, 1);
+        assert_eq!(
+            clash.conflicts[0].origin_counts.get("sensor-alpha"),
+            Some(&2)
+        );
+
+        // B5 regression: NotYetKnown claims must NOT participate in cycles, supersession, or ambiguity,
+        // and trailing garbage on ISO dates must be rejected.
+        assert!(parse_iso_date_prefix("2026-03-01garbage").is_none());
+        assert_eq!(
+            parse_iso_date_prefix("2026-03-01T12:00:00Z"),
+            Some("2026-03-01")
+        );
+        let mut future_cycle = vec![claims[0].clone(), claims[1].clone()];
+        future_cycle[0].supersedes = vec![loc("claims/retro.md")];
+        future_cycle[1].supersedes = vec![loc("claims/old.md")];
+        let as_of_early = audit_contradictions(&future_cycle, Some("2026-03-01"), 50);
+        assert_eq!(as_of_early.temporal_summary.not_yet_known, 1);
+        assert_eq!(as_of_early.temporal_summary.superseded, 0);
+        assert!(
+            as_of_early.conflicts.is_empty(),
+            "NotYetKnown claim must not trigger cycles or overwrite NotYetKnown status: {:?}",
+            as_of_early.conflicts
+        );
     }
 }

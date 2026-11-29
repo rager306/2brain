@@ -2,6 +2,29 @@
 
 All notable changes to `2brain` (clean-room MIT single-binary typed knowledge graph and MCP 2.0 server) are documented in this file.
 
+## [v0.6.1] - 2026-11-29
+
+### Highlights
+- **Wave 16 — Issue #7 Closure (`U4`/`R7`/`R26` Criterion, `R11`/`R12` Reopening, `R14` `observed_at` + Origin Dedup, `U8` CLI Controller, Honest `R23` Capabilities):**
+  - Added pure-domain `tb-cognition::criterion` (`0` I/O, Miri-clean, `2brain.criterion/v1`): caller-supplied typed `CriterionSpec` (1–8 OR alternatives, 1–8 AND `require`/`exclude` atoms, exact-unit `quantity: {value, unit, comparator}` without implicit unit conversion, comma-number boundary safety, honest truncation semantics where bounded bundles return `unknown` unless all alternatives are contradicted). Wired into `App::context_with_options`, `tb_context` schema, and content-addressed ETag hashing; without a caller criterion `tb_context` honestly reports `method: "none"`, `sufficiency: "unknown"`, `satisfied: false` and discloses `budget.estimator: "utf8_bytes_div_4"`, `exact: false`, `full_task: "unavailable"`.
+  - Upgraded `tb-cognition::claims` (`R14`/`AE14`): added `TemporalStatus::NotYetKnown` for retrospective `observed_at`/`known_time > as_of` (strictly excluded from supersession, cycles, and ambiguity passes), fail-closed `as_of` validation in `App::audit_contradictions` and `2brain audit-claims`, and per-conflict `unique_origins` / `origin_counts` (ten-copy deduplication via explicit `origin` or `content_sha256`).
+  - Upgraded `tb-cognition::detect_structural_gaps_with_evidence` and `build_orient_hint_with_evidence` (`U7`/`U8`, `R11`/`R12`): every gap now emits a `GapFinding` (`cause_kind: "structural_opportunity"`, `validity: "hypothesis"`, `not_checked`) and a content-bound 16-hex `evidence_fingerprint`; recording a decision with `evidence_fingerprint` preserves history and reopens the question (`reopened: true`, `prior_decision`) whenever either endpoint note changes.
+  - Wired `tb-cognition::InvestigationSession` (`U8`/`R13`/`CV1`) into CLI `2brain task next-step <workspace> <task-id> --candidates <json>` over persisted `D08 TaskPacket`s and scoped workspace content hashes, with strict unresolved-operation filtering, persisted `TaskStatus` enforcement, and scope-bound route fingerprints.
+  - Hardened `tools/check_capabilities.py` and `tools/capabilities.json` (`R23`) to require explicit non-empty `limits` on all 14 units, exclude `#[ignore]`d tests, and distinguish default-enabled vs opt-in (`--allow-cognitive`, `--allow-workflows`, `outcomes enable`, G5-gated) capabilities.
+  - Expanded black-box semantic suite to `23/23` scenarios (`126/126` mandatory assertions + `SEM-48 1/1`) adding `SEM-45` and `AE07-26`, and captured Wave 16 defect classes as Rule #34 in `CODING_STANDARDS.md`.
+
+## [v0.6.0] - 2026-11-29
+
+### Highlights
+- **Wave 15 — Live F16 Hybrid Reranker + 30m Idle-TTL Sweeper (`tb-search`, `tb-app`, `two-brain`):**
+  - Wired optional `--hybrid-model`, `--hybrid-alpha`, `--hybrid-auto-alpha`, `--hybrid-pool`, `--hybrid-idle-ttl-secs`, `--hybrid-max-ram-mib`, and `--hybrid-no-negation-guard` flags into `2brain daemon start` and `2brain mcp --in-process` with background idle-TTL sweeping, monotonic tail score continuity (`rerank_hits_preserving_tail`), O(1) RAM ceiling pre-checks with bounded O(pool) on-the-fly fallback, and Rule #33 in `CODING_STANDARDS.md`.
+
+## [v0.5.9] - 2026-11-29
+
+### Highlights
+- **Wave 14C — Offline Ranker Replay, F16 30m Idle TTL & Zero-Dep Hot-Path `FxHash` (`tb-contracts`, `tb-search`, `tb-cognition`, `tb-app`, `two-brain`):**
+  - Shipped `2brain experiment replay-ranker` (`2brain.ranker-replay/v1`, G5-gated advisory Kendall τ / NDCG@K / MRR@K / Ratio12), pure-domain `ResidentHybridVectors` + `tb-app` 30m idle-TTL cache, zero-dep Miri-clean `FxHash` on internal integer/digest maps (`cold_load -12.3%`, `orient -20.3%`, `audit_contradictions -54.6%`), and Rule #32 in `CODING_STANDARDS.md`.
+
 ## [v0.5.8] - 2026-11-29
 
 ### Highlights

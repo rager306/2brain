@@ -1,6 +1,6 @@
 {
   "schema_version": "2brain.capabilities/v1",
-  "description": "Truthful Issue #7 capability evidence registry (U1/R23/AE23). Every true flag is pinned to real files and executable tests.",
+  "description": "Truthful Issue #7 capability evidence registry (U1/R23/AE23). Every true flag is pinned to real files, executable tests, and explicit limits.",
   "units": [
     {
       "id": "U1",
@@ -14,6 +14,9 @@
         "rehearsed": true,
         "enabled": true
       },
+      "limits": [
+        "Capabilities are validated against repository files and test symbols; runtime production enablement on a specific host still depends on operator launch flags."
+      ],
       "paths": [
         "crates/domain/tb-contracts/src/lib.rs",
         "tools/capabilities.json",
@@ -33,12 +36,15 @@
         "rehearsed": true,
         "enabled": true
       },
+      "limits": [
+        "Runs a 23-scenario clean-room black-box suite with SHA-256 run_manifest sidecar and SEM-48 harness control; does not re-execute all 48 legacy v0.1 external pack cases."
+      ],
       "paths": [
         "tools/semantic/capture.py",
         "tools/semantic/scorer.py",
         "tools/semantic/run_semantic_suite.py"
       ],
-      "tests": ["SEM-01", "SEM-48"]
+      "tests": ["SEM-01", "SEM-45", "SEM-48"]
     },
     {
       "id": "U3",
@@ -52,6 +58,9 @@
         "rehearsed": true,
         "enabled": true
       },
+      "limits": [
+        "Serves current working-tree bytes with expected.sha256 CAS enforcement; historical byte retention (git-object hydration) is explicitly reported as retention.retained=false."
+      ],
       "paths": [
         "crates/domain/tb-contracts/src/lib.rs",
         "crates/app/tb-app/src/lib.rs",
@@ -61,7 +70,7 @@
     },
     {
       "id": "U4",
-      "title": "Sufficient task context with conflicts, supersession, and typed criteria",
+      "title": "Sufficient task context with conflicts, temporal claims, origin dedup, and typed criteria",
       "requirements": ["R4", "R7", "R8", "R14", "R26"],
       "states": {
         "specified": true,
@@ -71,11 +80,21 @@
         "rehearsed": true,
         "enabled": true
       },
+      "limits": [
+        "Criterion evaluation is deterministic phrase/exclusion/exact-unit quantity matching; semantic entailment and dwell-time intervals remain host-assessor responsibilities."
+      ],
       "paths": [
+        "crates/domain/tb-cognition/src/criterion.rs",
         "crates/domain/tb-cognition/src/claims.rs",
+        "crates/app/tb-app/src/context.rs",
         "crates/app/tb-app/src/lib.rs"
       ],
-      "tests": ["AE04-08"]
+      "tests": [
+        "criterion_evaluates_and_or_require_exclude_and_quantity",
+        "observed_at_blocks_retrospective_claims_and_deduplicates_ten_copy_origins",
+        "AE04-08",
+        "AE07-26"
+      ]
     },
     {
       "id": "U5",
@@ -89,6 +108,9 @@
         "rehearsed": true,
         "enabled": true
       },
+      "limits": [
+        "Uses labelled utf8_bytes_div_4 (exact=false) token estimator and marks full_task=unavailable; exact LLM tokenizer accounting and downstream provider egress hooks belong to the host."
+      ],
       "paths": [
         "crates/adapters/tb-mcp/src/lib.rs",
         "crates/adapters/tb-journal/src/audit_log.rs",
@@ -113,6 +135,9 @@
         "rehearsed": true,
         "enabled": true
       },
+      "limits": [
+        "Enforces monotonic Generation fences and live-disk SHA-256 verification on context release; does not persist cross-restart derivative caches or recall already-emitted bytes."
+      ],
       "paths": [
         "crates/domain/tb-search/src/lib.rs",
         "crates/app/tb-app/src/lib.rs",
@@ -133,20 +158,24 @@
         "wired": true,
         "tested": true,
         "rehearsed": true,
-        "enabled": true
+        "enabled": false
       },
+      "limits": [
+        "CLI '2brain analyze|fragility|diff' is always available, while MCP cognitive analytics (tb_analyze_topology, tb_detect_gaps, tb_orient) remain opt-in behind '--allow-cognitive'. Structural gaps are labelled as hypothesis findings (not_checked includes task_relevance/answerability/source_dependence)."
+      ],
       "paths": [
         "crates/domain/tb-cognition/src/lib.rs",
         "crates/domain/tb-cognition/src/evolution.rs"
       ],
       "tests": [
         "planted_barbell_identifies_bridge_gateway_communities_and_peel",
-        "dual_layer_gap_detector_finds_disconnected_lexical_twins_and_respects_negative_memory"
+        "dual_layer_gap_detector_finds_disconnected_lexical_twins_and_respects_negative_memory",
+        "AE07-26"
       ]
     },
     {
       "id": "U8",
-      "title": "Persistent review decisions and bounded investigation controller",
+      "title": "Persistent review decisions with reopening and bounded investigation controller",
       "requirements": ["R12", "R13"],
       "states": {
         "specified": true,
@@ -154,17 +183,23 @@
         "wired": true,
         "tested": true,
         "rehearsed": true,
-        "enabled": true
+        "enabled": false
       },
+      "limits": [
+        "InvestigationSession is wired via CLI '2brain task next-step' over persisted TaskPackets and scoped content hashes; MCP review tools (tb_detect_gaps, tb_record_decision) remain opt-in behind '--allow-cognitive', and no background host loop runs on the serving path."
+      ],
       "paths": [
         "crates/domain/tb-cognition/src/investigation.rs",
         "crates/domain/tb-cognition/src/lib.rs",
-        "crates/app/tb-app/src/lib.rs"
+        "crates/app/tb-app/src/lib.rs",
+        "crates/bin/two-brain/src/main.rs"
       ],
       "tests": [
         "controller_selects_cheapest_route_and_terminates_when_criterion_met",
         "stagnation_locks_route_until_material_dependency_changes",
-        "resume_retains_budget_and_cancellation_preserves_pending_reconciliation"
+        "resume_retains_budget_and_cancellation_preserves_pending_reconciliation",
+        "SEM-45",
+        "AE07-26"
       ]
     },
     {
@@ -177,8 +212,11 @@
         "wired": true,
         "tested": true,
         "rehearsed": true,
-        "enabled": true
+        "enabled": false
       },
+      "limits": [
+        "Opt-in per workspace via explicit '2brain outcomes enable <workspace>' fence; default workspaces start unfenced until an operator records an enablement and backup/restore decision."
+      ],
       "paths": [
         "crates/adapters/tb-journal/src/outcome_registry.rs",
         "crates/adapters/tb-journal/src/outcome_journal.rs",
@@ -196,8 +234,11 @@
         "wired": true,
         "tested": true,
         "rehearsed": true,
-        "enabled": true
+        "enabled": false
       },
+      "limits": [
+        "CLI '2brain task' is always available, while MCP workflow tools (tb_task_checkpoint/resume/list) remain opt-in behind '--allow-workflows' by launch policy."
+      ],
       "paths": [
         "crates/domain/tb-contracts/src/task.rs",
         "crates/adapters/tb-journal/src/task_packets.rs",
@@ -220,8 +261,11 @@
         "wired": true,
         "tested": true,
         "rehearsed": true,
-        "enabled": true
+        "enabled": false
       },
+      "limits": [
+        "CLI '2brain procedure run' is available with explicit '--grant' flags; MCP 'tb_run_procedure' remains opt-in behind '--allow-workflows' and requires caller-held launch grants."
+      ],
       "paths": [
         "crates/app/tb-app/src/procedures.rs",
         "crates/adapters/tb-mcp/src/lib.rs",
@@ -245,6 +289,9 @@
         "rehearsed": true,
         "enabled": true
       },
+      "limits": [
+        "Rehearsed on Linux x86_64 with systemd unit and SHA-256 manifest verification; non-Linux host service profiles are not claimed as rehearsed."
+      ],
       "paths": [
         "crates/bin/two-brain/src/backup.rs",
         "crates/bin/two-brain/src/main.rs",
@@ -269,7 +316,9 @@
         "rehearsed": true,
         "enabled": false
       },
-      "notes": "G5 promotion evaluator shipped and rehearsed via '2brain experiment evaluate-lesson'; live auto-promotion stays disabled until production holdout episodes accumulate.",
+      "limits": [
+        "G5 promotion evaluator is shipped and rehearsed via '2brain experiment evaluate-lesson'; live auto-promotion remains disabled until production holdout episodes accumulate."
+      ],
       "paths": [
         "crates/domain/tb-cognition/src/experience.rs",
         "crates/bin/two-brain/src/main.rs",
@@ -296,9 +345,12 @@
         "rehearsed": true,
         "enabled": false
       },
-      "notes": "G5 paired experiment evaluator, diagnostic origin-dedup PPR solver, and feature-gated hybrid reranker (--features hybrid-rerank) shipped via '2brain experiment evaluate-arm|ppr|hybrid-eval'; optional serving arms remain disabled by default.",
+      "limits": [
+        "G5 paired experiment evaluator, replay-ranker, origin-dedup PPR solver, and feature-gated F16 hybrid reranker (--features hybrid-rerank) are shipped; optional serving arms remain disabled by default pending G5 evidence."
+      ],
       "paths": [
         "crates/domain/tb-cognition/src/experiment.rs",
+        "crates/domain/tb-cognition/src/replay.rs",
         "crates/domain/tb-search/src/hybrid.rs",
         "crates/bin/two-brain/src/main.rs",
         "tools/eval/run_u14_experiments.py",

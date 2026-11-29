@@ -8,8 +8,9 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use tb_cognition::{
-    ClaimRecord, CochangeConfig, CochangeEdge, OrthogonalSlotCandidate, PprConfig,
-    SolverStopReason, audit_contradictions as run_contradictions, compute_cochange_edges,
+    ClaimRecord, CochangeConfig, CochangeEdge, CriterionFragment, CriterionSpec,
+    OrthogonalSlotCandidate, PprConfig, SolverStopReason,
+    audit_contradictions as run_contradictions, compute_cochange_edges, evaluate_criterion,
     run_kernel_seeded_ppr_with_cochange, select_orthogonal_slots,
 };
 use tb_contracts::{Assessment, Generation, Locator, RevisionDigest};
@@ -19,7 +20,9 @@ use tb_search::{
 };
 use tb_syntax::{Anchor, tokenize};
 
-use crate::{App, AppError, IndexedFile, VaultSnapshot, WorkspaceStore, extract_claims, file_stem};
+use crate::{
+    App, AppError, IndexedFile, VaultSnapshot, WorkspaceStore, extract_claims_scoped, file_stem,
+};
 
 /// Context assembly strategy (`v2` default, `v2_cochange` adding offline Git co-change PPR
 /// edges, and `baseline` for legacy lexical-only paired G5 A/B).
@@ -63,6 +66,7 @@ pub struct ContextOptions<'a> {
     pub max_tokens: Option<usize>,
     pub if_none_match: Option<&'a str>,
     pub strategy: ContextStrategy,
+    pub criterion: Option<&'a CriterionSpec>,
 }
 
 struct SelectedCandidate {
@@ -101,11 +105,17 @@ impl<W: WorkspaceStore> App<W> {
             max_tokens: None,
             if_none_match: None,
             strategy: ContextStrategy::V2,
+            criterion: None,
         })
     }
 
-    /// `tb_context` with full v2 controls (`max_tokens`, `if_none_match` ETag delta, `strategy`).
+    /// `tb_context` with full v2 controls (`max_tokens`, `if_none_match` ETag delta, `strategy`,
+    /// and optional caller-supplied `criterion`).
     pub fn context_with_options(&self, opts: ContextOptions<'_>) -> Result<Value, AppError> {
+        // Fail closed on invalid caller-supplied criterion BEFORE touching snapshots or disk (U4/R7).
+        if let Some(spec) = opts.criterion {
+            spec.validate().map_err(AppError::InvalidArguments)?;
+        }
         match self.assemble_context_once(&opts) {
             Ok(v) => Ok(v),
             Err(AppError::SnapshotStale) => {
@@ -268,11 +278,13 @@ impl<W: WorkspaceStore> App<W> {
         let mut any_note_truncated = truncated_by_limit;
         let mut fragments: Vec<Value> = Vec::new();
         let mut frag_chars: Vec<usize> = Vec::new();
+        let mut frag_bytes: Vec<usize> = Vec::new();
         let mut frag_locs: Vec<Locator> = Vec::new();
         let mut etag_frags: Vec<(String, String, String, &'static str, &'static str)> = Vec::new();
         let mut selected_locators: BTreeSet<Locator> = BTreeSet::new();
         let mut neighbor_set: BTreeSet<Locator> = BTreeSet::new();
         let mut used_chars = 0usize;
+        let mut used_utf8_bytes = 0usize;
 
         for (slot_idx, cand) in selected.into_iter().enumerate() {
             let remaining = total_char_budget.saturating_sub(used_chars);
@@ -317,7 +329,9 @@ impl<W: WorkspaceStore> App<W> {
                     any_note_truncated = true;
                 }
                 let wlen = window.chars().count();
+                let wbytes = window.len();
                 used_chars = used_chars.saturating_add(wlen);
+                used_utf8_bytes = used_utf8_bytes.saturating_add(wbytes);
                 // NB4: collect a wider 1-hop neighborhood before repo-filtering so cross-repo
                 // neighbors cannot crowd out valid same-repo neighbors under the cap.
                 if let Some(sub) = snap
@@ -337,6 +351,7 @@ impl<W: WorkspaceStore> App<W> {
                 selected_locators.insert(file.locator.clone());
                 frag_locs.push(file.locator.clone());
                 frag_chars.push(wlen);
+                frag_bytes.push(wbytes);
                 etag_frags.push((
                     file.locator.repo.clone(),
                     file.locator.path.clone(),
@@ -361,21 +376,9 @@ impl<W: WorkspaceStore> App<W> {
             }
         }
 
-        // Issue #7 D03/D04/R14 + Rule #18: scope claim extraction strictly to authorized `repo`
-        // so revoked/cross-repo paths never leak into companion discovery or conflict summaries.
-        let scoped_claims: Vec<ClaimRecord> = extract_claims(&snap)
-            .into_iter()
-            .filter(|c| repo.is_none_or(|r| c.locator.repo == r))
-            .map(|mut c| {
-                if let Some(r) = repo {
-                    c.conflicts_with.retain(|loc| loc.repo == r);
-                    c.supersedes.retain(|loc| loc.repo == r);
-                    c.ambiguous_references
-                        .retain(|amb| amb.candidates.iter().all(|loc| loc.repo == r));
-                }
-                c
-            })
-            .collect();
+        // Issue #7 D03/D04/R14 + Rule #18 / Rule #30: scope claim extraction strictly to
+        // authorized `repo` BEFORE resolving `conflicts_with`/`supersedes` and `is_claim_relevant`.
+        let scoped_claims: Vec<ClaimRecord> = extract_claims_scoped(&snap, repo);
 
         // Pass 1: discover claim keys and both ends of conflict/supersession relations touching
         // selected fragments (plus opposite-polarity peers sharing a claim_key).
@@ -437,8 +440,10 @@ impl<W: WorkspaceStore> App<W> {
                     etag_frags.remove(evict_idx);
                     let removed_loc = frag_locs.remove(evict_idx);
                     let removed_chars = frag_chars.remove(evict_idx);
+                    let removed_bytes = frag_bytes.remove(evict_idx);
                     selected_locators.remove(&removed_loc);
                     used_chars = used_chars.saturating_sub(removed_chars);
+                    used_utf8_bytes = used_utf8_bytes.saturating_sub(removed_bytes);
                     any_note_truncated = true;
                 } else {
                     omitted_companions += 1;
@@ -478,11 +483,14 @@ impl<W: WorkspaceStore> App<W> {
                     ex
                 };
                 let wlen = window.chars().count();
+                let wbytes = window.len();
                 used_chars = used_chars.saturating_add(wlen);
+                used_utf8_bytes = used_utf8_bytes.saturating_add(wbytes);
                 let sha_hex = file.sha256.to_hex();
                 selected_locators.insert(file.locator.clone());
                 frag_locs.push(file.locator.clone());
                 frag_chars.push(wlen);
+                frag_bytes.push(wbytes);
                 etag_frags.push((
                     file.locator.repo.clone(),
                     file.locator.path.clone(),
@@ -539,7 +547,8 @@ impl<W: WorkspaceStore> App<W> {
         let (rationale_hints, rationale_etag_keys) =
             self.project_rationale_hints(&snap, &selected_locators, repo)?;
 
-        let estimated_tokens = used_chars.div_ceil(4);
+        let estimated_tokens = used_utf8_bytes.div_ceil(4);
+        let criterion_sha256 = opts.criterion.map(CriterionSpec::canonical_sha256);
         let etag = compute_context_etag(
             gen_before,
             feedback_rev,
@@ -549,6 +558,7 @@ impl<W: WorkspaceStore> App<W> {
             max_notes,
             max_chars,
             max_tokens_clamped,
+            criterion_sha256.as_deref(),
             &etag_frags,
             &conflict_summaries,
             &supersession_summaries,
@@ -586,7 +596,12 @@ impl<W: WorkspaceStore> App<W> {
                         "max_chars_per_note": max_chars,
                         "max_tokens": max_tokens_clamped,
                         "used_chars": 0,
+                        "utf8_bytes": 0,
                         "estimated_tokens": 0,
+                        "estimator": "utf8_bytes_div_4",
+                        "estimator_version": 1,
+                        "exact": false,
+                        "full_task": "unavailable",
                         "saved_tokens": estimated_tokens,
                         "saved_notes": etag_frags.len(),
                         "saved_locators": saved_locators,
@@ -689,7 +704,36 @@ impl<W: WorkspaceStore> App<W> {
             }
         };
 
-        let criterion_satisfied = !fragments.is_empty();
+        let criterion_payload = match opts.criterion {
+            Some(spec) => {
+                let crit_frags: Vec<CriterionFragment<'_>> = fragments
+                    .iter()
+                    .filter_map(|f| {
+                        Some(CriterionFragment {
+                            repo: f.get("repo")?.as_str()?,
+                            path: f.get("path")?.as_str()?,
+                            sha256: f.get("sha256")?.as_str()?,
+                            text: f.get("text")?.as_str()?,
+                        })
+                    })
+                    .collect();
+                let assessment = evaluate_criterion(spec, &crit_frags, any_note_truncated)
+                    .map_err(AppError::InvalidArguments)?;
+                let mut val = serde_json::to_value(assessment)
+                    .map_err(|e| AppError::InvalidArguments(e.to_string()))?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("omitted_companions".into(), json!(omitted_companions));
+                }
+                val
+            }
+            None => json!({
+                "version": "2brain.criterion/v1",
+                "method": "none",
+                "sufficiency": "unknown",
+                "satisfied": false,
+                "omitted_companions": omitted_companions,
+            }),
+        };
         Ok(json!({
             "context": {
                 "query": query,
@@ -720,14 +764,14 @@ impl<W: WorkspaceStore> App<W> {
                     "max_chars_per_note": max_chars,
                     "max_tokens": max_tokens_clamped,
                     "used_chars": used_chars,
+                    "utf8_bytes": used_utf8_bytes,
                     "estimated_tokens": estimated_tokens,
+                    "estimator": "utf8_bytes_div_4",
+                    "estimator_version": 1,
+                    "exact": false,
+                    "full_task": "unavailable",
                 },
-                "criterion": {
-                    "version": "2brain.criterion/v1",
-                    "min_support": 1,
-                    "satisfied": criterion_satisfied,
-                    "omitted_companions": omitted_companions,
-                },
+                "criterion": criterion_payload,
                 "fragments": fragments,
                 "related_neighbors": neighbor_set.into_iter().take(10).collect::<Vec<_>>(),
                 "rationale_hints": rationale_hints,
@@ -1275,16 +1319,20 @@ fn pack_fragment_graded(
         };
         let header_chars = header_line.chars().count();
         let excerpt_budget = cap.saturating_sub(header_chars).max(60);
-        let snip = excerpt(body, terms, excerpt_budget);
+        let (snip, mut was_trunc) = if body_chars <= excerpt_budget {
+            (body.to_owned(), false)
+        } else {
+            (excerpt(body, terms, excerpt_budget), true)
+        };
         let mut combined = format!("{header_line}{snip}");
         if combined.chars().count() > cap {
             combined = combined.chars().take(cap).collect();
+            was_trunc = true;
         }
-        let was_trunc = body_chars > combined.chars().count();
         return ("L1", combined, was_trunc);
     }
 
-    // Tier L2: peripheral slots get compact metadata + structural counts.
+    // Tier L2: peripheral slots get compact metadata + structural counts (body omitted).
     let cap = 180usize.min(remaining_chars.max(48));
     let dtype = file.declared_type.as_deref().unwrap_or("note");
     let desc = file
@@ -1301,7 +1349,7 @@ fn pack_fragment_graded(
     let link_count = file.doc.wikilinks.len();
     let raw = format!("[{dtype}] {desc} (headings={heading_count}, links={link_count})");
     let packed: String = raw.chars().take(cap).collect();
-    let was_trunc = body_chars > packed.chars().count();
+    let was_trunc = !body.trim().is_empty() || raw.chars().count() > cap;
     ("L2", packed, was_trunc)
 }
 
@@ -1315,6 +1363,7 @@ fn compute_context_etag(
     max_notes: usize,
     max_chars: usize,
     max_tokens: Option<usize>,
+    criterion_sha256: Option<&str>,
     frags: &[(String, String, String, &str, &str)],
     conflicts: &[String],
     supersessions: &[String],
@@ -1343,6 +1392,13 @@ fn compute_context_etag(
         Some(mt) => {
             buf.push(1);
             buf.extend_from_slice(&(mt as u64).to_le_bytes());
+        }
+        None => buf.push(0),
+    }
+    match criterion_sha256 {
+        Some(sha) => {
+            buf.push(1);
+            push_lp(&mut buf, sha);
         }
         None => buf.push(0),
     }
@@ -1561,6 +1617,7 @@ mod tests {
                 max_tokens: None,
                 if_none_match: None,
                 strategy: ContextStrategy::Baseline,
+                criterion: None,
             })
             .unwrap();
         let base_paths: Vec<&str> = base["context"]["fragments"]
@@ -1585,6 +1642,7 @@ mod tests {
                 max_tokens: Some(400),
                 if_none_match: None,
                 strategy: ContextStrategy::V2,
+                criterion: None,
             })
             .unwrap();
         let frags = v2["context"]["fragments"].as_array().unwrap();
@@ -1624,6 +1682,7 @@ mod tests {
                 max_tokens: Some(400),
                 if_none_match: Some(&etag),
                 strategy: ContextStrategy::V2,
+                criterion: None,
             })
             .unwrap();
         assert_eq!(delta["context"]["not_modified"], json!(true));
@@ -1644,6 +1703,7 @@ mod tests {
                 max_tokens: Some(400),
                 if_none_match: Some(&etag),
                 strategy: ContextStrategy::V2,
+                criterion: None,
             })
             .unwrap();
         assert_eq!(refreshed["context"]["not_modified"], json!(false));
@@ -1711,6 +1771,7 @@ mod tests {
                 max_tokens: Some(400),
                 if_none_match: None,
                 strategy: ContextStrategy::V2,
+                criterion: None,
             })
             .unwrap();
         let c_frags = claim_ctx["context"]["fragments"].as_array().unwrap();
@@ -1732,6 +1793,7 @@ mod tests {
                 max_tokens: None,
                 if_none_match: None,
                 strategy: ContextStrategy::V2,
+                criterion: None,
             })
             .unwrap();
         assert_eq!(
@@ -1762,6 +1824,7 @@ mod tests {
                 max_tokens: None,
                 if_none_match: Some(&etag_before_fb),
                 strategy: ContextStrategy::V2,
+                criterion: None,
             })
             .unwrap();
         assert_eq!(after_fb["context"]["not_modified"], json!(false));
@@ -1773,5 +1836,86 @@ mod tests {
         assert_eq!(fb_frags.len(), 1);
         assert_eq!(fb_frags[0]["path"].as_str(), Some("bridge-1.md"));
         assert_eq!(fb_frags[0]["origin"].as_str(), Some("feedback"));
+
+        // 9. Caller-supplied typed criterion (U4/R7/R26): full bundle certifies sufficient,
+        //    no criterion stays honest `unknown`/`satisfied: false`, criterion change busts ETag,
+        //    and invalid criterion fails closed before reading disk.
+        assert_eq!(
+            claim_ctx["context"]["criterion"]["method"].as_str(),
+            Some("none")
+        );
+        assert_eq!(
+            claim_ctx["context"]["criterion"]["sufficiency"].as_str(),
+            Some("unknown")
+        );
+        assert_eq!(claim_ctx["context"]["criterion"]["satisfied"], json!(false));
+        assert_eq!(
+            claim_ctx["context"]["budget"]["estimator"].as_str(),
+            Some("utf8_bytes_div_4")
+        );
+        assert_eq!(claim_ctx["context"]["budget"]["exact"], json!(false));
+
+        let spec = CriterionSpec {
+            id: "tls-check".into(),
+            revision: "r1".into(),
+            alternatives: vec![tb_cognition::CriterionAlternative {
+                id: "rule-plus-exception".into(),
+                atoms: vec![
+                    tb_cognition::CriterionAtom {
+                        id: "rule".into(),
+                        text: "Strict TLS policy".into(),
+                        effect: tb_cognition::AtomEffect::Require,
+                        quantity: None,
+                    },
+                    tb_cognition::CriterionAtom {
+                        id: "exc".into(),
+                        text: "Loopback exception".into(),
+                        effect: tb_cognition::AtomEffect::Require,
+                        quantity: None,
+                    },
+                ],
+            }],
+        };
+        let with_crit = claim_app
+            .context_with_options(ContextOptions {
+                query: "strict tls policy",
+                repo: Some("vault"),
+                max_notes: 5,
+                max_chars_per_note: 1200,
+                max_tokens: None,
+                if_none_match: None,
+                strategy: ContextStrategy::V2,
+                criterion: Some(&spec),
+            })
+            .unwrap();
+        assert_eq!(
+            with_crit["context"]["criterion"]["sufficiency"].as_str(),
+            Some("sufficient")
+        );
+        assert_eq!(with_crit["context"]["criterion"]["satisfied"], json!(true));
+        assert_ne!(
+            with_crit["context"]["etag"], claim_ctx["context"]["etag"],
+            "changing criterion must change ETag"
+        );
+
+        let bad_spec = CriterionSpec {
+            id: String::new(),
+            revision: "r1".into(),
+            alternatives: vec![],
+        };
+        assert!(
+            claim_app
+                .context_with_options(ContextOptions {
+                    query: "strict tls policy",
+                    repo: Some("vault"),
+                    max_notes: 5,
+                    max_chars_per_note: 1200,
+                    max_tokens: None,
+                    if_none_match: None,
+                    strategy: ContextStrategy::V2,
+                    criterion: Some(&bad_spec),
+                })
+                .is_err()
+        );
     }
 }

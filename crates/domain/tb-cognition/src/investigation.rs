@@ -276,7 +276,7 @@ impl InvestigationSession {
         let mut missing_cap: Option<String> = None;
         let mut last_exhausted_fp: Option<String> = None;
         let mut best: Option<(&CandidateRoute, String)> = None;
-        let mut affordable_found = false;
+        let mut saw_unaffordable = false;
 
         for cand in candidates {
             // Skip routes that cannot address any remaining unmet obligation (if targets declared).
@@ -306,9 +306,9 @@ impl InvestigationSession {
                 .budget
                 .can_afford(1, cand.estimated_calls.max(1), cand.estimated_tokens)
             {
+                saw_unaffordable = true;
                 continue;
             }
-            affordable_found = true;
             let replace = match &best {
                 None => true,
                 Some((cur, _)) => {
@@ -335,7 +335,7 @@ impl InvestigationSession {
             TerminationReason::RouteExhausted { fingerprint: fp }
         } else if let Some(cap) = missing_cap {
             TerminationReason::MissingCapability { capability: cap }
-        } else if !affordable_found && !candidates.is_empty() {
+        } else if saw_unaffordable {
             TerminationReason::BudgetExhausted
         } else {
             TerminationReason::NoPermittedRoute
@@ -538,6 +538,24 @@ mod tests {
         assert_eq!(
             resumed.decide_next(&[], false),
             ControllerDecision::Stop(TerminationReason::BudgetExhausted)
+        );
+
+        // B7 regression: candidates targeting only unrelated obligations must stop with
+        // NoPermittedRoute (NOT BudgetExhausted) while budget remains.
+        let mut sess2 = InvestigationSession::new(
+            "task-4",
+            "crit/v1",
+            "policy-local",
+            1,
+            ["needed_ob".to_owned()],
+            InvestigationBudget::new(3, 3, 1000),
+        );
+        assert_eq!(
+            sess2.decide_next(
+                &[sample_route("tb_search", "q=other", 100, "already_done")],
+                false
+            ),
+            ControllerDecision::Stop(TerminationReason::NoPermittedRoute)
         );
     }
 }
