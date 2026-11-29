@@ -310,7 +310,19 @@ impl SchemaRegistry {
         expr: &FieldTypeExpr,
         val: &FrontmatterValue,
     ) -> Result<(), String> {
-        self.validate_value(from_repo, expr, val)
+        self.validate_field_value_scoped(from_repo, expr, val, None)
+    }
+
+    /// Validate a field value under optional Rule #18 `scope_repo` confinement, refusing to
+    /// resolve embedded `TypeRef`s or inherited parent fields declared outside `scope_repo`.
+    pub fn validate_field_value_scoped(
+        &self,
+        from_repo: &str,
+        expr: &FieldTypeExpr,
+        val: &FrontmatterValue,
+        scope_repo: Option<&str>,
+    ) -> Result<(), String> {
+        self.validate_value_scoped(from_repo, expr, val, scope_repo)
     }
 
     /// Resolve a type reference (`name` or `name::repo`) visible from `from_repo`.
@@ -347,12 +359,27 @@ impl SchemaRegistry {
         repo: &str,
         name: &str,
     ) -> Result<BTreeMap<String, FieldSpec>, String> {
+        self.effective_fields_scoped(repo, name, None)
+    }
+
+    /// Collect effective fields for `(repo, name)` under optional Rule #18 `scope_repo`
+    /// confinement, stopping `extends` inheritance traversal whenever a parent type belongs to
+    /// a repository outside `scope_repo`.
+    pub fn effective_fields_scoped(
+        &self,
+        repo: &str,
+        name: &str,
+        scope_repo: Option<&str>,
+    ) -> Result<BTreeMap<String, FieldSpec>, String> {
         let mut chain = Vec::new();
         let mut visited = BTreeSet::new();
         let mut cur_repo = repo.to_owned();
         let mut cur_name = name.to_owned();
 
         loop {
+            if scope_repo.is_some_and(|allowed| cur_repo != allowed) {
+                break;
+            }
             if !visited.insert((cur_repo.clone(), cur_name.clone())) {
                 return Err(format!("type inheritance cycle involving '{cur_name}'"));
             }
@@ -363,6 +390,11 @@ impl SchemaRegistry {
             let Some((ref p_name, ref p_repo)) = def.extends else {
                 break;
             };
+            if let (Some(allowed), Some(explicit)) = (scope_repo, p_repo.as_deref())
+                && explicit != allowed
+            {
+                break;
+            }
             let ref_str = match p_repo {
                 Some(r) => format!("{p_name}::{r}"),
                 None => p_name.clone(),
@@ -370,6 +402,9 @@ impl SchemaRegistry {
             let Some(parent) = self.resolve(&cur_repo, &ref_str) else {
                 break;
             };
+            if scope_repo.is_some_and(|allowed| parent.repo != allowed) {
+                break;
+            }
             cur_repo = parent.repo.clone();
             cur_name = parent.name.clone();
         }
@@ -490,8 +525,20 @@ impl SchemaRegistry {
         expr: &FieldTypeExpr,
         val: &FrontmatterValue,
     ) -> Result<(), String> {
+        self.validate_value_scoped(from_repo, expr, val, None)
+    }
+
+    fn validate_value_scoped(
+        &self,
+        from_repo: &str,
+        expr: &FieldTypeExpr,
+        val: &FrontmatterValue,
+        scope_repo: Option<&str>,
+    ) -> Result<(), String> {
         match expr.cardinality {
-            Cardinality::Single => self.validate_base(from_repo, &expr.base, val),
+            Cardinality::Single => {
+                self.validate_base_scoped(from_repo, &expr.base, val, scope_repo)
+            }
             Cardinality::List | Cardinality::NonEmptyList => {
                 let FrontmatterValue::Seq(items) = val else {
                     return Err("expected a list".to_owned());
@@ -500,18 +547,19 @@ impl SchemaRegistry {
                     return Err("expected a non-empty list".to_owned());
                 }
                 for item in items {
-                    self.validate_base(from_repo, &expr.base, item)?;
+                    self.validate_base_scoped(from_repo, &expr.base, item, scope_repo)?;
                 }
                 Ok(())
             }
         }
     }
 
-    fn validate_base(
+    fn validate_base_scoped(
         &self,
         from_repo: &str,
         base: &BaseType,
         val: &FrontmatterValue,
+        scope_repo: Option<&str>,
     ) -> Result<(), String> {
         match base {
             BaseType::String => match val {
@@ -539,22 +587,43 @@ impl SchemaRegistry {
                 let FrontmatterValue::Map(map) = val else {
                     return Err(format!("expected object matching type '{name}'"));
                 };
+                if let (Some(allowed), Some(explicit)) = (scope_repo, repo.as_deref())
+                    && explicit != allowed
+                {
+                    return Err(
+                        "policy/revoked: embedded type reference targets out-of-scope repository"
+                            .to_owned(),
+                    );
+                }
                 let ref_str = match repo {
                     Some(r) => format!("{name}::{r}"),
                     None => name.clone(),
                 };
-                if let Some(nested) = self.resolve(from_repo, &ref_str)
-                    && let Ok(nfields) = self.effective_fields(&nested.repo, &nested.name)
-                {
-                    for (k, spec) in &nfields {
-                        match map.get(k) {
-                            None | Some(FrontmatterValue::Null) if !spec.optional => {
-                                return Err(format!("nested '{name}' missing required '{k}'"));
+                if let Some(nested) = self.resolve(from_repo, &ref_str) {
+                    if scope_repo.is_some_and(|allowed| nested.repo != allowed) {
+                        return Err(
+                            "policy/revoked: embedded type resolves outside authorized repository scope"
+                                .to_owned(),
+                        );
+                    }
+                    if let Ok(nfields) =
+                        self.effective_fields_scoped(&nested.repo, &nested.name, scope_repo)
+                    {
+                        for (k, spec) in &nfields {
+                            match map.get(k) {
+                                None | Some(FrontmatterValue::Null) if !spec.optional => {
+                                    return Err(format!("nested '{name}' missing required '{k}'"));
+                                }
+                                Some(nv) if !matches!(nv, FrontmatterValue::Null) => {
+                                    self.validate_value_scoped(
+                                        &nested.repo,
+                                        &spec.expr,
+                                        nv,
+                                        scope_repo,
+                                    )?;
+                                }
+                                _ => {}
                             }
-                            Some(nv) if !matches!(nv, FrontmatterValue::Null) => {
-                                self.validate_value(&nested.repo, &spec.expr, nv)?;
-                            }
-                            _ => {}
                         }
                     }
                 }
@@ -762,5 +831,66 @@ mod tests {
         assert_eq!(diags.len(), 2);
         assert!(diags.iter().any(|d| d.code == "missing-required-field"));
         assert!(diags.iter().any(|d| d.code == "invalid-field-value"));
+    }
+
+    #[test]
+    fn scoped_effective_fields_and_validation_block_cross_repo_extends_and_embedded_refs() {
+        let mut reg = SchemaRegistry::new();
+        reg.add_dep("public", "revoked");
+        reg.insert(
+            parse_type_def(
+                "revoked",
+                "secret_base",
+                "fields:\n  secret_clearance: [top_secret, classified]\n",
+            )
+            .unwrap(),
+        );
+        reg.insert(
+            parse_type_def(
+                "revoked",
+                "secret_struct",
+                "fields:\n  secret_token: [alpha_secret, beta_secret]\n",
+            )
+            .unwrap(),
+        );
+        reg.insert(
+            parse_type_def(
+                "public",
+                "pub_child",
+                "extends: secret_base::revoked\nfields:\n  title: String\n  meta: secret_struct::revoked\n  meta_unqual: secret_struct\n",
+            )
+            .unwrap(),
+        );
+
+        // Unscoped still sees inherited parent field.
+        let unscoped = reg.effective_fields("public", "pub_child").unwrap();
+        assert!(unscoped.contains_key("secret_clearance"));
+
+        // Scoped to "public" stops extends traversal at repo boundary — zero revoked fields leaked!
+        let scoped = reg
+            .effective_fields_scoped("public", "pub_child", Some("public"))
+            .unwrap();
+        assert!(scoped.contains_key("title"));
+        assert!(
+            !scoped.contains_key("secret_clearance"),
+            "Rule #18: effective_fields_scoped leaked revoked parent field"
+        );
+
+        // Embedded TypeRef validation (both qualified and unqualified) refuses crossing into `revoked`
+        // and leaks zero revoked enum variants or required field names.
+        let empty_map = FrontmatterValue::Map(BTreeMap::new());
+        for field_name in ["meta", "meta_unqual"] {
+            let err = reg
+                .validate_field_value_scoped(
+                    "public",
+                    &scoped[field_name].expr,
+                    &empty_map,
+                    Some("public"),
+                )
+                .unwrap_err();
+            assert!(err.contains("policy/revoked"), "got: {err}");
+            assert!(!err.contains("secret_token"));
+            assert!(!err.contains("alpha_secret"));
+        }
     }
 }

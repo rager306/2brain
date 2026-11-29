@@ -11,6 +11,7 @@ Validates `tools/capabilities.json`:
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import re
 import sys
@@ -123,6 +124,52 @@ def validate_capabilities(repo_root: Path, cap_file: Path) -> list[str]:
     return errors
 
 
+def count_semantic_scenarios(repo_root: Path) -> int | None:
+    capture_py = repo_root / "tools" / "semantic" / "capture.py"
+    if not capture_py.exists():
+        return None
+    tree = ast.parse(capture_py.read_text(encoding="utf-8"), filename=str(capture_py))
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "CASES":
+                    if isinstance(node.value, (ast.List, ast.Tuple)):
+                        return len(node.value.elts)
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "CASES"
+            and isinstance(node.value, (ast.List, ast.Tuple))
+        ):
+            return len(node.value.elts)
+    return None
+
+
+def validate_doc_semantic_parity(repo_root: Path) -> list[str]:
+    errors: list[str] = []
+    expected = count_semantic_scenarios(repo_root)
+    if expected is None:
+        return ["failed to parse CASES list from tools/semantic/capture.py"]
+
+    case_re = re.compile(r"\b(\d+)\s+cases\s*\+\s*SEM-48\b")
+    for rel in ("README.md", "crates/bin/two-brain/src/guide.rs"):
+        doc_path = repo_root / rel
+        if not doc_path.exists():
+            errors.append(f"missing doc parity target '{rel}'")
+            continue
+        text = doc_path.read_text(encoding="utf-8")
+        matches = [int(m.group(1)) for m in case_re.finditer(text)]
+        if not matches:
+            errors.append(
+                f"{rel}: expected '<N> cases + SEM-48' semantic suite count reference (expected {expected})"
+            )
+        elif any(n != expected for n in matches):
+            errors.append(
+                f"{rel}: semantic suite count mismatch {matches} != {expected} (ground truth in tools/semantic/capture.py)"
+            )
+    return errors
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Validate 2brain capabilities.json evidence")
     parser.add_argument(
@@ -135,6 +182,7 @@ def main() -> int:
     repo_root = Path(__file__).resolve().parent.parent
     cap_file = repo_root / args.file
     errors = validate_capabilities(repo_root, cap_file)
+    errors.extend(validate_doc_semantic_parity(repo_root))
     if errors:
         print(f"capabilities check FAILED ({len(errors)} error(s)):", file=sys.stderr)
         for err in errors:
@@ -146,9 +194,11 @@ def main() -> int:
     impl_count = sum(1 for u in units if u["states"]["implemented"])
     tested_count = sum(1 for u in units if u["states"]["tested"])
     enabled_count = sum(1 for u in units if u["states"]["enabled"])
+    scenarios = count_semantic_scenarios(repo_root)
     print(
         f"capabilities ok: {len(units)} units validated "
-        f"(implemented={impl_count}, tested={tested_count}, enabled={enabled_count})"
+        f"(implemented={impl_count}, tested={tested_count}, enabled={enabled_count}, "
+        f"semantic_cases={scenarios})"
     )
     return 0
 

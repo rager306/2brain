@@ -12,13 +12,177 @@
 //! - If all steps commit cleanly but any postcondition fails, `operation_outcome == "committed"`,
 //!   `postcondition_outcome == "failed"`, and `verified_success == false`.
 
-use serde::{Deserialize, Serialize};
-use tb_contracts::{Locator, RevisionDigest, TaskPacket};
+use std::collections::HashSet;
 
-use crate::{App, AppError, LinkResolution, WorkspaceStore};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tb_cognition::{
+    CandidateRoute, ControllerDecision, InvestigationBudget, InvestigationSession,
+    TerminationReason,
+};
+use tb_contracts::{Locator, RevisionDigest, TaskPacket, TaskStatus};
+
+use crate::{App, AppError, LinkResolution, VaultSnapshot, WorkspaceStore};
 
 pub const PROCEDURE_SCHEMA_VERSION: &str = "2brain.procedure/v1";
 pub const RUN_RECEIPT_SCHEMA_VERSION: &str = "2brain.run-receipt/v1";
+pub const INVESTIGATION_STEP_SCHEMA_VERSION: &str = "2brain.investigation-step/v1";
+
+/// Options for evaluating the next bounded investigation step over a persisted [`TaskPacket`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TaskNextStepOptions<'a> {
+    pub source_generation: Option<u64>,
+    pub policy_digest: &'a str,
+    pub cancelled: bool,
+}
+
+/// Shared pure-application evaluator for `2brain task next-step` and MCP `tb_task_next_step` (`U8`/`R13`/`CV1`).
+///
+/// Enforces:
+/// - non-empty `route_kind` on every candidate
+/// - existence of every declared `scope_repos` member in `snap.members`
+/// - content-bound `source_generation` scoped to `pkt.scope_repos` when omitted
+/// - sorted `scope_repos` bound into `scope_policy_digest`
+/// - unconditional `PendingReconciliation` blocking via `TaskPacket::has_unresolved_pending_operations`
+pub fn evaluate_task_next_step(
+    snap: &VaultSnapshot,
+    pkt: &TaskPacket,
+    candidates: &[CandidateRoute],
+    opts: TaskNextStepOptions<'_>,
+) -> Result<Value, AppError> {
+    if let Some((idx, _)) = candidates
+        .iter()
+        .enumerate()
+        .find(|(_, c)| c.route_kind.trim().is_empty())
+    {
+        return Err(AppError::InvalidArguments(format!(
+            "candidates[{idx}].route_kind must be non-empty"
+        )));
+    }
+
+    for repo in &pkt.scope_repos {
+        if !snap.members.contains_key(repo) {
+            return Err(AppError::InvalidArguments(format!(
+                "task scope_repo '{repo}' does not exist in workspace"
+            )));
+        }
+    }
+
+    let resolved_gen = match opts.source_generation {
+        Some(g) => g,
+        None => {
+            let mut buf = Vec::with_capacity(256);
+            buf.extend_from_slice(b"2brain.task-scope-gen/v1\0");
+            for (loc, file) in &snap.files {
+                if !pkt.scope_repos.is_empty() && !pkt.scope_repos.iter().any(|r| r == &loc.repo) {
+                    continue;
+                }
+                buf.extend_from_slice(&(loc.repo.len() as u64).to_le_bytes());
+                buf.extend_from_slice(loc.repo.as_bytes());
+                buf.extend_from_slice(&(loc.path.len() as u64).to_le_bytes());
+                buf.extend_from_slice(loc.path.as_bytes());
+                let hex = file.sha256.to_hex();
+                buf.extend_from_slice(hex.as_bytes());
+            }
+            let digest = RevisionDigest::of_bytes(&buf).to_hex();
+            u64::from_str_radix(&digest[..16], 16).unwrap_or(1)
+        }
+    };
+
+    let base_policy = if opts.policy_digest.trim().is_empty() {
+        "policy-local"
+    } else {
+        opts.policy_digest.trim()
+    };
+
+    // Bind sorted `pkt.scope_repos` into `scope_policy_digest` so scope changes always
+    // invalidate `rejected_routes` even with explicit `source_generation` (Rule #34).
+    let mut sorted_scope = pkt.scope_repos.clone();
+    sorted_scope.sort();
+    sorted_scope.dedup();
+    let effective_policy_digest = if sorted_scope.is_empty() {
+        base_policy.to_owned()
+    } else {
+        format!("{base_policy}|scope={}", sorted_scope.join(","))
+    };
+
+    let mut mandatory: Vec<String> = Vec::new();
+    mandatory.extend(pkt.unchecked_steps.iter().cloned());
+    mandatory.extend(pkt.completed_steps.iter().cloned());
+    if mandatory.is_empty() {
+        mandatory.extend(
+            pkt.obligations
+                .iter()
+                .map(|o| format!("{}={}", o.key, o.value)),
+        );
+    }
+
+    // TaskBudget tracks actions and tokens, not raw RPC call counts; keep calls unbounded
+    // so `estimated_calls > remaining_actions` does not trigger false `BudgetExhausted` (Rule #34).
+    let budget = InvestigationBudget {
+        max_actions: pkt.budget.max_actions,
+        max_calls: u32::MAX,
+        max_tokens: pkt.budget.max_tokens,
+        spent_actions: pkt.budget.spent_actions,
+        spent_calls: 0,
+        spent_tokens: pkt.budget.spent_tokens,
+    };
+
+    let mut session = InvestigationSession::new(
+        pkt.task_id.clone(),
+        pkt.criterion_revision.clone(),
+        effective_policy_digest,
+        resolved_gen,
+        mandatory,
+        budget,
+    );
+    let unchecked_set: HashSet<&str> = pkt.unchecked_steps.iter().map(String::as_str).collect();
+    for step in &pkt.completed_steps {
+        if !unchecked_set.contains(step.as_str()) {
+            session.resolved_obligations.insert(step.clone());
+        }
+    }
+    for fp in &pkt.rejected_routes {
+        session.exhausted_routes.insert(fp.clone());
+    }
+    session.pending_reconciliation = pkt.has_unresolved_pending_operations();
+
+    let effective_cancelled = opts.cancelled || pkt.status == TaskStatus::Cancelled;
+    let decision = if session.pending_reconciliation {
+        session.decide_next(candidates, effective_cancelled)
+    } else if pkt.status == TaskStatus::Completed && !effective_cancelled {
+        ControllerDecision::Stop(TerminationReason::CriterionMet)
+    } else {
+        session.decide_next(candidates, effective_cancelled)
+    };
+
+    let payload = match &decision {
+        ControllerDecision::Execute { route, fingerprint } => json!({
+            "schema_version": INVESTIGATION_STEP_SCHEMA_VERSION,
+            "task_id": pkt.task_id,
+            "task_revision": pkt.revision,
+            "source_generation": resolved_gen,
+            "decision": "execute",
+            "route": route,
+            "fingerprint": fingerprint,
+            "active_obligations": pkt.obligations,
+            "unmet_obligations": session.unmet_obligations(),
+            "budget": session.budget,
+        }),
+        ControllerDecision::Stop(reason) => json!({
+            "schema_version": INVESTIGATION_STEP_SCHEMA_VERSION,
+            "task_id": pkt.task_id,
+            "task_revision": pkt.revision,
+            "source_generation": resolved_gen,
+            "decision": "stop",
+            "stop_reason": reason,
+            "active_obligations": pkt.obligations,
+            "unmet_obligations": session.unmet_obligations(),
+            "budget": session.budget,
+        }),
+    };
+    Ok(payload)
+}
 
 /// Repository access restrictions enforced atomically inside [`TaskStorePort::checkpoint_task`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -221,7 +385,60 @@ impl<W: WorkspaceStore + 'static> App<W> {
         spec: &ProcedureSpec,
         held_grants: &[&str],
     ) -> Result<RunReceipt, AppError> {
+        self.run_procedure_scoped(spec, held_grants, None)
+    }
+
+    /// Execute a granted [`ProcedureSpec`] with optional Rule #18 repository scope confinement.
+    ///
+    /// When `scope_repo` is `Some(allowed)`, every step, every postcondition target, and every
+    /// `Postcondition::LinkResolves` wikilink resolution is strictly restricted to `allowed`.
+    pub fn run_procedure_scoped(
+        &self,
+        spec: &ProcedureSpec,
+        held_grants: &[&str],
+        scope_repo: Option<&str>,
+    ) -> Result<RunReceipt, AppError> {
         spec.validate()?;
+
+        // 0. Fail-closed Rule #18 scope check across all steps and postconditions.
+        if let Some(allowed) = scope_repo {
+            for step in &spec.steps {
+                let repo = match step {
+                    ProcedureStep::CreateFile { repo, .. }
+                    | ProcedureStep::WriteFile { repo, .. }
+                    | ProcedureStep::EditFile { repo, .. } => repo.as_str(),
+                };
+                if repo != allowed {
+                    return Err(AppError::InvalidArguments(format!(
+                        "policy/revoked: procedure step targets repository '{repo}' outside scope '{allowed}'"
+                    )));
+                }
+            }
+            for pc in &spec.postconditions {
+                let repo = match pc {
+                    Postcondition::FileExists { repo, .. }
+                    | Postcondition::ContainsText { repo, .. }
+                    | Postcondition::NotContainsText { repo, .. }
+                    | Postcondition::Sha256Matches { repo, .. }
+                    | Postcondition::ZeroDiagnostics { repo, .. }
+                    | Postcondition::LinkResolves { repo, .. } => repo.as_str(),
+                };
+                if repo != allowed {
+                    return Err(AppError::InvalidArguments(format!(
+                        "policy/revoked: procedure postcondition targets repository '{repo}' outside scope '{allowed}'"
+                    )));
+                }
+                if let Postcondition::LinkResolves { target, .. } = pc
+                    && let Some((_, explicit_repo)) = target.split_once("::")
+                    && explicit_repo.trim() != allowed
+                {
+                    let trimmed = explicit_repo.trim();
+                    return Err(AppError::InvalidArguments(format!(
+                        "policy/revoked: LinkResolves target '{target}' references repository '{trimmed}' outside scope '{allowed}'"
+                    )));
+                }
+            }
+        }
 
         // 1. Fail-closed launch/authority grant check (never conferred by note content).
         for req in &spec.required_grants {
@@ -551,23 +768,77 @@ impl<W: WorkspaceStore + 'static> App<W> {
                                             loc.repo, loc.path
                                         ),
                                     ),
-                                    Some(wl) => match snap.resolve_link(
-                                        &loc.repo,
-                                        &wl.target,
-                                        wl.repo.as_deref(),
-                                    ) {
-                                        LinkResolution::Resolved(dest) => (
-                                            "verified",
-                                            format!("resolved to {}/{}", dest.repo, dest.path),
-                                        ),
-                                        LinkResolution::Ambiguous(c) => (
-                                            "failed",
-                                            format!("ambiguous link ({} candidates)", c.len()),
-                                        ),
-                                        LinkResolution::Unresolved => {
-                                            ("failed", format!("unresolved link target '{target}'"))
+                                    Some(wl) => {
+                                        if let Some(allowed) = scope_repo
+                                            && wl.repo.as_deref().is_some_and(|r| r != allowed)
+                                        {
+                                            (
+                                                "failed",
+                                                format!(
+                                                    "policy/revoked: wikilink target '{target}' resolves outside scope '{allowed}'"
+                                                ),
+                                            )
+                                        } else {
+                                            match snap.resolve_link(
+                                                &loc.repo,
+                                                &wl.target,
+                                                wl.repo.as_deref(),
+                                            ) {
+                                                LinkResolution::Resolved(dest)
+                                                    if scope_repo.is_none_or(|allowed| {
+                                                        dest.repo == allowed
+                                                    }) =>
+                                                {
+                                                    (
+                                                        "verified",
+                                                        format!(
+                                                            "resolved to {}/{}",
+                                                            dest.repo, dest.path
+                                                        ),
+                                                    )
+                                                }
+                                                LinkResolution::Resolved(_) => (
+                                                    "failed",
+                                                    format!("unresolved link target '{target}'"),
+                                                ),
+                                                LinkResolution::Ambiguous(c) => {
+                                                    let scoped: Vec<Locator> = c
+                                                        .into_iter()
+                                                        .filter(|cand| {
+                                                            scope_repo.is_none_or(|allowed| {
+                                                                cand.repo == allowed
+                                                            })
+                                                        })
+                                                        .collect();
+                                                    match scoped.len() {
+                                                        0 => (
+                                                            "failed",
+                                                            format!(
+                                                                "unresolved link target '{target}'"
+                                                            ),
+                                                        ),
+                                                        1 => (
+                                                            "verified",
+                                                            format!(
+                                                                "resolved to {}/{}",
+                                                                scoped[0].repo, scoped[0].path
+                                                            ),
+                                                        ),
+                                                        n => (
+                                                            "failed",
+                                                            format!(
+                                                                "ambiguous link ({n} candidates)"
+                                                            ),
+                                                        ),
+                                                    }
+                                                }
+                                                LinkResolution::Unresolved => (
+                                                    "failed",
+                                                    format!("unresolved link target '{target}'"),
+                                                ),
+                                            }
                                         }
-                                    },
+                                    }
                                 }
                             }
                         },
@@ -806,5 +1077,360 @@ mod tests {
         assert_eq!(verified.operation_outcome, "committed");
         assert_eq!(verified.postcondition_outcome, "verified");
         assert!(verified.verified_success);
+    }
+
+    #[test]
+    fn evaluate_task_next_step_matches_cli_and_reopens_on_content_change() {
+        use crate::{IndexedFile, MemberMeta, VaultSnapshot};
+        use tb_contracts::{
+            PendingOperationRef, TASK_PACKET_SCHEMA_VERSION, TaskBudget, TaskObligation,
+        };
+
+        let make_snap = |body: &str| {
+            let loc = Locator::new("vault", "notes/a.md").unwrap();
+            let doc = tb_syntax::parse_document(body.as_bytes()).unwrap();
+            let sha = RevisionDigest::of_bytes(body.as_bytes());
+            let mut files = BTreeMap::new();
+            files.insert(
+                loc.clone(),
+                IndexedFile {
+                    locator: loc,
+                    size_bytes: body.len(),
+                    raw_text: body.to_owned(),
+                    sha256: sha,
+                    short_hash: WriteGuardHash::of_bytes(body.as_bytes()).to_hex(),
+                    declared_type: None,
+                    description: None,
+                    doc,
+                },
+            );
+            let mut members = BTreeMap::new();
+            members.insert(
+                "vault".to_owned(),
+                MemberMeta {
+                    repo: "vault".to_owned(),
+                    root: "/tmp/vault".to_owned(),
+                    role: "own".to_owned(),
+                    deps: Vec::new(),
+                },
+            );
+            VaultSnapshot {
+                generation: Generation(1),
+                members,
+                files,
+                ..VaultSnapshot::empty()
+            }
+        };
+
+        let snap1 = make_snap("# Note A\nVersion 1\n");
+        let snap2 = make_snap("# Note A\nVersion 2\n");
+
+        let mut pkt = TaskPacket {
+            schema_version: TASK_PACKET_SCHEMA_VERSION.to_owned(),
+            task_id: "inv-app-1".to_owned(),
+            revision: 1,
+            title: "Verify note".to_owned(),
+            status: TaskStatus::Open,
+            criterion_revision: "2brain.criterion/v1".to_owned(),
+            scope_repos: vec!["vault".to_owned()],
+            obligations: vec![TaskObligation {
+                key: "publish".to_owned(),
+                value: "false".to_owned(),
+                critical: true,
+            }],
+            budget: TaskBudget {
+                max_actions: 5,
+                spent_actions: 0,
+                max_tokens: 2000,
+                spent_tokens: 0,
+            },
+            completed_steps: Vec::new(),
+            unchecked_steps: vec!["verify_claim".to_owned()],
+            rejected_routes: Vec::new(),
+            pending_operations: Vec::new(),
+            evidence_digests: BTreeMap::new(),
+            updated_by: "tester".to_owned(),
+            updated_unix: 0,
+        };
+        let cands = vec![CandidateRoute {
+            route_kind: "tb_search".to_owned(),
+            route_params: "q=version".to_owned(),
+            estimated_calls: 1,
+            estimated_tokens: 100,
+            permitted: true,
+            missing_capability: None,
+            targets: vec!["verify_claim".to_owned()],
+        }];
+
+        // 1. Unknown scope_repo fails closed.
+        let mut bad_scope = pkt.clone();
+        bad_scope.scope_repos = vec!["nonexistent".to_owned()];
+        assert!(
+            evaluate_task_next_step(&snap1, &bad_scope, &cands, TaskNextStepOptions::default())
+                .is_err()
+        );
+
+        // 2. First evaluation picks execute + fingerprint.
+        let r1 =
+            evaluate_task_next_step(&snap1, &pkt, &cands, TaskNextStepOptions::default()).unwrap();
+        assert_eq!(r1["decision"], "execute");
+        let fp1 = r1["fingerprint"].as_str().unwrap().to_owned();
+        let gen1 = r1["source_generation"].as_u64().unwrap();
+
+        // 3. Marking fingerprint rejected stops with RouteExhausted on unchanged content.
+        pkt.rejected_routes.push(fp1);
+        let r2 =
+            evaluate_task_next_step(&snap1, &pkt, &cands, TaskNextStepOptions::default()).unwrap();
+        assert_eq!(r2["decision"], "stop");
+        assert_eq!(r2["stop_reason"]["reason"], "route_exhausted");
+
+        // 4. Editing file content changes source_generation and reopens the route!
+        let r3 =
+            evaluate_task_next_step(&snap2, &pkt, &cands, TaskNextStepOptions::default()).unwrap();
+        assert_eq!(r3["decision"], "execute");
+        assert_ne!(r3["source_generation"].as_u64().unwrap(), gen1);
+
+        // 5. Unresolved pending_operations forces PendingReconciliation.
+        pkt.pending_operations.push(PendingOperationRef {
+            request_id: "req-u".to_owned(),
+            verb: "edit".to_owned(),
+            target: "notes/a.md".to_owned(),
+            state: "unknown".to_owned(),
+        });
+        let r4 =
+            evaluate_task_next_step(&snap2, &pkt, &cands, TaskNextStepOptions::default()).unwrap();
+        assert_eq!(r4["decision"], "stop");
+        assert_eq!(r4["stop_reason"]["reason"], "pending_reconciliation");
+    }
+
+    #[test]
+    fn run_procedure_preserves_unknown_outcome_state_and_scopes_link_resolves() {
+        use crate::{AppDispatcher, IndexedFile, MemberMeta};
+
+        struct UnknownStore {
+            snap_files: Mutex<BTreeMap<Locator, Vec<u8>>>,
+            fail_post_effect: bool,
+        }
+        impl WorkspaceStore for UnknownStore {
+            fn commit_verified(
+                &self,
+                _intent: WriteIntent<CasVerified>,
+            ) -> Result<String, StoreError> {
+                Err(StoreError::Unsupported("mock".into()))
+            }
+            fn read_exact(&self, loc: &Locator) -> Result<(Vec<u8>, EvidenceReceipt), StoreError> {
+                let guard = self.snap_files.lock().unwrap();
+                let bytes = guard
+                    .get(loc)
+                    .ok_or_else(|| StoreError::NotFound(loc.path.clone()))?
+                    .clone();
+                let rec = EvidenceReceipt {
+                    locator: loc.clone(),
+                    sha256: RevisionDigest::of_bytes(&bytes),
+                    write_guard: WriteGuardHash::of_bytes(&bytes),
+                    total_bytes: bytes.len(),
+                    byte_start: 0,
+                    byte_end: bytes.len(),
+                    truncated: false,
+                    generation: Generation(1),
+                };
+                Ok((bytes, rec))
+            }
+            fn create_file(
+                &self,
+                loc: &Locator,
+                content: &str,
+                _commit_msg: &str,
+            ) -> Result<MutationReceipt, StoreError> {
+                if self.fail_post_effect {
+                    return Err(StoreError::PostEffectFailure(
+                        "disk written, git commit lost".into(),
+                    ));
+                }
+                let mut guard = self.snap_files.lock().unwrap();
+                guard.insert(loc.clone(), content.as_bytes().to_vec());
+                Ok(MutationReceipt {
+                    repo: loc.repo.clone(),
+                    path: loc.path.clone(),
+                    sha256: RevisionDigest::of_bytes(content.as_bytes()).to_hex(),
+                    hash: WriteGuardHash::of_bytes(content.as_bytes()).to_hex(),
+                    commit: Some("abc1234".into()),
+                })
+            }
+            fn reload_snapshot(
+                &self,
+                next_gen: Generation,
+            ) -> Result<Option<VaultSnapshot>, StoreError> {
+                let guard = self.snap_files.lock().unwrap();
+                let mut files = BTreeMap::new();
+                let mut path_index = BTreeMap::new();
+                let mut stem_index: BTreeMap<(String, String), Vec<Locator>> = BTreeMap::new();
+                for (loc, bytes) in guard.iter() {
+                    let raw = String::from_utf8_lossy(bytes).into_owned();
+                    let doc = tb_syntax::parse_document(bytes).unwrap();
+                    path_index.insert((loc.repo.clone(), loc.path.clone()), loc.clone());
+                    let stem = crate::file_stem(&loc.path).to_owned();
+                    stem_index
+                        .entry((loc.repo.clone(), stem))
+                        .or_default()
+                        .push(loc.clone());
+                    files.insert(
+                        loc.clone(),
+                        IndexedFile {
+                            locator: loc.clone(),
+                            size_bytes: bytes.len(),
+                            raw_text: raw,
+                            sha256: RevisionDigest::of_bytes(bytes),
+                            short_hash: WriteGuardHash::of_bytes(bytes).to_hex(),
+                            declared_type: None,
+                            description: None,
+                            doc,
+                        },
+                    );
+                }
+                Ok(Some(VaultSnapshot {
+                    generation: next_gen,
+                    members: BTreeMap::from([
+                        (
+                            "public".to_owned(),
+                            MemberMeta {
+                                repo: "public".to_owned(),
+                                root: "/tmp/public".to_owned(),
+                                role: "own".to_owned(),
+                                deps: vec!["revoked".to_owned()],
+                            },
+                        ),
+                        (
+                            "revoked".to_owned(),
+                            MemberMeta {
+                                repo: "revoked".to_owned(),
+                                root: "/tmp/revoked".to_owned(),
+                                role: "own".to_owned(),
+                                deps: Vec::new(),
+                            },
+                        ),
+                    ]),
+                    files,
+                    path_index,
+                    stem_index,
+                    ..VaultSnapshot::empty()
+                }))
+            }
+        }
+
+        // 1. Post-effect OutcomeUnknown preserves outcome_state == Some("unknown") via AppDispatcher.
+        let app_unk = App::new(
+            UnknownStore {
+                snap_files: Mutex::new(BTreeMap::new()),
+                fail_post_effect: true,
+            },
+            VaultSnapshot::empty(),
+        );
+        let spec_unk = ProcedureSpec {
+            schema_version: PROCEDURE_SCHEMA_VERSION.to_owned(),
+            id: "proc-unk".to_owned(),
+            title: "Unknown outcome".to_owned(),
+            required_grants: vec!["mutations".to_owned()],
+            dry_run: false,
+            steps: vec![ProcedureStep::CreateFile {
+                repo: "public".to_owned(),
+                path: "notes/x.md".to_owned(),
+                content: "hello".to_owned(),
+                request_id: None,
+            }],
+            postconditions: Vec::new(),
+        };
+        let args = json!({
+            "spec": spec_unk,
+            "held_grants": ["mutations"],
+        });
+        let outcome = app_unk
+            .call_mutation("run_procedure", args.as_object().unwrap())
+            .expect("procedure returns receipt with unknown state");
+        assert_eq!(outcome.outcome_state, Some("unknown"));
+        assert_eq!(
+            outcome.payload["run_receipt"]["operation_outcome"],
+            "unknown"
+        );
+
+        // 2. LinkResolves with scope_repo="public" refuses "secret::revoked" (Rule #18).
+        let mut init_files = BTreeMap::new();
+        init_files.insert(
+            Locator::new("revoked", "secret.md").unwrap(),
+            b"# Top Secret\n".to_vec(),
+        );
+        let app_scoped = App::new(
+            UnknownStore {
+                snap_files: Mutex::new(init_files),
+                fail_post_effect: false,
+            },
+            VaultSnapshot::empty(),
+        );
+        let spec_cross = ProcedureSpec {
+            schema_version: PROCEDURE_SCHEMA_VERSION.to_owned(),
+            id: "proc-cross".to_owned(),
+            title: "Probe revoked".to_owned(),
+            required_grants: vec!["mutations".to_owned()],
+            dry_run: false,
+            steps: vec![ProcedureStep::CreateFile {
+                repo: "public".to_owned(),
+                path: "notes/probe.md".to_owned(),
+                content: "See [[secret::revoked]].\n".to_owned(),
+                request_id: None,
+            }],
+            postconditions: vec![Postcondition::LinkResolves {
+                repo: "public".to_owned(),
+                path: "notes/probe.md".to_owned(),
+                target: "secret::revoked".to_owned(),
+            }],
+        };
+        let err = app_scoped
+            .run_procedure_scoped(&spec_cross, &["mutations"], Some("public"))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("policy/revoked"),
+            "expected policy/revoked, got: {err}"
+        );
+
+        // B3: Unqualified target matching a note in `revoked` via dependency resolution MUST be
+        // byte-for-byte indistinguishable from a truly non-existent stem (zero existence oracle!).
+        let spec_probe_exists = ProcedureSpec {
+            schema_version: PROCEDURE_SCHEMA_VERSION.to_owned(),
+            id: "proc-probe-exists".to_owned(),
+            title: "Probe existing stem in revoked".to_owned(),
+            required_grants: vec!["mutations".to_owned()],
+            dry_run: false,
+            steps: vec![ProcedureStep::CreateFile {
+                repo: "public".to_owned(),
+                path: "notes/probe-exists.md".to_owned(),
+                content: "See [[secret]] and [[truly-missing]].\n".to_owned(),
+                request_id: None,
+            }],
+            postconditions: vec![
+                Postcondition::LinkResolves {
+                    repo: "public".to_owned(),
+                    path: "notes/probe-exists.md".to_owned(),
+                    target: "secret".to_owned(),
+                },
+                Postcondition::LinkResolves {
+                    repo: "public".to_owned(),
+                    path: "notes/probe-exists.md".to_owned(),
+                    target: "truly-missing".to_owned(),
+                },
+            ],
+        };
+        let rec_oracle = app_scoped
+            .run_procedure_scoped(&spec_probe_exists, &["mutations"], Some("public"))
+            .unwrap();
+        assert_eq!(rec_oracle.postcondition_outcome, "failed");
+        assert!(!rec_oracle.verified_success);
+        assert_eq!(
+            rec_oracle.postconditions[0].detail,
+            "unresolved link target 'secret'"
+        );
+        assert_eq!(
+            rec_oracle.postconditions[1].detail,
+            "unresolved link target 'truly-missing'"
+        );
     }
 }

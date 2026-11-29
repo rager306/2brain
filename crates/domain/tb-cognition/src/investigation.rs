@@ -316,7 +316,13 @@ impl InvestigationSession {
                         cand.estimated_tokens,
                         cand.estimated_calls,
                         &cand.route_kind,
-                    ) < (cur.estimated_tokens, cur.estimated_calls, &cur.route_kind)
+                        &cand.route_params,
+                    ) < (
+                        cur.estimated_tokens,
+                        cur.estimated_calls,
+                        &cur.route_kind,
+                        &cur.route_params,
+                    )
                 }
             };
             if replace {
@@ -557,5 +563,31 @@ mod tests {
             ),
             ControllerDecision::Stop(TerminationReason::NoPermittedRoute)
         );
+    }
+
+    #[test]
+    fn investigation_tie_break_is_input_order_invariant_on_route_params() {
+        let mut sess_a = InvestigationSession::new(
+            "task-tie",
+            "crit/v1",
+            "policy-local",
+            1,
+            ["check".to_owned()],
+            InvestigationBudget::new(3, 3, 1000),
+        );
+        let mut sess_b = sess_a.clone();
+
+        let c_alpha = sample_route("tb_search", "q=alpha", 100, "check");
+        let c_zeta = sample_route("tb_search", "q=zeta", 100, "check");
+
+        let d_forward = sess_a.decide_next(&[c_alpha.clone(), c_zeta.clone()], false);
+        let d_reverse = sess_b.decide_next(&[c_zeta, c_alpha], false);
+        assert_eq!(d_forward, d_reverse);
+        match d_forward {
+            ControllerDecision::Execute { route, .. } => {
+                assert_eq!(route.route_params, "q=alpha");
+            }
+            other => panic!("expected execute, got {other:?}"),
+        }
     }
 }

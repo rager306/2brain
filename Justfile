@@ -25,6 +25,7 @@ gate-fast:
 # Full Tier-1 verification gate (run once at commit/milestone boundaries)
 gate: gate-fast
     cargo nextest run --workspace
+    python3 tools/check_capabilities.py
     cargo deny --offline -L error check licenses bans sources
 
 # Miri UB check on pure domain crates (0 I/O)

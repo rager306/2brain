@@ -10,12 +10,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde::{Deserialize, Serialize};
 use tb_cognition::{
     AnchorDriftFinding, BrokenLinkCause, BrokenLinkFinding, CheckCategory, CheckStatus,
-    DoctorCheck, DoctorFinding, DoctorReport, FixSafety, LiveTargetInfo,
-    analyze_fragility_scoped as run_fragility_scoped, audit_contradictions as run_contradictions,
-    check_anchor_drift, classify_broken_link, evaluate_doctor_dag, is_confident_fuzzy_autofix,
+    DoctorCheck, DoctorFinding, DoctorReport, FixSafety, GovernanceNoteItem, GovernanceTaskItem,
+    LiveTargetInfo, analyze_fragility_scoped as run_fragility_scoped,
+    audit_contradictions as run_contradictions, check_anchor_drift, classify_broken_link,
+    evaluate_doctor_dag, evaluate_governance_check, is_confident_fuzzy_autofix,
     placeholder_ignore_dir, suggest_schema_types,
 };
-use tb_contracts::Locator;
+use tb_contracts::{Locator, TaskPacket, TaskStatus};
 use tb_schema::Severity;
 use tb_syntax::{FrontmatterValue, WikiLink, parse_document};
 
@@ -35,6 +36,7 @@ pub const WORKSPACE_CHECK_IDS: &[&str] = &[
     "links/ambiguous-and-anchors",
     "content/descriptions-and-claims",
     "graph/connectivity-and-fragility",
+    "governance/open-work",
 ];
 
 /// Host-level check IDs accepted by `--only` when invoked from the CLI.
@@ -68,6 +70,12 @@ pub struct DoctorOptions {
     pub limit: usize,
     /// Whether to inspect offline Git rename history (`git log --diff-filter=R -M`).
     pub include_git_renames: bool,
+    /// Pre-filtered governance task summaries loaded from the workspace `TaskStorePort`.
+    pub governance_tasks: Vec<GovernanceTaskItem>,
+    /// Optional read-only load error when inspecting `.2brain/engine/tasks`.
+    pub governance_task_error: Option<String>,
+    /// Set to `true` when no `TaskStorePort` was available (e.g. legacy raw socket without task store).
+    pub governance_tasks_unavailable: bool,
 }
 
 impl Default for DoctorOptions {
@@ -78,8 +86,55 @@ impl Default for DoctorOptions {
             strict: false,
             limit: 50,
             include_git_renames: true,
+            governance_tasks: Vec::new(),
+            governance_task_error: None,
+            governance_tasks_unavailable: false,
         }
     }
+}
+
+/// Convert persisted [`TaskPacket`]s into pure-domain [`GovernanceTaskItem`]s under Rule #18
+/// `repo_filter` isolation (excluding unscoped or cross-repo tasks when restricted).
+#[must_use]
+pub fn filter_governance_tasks(
+    tasks: &[TaskPacket],
+    repo_filter: Option<&str>,
+) -> Vec<GovernanceTaskItem> {
+    tasks
+        .iter()
+        .filter(|pkt| match repo_filter {
+            None => true,
+            Some(allowed) => {
+                !pkt.scope_repos.is_empty() && pkt.scope_repos.iter().all(|r| r == allowed)
+            }
+        })
+        .map(|pkt| {
+            let status = match pkt.status {
+                TaskStatus::Open => "open",
+                TaskStatus::Paused => "paused",
+                TaskStatus::Blocked => "blocked",
+                TaskStatus::Completed => "completed",
+                TaskStatus::Cancelled => "cancelled",
+            };
+            let unresolved_pending_ops = pkt
+                .pending_operations
+                .iter()
+                .filter(|op| {
+                    !matches!(
+                        op.state.trim().to_ascii_lowercase().as_str(),
+                        "committed" | "rejected" | "compensated" | "reconciled"
+                    )
+                })
+                .count();
+            GovernanceTaskItem {
+                task_id: pkt.task_id.clone(),
+                title: pkt.title.clone(),
+                status: status.to_owned(),
+                unchecked_steps: pkt.unchecked_steps.len(),
+                unresolved_pending_ops,
+            }
+        })
+        .collect()
 }
 
 /// Full structured output of a workspace doctor run, including detailed broken-link and anchor
@@ -531,6 +586,20 @@ pub fn run_workspace_doctor<W: WorkspaceStore>(
         CheckCategory::Graph,
     ) {
         checks.push(build_graph_check(snap, repo_filter, cap));
+    }
+    if filter_matches(
+        &opts.only,
+        "governance/open-work",
+        CheckCategory::Governance,
+    ) {
+        checks.push(build_governance_check(
+            snap,
+            repo_filter,
+            &opts.governance_tasks,
+            opts.governance_task_error.as_deref(),
+            opts.governance_tasks_unavailable,
+            cap,
+        ));
     }
 
     let report = evaluate_doctor_dag(
@@ -1285,6 +1354,180 @@ fn build_graph_check(snap: &VaultSnapshot, repo_filter: Option<&str>, cap: usize
         skip_reason: None,
         findings,
     }
+}
+
+fn extract_frontmatter_recurs_links(
+    fm: Option<&BTreeMap<String, FrontmatterValue>>,
+) -> Vec<String> {
+    let Some(map) = fm else {
+        return Vec::new();
+    };
+    let Some(val) = map.get("recurs") else {
+        return Vec::new();
+    };
+    let mut raw = Vec::new();
+    match val {
+        FrontmatterValue::String(s) => {
+            if !s.trim().is_empty() {
+                raw.push(s.trim().to_owned());
+            }
+        }
+        FrontmatterValue::Seq(items) => {
+            for item in items {
+                if let FrontmatterValue::String(s) = item
+                    && !s.trim().is_empty()
+                {
+                    raw.push(s.trim().to_owned());
+                }
+            }
+        }
+        _ => {}
+    }
+    raw
+}
+
+fn strip_wikilink_brackets(raw: &str) -> (&str, Option<&str>) {
+    let trimmed = raw
+        .trim()
+        .strip_prefix("[[")
+        .and_then(|s| s.strip_suffix("]]"))
+        .unwrap_or(raw.trim());
+    let no_alias = trimmed.split('|').next().unwrap_or(trimmed);
+    let no_anchor = no_alias.split('#').next().unwrap_or(no_alias);
+    match no_anchor.split_once("::") {
+        Some((t, r)) => (t.trim(), Some(r.trim())),
+        None => (no_anchor.trim(), None),
+    }
+}
+
+/// Count direct + chained `recurs` references on a `correction.open` note without crossing
+/// `repo_filter` boundaries (Rule #18) and without looping on cyclic links.
+fn count_recurs_chain(snap: &VaultSnapshot, start: &Locator, repo_filter: Option<&str>) -> usize {
+    let mut visited: BTreeSet<Locator> = BTreeSet::new();
+    visited.insert(start.clone());
+    let mut queue: std::collections::VecDeque<Locator> = std::collections::VecDeque::new();
+    queue.push_back(start.clone());
+    let mut count = 0usize;
+
+    while let Some(cur) = queue.pop_front() {
+        let Some(file) = snap.files.get(&cur) else {
+            continue;
+        };
+        let links = extract_frontmatter_recurs_links(file.doc.frontmatter.as_ref());
+        for raw_link in links {
+            count = count.saturating_add(1);
+            if count >= 64 {
+                return count;
+            }
+            let (target, explicit_repo) = strip_wikilink_brackets(&raw_link);
+            if let (Some(allowed), Some(r)) = (repo_filter, explicit_repo)
+                && r != allowed
+            {
+                continue;
+            }
+            if let LinkResolution::Resolved(next_loc) =
+                snap.resolve_link(&cur.repo, target, explicit_repo)
+                && repo_filter.is_none_or(|allowed| next_loc.repo == allowed)
+                && visited.insert(next_loc.clone())
+            {
+                queue.push_back(next_loc);
+            }
+        }
+    }
+    count
+}
+
+fn build_governance_check(
+    snap: &VaultSnapshot,
+    repo_filter: Option<&str>,
+    governance_tasks: &[GovernanceTaskItem],
+    governance_task_error: Option<&str>,
+    governance_tasks_unavailable: bool,
+    cap: usize,
+) -> DoctorCheck {
+    let mut open_findings: Vec<GovernanceNoteItem> = Vec::new();
+    let mut open_corrections: Vec<GovernanceNoteItem> = Vec::new();
+
+    for (loc, file) in &snap.files {
+        if let Some(allowed) = repo_filter
+            && loc.repo != allowed
+        {
+            continue;
+        }
+        let Some(raw_type) = file.declared_type.as_deref() else {
+            continue;
+        };
+        let base_type = raw_type.split_once("::").map_or(raw_type, |(n, _)| n);
+        let tldr = file
+            .doc
+            .frontmatter
+            .as_ref()
+            .and_then(|fm| fm.get("tldr"))
+            .and_then(|v| match v {
+                FrontmatterValue::String(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+                _ => None,
+            })
+            .or_else(|| file.description.clone());
+
+        if base_type == "finding.open" {
+            open_findings.push(GovernanceNoteItem {
+                locator: loc.clone(),
+                kind: "finding.open".to_owned(),
+                summary: tldr,
+                recurs_count: 0,
+            });
+        } else if base_type == "correction.open" {
+            let recurs_count = count_recurs_chain(snap, loc, repo_filter);
+            open_corrections.push(GovernanceNoteItem {
+                locator: loc.clone(),
+                kind: "correction.open".to_owned(),
+                summary: tldr,
+                recurs_count,
+            });
+        }
+    }
+
+    let mut check =
+        evaluate_governance_check(&open_findings, &open_corrections, governance_tasks, cap);
+
+    if let Some(err_msg) = governance_task_error {
+        let msg = if repo_filter.is_some() {
+            "workspace task store failed strict read-only inspection".to_owned()
+        } else {
+            err_msg.to_owned()
+        };
+        check.status = CheckStatus::Error;
+        check.issue_count = check.issue_count.saturating_add(1);
+        check.manual_issue_count = check.manual_issue_count.saturating_add(1);
+        check.summary = format!("task store inspection failed: {msg}");
+        // NB2: always surface the ERROR finding at index 0 and truncate to cap so Warn findings
+        // can never crowd out an Error finding.
+        check.findings.insert(
+            0,
+            DoctorFinding {
+                check_id: "governance/open-work".to_owned(),
+                category: CheckCategory::Governance,
+                severity: CheckStatus::Error,
+                locator: None,
+                line: None,
+                cause: "corrupt-task-store".to_owned(),
+                message: msg,
+                fix_safety: FixSafety::Manual,
+                suggestions: vec![
+                    "inspect malformed task packet JSON files under .2brain/engine/tasks/"
+                        .to_owned(),
+                ],
+                fix_command: None,
+            },
+        );
+        check.findings.truncate(cap.max(1));
+    } else if governance_tasks_unavailable {
+        check
+            .summary
+            .push_str(" (task_store unavailable: task packets not inspected)");
+    }
+
+    check
 }
 
 /// Format a replacement wikilink preserving canonical `tb-syntax` grammar:
@@ -2113,5 +2356,43 @@ mod tests {
         let err = apply_doctor_fix_plan(&store_b6, &snap_b6, &plan_b6, false).unwrap_err();
         assert!(matches!(err, AppError::OutcomeUnknown(_)));
         assert!(err.to_string().contains("a_repo@deadbeef-a_repo"));
+    }
+
+    #[test]
+    fn corrupt_task_store_error_finding_never_dropped_when_cap_filled_by_warns() {
+        let snap = build_snap(&[
+            (
+                "vault",
+                "gov/f1.md",
+                "---\ntype: finding.open\ntldr: Finding 1\n---\nBody\n",
+            ),
+            (
+                "vault",
+                "gov/f2.md",
+                "---\ntype: finding.open\ntldr: Finding 2\n---\nBody\n",
+            ),
+        ]);
+        let store = DummyStore {
+            renames: Vec::new(),
+            corrupt_decisions: false,
+            fail_repo_on_commit: None,
+        };
+        let out = run_workspace_doctor(
+            &store,
+            &snap,
+            &DoctorOptions {
+                only: vec!["governance".to_owned()],
+                limit: 1,
+                governance_task_error: Some("malformed task json".to_owned()),
+                ..DoctorOptions::default()
+            },
+            Vec::new(),
+        )
+        .unwrap();
+        let chk = &out.report.checks[0];
+        assert_eq!(chk.status, CheckStatus::Error);
+        assert_eq!(chk.findings.len(), 1);
+        assert_eq!(chk.findings[0].severity, CheckStatus::Error);
+        assert_eq!(chk.findings[0].cause, "corrupt-task-store");
     }
 }

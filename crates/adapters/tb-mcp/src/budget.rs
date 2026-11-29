@@ -83,18 +83,7 @@ impl ResponseBudget {
 /// generic response budgeter.
 #[must_use]
 pub fn is_budget_exempt_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "tb_content"
-            | "tb_context"
-            | "tb_task_resume"
-            | "tb_task_checkpoint"
-            | "tb_task_list"
-            | "tb_run_procedure"
-            | "tb_mutation_outcome"
-            | "tb_reconcile"
-            | "tb_describe_tool"
-    )
+    crate::catalog::is_budget_exempt_tool(name)
 }
 
 /// Apply 3-stage graceful degradation to a JSON tool payload when it exceeds `budget.max_bytes`.

@@ -2,6 +2,17 @@
 
 All notable changes to `2brain` (clean-room MIT single-binary typed knowledge graph and MCP 2.0 server) are documented in this file.
 
+## [v0.6.3] - 2026-11-30
+
+### Highlights
+- **Wave 24 — Single-Source MCP Catalog, `tb_task_next_step` Parity, Governance Doctor & Mechanical Coherence Gate (`tb-contracts`, `tb-cognition`, `tb-app`, `tb-ipc`, `tb-mcp`, `tb-skills`, `two-brain`):**
+  - **Declarative Single-Source MCP Catalog (`tb-mcp/src/catalog.rs`):** unified 6 fragmented tool lists into `TOOL_CATALOG` + `catalog_summary()`, preserving the exact `38` read-only / `54` core baseline (`+15` cognitive, `+1` ingest, `+5` workflows, plus session-internal `tb_response_ring`), driving `build_tool_catalog`, `facade.rs`, `budget.rs`, Rule #18 policy blocklists/scope-injection, `2brain mcp --info`, and new `2brain info --json`.
+  - **`tb_task_next_step` MCP/CLI/IPC Parity & Completion/Tie-Break Invariants:** extracted shared `tb_app::evaluate_task_next_step` + `"task_next_step"` `AppDispatcher` read verb (working identically in-process and over Unix socket `IpcClient`), exposed `tb_task_next_step` under `--allow-workflows` and facade `tb_query`, added `TaskPacket::has_unresolved_pending_operations()` refusing `TaskStatus::Completed` while `unchecked_steps` or unresolved `pending_operations` remain, and added `&cand.route_params` to `InvestigationSession` deterministic tie-breaking (Rule #25).
+  - **Outcome Fidelity & Rule #18 Closure:** preserved `outcome_state == Some("unknown")` across `App::run_procedure_scoped` and `IpcClient::call_mutation`; blocked workspace-wide `tb_mutation_outcome` under active `--policy` repo restrictions; confined `Postcondition::LinkResolves` and schema reads (`tb_type`, `tb_type_tree`, `tb_subtypes`, `tb_instances_of`, `tb_candidates`, `tb_validate_value`) strictly to `scope_repo`; and added normalized qualified type resolution (`finding.open::tb-govern`) + optional `include_subtypes` to `App::instances_of_scoped`.
+  - **MCP Schema Parity & `hybrid-eval` Validation Unification:** added `tb_task_next_step`, `case_sensitive`/`offset` on `tb_grep`, `limit`/`offset` on `tb_instances`/`tb_typed`/`tb_instances_of`/`tb_candidates`, raised `tb_search_tools` limit to `1..=100` including `tb_response_ring`, removed dead `tb_describe_tool` fallbacks, and unified `hybrid-eval` model loading (`is_file()`, 128 MiB cap, `deny_unknown_fields`), `--alpha`/`--auto-alpha` conflict checks, and `--repo` filtering.
+  - **Executable Governance Check (`governance/open-work`):** consolidated `PLACEHOLDER_DIR_PREFIXES`, added `CheckCategory::Governance` and pure-domain `evaluate_governance_check` in `tb-cognition::doctor`, wired into `tb-app::doctor`, `tb_doctor`, and `2brain doctor` (`12/12 PASS` on clean vaults; `WARN` on open `finding.open`/`correction.open` with `recurs` chain counts or blocked tasks; `ERROR` on unresolved `pending_operations`, strictly isolated by `--repo`).
+  - **Doc/Guide/Skill Sync & Mechanical Coherence Gate:** refreshed `guide.rs` (added `doctor` topic, fixed `23` semantic cases), `docs/llms.txt`, `skill/2brain/SKILL.md`, `tb-skills`, `README.md`, `spec/03-mcp-2.0-skills-and-contracts.md`, and `tools/capabilities.json`; added Rust reflection tests verifying catalog/schema/facade/dispatcher/doc bijection; wired `python3 tools/check_capabilities.py` (with `capture.py` scenario-count parity) into `Justfile` `gate`; and recorded Rule #36 in `CODING_STANDARDS.md`.
+
 ## [v0.6.2] - 2026-11-30
 
 ### Highlights

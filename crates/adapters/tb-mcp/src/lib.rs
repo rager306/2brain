@@ -11,12 +11,16 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod budget;
+pub mod catalog;
 pub mod facade;
 pub mod http;
 pub mod ring;
 pub mod savings;
 pub mod schemas;
 
+pub use catalog::{
+    CatalogSummary, FacadeRouter, TOOL_CATALOG, ToolSpec, ToolTier, catalog_summary,
+};
 pub use http::{BoundHttpServer, HttpServerConfig};
 
 use rmcp::model::{
@@ -56,7 +60,7 @@ const SUPPORTED_PROTOCOL_VERSIONS: &[ProtocolVersion] = &[
     ProtocolVersion::V_2026_07_28,
 ];
 
-const SERVER_INSTRUCTIONS: &str = "Read-only access to a 2brain v2 workspace (MIT), plus gated mutations and SEP-2640 skills. Start with tb_overview, tb_members, tb_types, or skills/list. Partial tb_content reads never arm writes (SEM-02); complete reads arm both stateful ReadLedger and stateless HMAC read_receipt. tb_search is BM25+proximity and tb_grep is literal substring search (SEM-09).";
+const SERVER_INSTRUCTIONS: &str = "Read-only access to a 2brain v2 workspace (MIT), plus gated mutations, cognitive analytics, durable workflows, and SEP-2640 skills. Start with tb_overview, tb_wakeup (if --allow-cognitive), tb_context, tb_doctor, or skills/list; use --tools facade for 2-4 compact routers. Partial tb_content reads never arm writes (SEM-02); complete reads arm both stateful ReadLedger and stateless HMAC read_receipt, and tb_preview_mutation inspects blast radius (issuing risk_ack_token under --require-risk-ack). tb_search is BM25+proximity and tb_grep is literal substring search (SEM-09).";
 
 const READ_RECEIPT_TTL_SECS: u64 = 900;
 const RISK_ACK_TTL_SECS: u64 = 4 * 3600;
@@ -149,50 +153,11 @@ impl LegacySubscriptionStore {
 }
 
 fn is_mutating_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "tb_create_file"
-            | "tb_write_file"
-            | "tb_edit_file"
-            | "tb_delete_file"
-            | "tb_rename"
-            | "tb_assign_block_id"
-            | "tb_rename_block_id"
-            | "tb_rename_type"
-            | "tb_inline"
-            | "tb_promote"
-            | "tb_batch"
-            | "tb_add_dep"
-            | "tb_remove_dep"
-            | "tb_add_workspace_member"
-            | "tb_remove_workspace_member"
-            | "tb_set_workspace_member_role"
-            | "tb_ingest"
-            | "tb_record_decision"
-            | "tb_task_checkpoint"
-            | "tb_run_procedure"
-    )
+    catalog::is_mutating_tool(name)
 }
 
 fn is_cognitive_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "tb_orient"
-            | "tb_wakeup"
-            | "tb_analyze_topology"
-            | "tb_detect_gaps"
-            | "tb_audit_bias"
-            | "tb_audit_contradictions"
-            | "tb_fragility_report"
-            | "tb_blast_radius"
-            | "tb_health_grade"
-            | "tb_doctor"
-            | "tb_surprising_connections"
-            | "tb_diff_graphs"
-            | "tb_record_decision"
-            | "tb_list_decisions"
-            | "tb_record_feedback"
-    )
+    catalog::is_cognitive_tool(name)
 }
 
 #[derive(Debug, Error)]
@@ -882,44 +847,12 @@ impl TwoBrainMcp {
         }
         if egress.has_repo_restrictions() {
             // Deny workspace-wide tools that aggregate across all repositories without per-repo isolation.
-            if matches!(
-                name,
-                "tb_orient"
-                    | "tb_wakeup"
-                    | "tb_analyze_topology"
-                    | "tb_detect_gaps"
-                    | "tb_audit_bias"
-                    | "tb_audit_contradictions"
-                    | "tb_fragility_report"
-                    | "tb_diff_graphs"
-                    | "tb_list_decisions"
-                    | "tb_record_decision"
-                    | "tb_graph_health"
-                    | "tb_hubs"
-                    | "tb_members"
-                    | "tb_resolve_member"
-                    | "tb_watch"
-                    | "tb_reconcile"
-                    | "tb_rollback_preview"
-                    | "tb_add_workspace_member"
-                    | "tb_remove_workspace_member"
-                    | "tb_set_workspace_member_role"
-            ) {
+            if catalog::is_blocked_under_repo_policy(name) {
                 return Err(format!(
                     "policy/revoked: workspace-wide tool '{name}' is blocked while repository access restrictions are active"
                 ));
             }
-            if name != "tb_batch"
-                && !matches!(
-                    name,
-                    "tb_run_procedure"
-                        | "tb_task_checkpoint"
-                        | "tb_task_resume"
-                        | "tb_task_list"
-                        | "tb_response_ring"
-                )
-                && opt_str(args, "repo").is_none()
-            {
+            if !catalog::is_exempt_from_explicit_repo_arg(name) && opt_str(args, "repo").is_none() {
                 return Err(format!(
                     "policy/revoked: tool '{name}' requires an explicit allowed 'repo' while repository access restrictions are active"
                 ));
@@ -927,11 +860,30 @@ impl TwoBrainMcp {
             if name == "tb_follow"
                 && let Some(target) = opt_str(args, "target")
                 && let Some((_, explicit_repo)) = target.split_once("::")
-                && egress.is_repo_revoked(explicit_repo)
             {
-                return Err(format!(
-                    "policy/revoked: follow target references revoked repository '{explicit_repo}'"
-                ));
+                let trimmed_repo = explicit_repo.trim();
+                if egress.is_repo_revoked(trimmed_repo) {
+                    return Err(format!(
+                        "policy/revoked: follow target references revoked repository '{trimmed_repo}'"
+                    ));
+                }
+            }
+            if matches!(
+                name,
+                "tb_type"
+                    | "tb_subtypes"
+                    | "tb_instances_of"
+                    | "tb_candidates"
+                    | "tb_validate_value"
+            ) && let Some(type_ref) = opt_str(args, "type").or_else(|| opt_str(args, "name"))
+                && let Some((_, explicit_repo)) = type_ref.split_once("::")
+            {
+                let trimmed_repo = explicit_repo.trim();
+                if egress.is_repo_revoked(trimmed_repo) {
+                    return Err(format!(
+                        "policy/revoked: type reference '{type_ref}' targets revoked repository '{trimmed_repo}'"
+                    ));
+                }
             }
             if name == "tb_record_feedback"
                 && let Some(arr) = args.get("skipped_above").and_then(Value::as_array)
@@ -941,9 +893,10 @@ impl TwoBrainMcp {
                         .as_object()
                         .and_then(|o| o.get("repo"))
                         .and_then(Value::as_str)
+                        .map(str::trim)
                         .or_else(|| {
                             item.as_str()
-                                .and_then(|s| s.split_once("::").map(|(r, _)| r))
+                                .and_then(|s| s.split_once("::").map(|(r, _)| r.trim()))
                         });
                     if let Some(r) = r_opt
                         && egress.is_repo_revoked(r)
@@ -984,6 +937,16 @@ impl TwoBrainMcp {
                     return Err(format!(
                         "policy/revoked: procedure postcondition targets revoked repository '{repo}'"
                     ));
+                }
+                if let Postcondition::LinkResolves { target, .. } = pc
+                    && let Some((_, explicit_repo)) = target.split_once("::")
+                {
+                    let trimmed_repo = explicit_repo.trim();
+                    if egress.is_repo_revoked(trimmed_repo) {
+                        return Err(format!(
+                            "policy/revoked: procedure LinkResolves target '{target}' references revoked repository '{trimmed_repo}'"
+                        ));
+                    }
                 }
             }
         }
@@ -1237,40 +1200,11 @@ impl TwoBrainMcp {
         match name {
             "tb_describe_tool" => match req_str(args, "name") {
                 Ok(tool_name) => {
-                    if let Some(t) = self
-                        .underlying_tools
-                        .iter()
-                        .find(|t| t.name.as_ref() == tool_name)
+                    if let Some(spec) = catalog::find_tool_spec(tool_name)
+                        && spec.is_searchable(&self.policy)
                     {
-                        let mut described = t.clone();
-                        described.input_schema = schemas::full_schema_for(tool_name);
-                        ok_json(json!({ "describe_tool": described }))
-                    } else if matches!(tool_name, "tb_response_ring")
-                        || (matches!(
-                            tool_name,
-                            "tb_record_feedback" | "tb_blast_radius" | "tb_health_grade"
-                        ) && self.policy.allow_cognitive)
-                    {
-                        let (static_name, desc) = match tool_name {
-                            "tb_response_ring" => (
-                                "tb_response_ring",
-                                "Inspect, slice, or grep live-verified session ResponseRing entries.",
-                            ),
-                            "tb_blast_radius" => (
-                                "tb_blast_radius",
-                                "Compute reverse-reachability Epistemic Blast Radius with lower-bound risk clamping and fan-in risk-ack gating.",
-                            ),
-                            "tb_health_grade" => (
-                                "tb_health_grade",
-                                "Compute transparent multi-axis Vault Health Grade (A-F, Gini degree balance, K-Core depth, HITS authorities, missing-axis re-normalization).",
-                            ),
-                            _ => (
-                                "tb_record_feedback",
-                                "Record bounded, non-poisonable scoped retrieval feedback (Combo + Keyword + skip-above).",
-                            ),
-                        };
-                        let mut described = make_tool(static_name, desc);
-                        described.input_schema = schemas::full_schema_for(tool_name);
+                        let mut described = make_tool(spec.name, spec.description);
+                        described.input_schema = schemas::full_schema_for(spec.name);
                         ok_json(json!({ "describe_tool": described }))
                     } else {
                         err_text(format!("unknown tool '{tool_name}'"))
@@ -1281,17 +1215,16 @@ impl TwoBrainMcp {
             "tb_search_tools" => match req_str(args, "query") {
                 Ok(q) => {
                     let q_lower = q.to_lowercase();
-                    let limit = opt_usize(args, "limit", 10).clamp(1, 54);
-                    let matched: Vec<&Tool> = self
-                        .underlying_tools
+                    let limit = opt_usize(args, "limit", 10).clamp(1, 100);
+                    let matched: Vec<Tool> = catalog::TOOL_CATALOG
                         .iter()
-                        .filter(|t| {
-                            t.name.to_lowercase().contains(&q_lower)
-                                || t.description
-                                    .as_deref()
-                                    .is_some_and(|d| d.to_lowercase().contains(&q_lower))
+                        .filter(|spec| spec.is_searchable(&self.policy))
+                        .filter(|spec| {
+                            spec.name.to_lowercase().contains(&q_lower)
+                                || spec.description.to_lowercase().contains(&q_lower)
                         })
                         .take(limit)
+                        .map(|spec| make_tool(spec.name, spec.description))
                         .collect();
                     ok_json(json!({ "search_tools": matched }))
                 }
@@ -1339,6 +1272,7 @@ impl TwoBrainMcp {
             "tb_task_checkpoint" => self.handle_task_checkpoint(args),
             "tb_task_resume" => self.handle_task_resume(args),
             "tb_task_list" => self.handle_task_list(),
+            "tb_task_next_step" => self.handle_task_next_step(args),
             "tb_run_procedure" => self.handle_run_procedure(args),
             "tb_add_dep" | "tb_remove_dep" => {
                 if !self.policy.allow_mutations || !self.policy.allow_composition {
@@ -1395,6 +1329,41 @@ impl TwoBrainMcp {
                 }
                 map_app(self.dispatcher.call_read("blast_radius", &scoped))
             }
+            "tb_doctor" => {
+                if !self.policy.allow_cognitive {
+                    return err_text(
+                        "policy/launch_grant: cognitive analytics tools require --allow-cognitive",
+                    );
+                }
+                let mut fwd = args.clone();
+                // B4: strip untrusted internal governance keys before populating from trusted store.
+                fwd.remove("governance_tasks");
+                fwd.remove("governance_task_error");
+                fwd.remove("governance_tasks_unavailable");
+                if let Some(ref store) = self.task_store {
+                    let repo_filter = opt_str(args, "repo");
+                    match store.list_tasks() {
+                        Ok(tasks) => {
+                            let filtered = tb_app::filter_governance_tasks(&tasks, repo_filter);
+                            fwd.insert(
+                                "governance_tasks".into(),
+                                serde_json::to_value(filtered).unwrap_or(Value::Null),
+                            );
+                        }
+                        Err(err) => {
+                            fwd.insert(
+                                "governance_task_error".into(),
+                                Value::String(err.to_string()),
+                            );
+                        }
+                    }
+                } else {
+                    // NB3: allow daemon App::with_task_store to inspect workspace tasks; if neither
+                    // MCP nor daemon has a task store, report task_store unavailable transparently.
+                    fwd.insert("governance_tasks_unavailable".into(), Value::Bool(true));
+                }
+                map_app(self.dispatcher.call_read("doctor", &fwd))
+            }
             "tb_orient"
             | "tb_wakeup"
             | "tb_analyze_topology"
@@ -1403,7 +1372,6 @@ impl TwoBrainMcp {
             | "tb_audit_contradictions"
             | "tb_fragility_report"
             | "tb_health_grade"
-            | "tb_doctor"
             | "tb_surprising_connections"
             | "tb_diff_graphs"
             | "tb_list_decisions"
@@ -1427,14 +1395,12 @@ impl TwoBrainMcp {
                 let Some(verb) = other.strip_prefix("tb_") else {
                     return err_text(format!("unknown tool '{other}'"));
                 };
-                if matches!(
-                    verb,
-                    "references" | "children" | "neighborhood" | "follow" | "resolved"
-                ) && self
-                    .policy
-                    .egress
-                    .as_ref()
-                    .is_some_and(EgressPolicy::has_repo_restrictions)
+                if catalog::should_inject_scope_repo(other)
+                    && self
+                        .policy
+                        .egress
+                        .as_ref()
+                        .is_some_and(EgressPolicy::has_repo_restrictions)
                     && let Some(repo) = opt_str(args, "repo")
                 {
                     let mut scoped = args.clone();
@@ -1942,19 +1908,17 @@ impl TwoBrainMcp {
             Ok(p) => p,
             Err(e) => return err_text(e.to_string()),
         };
-        if let Some(ref egress) = self.policy.egress {
-            if egress.has_repo_restrictions() && pkt.scope_repos.is_empty() {
-                return err_text(
-                    "policy/revoked: cannot resume unscoped task packet while repository restrictions are active",
-                );
-            }
-            for repo in &pkt.scope_repos {
-                if egress.is_repo_revoked(repo) {
-                    return err_text(format!(
-                        "policy/revoked: resumed task '{}' references revoked repository '{repo}'",
-                        pkt.task_id
-                    ));
-                }
+        if let Some(ref egress) = self.policy.egress
+            && egress.has_repo_restrictions()
+        {
+            // NB5: uniform redacted policy error without leaking revoked repository names.
+            if pkt.scope_repos.is_empty()
+                || pkt.scope_repos.iter().any(|r| egress.is_repo_revoked(r))
+            {
+                return err_text(format!(
+                    "policy/revoked: task '{}' is outside authorized repository scope",
+                    pkt.task_id
+                ));
             }
         }
         ok_json(json!({ "task_packet": pkt }))
@@ -1989,6 +1953,54 @@ impl TwoBrainMcp {
             tasks
         };
         ok_json(json!({ "tasks": visible, "count": visible.len() }))
+    }
+
+    fn handle_task_next_step(&self, args: &Map<String, Value>) -> CallToolResult {
+        if !self.policy.allow_workflows {
+            return err_text(
+                "policy/launch_grant: task/procedure workflow tools require --allow-workflows",
+            );
+        }
+        let Some(ref store) = self.task_store else {
+            return err_text("unsupported: task packet store is not configured for this server");
+        };
+        let task_id = match req_str(args, "task_id") {
+            Ok(id) => id,
+            Err(e) => return err_text(e),
+        };
+        let pkt = match store.load_task(task_id) {
+            Ok(p) => p,
+            Err(e) => return err_text(e.to_string()),
+        };
+        if let Some(ref egress) = self.policy.egress
+            && egress.has_repo_restrictions()
+        {
+            // NB5: uniform redacted policy error without leaking revoked repository names.
+            if pkt.scope_repos.is_empty()
+                || pkt.scope_repos.iter().any(|r| egress.is_repo_revoked(r))
+            {
+                return err_text(format!(
+                    "policy/revoked: task '{}' is outside authorized repository scope",
+                    pkt.task_id
+                ));
+            }
+        }
+        let mut fwd = Map::new();
+        fwd.insert(
+            "packet".to_owned(),
+            serde_json::to_value(&pkt).unwrap_or(Value::Null),
+        );
+        for key in [
+            "candidates",
+            "source_generation",
+            "policy_digest",
+            "cancelled",
+        ] {
+            if let Some(val) = args.get(key) {
+                fwd.insert(key.to_owned(), val.clone());
+            }
+        }
+        map_app(self.dispatcher.call_read("task_next_step", &fwd))
     }
 
     fn handle_run_procedure(&self, args: &Map<String, Value>) -> CallToolResult {
@@ -2070,6 +2082,47 @@ impl TwoBrainMcp {
             serde_json::to_value(&spec).unwrap_or(Value::Null),
         );
         fwd.insert("held_grants".to_owned(), json!(held_grants));
+        if let Some(ref egress) = self.policy.egress
+            && egress.has_repo_restrictions()
+        {
+            let mut repos: HashSet<&str> = HashSet::new();
+            for step in &spec.steps {
+                let r = match step {
+                    ProcedureStep::CreateFile { repo, .. }
+                    | ProcedureStep::WriteFile { repo, .. }
+                    | ProcedureStep::EditFile { repo, .. } => repo.as_str(),
+                };
+                repos.insert(r);
+            }
+            for pc in &spec.postconditions {
+                let r = match pc {
+                    Postcondition::FileExists { repo, .. }
+                    | Postcondition::ContainsText { repo, .. }
+                    | Postcondition::NotContainsText { repo, .. }
+                    | Postcondition::Sha256Matches { repo, .. }
+                    | Postcondition::ZeroDiagnostics { repo, .. }
+                    | Postcondition::LinkResolves { repo, .. } => repo.as_str(),
+                };
+                repos.insert(r);
+            }
+            if repos.len() == 1 {
+                let only_repo = *repos.iter().next().expect("len == 1");
+                fwd.insert("scope_repo".to_owned(), Value::String(only_repo.to_owned()));
+            } else if egress.allowed_repos.len() == 1 {
+                fwd.insert(
+                    "scope_repo".to_owned(),
+                    Value::String(egress.allowed_repos[0].clone()),
+                );
+            } else if spec
+                .postconditions
+                .iter()
+                .any(|pc| matches!(pc, Postcondition::LinkResolves { .. }))
+            {
+                return err_text(
+                    "policy/revoked: multi-repo procedure with LinkResolves is blocked while repository access restrictions are active",
+                );
+            }
+        }
 
         let res = map_mutation(self.dispatcher.call_mutation("run_procedure", &fwd));
         if !spec.dry_run && !to_invalidate.is_empty() {
@@ -3033,268 +3086,14 @@ fn make_tool(name: &'static str, description: &'static str) -> Tool {
     Tool::new(name, description, empty_object_schema())
 }
 
-/// Build the exact 38 read-only or 54 full tool catalogue based on launch policy.
+/// Build the active tool catalogue driven directly from [`catalog::TOOL_CATALOG`].
+/// Preserves exact 38 read-only / 54 core / +15 cognitive / +1 ingest / +5 workflow counts.
 fn build_tool_catalog(policy: &LaunchPolicy) -> Vec<Tool> {
-    let mut tools = vec![
-        make_tool(
-            "tb_anchors",
-            "List heading and ^block-id anchors in a note.",
-        ),
-        make_tool("tb_block_ids", "List ^block-id anchors in a note."),
-        make_tool(
-            "tb_candidates",
-            "Find untyped notes whose fields satisfy a type.",
-        ),
-        make_tool("tb_children", "List outgoing references of a note."),
-        make_tool(
-            "tb_content",
-            "Read a note's exact UTF-8 content, SHA-256, and hash.",
-        ),
-        make_tool(
-            "tb_context",
-            "Assemble a bounded, revision-consistent evidence pack.",
-        ),
-        make_tool("tb_describe_tool", "Return the full schema of one tool."),
-        make_tool(
-            "tb_diagnostics",
-            "List schema, UTF-8, and link diagnostics.",
-        ),
-        make_tool("tb_files", "List indexed markdown files with paging."),
-        make_tool("tb_follow", "Resolve a wikilink target from a member."),
-        make_tool(
-            "tb_frontmatter",
-            "Read parsed YAML frontmatter fields of a note.",
-        ),
-        make_tool(
-            "tb_graph_health",
-            "Report cycles, bridges, articulation points, and triangles.",
-        ),
-        make_tool(
-            "tb_grep",
-            "Literal substring search across notes (distinct from BM25).",
-        ),
-        make_tool(
-            "tb_hubs",
-            "Rank notes by inbound references (structural vs navigational).",
-        ),
-        make_tool("tb_imports", "List declared repository dependencies."),
-        make_tool("tb_instances", "List typed notes across the workspace."),
-        make_tool("tb_instances_of", "List notes declaring a specific type."),
-        make_tool("tb_members", "List workspace members and their roots."),
-        make_tool(
-            "tb_mutation_outcome",
-            "Query durable outcome state for a request_id.",
-        ),
-        make_tool(
-            "tb_neighborhood",
-            "Walk a bounded typed neighborhood around a note.",
-        ),
-        make_tool(
-            "tb_overview",
-            "Summarize corpus counts, diagnostics, and graph shape.",
-        ),
-        make_tool(
-            "tb_preview_mutation",
-            "Preview a planned mutation without applying it.",
-        ),
-        make_tool(
-            "tb_reconcile",
-            "Compare current file state after an outcome_unknown mutation.",
-        ),
-        make_tool(
-            "tb_references",
-            "List incoming and outgoing edges for a note.",
-        ),
-        make_tool(
-            "tb_resolve_member",
-            "Map an absolute path to its workspace member.",
-        ),
-        make_tool(
-            "tb_resolved",
-            "List wikilink resolution outcomes for a note.",
-        ),
-        make_tool(
-            "tb_rollback_preview",
-            "Preview paths affected by rolling back a commit.",
-        ),
-        make_tool(
-            "tb_search",
-            "Rank notes by BM25 + body proximity + rare-term title lift.",
-        ),
-        make_tool(
-            "tb_search_tools",
-            "Search available tools by name or description.",
-        ),
-        make_tool(
-            "tb_semantic_tokens",
-            "Return parsed wikilink spans for a note.",
-        ),
-        make_tool("tb_subtypes", "List direct subtypes of a type."),
-        make_tool(
-            "tb_top_level_dirs",
-            "List top-level directories and file counts.",
-        ),
-        make_tool(
-            "tb_type",
-            "Inspect one type definition and its effective fields.",
-        ),
-        make_tool("tb_type_tree", "Inspect the type inheritance hierarchy."),
-        make_tool("tb_typed", "List typed notes across the workspace."),
-        make_tool("tb_types", "List all loaded type definitions."),
-        make_tool(
-            "tb_validate_value",
-            "Validate a single field value against a type definition.",
-        ),
-        make_tool("tb_watch", "Wait for workspace snapshot changes."),
-    ];
-
-    if policy.allow_mutations {
-        tools.extend([
-            make_tool(
-                "tb_assign_block_id",
-                "Assign a ^block-id to a block in a note.",
-            ),
-            make_tool("tb_batch", "Apply a batch of mutations atomically."),
-            make_tool(
-                "tb_create_file",
-                "Create a new note (refuses existing paths).",
-            ),
-            make_tool(
-                "tb_delete_file",
-                "Delete a note after full tb_content read and CAS check.",
-            ),
-            make_tool(
-                "tb_edit_file",
-                "Edit a note after full tb_content read and CAS check.",
-            ),
-            make_tool("tb_inline", "Inline a target note into a caller note."),
-            make_tool("tb_promote", "Promote a block or record to its own note."),
-            make_tool("tb_rename", "Rename a note and update inbound wikilinks."),
-            make_tool(
-                "tb_rename_block_id",
-                "Rename a ^block-id and update references.",
-            ),
-            make_tool(
-                "tb_rename_type",
-                "Rename a type definition and update instances.",
-            ),
-            make_tool(
-                "tb_write_file",
-                "Replace a note after full tb_content read and CAS check.",
-            ),
-        ]);
-        if policy.allow_composition {
-            tools.extend([
-                make_tool("tb_add_dep", "Add a repository dependency."),
-                make_tool("tb_remove_dep", "Remove a repository dependency."),
-            ]);
-        }
-        if policy.allow_workspace_shape {
-            tools.extend([
-                make_tool("tb_add_workspace_member", "Add a member to the workspace."),
-                make_tool(
-                    "tb_remove_workspace_member",
-                    "Remove a member from the workspace.",
-                ),
-                make_tool(
-                    "tb_set_workspace_member_role",
-                    "Change a workspace member's role.",
-                ),
-            ]);
-        }
-        if policy.allow_ingest {
-            tools.push(make_tool(
-                "tb_ingest",
-                "Convert inline md/txt/html/csv/json/jsonl payloads into typed notes with fail-closed schema/link/dedup/description gates.",
-            ));
-        }
-    }
-
-    if policy.allow_cognitive {
-        tools.extend([
-            make_tool(
-                "tb_orient",
-                "Return a compact ~400-token structural contextual hint (communities, gateways, peel bridges, gaps).",
-            ),
-            make_tool(
-                "tb_wakeup",
-                "Return a deterministic ~500-token cold-start Markdown digest (scale, fast top communities, hubs, diagnostics).",
-            ),
-            make_tool(
-                "tb_analyze_topology",
-                "Run CSR Brandes betweenness, conceptual gateways, Leiden+NMI+Null Callon communities, and Peel-the-Onion.",
-            ),
-            make_tool(
-                "tb_detect_gaps",
-                "Detect Dual-Layer (Link ⊕ Rare-IDF) structural gaps with template & anti-tautology filters.",
-            ),
-            make_tool(
-                "tb_audit_bias",
-                "Audit a draft answer against source notes to surface omitted blind-spot clusters.",
-            ),
-            make_tool(
-                "tb_audit_contradictions",
-                "Audit D03 claims, R14 temporal validity, and Polysingularity contradictions (preserves both poles).",
-            ),
-            make_tool(
-                "tb_fragility_report",
-                "Analyze articulation-point hub fragility and recommend overloaded MOC map+satellite splits.",
-            ),
-            make_tool(
-                "tb_blast_radius",
-                "Compute Epistemic Blast Radius and risk level for a target note (Rule #18 repo-isolated).",
-            ),
-            make_tool(
-                "tb_health_grade",
-                "Compute multi-axis Vault Health Grade (A-F, Gini degree inequality, K-Core depth, HITS authorities).",
-            ),
-            make_tool(
-                "tb_doctor",
-                "Run read-only DAG workspace diagnostics (config, schema, 6-class broken-link root causes, anchor drift, descriptions, graph health) with 2brain.doctor/v1 schema.",
-            ),
-            make_tool(
-                "tb_surprising_connections",
-                "Surface unexpected rare cross-community bridges and low-degree 2-hop connectors (2brain.surprising/v1, Rule #18 repo-isolated).",
-            ),
-            make_tool(
-                "tb_diff_graphs",
-                "Compare two Git snapshots (G(T1) -> G(T2)) for topological drift and Change-Driven Decay.",
-            ),
-            make_tool(
-                "tb_record_decision",
-                "Persist a D07/D11 review decision (accept/dismiss/defer) into workspace Negative Memory (supports SEP-2663 elicitation).",
-            ),
-            make_tool(
-                "tb_list_decisions",
-                "List persisted D07/D11 review decisions from workspace Negative Memory.",
-            ),
-            make_tool(
-                "tb_record_feedback",
-                "Record a retrieval selection feedback event (query, selected note, skipped_above) for adaptive re-ranking.",
-            ),
-        ]);
-    }
-
-    if policy.allow_workflows {
-        tools.extend([
-            make_tool(
-                "tb_task_checkpoint",
-                "Create or CAS-update a durable D08 TaskPacket preserving critical obligations and spent budget.",
-            ),
-            make_tool(
-                "tb_task_resume",
-                "Resume a durable D08 TaskPacket by task_id with repository revocation re-checks.",
-            ),
-            make_tool(
-                "tb_task_list",
-                "List persisted D08 TaskPackets visible under current repository access policy.",
-            ),
-            make_tool(
-                "tb_run_procedure",
-                "Run or dry-run a granted D09 ProcedureSpec with independent postcondition checks and D10 RunReceipt.",
-            ),
-        ]);
-    }
+    let mut tools: Vec<Tool> = catalog::TOOL_CATALOG
+        .iter()
+        .filter(|spec| spec.is_enabled(policy))
+        .map(|spec| make_tool(spec.name, spec.description))
+        .collect();
 
     if policy.full_schemas {
         for tool in &mut tools {
@@ -3782,7 +3581,13 @@ mod tests {
                 ..LaunchPolicy::default()
             },
         );
-        assert_eq!(wf_srv.tools.len(), 42);
+        assert_eq!(wf_srv.tools.len(), 43);
+        assert!(
+            wf_srv
+                .tools
+                .iter()
+                .any(|t| t.name.as_ref() == "tb_task_next_step")
+        );
 
         // Non-dry-run procedure without --allow-mutations MUST fail closed.
         let proc_args = json!({
@@ -4684,5 +4489,554 @@ mod tests {
             .unwrap(),
         );
         assert_eq!(proc_denied.is_error, Some(true));
+    }
+
+    #[test]
+    fn catalog_schema_facade_bijection_and_38_54_baseline_counts() {
+        let sum = catalog_summary();
+        assert_eq!(sum.readonly, 38, "default RO baseline must remain 38");
+        assert_eq!(sum.core_total, 54, "core full baseline must remain 54");
+        assert_eq!(sum.cognitive, 15, "cognitive tier must have 15 tools");
+        assert_eq!(sum.workflows, 5, "workflow tier must have 5 tools");
+        assert_eq!(sum.ingest, 1, "ingest tier must have 1 tool");
+        assert_eq!(sum.session_internal, 1, "tb_response_ring internal spec");
+
+        let all_policy = LaunchPolicy {
+            allow_mutations: true,
+            allow_composition: true,
+            allow_workspace_shape: true,
+            allow_ingest: true,
+            allow_cognitive: true,
+            allow_workflows: true,
+            ..LaunchPolicy::default()
+        };
+        assert_eq!(build_tool_catalog(&all_policy).len(), sum.advertised_max);
+
+        let mut seen_names = HashSet::new();
+        let mut seen_actions = HashSet::new();
+        let app = App::new(DummyStore, VaultSnapshot::empty());
+
+        for spec in TOOL_CATALOG {
+            assert!(
+                seen_names.insert(spec.name),
+                "duplicate tool name in TOOL_CATALOG: {}",
+                spec.name
+            );
+            assert!(
+                seen_actions.insert(spec.action),
+                "duplicate tool action in TOOL_CATALOG: {}",
+                spec.action
+            );
+            assert_eq!(
+                spec.name.strip_prefix("tb_"),
+                Some(spec.action),
+                "tool name/action mismatch for {}",
+                spec.name
+            );
+            assert!(
+                schemas::has_explicit_schema(spec.name),
+                "missing explicit schema in schemas::full_schema_for for '{}'",
+                spec.name
+            );
+            let sch = schemas::full_schema_for(spec.name);
+            assert_eq!(sch.get("type").and_then(Value::as_str), Some("object"));
+
+            // Verify facade bijection.
+            match spec.facade_router {
+                FacadeRouter::Query => {
+                    assert_eq!(
+                        facade::resolve_facade_action("tb_query", spec.action, &all_policy)
+                            .unwrap(),
+                        spec.name
+                    );
+                }
+                FacadeRouter::Mutate => {
+                    assert_eq!(
+                        facade::resolve_facade_action("tb_mutate", spec.action, &all_policy)
+                            .unwrap(),
+                        spec.name
+                    );
+                }
+                FacadeRouter::Analyze => {
+                    assert_eq!(
+                        facade::resolve_facade_action("tb_analyze", spec.action, &all_policy)
+                            .unwrap(),
+                        spec.name
+                    );
+                }
+                FacadeRouter::Help => {
+                    assert!(matches!(spec.name, "tb_describe_tool" | "tb_search_tools"));
+                }
+            }
+
+            // Verify AppDispatcher verb parity for every non-MCP-only tool.
+            let mcp_only = matches!(
+                spec.name,
+                "tb_describe_tool"
+                    | "tb_search_tools"
+                    | "tb_response_ring"
+                    | "tb_task_checkpoint"
+                    | "tb_task_resume"
+                    | "tb_task_list"
+            );
+            if !mcp_only {
+                let empty = Map::new();
+                // Note: `tb_record_decision` and `tb_record_feedback` route via call_read on AppDispatcher.
+                let is_app_mutation = spec.is_mutating && spec.name != "tb_record_decision";
+                let err_msg = if is_app_mutation {
+                    app.call_mutation(spec.action, &empty)
+                        .err()
+                        .map(|e| e.to_string())
+                        .unwrap_or_default()
+                } else {
+                    app.call_read(spec.action, &empty)
+                        .err()
+                        .map(|e| e.to_string())
+                        .unwrap_or_default()
+                };
+                assert!(
+                    !err_msg.contains("unknown read verb")
+                        && !err_msg.contains("unknown mutation verb"),
+                    "TOOL_CATALOG entry '{}' has no matching AppDispatcher verb (got: {err_msg})",
+                    spec.name
+                );
+            }
+        }
+
+        // Verify tb_search_tools returns full catalog (>54) AND discovers tb_response_ring.
+        let mcp_all = TwoBrainMcp::new(Arc::new(app), all_policy);
+        let search_all = mcp_all.dispatch_tool(
+            "tb_search_tools",
+            json!({ "query": "tb_", "limit": 100 }).as_object().unwrap(),
+        );
+        assert_ne!(search_all.is_error, Some(true));
+        let found = search_all.structured_content.as_ref().unwrap()["search_tools"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            found.len(),
+            sum.total_specs,
+            "tb_search_tools(limit=100) must return every searchable spec including tb_response_ring"
+        );
+        assert!(
+            found
+                .iter()
+                .any(|t| t["name"].as_str() == Some("tb_response_ring")),
+            "tb_response_ring must be discoverable via tb_search_tools"
+        );
+    }
+
+    #[test]
+    fn tb_task_next_step_works_direct_facade_socket_and_enforces_rule18() {
+        struct MemTaskStore(std::sync::Mutex<HashMap<String, TaskPacket>>);
+        impl TaskStorePort for MemTaskStore {
+            fn create_task(&self, packet: TaskPacket) -> Result<TaskPacket, AppError> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .insert(packet.task_id.clone(), packet.clone());
+                Ok(packet)
+            }
+            fn load_task(&self, task_id: &str) -> Result<TaskPacket, AppError> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .get(task_id)
+                    .cloned()
+                    .ok_or_else(|| AppError::NotFound(task_id.to_owned()))
+            }
+            fn list_tasks(&self) -> Result<Vec<TaskPacket>, AppError> {
+                Ok(self.0.lock().unwrap().values().cloned().collect())
+            }
+            fn checkpoint_task(
+                &self,
+                task_id: &str,
+                _expected_revision: u64,
+                next: TaskPacket,
+                _allow_drop_critical: bool,
+                _scope_guard: Option<&TaskScopeGuard>,
+            ) -> Result<TaskPacket, AppError> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .insert(task_id.to_owned(), next.clone());
+                Ok(next)
+            }
+        }
+
+        let make_pkt = |id: &str, repos: Vec<&str>| TaskPacket {
+            schema_version: tb_contracts::TASK_PACKET_SCHEMA_VERSION.to_owned(),
+            task_id: id.to_owned(),
+            revision: 1,
+            title: format!("Task {id}"),
+            status: tb_contracts::TaskStatus::Open,
+            criterion_revision: "2brain.criterion/v1".to_owned(),
+            scope_repos: repos.into_iter().map(str::to_owned).collect(),
+            obligations: Vec::new(),
+            budget: tb_contracts::TaskBudget {
+                max_actions: 5,
+                spent_actions: 0,
+                max_tokens: 2000,
+                spent_tokens: 0,
+            },
+            completed_steps: Vec::new(),
+            unchecked_steps: vec!["verify".to_owned()],
+            rejected_routes: Vec::new(),
+            pending_operations: Vec::new(),
+            evidence_digests: std::collections::BTreeMap::new(),
+            updated_by: "test".to_owned(),
+            updated_unix: 0,
+        };
+
+        let mut map = HashMap::new();
+        map.insert("t-pub".to_owned(), make_pkt("t-pub", vec!["public"]));
+        map.insert("t-unscoped".to_owned(), make_pkt("t-unscoped", vec![]));
+        map.insert("t-rev".to_owned(), make_pkt("t-rev", vec!["secret"]));
+        let task_store: Arc<dyn TaskStorePort> = Arc::new(MemTaskStore(std::sync::Mutex::new(map)));
+
+        let mut snap = VaultSnapshot::empty();
+        snap.members.insert(
+            "public".to_owned(),
+            tb_app::MemberMeta {
+                repo: "public".to_owned(),
+                root: "/tmp/public".to_owned(),
+                role: "own".to_owned(),
+                deps: Vec::new(),
+            },
+        );
+        let app = Arc::new(App::new(DummyStore, snap));
+
+        // 1. Gated behind --allow-workflows and budget-exempt.
+        assert!(budget::is_budget_exempt_tool("tb_task_next_step"));
+        let mcp_no_wf = TwoBrainMcp::new(
+            Arc::clone(&app) as Arc<dyn AppDispatcher>,
+            LaunchPolicy::default(),
+        )
+        .with_task_store(Arc::clone(&task_store));
+        let denied = mcp_no_wf.dispatch_tool(
+            "tb_task_next_step",
+            json!({ "task_id": "t-pub" }).as_object().unwrap(),
+        );
+        assert_eq!(denied.is_error, Some(true));
+        assert!(
+            denied.structured_content.as_ref().unwrap()["error"]
+                .as_str()
+                .unwrap()
+                .contains("policy/launch_grant")
+        );
+
+        // 2. Works directly AND via facade `tb_query(action="task_next_step")` while blocking
+        //    unscoped and revoked TaskPackets under `--policy` (Rule #18).
+        let wf_pol = LaunchPolicy {
+            allow_workflows: true,
+            facade_mode: true,
+            egress: Some(EgressPolicy {
+                allowed_repos: vec!["public".to_owned()],
+                revoked_repos: vec!["secret".to_owned()],
+                ..EgressPolicy::default()
+            }),
+            ..LaunchPolicy::default()
+        };
+        assert_eq!(
+            facade::resolve_facade_action("tb_query", "task_next_step", &wf_pol).unwrap(),
+            "tb_task_next_step"
+        );
+        let mcp_wf = TwoBrainMcp::new(app, wf_pol).with_task_store(task_store);
+
+        let ok = mcp_wf.dispatch_tool(
+            "tb_task_next_step",
+            json!({
+                "task_id": "t-pub",
+                "candidates": [{
+                    "route_kind": "tb_search",
+                    "route_params": "q=abc",
+                    "estimated_calls": 1,
+                    "estimated_tokens": 100,
+                    "permitted": true,
+                    "targets": ["verify"]
+                }]
+            })
+            .as_object()
+            .unwrap(),
+        );
+        assert_ne!(ok.is_error, Some(true), "expected ok, got: {ok:?}");
+        assert_eq!(
+            ok.structured_content.as_ref().unwrap()["decision"],
+            "execute"
+        );
+
+        // Unscoped and revoked tasks fail closed under Rule #18 with uniform redacted errors (NB5).
+        for blocked_id in ["t-unscoped", "t-rev"] {
+            let blocked = mcp_wf.dispatch_tool(
+                "tb_task_next_step",
+                json!({ "task_id": blocked_id }).as_object().unwrap(),
+            );
+            assert_eq!(blocked.is_error, Some(true));
+            let err_s = blocked.structured_content.as_ref().unwrap()["error"]
+                .as_str()
+                .unwrap();
+            assert!(
+                err_s.contains("policy/revoked")
+                    && err_s.contains("outside authorized repository scope"),
+                "expected uniform policy/revoked for {blocked_id}, got: {err_s}"
+            );
+            assert!(
+                !err_s.contains("secret"),
+                "NB5: revoked repo name leaked in tb_task_next_step error: {err_s}"
+            );
+
+            let resumed = mcp_wf.dispatch_tool(
+                "tb_task_resume",
+                json!({ "task_id": blocked_id }).as_object().unwrap(),
+            );
+            assert_eq!(resumed.is_error, Some(true));
+            let res_err = resumed.structured_content.as_ref().unwrap()["error"]
+                .as_str()
+                .unwrap();
+            assert!(res_err.contains("outside authorized repository scope"));
+            assert!(!res_err.contains("secret"));
+        }
+    }
+
+    #[test]
+    fn rule18_blocks_mutation_outcome_and_cross_repo_schema_oracles() {
+        let mut registry = tb_schema::SchemaRegistry::new();
+        registry.add_dep("public", "revoked");
+        registry.insert(
+            tb_schema::parse_type_def("public", "base", "fields:\n  tldr: String\n").unwrap(),
+        );
+        registry.insert(tb_schema::parse_type_def("public", "pub_sub", "extends: base\n").unwrap());
+        registry.insert(
+            tb_schema::parse_type_def("revoked", "secret", "fields:\n  tldr: String\n").unwrap(),
+        );
+        registry.insert(
+            tb_schema::parse_type_def("revoked", "rev_sub", "extends: base::public\n").unwrap(),
+        );
+        let mut snap = VaultSnapshot::empty();
+        snap.registry = registry;
+        let app = Arc::new(App::new(DummyStore, snap));
+        let pol = LaunchPolicy {
+            allow_mutations: true,
+            allow_workflows: true,
+            egress: Some(EgressPolicy {
+                allowed_repos: vec!["public".to_owned()],
+                revoked_repos: vec!["revoked".to_owned()],
+                ..EgressPolicy::default()
+            }),
+            ..LaunchPolicy::default()
+        };
+        let mcp = TwoBrainMcp::new(app, pol);
+
+        // 1. tb_mutation_outcome is blocked workspace-wide under repo restrictions.
+        let mo = mcp.dispatch_tool(
+            "tb_mutation_outcome",
+            json!({ "repo": "public", "request_id": "0123456789abcdef0123456789abcdef" })
+                .as_object()
+                .unwrap(),
+        );
+        assert_eq!(mo.is_error, Some(true));
+        assert!(
+            mo.structured_content.as_ref().unwrap()["error"]
+                .as_str()
+                .unwrap()
+                .contains("policy/revoked")
+        );
+
+        // 2. tb_type(type="secret::revoked") is rejected.
+        let td = mcp.dispatch_tool(
+            "tb_type",
+            json!({ "repo": "public", "type": "secret::revoked" })
+                .as_object()
+                .unwrap(),
+        );
+        assert_eq!(td.is_error, Some(true));
+        assert!(
+            td.structured_content.as_ref().unwrap()["error"]
+                .as_str()
+                .unwrap()
+                .contains("policy/revoked")
+        );
+
+        // 3. tb_subtypes and tb_type_tree leak 0 revoked subtypes.
+        let subs = mcp.dispatch_tool(
+            "tb_subtypes",
+            json!({ "repo": "public", "type": "base" })
+                .as_object()
+                .unwrap(),
+        );
+        assert_ne!(subs.is_error, Some(true));
+        let subs_json = serde_json::to_string(&subs.structured_content).unwrap();
+        assert!(subs_json.contains("pub_sub"));
+        assert!(!subs_json.contains("rev_sub") && !subs_json.contains("revoked"));
+
+        // 4. tb_run_procedure rejects cross-repo LinkResolves to ::revoked.
+        let proc_res = mcp.dispatch_tool(
+            "tb_run_procedure",
+            json!({
+                "spec": {
+                    "schema_version": "2brain.procedure/v1",
+                    "id": "probe",
+                    "title": "Probe",
+                    "required_grants": ["procedures"],
+                    "dry_run": true,
+                    "steps": [{
+                        "op": "create_file",
+                        "repo": "public",
+                        "path": "a.md",
+                        "content": "[[secret::revoked]]"
+                    }],
+                    "postconditions": [{
+                        "kind": "link_resolves",
+                        "repo": "public",
+                        "path": "a.md",
+                        "target": "secret::revoked"
+                    }]
+                }
+            })
+            .as_object()
+            .unwrap(),
+        );
+        assert_eq!(proc_res.is_error, Some(true));
+        assert!(
+            proc_res.structured_content.as_ref().unwrap()["error"]
+                .as_str()
+                .unwrap()
+                .contains("policy/revoked")
+        );
+
+        // 5. NB1: whitespace around `::` in `secret:: revoked` is still rejected fail-closed.
+        let ws_type = mcp.dispatch_tool(
+            "tb_instances_of",
+            json!({ "repo": "public", "type": "secret:: revoked" })
+                .as_object()
+                .unwrap(),
+        );
+        assert_eq!(ws_type.is_error, Some(true));
+        assert!(
+            ws_type.structured_content.as_ref().unwrap()["error"]
+                .as_str()
+                .unwrap()
+                .contains("policy/revoked")
+        );
+    }
+
+    #[test]
+    fn tb_doctor_strips_caller_spoofed_governance_fields_and_falls_back_to_daemon_task_store() {
+        struct PendingTaskStore;
+        impl TaskStorePort for PendingTaskStore {
+            fn create_task(&self, packet: TaskPacket) -> Result<TaskPacket, AppError> {
+                Ok(packet)
+            }
+            fn load_task(&self, task_id: &str) -> Result<TaskPacket, AppError> {
+                Err(AppError::NotFound(task_id.to_owned()))
+            }
+            fn list_tasks(&self) -> Result<Vec<TaskPacket>, AppError> {
+                Ok(vec![TaskPacket {
+                    schema_version: tb_contracts::TASK_PACKET_SCHEMA_VERSION.to_owned(),
+                    task_id: "daemon-pending".to_owned(),
+                    revision: 1,
+                    title: "Daemon task".to_owned(),
+                    status: tb_contracts::TaskStatus::Open,
+                    criterion_revision: "2brain.criterion/v1".to_owned(),
+                    scope_repos: vec!["public".to_owned()],
+                    obligations: Vec::new(),
+                    budget: tb_contracts::TaskBudget::default(),
+                    completed_steps: Vec::new(),
+                    unchecked_steps: vec!["step-1".to_owned()],
+                    rejected_routes: Vec::new(),
+                    pending_operations: vec![tb_contracts::PendingOperationRef {
+                        request_id: "req-d".to_owned(),
+                        verb: "edit".to_owned(),
+                        target: "public/a.md".to_owned(),
+                        state: "unknown".to_owned(),
+                    }],
+                    evidence_digests: std::collections::BTreeMap::new(),
+                    updated_by: "test".to_owned(),
+                    updated_unix: 0,
+                }])
+            }
+            fn checkpoint_task(
+                &self,
+                _task_id: &str,
+                _expected_revision: u64,
+                next: TaskPacket,
+                _allow_drop_critical: bool,
+                _scope_guard: Option<&TaskScopeGuard>,
+            ) -> Result<TaskPacket, AppError> {
+                Ok(next)
+            }
+        }
+
+        // B4: Without any task store, caller-spoofed governance_task_error & governance_tasks MUST
+        // be stripped, and NB3 reports task_store unavailable transparently without erroring.
+        let clean_app = Arc::new(App::new(DummyStore, VaultSnapshot::empty()));
+        let cog_pol = LaunchPolicy {
+            allow_cognitive: true,
+            ..LaunchPolicy::default()
+        };
+        let mcp_no_ts = TwoBrainMcp::new(clean_app, cog_pol.clone());
+        let spoofed = mcp_no_ts.dispatch_tool(
+            "tb_doctor",
+            json!({
+                "only": ["governance"],
+                "governance_task_error": "SPOOFED_ATTACKER_ERROR",
+                "governance_tasks": [{
+                    "task_id": "spoof",
+                    "title": "Spoof",
+                    "status": "blocked",
+                    "unchecked_steps": 1,
+                    "unresolved_pending_ops": 9
+                }]
+            })
+            .as_object()
+            .unwrap(),
+        );
+        assert_ne!(spoofed.is_error, Some(true));
+        let sc = spoofed.structured_content.as_ref().unwrap();
+        let chk = &sc["doctor"]["checks"][0];
+        assert_eq!(chk["status"], "pass");
+        assert!(
+            chk["summary"]
+                .as_str()
+                .unwrap()
+                .contains("task_store unavailable"),
+            "NB3: expected transparent unavailable note, got: {}",
+            chk["summary"]
+        );
+        assert!(
+            !serde_json::to_string(sc)
+                .unwrap()
+                .contains("SPOOFED_ATTACKER_ERROR")
+        );
+
+        // NB3: When MCP has task_store=None (raw `.sock` mode) but daemon App has with_task_store,
+        // tb_doctor still surfaces the daemon's unreconciled task AND strips caller spoof keys!
+        let daemon_app = Arc::new(
+            App::new(DummyStore, VaultSnapshot::empty())
+                .with_task_store(Arc::new(PendingTaskStore)),
+        );
+        let mcp_sock = TwoBrainMcp::new(daemon_app, cog_pol);
+        let sock_res = mcp_sock.dispatch_tool(
+            "tb_doctor",
+            json!({
+                "only": ["governance"],
+                "governance_task_error": "SPOOFED_ATTACKER_ERROR"
+            })
+            .as_object()
+            .unwrap(),
+        );
+        assert_ne!(sock_res.is_error, Some(true));
+        let sock_sc = sock_res.structured_content.as_ref().unwrap();
+        let sock_chk = &sock_sc["doctor"]["checks"][0];
+        assert_eq!(sock_chk["status"], "error");
+        assert_eq!(
+            sock_chk["findings"][0]["cause"],
+            "unreconciled-task-operations"
+        );
+        assert!(
+            !serde_json::to_string(sock_sc)
+                .unwrap()
+                .contains("SPOOFED_ATTACKER_ERROR")
+        );
     }
 }

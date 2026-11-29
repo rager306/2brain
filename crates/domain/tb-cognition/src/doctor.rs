@@ -63,6 +63,7 @@ pub enum CheckCategory {
     Links,
     Content,
     Graph,
+    Governance,
 }
 
 impl CheckCategory {
@@ -74,6 +75,7 @@ impl CheckCategory {
         Self::Links,
         Self::Content,
         Self::Graph,
+        Self::Governance,
     ];
 
     #[must_use]
@@ -86,6 +88,7 @@ impl CheckCategory {
             Self::Links => "links",
             Self::Content => "content",
             Self::Graph => "graph",
+            Self::Governance => "governance",
         }
     }
 
@@ -99,6 +102,7 @@ impl CheckCategory {
             "links" => Some(Self::Links),
             "content" => Some(Self::Content),
             "graph" => Some(Self::Graph),
+            "governance" => Some(Self::Governance),
             _ => None,
         }
     }
@@ -413,16 +417,23 @@ pub fn normalize_slug_tokens(raw: &str) -> Vec<String> {
     out
 }
 
+/// Directory prefixes whose notes are typically illustrative templates or skills.
+pub const PLACEHOLDER_DIR_PREFIXES: &[&str] = &[
+    ".claude/skills/",
+    ".agents/skills/",
+    "ops/skills-archive/",
+    "skills-archive/",
+    "templates/",
+];
+
 /// Return true if `source_path` resides in a skill, template, or archive folder whose wikilinks
 /// are typically illustrative examples (`[[A]]`, `[[topic]]`, `[[insight]]`).
 #[must_use]
 pub fn is_placeholder_source(source_path: &str) -> bool {
     let lower = source_path.to_ascii_lowercase();
-    lower.starts_with(".claude/skills/")
-        || lower.starts_with(".agents/skills/")
-        || lower.starts_with("ops/skills-archive/")
-        || lower.starts_with("skills-archive/")
-        || lower.starts_with("templates/")
+    PLACEHOLDER_DIR_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
         || lower.contains("/skills-archive/")
         || lower.contains("/templates/")
         || lower.ends_with("/skill.md")
@@ -433,13 +444,7 @@ pub fn is_placeholder_source(source_path: &str) -> bool {
 #[must_use]
 pub fn placeholder_ignore_dir(source_path: &str) -> Option<String> {
     let lower = source_path.to_ascii_lowercase();
-    for prefix in [
-        ".claude/skills/",
-        ".agents/skills/",
-        "ops/skills-archive/",
-        "skills-archive/",
-        "templates/",
-    ] {
+    for prefix in PLACEHOLDER_DIR_PREFIXES {
         if lower.starts_with(prefix) {
             return Some(source_path[..prefix.len()].to_owned());
         }
@@ -917,6 +922,212 @@ pub fn suggest_schema_types(
     scored.into_iter().map(|(_, name)| name).collect()
 }
 
+/// Summary of one open `tb-govern` finding (`finding.open`) or correction (`correction.open`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GovernanceNoteItem {
+    pub locator: Locator,
+    /// Canonical type leaf (`"finding.open"` or `"correction.open"`).
+    pub kind: String,
+    /// Optional concise summary (`tldr` or `description`).
+    pub summary: Option<String>,
+    /// Number of `recurs` links recorded on a `correction.open` note (0 for findings).
+    pub recurs_count: usize,
+}
+
+/// Summary of one open/blocked/unreconciled `TaskPacket` surfaced by `governance/open-work`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GovernanceTaskItem {
+    pub task_id: String,
+    pub title: String,
+    pub status: String,
+    pub unchecked_steps: usize,
+    pub unresolved_pending_ops: usize,
+}
+
+/// Pure-domain evaluator for the `governance/open-work` doctor check (0 I/O, Miri-clean).
+///
+/// - `PASS` when 0 open findings, 0 open corrections, and 0 blocked/unreconciled tasks.
+/// - `WARN` when open `finding.open` / `correction.open` notes (with `recurs` count) or blocked
+///   tasks with `unchecked_steps` exist.
+/// - `ERROR` when any `TaskPacket` has unresolved `pending_operations` (`executing`/`unknown`).
+#[must_use]
+pub fn evaluate_governance_check(
+    open_findings: &[GovernanceNoteItem],
+    open_corrections: &[GovernanceNoteItem],
+    open_tasks: &[GovernanceTaskItem],
+    limit: usize,
+) -> DoctorCheck {
+    let cap = limit.max(1);
+    let mut findings: Vec<DoctorFinding> = Vec::new();
+    let mut error_count = 0usize;
+    let mut warn_count = 0usize;
+
+    // 1. Unreconciled tasks (ERROR) and blocked tasks (WARN), deterministically sorted.
+    let mut sorted_tasks: Vec<&GovernanceTaskItem> = open_tasks.iter().collect();
+    sorted_tasks.sort_by(|a, b| {
+        (b.unresolved_pending_ops > 0)
+            .cmp(&(a.unresolved_pending_ops > 0))
+            .then_with(|| b.unresolved_pending_ops.cmp(&a.unresolved_pending_ops))
+            .then_with(|| a.task_id.cmp(&b.task_id))
+    });
+
+    let mut unreconciled_task_count = 0usize;
+    let mut blocked_task_count = 0usize;
+    for task in sorted_tasks {
+        if task.unresolved_pending_ops > 0 {
+            unreconciled_task_count += 1;
+            error_count += 1;
+            if findings.len() < cap {
+                findings.push(DoctorFinding {
+                    check_id: "governance/open-work".to_owned(),
+                    category: CheckCategory::Governance,
+                    severity: CheckStatus::Error,
+                    locator: None,
+                    line: None,
+                    cause: "unreconciled-task-operations".to_owned(),
+                    message: format!(
+                        "task '{}' ({}) has {} unresolved pending operation(s)",
+                        task.task_id, task.title, task.unresolved_pending_ops
+                    ),
+                    fix_safety: FixSafety::Manual,
+                    suggestions: vec![format!(
+                        "reconcile pending mutations and checkpoint task '{}'",
+                        task.task_id
+                    )],
+                    fix_command: None,
+                });
+            }
+        } else if task.status.eq_ignore_ascii_case("blocked") {
+            blocked_task_count += 1;
+            warn_count += 1;
+            if findings.len() < cap {
+                findings.push(DoctorFinding {
+                    check_id: "governance/open-work".to_owned(),
+                    category: CheckCategory::Governance,
+                    severity: CheckStatus::Warn,
+                    locator: None,
+                    line: None,
+                    cause: "blocked-task".to_owned(),
+                    message: format!(
+                        "task '{}' ({}) is blocked ({} unchecked step(s))",
+                        task.task_id, task.title, task.unchecked_steps
+                    ),
+                    fix_safety: FixSafety::Manual,
+                    suggestions: vec![format!(
+                        "inspect `2brain task resume --id {}` or `tb_task_next_step`",
+                        task.task_id
+                    )],
+                    fix_command: None,
+                });
+            }
+        }
+    }
+
+    // 2. Open `correction.open` notes sorted by descending `recurs_count`, then Locator.
+    let mut sorted_corrections: Vec<&GovernanceNoteItem> = open_corrections.iter().collect();
+    sorted_corrections.sort_by(|a, b| {
+        b.recurs_count
+            .cmp(&a.recurs_count)
+            .then_with(|| a.locator.cmp(&b.locator))
+    });
+    let total_recurs: usize = sorted_corrections.iter().map(|c| c.recurs_count).sum();
+    for item in sorted_corrections {
+        warn_count += 1;
+        if findings.len() < cap {
+            let detail = item
+                .summary
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| format!(": {s}"))
+                .unwrap_or_default();
+            findings.push(DoctorFinding {
+                check_id: "governance/open-work".to_owned(),
+                category: CheckCategory::Governance,
+                severity: CheckStatus::Warn,
+                locator: Some(item.locator.clone()),
+                line: None,
+                cause: "open-correction".to_owned(),
+                message: format!(
+                    "open correction '{}' (recurs={}){detail}",
+                    item.locator.path, item.recurs_count
+                ),
+                fix_safety: FixSafety::Manual,
+                suggestions: vec![
+                    "review correction and transition to correction.reviewed or correction.forged"
+                        .to_owned(),
+                ],
+                fix_command: None,
+            });
+        }
+    }
+
+    // 3. Open `finding.open` notes sorted deterministically by Locator.
+    let mut sorted_findings: Vec<&GovernanceNoteItem> = open_findings.iter().collect();
+    sorted_findings.sort_by(|a, b| a.locator.cmp(&b.locator));
+    for item in sorted_findings {
+        warn_count += 1;
+        if findings.len() < cap {
+            let detail = item
+                .summary
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| format!(": {s}"))
+                .unwrap_or_default();
+            findings.push(DoctorFinding {
+                check_id: "governance/open-work".to_owned(),
+                category: CheckCategory::Governance,
+                severity: CheckStatus::Warn,
+                locator: Some(item.locator.clone()),
+                line: None,
+                cause: "open-finding".to_owned(),
+                message: format!("open finding '{}'{detail}", item.locator.path),
+                fix_safety: FixSafety::Manual,
+                suggestions: vec![
+                    "repair defect and transition finding.open to finding.resolved, accepted, or dismissed"
+                        .to_owned(),
+                ],
+                fix_command: None,
+            });
+        }
+    }
+
+    let issue_count = error_count + warn_count;
+    let status = if error_count > 0 {
+        CheckStatus::Error
+    } else if warn_count > 0 {
+        CheckStatus::Warn
+    } else {
+        CheckStatus::Pass
+    };
+    let summary = if issue_count == 0 {
+        "Zero open governance findings, corrections, or blocked/unreconciled tasks".to_owned()
+    } else {
+        format!(
+            "{} open finding(s), {} open correction(s) (recurs={}), {} blocked task(s), {} unreconciled task(s)",
+            open_findings.len(),
+            open_corrections.len(),
+            total_recurs,
+            blocked_task_count,
+            unreconciled_task_count,
+        )
+    };
+
+    DoctorCheck {
+        id: "governance/open-work".to_owned(),
+        category: CheckCategory::Governance,
+        depends_on: vec!["config/manifests-and-ignore".to_owned()],
+        status,
+        summary,
+        fix_safety: FixSafety::Manual,
+        issue_count,
+        safe_fix_count: 0,
+        unsafe_fix_count: 0,
+        manual_issue_count: issue_count,
+        skip_reason: None,
+        findings,
+    }
+}
+
 /// Evaluate DAG `cascade-skip` rules across `checks` and produce a complete [`DoctorReport`].
 ///
 /// If any dependency listed in `check.depends_on` is present in `checks` and has status
@@ -1335,5 +1546,80 @@ mod tests {
             Vec::new(),
         );
         assert_eq!(strict_rep.summary.exit_code, 1);
+    }
+
+    #[test]
+    fn governance_check_reports_pass_warn_error_with_recurrence_counts() {
+        // 1. Clean input -> PASS
+        let clean = evaluate_governance_check(&[], &[], &[], 50);
+        assert_eq!(clean.id, "governance/open-work");
+        assert_eq!(clean.category, CheckCategory::Governance);
+        assert_eq!(clean.status, CheckStatus::Pass);
+        assert_eq!(clean.issue_count, 0);
+
+        // Ordinary non-blocked task with 0 pending ops still PASSes.
+        let open_ok = evaluate_governance_check(
+            &[],
+            &[],
+            &[GovernanceTaskItem {
+                task_id: "t-open".to_owned(),
+                title: "In progress".to_owned(),
+                status: "open".to_owned(),
+                unchecked_steps: 2,
+                unresolved_pending_ops: 0,
+            }],
+            50,
+        );
+        assert_eq!(open_ok.status, CheckStatus::Pass);
+
+        // 2. Open findings + corrections (with recurs count) + blocked task -> WARN
+        let finding = GovernanceNoteItem {
+            locator: loc("gov/f1.md"),
+            kind: "finding.open".to_owned(),
+            summary: Some("Broken doctrine link".to_owned()),
+            recurs_count: 0,
+        };
+        let correction = GovernanceNoteItem {
+            locator: loc("gov/c1.md"),
+            kind: "correction.open".to_owned(),
+            summary: Some("Re-read after fmt".to_owned()),
+            recurs_count: 3,
+        };
+        let blocked = GovernanceTaskItem {
+            task_id: "t-blocked".to_owned(),
+            title: "Blocked task".to_owned(),
+            status: "blocked".to_owned(),
+            unchecked_steps: 2,
+            unresolved_pending_ops: 0,
+        };
+        let warn = evaluate_governance_check(
+            std::slice::from_ref(&finding),
+            std::slice::from_ref(&correction),
+            &[blocked],
+            50,
+        );
+        assert_eq!(warn.status, CheckStatus::Warn);
+        assert_eq!(warn.issue_count, 3);
+        assert!(warn.summary.contains("recurs=3"));
+        assert!(warn.findings.iter().any(|f| f.cause == "open-finding"));
+        assert!(
+            warn.findings
+                .iter()
+                .any(|f| f.cause == "open-correction" && f.message.contains("recurs=3"))
+        );
+        assert!(warn.findings.iter().any(|f| f.cause == "blocked-task"));
+
+        // 3. Unresolved pending_operations -> ERROR
+        let pending_task = GovernanceTaskItem {
+            task_id: "t-pending".to_owned(),
+            title: "Crash mid-mutation".to_owned(),
+            status: "open".to_owned(),
+            unchecked_steps: 1,
+            unresolved_pending_ops: 2,
+        };
+        let err = evaluate_governance_check(&[finding], &[correction], &[pending_task], 50);
+        assert_eq!(err.status, CheckStatus::Error);
+        assert_eq!(err.findings[0].severity, CheckStatus::Error);
+        assert_eq!(err.findings[0].cause, "unreconciled-task-operations");
     }
 }

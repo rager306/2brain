@@ -268,19 +268,20 @@ const SAFE_EDIT_SKILL: &str = "\
 # Safe Edit
 
 1. Read the entire target file via `tb_content` without `max_chars` truncation (partial reads never arm writes).
-2. Pass the returned `hash` / `expected_hash` to `tb_write_file` or `tb_edit_file`.
-3. Never retry an `outcome_unknown` mutation blindly; inspect `tb_mutation_outcome` or `tb_reconcile` first.
-4. Confirm clean schema and link state with `tb_diagnostics` scoped to the changed path.
+2. Preview destructive or high fan-in changes with `tb_preview_mutation` (and inspect impact with `tb_blast_radius` when `--allow-cognitive` is enabled) to obtain a `risk_ack_token` under `--require-risk-ack`.
+3. Pass the returned `hash` / `expected_hash` (and `read_receipt` in stateless MCP 2.0) to `tb_write_file`, `tb_edit_file`, `tb_delete_file`, or `tb_rename`.
+4. Never retry an `outcome_unknown` mutation blindly; inspect `tb_mutation_outcome` or `tb_reconcile` first.
+5. Confirm clean schema, link, and governance state with `tb_diagnostics` or `tb_doctor`.
 ";
 
 const COGNITIVE_EXPLORE_SKILL: &str = "\
 # Cognitive Explore
 
-1. Start with `tb_orient` (when `--allow-cognitive` is enabled) or `tb_overview`, `tb_hubs`, and `tb_graph_health`.
-2. Run `tb_analyze_topology` for Brandes gateways, Leiden+NMI+Null Callon communities, and Peel-the-Onion hidden hubs.
-3. Run `tb_detect_gaps` for Dual-Layer (Link ⊕ Rare-IDF) structural blind spots and `tb_fragility_report` for overloaded MOC hubs.
-4. Compare snapshots across git history with `tb_diff_graphs` (supports `async_task: true` under MCP 2.0 SEP-2663 tasks).
-5. Expand anchor concepts with `tb_neighborhood` and assemble bounded evidence packs with `tb_context`; audit draft answers via `tb_audit_bias`.
+1. Start with `tb_wakeup` or `tb_orient` (when `--allow-cognitive` is enabled), or `tb_overview`, `tb_hubs`, and `tb_graph_health`.
+2. Run `tb_doctor` and `tb_health_grade` to check DAG workspace integrity, 6-class broken links, governance open work, and multi-axis vault health.
+3. Run `tb_analyze_topology` for Brandes gateways, Leiden+NMI+Null Callon communities, and Peel-the-Onion hidden hubs, plus `tb_surprising_connections` for rare cross-community bridges.
+4. Run `tb_detect_gaps` for Dual-Layer (Link ⊕ Rare-IDF) structural blind spots, `tb_fragility_report` for overloaded MOC hubs, and `tb_blast_radius` before refactoring central notes.
+5. Compare snapshots across git history with `tb_diff_graphs` (supports `async_task: true` under MCP 2.0 SEP-2663 tasks), expand anchor concepts with `tb_neighborhood` / `tb_context`, and audit draft answers via `tb_audit_bias`.
 ";
 
 const CONTRADICTION_AUDIT_SKILL: &str = "\
@@ -295,9 +296,9 @@ const CONTRADICTION_AUDIT_SKILL: &str = "\
 const SESSION_HANDOFF_SKILL: &str = "\
 # Session Handoff
 
-1. Record decisions in one concrete sentence each.
+1. Persist cross-client task state with `tb_task_checkpoint`, resume with `tb_task_resume`, list open tasks with `tb_task_list`, and evaluate bounded investigation steps via `tb_task_next_step` (when `--allow-workflows` is enabled).
 2. Cite evidence by `(repo, path)` so the next agent can re-open via `tb_content`.
-3. List unverified checks, open diagnostics, and unresolved `outcome_unknown` mutations.
+3. List unverified checks, open diagnostics (`tb_doctor`), and unresolved `outcome_unknown` mutations (`tb_reconcile`); tasks cannot transition to `completed` while unchecked steps or pending operations remain.
 4. Name one concrete next action with its tool, member, and path.
 ";
 

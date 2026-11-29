@@ -103,6 +103,24 @@ impl TaskPacket {
         Ok(())
     }
 
+    /// Returns `true` when any recorded pending operation has not yet reached a terminal
+    /// resolved state (`committed`, `rejected`, `compensated`, or `reconciled`).
+    #[must_use]
+    pub fn has_unresolved_pending_operations(&self) -> bool {
+        self.pending_operations.iter().any(|op| {
+            !matches!(
+                op.state.trim().to_ascii_lowercase().as_str(),
+                "committed" | "rejected" | "compensated" | "reconciled"
+            )
+        })
+    }
+
+    /// Structural read validity (ID, schema_version, non-empty title).
+    ///
+    /// Intentionally does NOT reject legacy pre-v0.6.3 persisted packets whose `status` is
+    /// `Completed` with remaining `unchecked_steps` or unresolved `pending_operations`, so those
+    /// packets remain readable, listable, inspectable by `doctor`, and repairable via checkpoint.
+    /// Write paths MUST call [`Self::validate_for_write`] (and [`Self::validate_transition_from`]).
     pub fn validate(&self) -> Result<(), ContractError> {
         Self::validate_id(&self.task_id)?;
         if self.schema_version != TASK_PACKET_SCHEMA_VERSION {
@@ -119,8 +137,33 @@ impl TaskPacket {
         Ok(())
     }
 
-    /// Verify that a candidate checkpoint update preserves all critical obligations
-    /// and never decreases spent budget (`AE17`/`CV1`).
+    /// Strict write-time validation enforced on task creation and checkpoint updates.
+    ///
+    /// Rejects `TaskStatus::Completed` while `unchecked_steps` is non-empty or any
+    /// `pending_operations` remain unresolved.
+    pub fn validate_for_write(&self) -> Result<(), ContractError> {
+        self.validate()?;
+        if self.status == TaskStatus::Completed {
+            if !self.unchecked_steps.is_empty() {
+                return Err(ContractError::InvalidLocator(format!(
+                    "cannot mark task '{}' completed while {} unchecked step(s) remain",
+                    self.task_id,
+                    self.unchecked_steps.len()
+                )));
+            }
+            if self.has_unresolved_pending_operations() {
+                return Err(ContractError::InvalidLocator(format!(
+                    "cannot mark task '{}' completed while unresolved pending_operations remain",
+                    self.task_id
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Verify that a candidate checkpoint update preserves all critical obligations,
+    /// never decreases spent budget (`AE17`/`CV1`), and never marks a task `Completed`
+    /// while unchecked steps or unresolved pending operations remain.
     pub fn validate_transition_from(
         &self,
         previous: &Self,
@@ -155,6 +198,21 @@ impl TaskPacket {
                         prev_ob.key, prev_ob.value
                     ));
                 }
+            }
+        }
+        if self.status == TaskStatus::Completed {
+            if !self.unchecked_steps.is_empty() {
+                return Err(format!(
+                    "cannot transition task '{}' to completed while {} unchecked step(s) remain",
+                    self.task_id,
+                    self.unchecked_steps.len()
+                ));
+            }
+            if self.has_unresolved_pending_operations() {
+                return Err(format!(
+                    "cannot transition task '{}' to completed while unresolved pending_operations remain",
+                    self.task_id
+                ));
             }
         }
         Ok(())
@@ -220,5 +278,67 @@ mod tests {
         );
 
         assert!(TaskPacket::validate_id("../escape").is_err());
+    }
+
+    #[test]
+    fn task_packet_rejects_completed_with_unchecked_steps_or_pending_ops() {
+        let prev = sample_packet();
+        assert!(!prev.has_unresolved_pending_operations());
+
+        // Cannot write Completed while unchecked_steps is non-empty,
+        // while structural read `validate()` preserves readability of legacy pre-v0.6.3 packets (B5).
+        let mut with_unchecked = prev.clone();
+        with_unchecked.status = TaskStatus::Completed;
+        assert!(with_unchecked.validate().is_ok());
+        assert!(with_unchecked.validate_for_write().is_err());
+        assert!(
+            with_unchecked
+                .validate_transition_from(&prev, false)
+                .unwrap_err()
+                .contains("unchecked step")
+        );
+
+        // Cannot write Completed while pending_operations has executing or unknown state.
+        for state in ["executing", "unknown", "reserved"] {
+            let mut with_pending = prev.clone();
+            with_pending.unchecked_steps.clear();
+            with_pending.status = TaskStatus::Completed;
+            with_pending.pending_operations.push(PendingOperationRef {
+                request_id: "req-1".to_owned(),
+                verb: "edit".to_owned(),
+                target: "notes/a.md".to_owned(),
+                state: state.to_owned(),
+            });
+            assert!(with_pending.has_unresolved_pending_operations());
+            assert!(with_pending.validate().is_ok());
+            assert!(with_pending.validate_for_write().is_err());
+            assert!(
+                with_pending
+                    .validate_transition_from(&prev, false)
+                    .unwrap_err()
+                    .contains("pending_operations")
+            );
+        }
+
+        // Allowed once unchecked_steps are empty and all pending_operations are resolved.
+        let mut clean_completed = prev.clone();
+        clean_completed.unchecked_steps.clear();
+        clean_completed.status = TaskStatus::Completed;
+        clean_completed
+            .pending_operations
+            .push(PendingOperationRef {
+                request_id: "req-1".to_owned(),
+                verb: "edit".to_owned(),
+                target: "notes/a.md".to_owned(),
+                state: "committed".to_owned(),
+            });
+        assert!(!clean_completed.has_unresolved_pending_operations());
+        assert!(clean_completed.validate().is_ok());
+        assert!(clean_completed.validate_for_write().is_ok());
+        assert!(
+            clean_completed
+                .validate_transition_from(&prev, false)
+                .is_ok()
+        );
     }
 }

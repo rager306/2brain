@@ -4,7 +4,7 @@ Clean-room, **MIT-licensed**, single-binary typed knowledge graph and cognitive 
 
 ## Highlights
 
-- **Single binary (`2brain`)**: combines the workspace daemon (`2brain daemon`), stdio & Streamable HTTP MCP 2.0 server (`2brain mcp` with `--policy`, `--payload`, `--audit-log`, `--allow-cognitive`, `--allow-ingest`, `--allow-workflows`, and `resources/subscribe` push updates in both in-process and daemon socket modes), clean-room fail-closed ingest pipeline (`2brain ingest`, including `--format error-fix`), offline note enrichment (`2brain enrich` + `scripts/enrich_llm.py`), SHA-256 verified backup/restore (`2brain backup` / `2brain restore`), durable outcome registry management (`2brain outcomes`), cross-client `TaskPacket` handoff (`2brain task`), granted procedures with independent postconditions (`2brain procedure`), G5 experiment harness (`2brain experiment`, including optional `--features hybrid-rerank`), read-only benchmark profiler (`2brain bench`), and standalone graph/epistemic analytics CLI (`check --audit-descriptions`, `analyze`, `audit-claims`, `fragility`, `diff`).
+- **Single binary (`2brain`)**: combines the workspace daemon (`2brain daemon`), stdio & Streamable HTTP MCP 2.0 server (`2brain mcp` with `--policy`, `--payload`, `--tools concise|full|facade`, `--audit-log`, `--require-risk-ack`, `--allow-cognitive`, `--allow-ingest`, `--allow-workflows`, optional `--hybrid-model`, and `resources/subscribe` push updates in both in-process and daemon socket modes), DAG workspace diagnostics & SpeculativeOverlay-verified auto-fixer (`2brain doctor`, including `governance/open-work`), multi-axis vault health (`2brain health`), epistemic blast radius (`2brain blast-radius`), surprising cross-community bridges (`2brain surprising`), cold-start digest (`2brain wakeup`), offline agent guides (`2brain guide`), clean-room fail-closed ingest pipeline (`2brain ingest`, including `--format error-fix`), offline note enrichment (`2brain enrich` + `scripts/enrich_llm.py`), SHA-256 verified backup/restore (`2brain backup` / `2brain restore`), durable outcome registry management (`2brain outcomes`), cross-client `TaskPacket` handoff & bounded investigation (`2brain task next-step`), granted procedures with independent postconditions (`2brain procedure`), G5 experiment harness (`2brain experiment evaluate-arm|evaluate-lesson|replay-ranker|context-eval|hybrid-eval|ppr`), read-only benchmark profiler (`2brain bench`), and standalone graph/epistemic analytics CLI (`check --audit-descriptions`, `analyze`, `audit-claims`, `fragility`, `diff`).
 - **Hexagonal / Onion monorepo (13 crates)** with CI-enforced compile-time layer boundaries (`scripts/check_layer_deps.py`):
   - **`crates/domain/*`** (zero I/O, zero `tokio`, `miri`-verified):
     - `tb-contracts`: 5 distinct identities (`NodeId`, `TermId`, `TypeId`, `Generation`, `RevisionDigest`), `Assessment<T>`, typestate `WriteIntent<Unchecked -> ReadVerified -> CasVerified>`, `OutcomeState`.
@@ -19,7 +19,7 @@ Clean-room, **MIT-licensed**, single-binary typed knowledge graph and cognitive 
     - `tb-journal`: CRC-32 framed durable outcome journal, crash-safe `usage.json` + `usage.dirty`, and workspace `registry.lock`.
     - `tb-skills`: **SEP-2640** `skill://` catalog (5 built-in skills + dynamic vault projection for `mcp.skill` and promoted `pattern` notes) with verified SHA-256 digests.
     - `tb-ipc`: big-endian `u32` framed Unix-socket daemon with exclusive `<socket>.lock`, `0700`/`0600` permissions, and push `{"subscribe": "resources"}` locator event streaming with reconnect and subscriber quotas.
-    - `tb-mcp`: **MCP 2.0 (`2026-07-28` stateless core + legacy `2024-11-05..2025-11-25`)** over **stdio** and **Streamable HTTP** (`--http`, fail-closed non-loopback Bearer auth, DNS-rebinding `Host` & `Origin` guards, `/healthz`), **SEP-2640 Skills**, **SEP-2663 Tasks + Elicitation** (`io.modelcontextprotocol/tasks` via `rmcp::TaskManager` + atomic `Semaphore` concurrency cap), `resources/subscribe` & `subscriptions/listen` push notifications, fail-closed 38/54 core tool surface (+9 cognitive via `--allow-cognitive`, +1 inline ingest via `--allow-ingest`, +4 workflow via `--allow-workflows`), full JSON schemas (`--tools concise|full`), structured `reason_code`/`recovery_hint` errors, and stateful `ReadLedger` + stateless CSPRNG HMAC-SHA256 `read_receipt` write gate (SEM-02).
+    - `tb-mcp`: **MCP 2.0 (`2026-07-28` stateless core + legacy `2024-11-05..2025-11-25`)** over **stdio** and **Streamable HTTP** (`--http`, fail-closed non-loopback Bearer auth, DNS-rebinding `Host` & `Origin` guards, `/healthz`), **SEP-2640 Skills**, **SEP-2663 Tasks + Elicitation** (`io.modelcontextprotocol/tasks` via `rmcp::TaskManager` + atomic `Semaphore` concurrency cap), `resources/subscribe` & `subscriptions/listen` push notifications, single-source declarative fail-closed 38/54 core tool surface (+15 cognitive via `--allow-cognitive`, +1 inline ingest via `--allow-ingest`, +5 workflow via `--allow-workflows`, plus session `tb_response_ring`), progressive & compact router modes (`--tools concise|full|facade`), structured `reason_code`/`recovery_hint` errors, `--require-risk-ack` HMAC tokens, and stateful `ReadLedger` + stateless CSPRNG HMAC-SHA256 `read_receipt` write gate (SEM-02).
   - **`crates/bin/two-brain`**: composition root producing the single `2brain` binary.
 
 ## Quick Start
@@ -28,8 +28,16 @@ Clean-room, **MIT-licensed**, single-binary typed knowledge graph and cognitive 
 # Build release binary
 cargo build --release -p two-brain --bin 2brain
 
-# Inspect build and protocol surface
-2brain info
+# Inspect build, protocol surface, and live MCP catalog counts
+2brain info --json
+2brain guide doctor
+
+# Cold-start orientation, DAG diagnostics, vault health, blast radius, and surprising bridges
+2brain wakeup /path/to/vault --max-tokens 500
+2brain doctor /path/to/vault --strict --json
+2brain health /path/to/vault --json
+2brain blast-radius /path/to/vault notes/hub.md --json
+2brain surprising /path/to/vault --json
 
 # Validate syntax, schemas, links, and CSR graph health
 2brain check /path/to/vault
@@ -71,13 +79,16 @@ python3 scripts/enrich_llm.py /path/to/vault --mode llm --suite ./holdout.json
 2brain backup /path/to/vault --out /path/to/backup-dir
 2brain restore /path/to/backup-dir --to /path/to/restored-vault
 
-# Durable D08 TaskPacket handoff and D09/D10 granted procedures
+# Durable D08 TaskPacket handoff, bounded investigation controller (U8), and D09/D10 granted procedures
 2brain task create /path/to/vault --id release-prep --title "Audit release" --scope-repo vault --obligation publish=false
+2brain task next-step /path/to/vault release-prep --candidates ./candidates.json --json
 2brain procedure run /path/to/vault ./procedure.json --dry-run --grant mutations --grant procedures
 
-# G5 verified experience promotion (U13), paired experiment gate & diagnostic origin-dedup PPR (U14)
+# G5 verified experience promotion (U13), ranker replay, context-eval, optional hybrid-eval & diagnostic PPR (U14)
 2brain experiment evaluate-lesson ./lesson-eval.json --baseline-grant read --json
 2brain experiment evaluate-arm ./paired-arm.json --json
+2brain experiment replay-ranker /path/to/vault --tasks ./suite.json --json
+2brain experiment context-eval /path/to/vault --suite ./suite.json --json
 2brain experiment ppr /path/to/vault --seed notes/seed.md --json
 
 # Run read-only workspace performance benchmark (cold load, incremental reload, BM25, cognitive suite, RSS)
@@ -93,7 +104,7 @@ just gate
 # Miri UB check across pure-domain crates
 just miri
 
-# Truthful capability registry validation & isolated black-box semantic suite (21 cases + SEM-48 control)
+# Truthful capability registry validation & isolated black-box semantic suite (23 cases + SEM-48 control)
 python3 tools/check_capabilities.py
 python3 tools/semantic/run_semantic_suite.py --bin target/release/2brain
 ```

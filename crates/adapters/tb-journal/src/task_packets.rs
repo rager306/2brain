@@ -184,7 +184,7 @@ impl TaskStorePort for FileTaskStore {
         packet.revision = 1;
         packet.updated_unix = now_unix_secs();
         packet
-            .validate()
+            .validate_for_write()
             .map_err(|e| AppError::InvalidArguments(e.to_string()))?;
 
         let (dir_fd, _lock) = self.acquire_lock()?;
@@ -270,7 +270,7 @@ impl TaskStorePort for FileTaskStore {
             next.schema_version = TASK_PACKET_SCHEMA_VERSION.to_owned();
         }
         next.task_id = task_id.to_owned();
-        next.validate()
+        next.validate_for_write()
             .map_err(|e| AppError::InvalidArguments(e.to_string()))?;
 
         let (dir_fd, _lock) = self.acquire_lock()?;
@@ -400,5 +400,57 @@ mod tests {
         let listed = store.list_tasks().unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].revision, 2);
+    }
+
+    #[test]
+    fn legacy_completed_packet_with_unchecked_steps_remains_readable_and_repairable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FileTaskStore::for_workspace(tmp.path());
+        fs::create_dir_all(store.tasks_dir()).unwrap();
+
+        // Simulate a pre-v0.6.3 persisted TaskPacket on disk with status="completed" + unchecked_steps
+        // + unresolved pending_operations.
+        let mut legacy = seed_packet();
+        legacy.task_id = "legacy-done".to_owned();
+        legacy.revision = 3;
+        legacy.status = TaskStatus::Completed;
+        legacy
+            .pending_operations
+            .push(tb_contracts::PendingOperationRef {
+                request_id: "req-legacy".to_owned(),
+                verb: "edit_file".to_owned(),
+                target: "vault/a.md".to_owned(),
+                state: "unknown".to_owned(),
+            });
+        let raw = serde_json::to_string_pretty(&legacy).unwrap();
+        fs::write(store.tasks_dir().join("legacy-done.json"), raw).unwrap();
+
+        // 1. Reading & listing MUST succeed (does not brick pre-v0.6.3 stores or doctor).
+        let loaded = store
+            .load_task("legacy-done")
+            .expect("legacy task readable");
+        assert_eq!(loaded.status, TaskStatus::Completed);
+        assert_eq!(store.list_tasks().expect("list_tasks succeeds").len(), 1);
+
+        // 2. Writing/creating a new invalid Completed packet is rejected fail-closed.
+        let mut new_bad = legacy.clone();
+        new_bad.task_id = "new-bad".to_owned();
+        assert!(store.create_task(new_bad).is_err());
+
+        // 3. Checkpointing while still keeping Completed + unchecked_steps is rejected.
+        assert!(
+            store
+                .checkpoint_task("legacy-done", 3, loaded.clone(), false, None)
+                .is_err()
+        );
+
+        // 4. Repairing back to Open via checkpoint succeeds cleanly!
+        let mut repaired = loaded;
+        repaired.status = TaskStatus::Open;
+        let saved = store
+            .checkpoint_task("legacy-done", 3, repaired, false, None)
+            .expect("legacy task repairable");
+        assert_eq!(saved.revision, 4);
+        assert_eq!(saved.status, TaskStatus::Open);
     }
 }

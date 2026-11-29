@@ -40,8 +40,12 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Print build, architecture, and protocol surface details.
-    Info,
-    /// Print offline agent guides and done-when checklists (`overview`, `llms`, `search`, `mutate`, `enrich`, `ingest`, `workflows`, `eval`).
+    Info {
+        /// Emit machine-readable JSON (`2brain.info/v1`) including live MCP catalog counts.
+        #[arg(long = "json")]
+        json: bool,
+    },
+    /// Print offline agent guides and done-when checklists (`overview`, `llms`, `search`, `mutate`, `doctor`, `enrich`, `ingest`, `workflows`, `eval`).
     Guide {
         /// Guide topic (defaults to `overview`).
         topic: Option<String>,
@@ -81,7 +85,7 @@ enum Command {
         /// Optional repository slug to scope diagnostics and fixes.
         #[arg(long = "repo")]
         repo: Option<String>,
-        /// Filter checks by category (`env`, `journals`, `config`, `schema`, `links`, `content`, `graph`) or exact check ID (repeatable).
+        /// Filter checks by category (`env`, `journals`, `config`, `schema`, `links`, `content`, `graph`, `governance`) or exact check ID (repeatable).
         #[arg(long = "only")]
         only: Vec<String>,
         /// Apply Tier 1 Safe fixes automatically (stale socket cleanup, permissions, pre-effect outcome recovery, deterministic git-rename/case-drift links).
@@ -332,13 +336,13 @@ enum Command {
         /// Enable the fail-closed inline `tb_ingest` MCP tool (implies --allow-mutations).
         #[arg(long = "allow-ingest")]
         allow_ingest: bool,
-        /// Enable the 4 opt-in D08/D09/D10 workflow tools (tb_task_checkpoint, tb_task_resume, tb_task_list, tb_run_procedure).
+        /// Enable the 5 opt-in D08/D09/D10/U8 workflow tools (tb_task_checkpoint, tb_task_resume, tb_task_list, tb_task_next_step, tb_run_procedure).
         #[arg(long = "allow-workflows")]
         allow_workflows: bool,
         /// Acknowledge durable outcome-registry tracking for request_id mutations.
         #[arg(long = "outcome-registry")]
         outcome_registry: bool,
-        /// Enable v2 cognitive & epistemic tools (tb_orient, tb_wakeup, tb_analyze_topology, tb_detect_gaps, tb_audit_bias, tb_audit_contradictions, tb_fragility_report, tb_blast_radius, tb_health_grade, tb_diff_graphs, tb_record_decision, tb_list_decisions, tb_record_feedback).
+        /// Enable the 15 v2 cognitive & epistemic tools (tb_orient, tb_wakeup, tb_analyze_topology, tb_detect_gaps, tb_audit_bias, tb_audit_contradictions, tb_fragility_report, tb_blast_radius, tb_health_grade, tb_doctor, tb_surprising_connections, tb_diff_graphs, tb_record_decision, tb_list_decisions, tb_record_feedback).
         #[arg(long = "allow-cognitive")]
         allow_cognitive: bool,
         /// Require a short-lived HMAC risk_ack_token from tb_preview_mutation before destructive high blast-radius mutations (delete_file, rename, rename_type).
@@ -641,12 +645,15 @@ enum ExperimentCommand {
         /// Optional JSON static embedding table (`{dim, vectors: {token: [f32; dim]}}`); defaults to deterministic subword projection.
         #[arg(long = "model-vectors")]
         model_vectors: Option<PathBuf>,
-        /// Semantic blend weight alpha in [0.0, 1.0].
-        #[arg(long = "alpha", default_value_t = 0.25)]
-        alpha: f64,
+        /// Semantic blend weight alpha in [0.0, 1.0] (default: 0.25; conflicts with --auto-alpha).
+        #[arg(long = "alpha")]
+        alpha: Option<f64>,
         /// Derive continuous query-conditioned alpha from QueryClass instead of fixed alpha.
         #[arg(long = "auto-alpha")]
         auto_alpha: bool,
+        /// Optional repository slug to scope search queries and document vectors.
+        #[arg(long = "repo")]
+        repo: Option<String>,
         /// BM25 candidate pool size to rerank.
         #[arg(long = "pool", default_value_t = 32)]
         pool: usize,
@@ -735,16 +742,38 @@ enum ExperimentCommand {
 fn main() {
     let cli = Cli::parse();
     match cli.command {
-        Command::Info => {
-            println!(
-                "2brain {} (clean-room MIT monorepo)",
-                env!("CARGO_PKG_VERSION")
-            );
-            println!("  architecture hexagonal/onion (13 crates, 1 binary)");
-            println!(
-                "  protocol     MCP 2026-07-28 (stateless) + legacy + SEP-2640 skills + tasks"
-            );
-            println!("  layers       domain (0 I/O) -> app (ports) -> adapters -> cli");
+        Command::Info { json } => {
+            let catalog = tb_mcp::catalog_summary();
+            let features: &[&str] = &[
+                #[cfg(feature = "hybrid-rerank")]
+                "hybrid-rerank",
+            ];
+            if json {
+                let payload = serde_json::json!({
+                    "schema_version": "2brain.info/v1",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "license": "MIT",
+                    "architecture": "hexagonal/onion (13 crates, 1 binary)",
+                    "protocol": "MCP 2026-07-28 (stateless) + legacy + SEP-2640 skills + SEP-2663 tasks",
+                    "features": features,
+                    "mcp_catalog": catalog,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).expect("json serialization")
+                );
+            } else {
+                println!(
+                    "2brain {} (clean-room MIT monorepo)",
+                    env!("CARGO_PKG_VERSION")
+                );
+                println!("  architecture hexagonal/onion (13 crates, 1 binary)");
+                println!(
+                    "  protocol     MCP 2026-07-28 (stateless) + legacy + SEP-2640 skills + tasks"
+                );
+                println!("  layers       domain (0 I/O) -> app (ports) -> adapters -> cli");
+                println!("  tools        {}", format_mcp_info_tools_line(&catalog));
+            }
         }
         Command::Guide { topic, list } => {
             if list {
@@ -1105,13 +1134,12 @@ fn main() {
                     eprintln!("error: --hybrid-* flags cannot be combined with --info");
                     std::process::exit(2);
                 }
+                let catalog = tb_mcp::catalog_summary();
                 println!(
                     "2brain {} (clean-room MIT single binary)",
                     env!("CARGO_PKG_VERSION")
                 );
-                println!(
-                    "  tools        54 core (38 read-only, 16 mutating) + 10 cognitive (--allow-cognitive) + 1 ingest (--allow-ingest) + 4 workflow (--allow-workflows); modes: concise | full | facade"
-                );
+                println!("  tools        {}", format_mcp_info_tools_line(&catalog));
                 println!(
                     "  protocol     MCP 2026-07-28 (stateless) + legacy + SEP-2640 skills + SEP-2663 tasks"
                 );
@@ -1819,6 +1847,156 @@ struct PreparedHybridConfig {
     config: tb_search::hybrid::HybridRerankConfig,
 }
 
+const MAX_HYBRID_MODEL_FILE_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB bounded file cap (Rule #16)
+
+fn format_mcp_info_tools_line(catalog: &tb_mcp::CatalogSummary) -> String {
+    let core_mut = catalog.mutations + catalog.composition + catalog.workspace_shape;
+    format!(
+        "{} core ({} read-only, {} mutating) + {} cognitive (--allow-cognitive) + {} ingest (--allow-ingest) + {} workflow (--allow-workflows); modes: concise | full | facade",
+        catalog.core_total,
+        catalog.readonly,
+        core_mut,
+        catalog.cognitive,
+        catalog.ingest,
+        catalog.workflows,
+    )
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HybridModelVectorsJson {
+    dim: usize,
+    vectors: std::collections::BTreeMap<String, Vec<f32>>,
+    #[serde(default = "default_true_hybrid")]
+    #[cfg_attr(not(feature = "hybrid-rerank"), allow(dead_code))]
+    use_char_ngram_fallback: bool,
+}
+
+fn default_true_hybrid() -> bool {
+    true
+}
+
+fn validate_hybrid_eval_args(
+    alpha: Option<f64>,
+    auto_alpha: bool,
+    pool: usize,
+    max_ram_mib: usize,
+) -> Result<(f64, usize), String> {
+    if alpha.is_some() && auto_alpha {
+        return Err("--alpha and --auto-alpha cannot be combined".to_owned());
+    }
+    let resolved_alpha = alpha.unwrap_or(0.25);
+    if !resolved_alpha.is_finite() || !(0.0..=1.0).contains(&resolved_alpha) {
+        return Err(format!(
+            "invalid --alpha '{resolved_alpha}' (must be finite in [0.0, 1.0])"
+        ));
+    }
+    if pool == 0 {
+        return Err("invalid --pool '0' (must be >= 1)".to_owned());
+    }
+    if max_ram_mib == 0 {
+        return Err("invalid --max-ram-mib '0' (must be >= 1)".to_owned());
+    }
+    let max_ram_bytes = max_ram_mib
+        .checked_mul(1024 * 1024)
+        .ok_or_else(|| format!("--max-ram-mib '{max_ram_mib}' overflows usize"))?;
+    Ok((resolved_alpha, max_ram_bytes))
+}
+
+fn read_hybrid_model_file_json(
+    model_path: &std::path::Path,
+) -> Result<HybridModelVectorsJson, String> {
+    read_hybrid_model_file_json_with_cap(model_path, MAX_HYBRID_MODEL_FILE_BYTES)
+}
+
+fn read_hybrid_model_file_json_with_cap(
+    model_path: &std::path::Path,
+    max_bytes: u64,
+) -> Result<HybridModelVectorsJson, String> {
+    use std::io::Read;
+
+    use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
+
+    // Single-FD open with O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK to prevent symlink traversal,
+    // FIFO blocking, and path-to-FD TOCTOU races between metadata check and read.
+    let fd = openat(
+        CWD,
+        model_path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )
+    .map_err(|err| {
+        format!(
+            "error opening hybrid model '{}' (symlinks are forbidden): {err}",
+            model_path.display()
+        )
+    })?;
+    let stat = fstat(&fd).map_err(|err| {
+        format!(
+            "error inspecting hybrid model '{}': {err}",
+            model_path.display()
+        )
+    })?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return Err(format!(
+            "hybrid model '{}' must be a regular file",
+            model_path.display()
+        ));
+    }
+    if stat.st_size < 0 || (stat.st_size as u64) > max_bytes {
+        return Err(format!(
+            "hybrid model '{}' ({} bytes) exceeds {} byte file size cap",
+            model_path.display(),
+            stat.st_size,
+            max_bytes
+        ));
+    }
+    let file = std::fs::File::from(fd);
+    let mut buf = Vec::with_capacity((stat.st_size as usize).min(max_bytes as usize));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|err| {
+            format!(
+                "error reading hybrid model '{}': {err}",
+                model_path.display()
+            )
+        })?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(format!(
+            "hybrid model '{}' exceeds {} byte file size cap",
+            model_path.display(),
+            max_bytes
+        ));
+    }
+    let raw = String::from_utf8(buf).map_err(|err| {
+        format!(
+            "error decoding hybrid model '{}' as UTF-8: {err}",
+            model_path.display()
+        )
+    })?;
+    let mv: HybridModelVectorsJson = serde_json::from_str(&raw)
+        .map_err(|err| format!("error parsing hybrid model JSON: {err}"))?;
+    if mv.dim == 0 || mv.vectors.is_empty() {
+        return Err("hybrid model JSON must declare dim >= 1 and non-empty vectors".to_owned());
+    }
+    Ok(mv)
+}
+
+#[cfg(feature = "hybrid-rerank")]
+fn load_hybrid_model_file(
+    model_path: &std::path::Path,
+    max_ram_bytes: usize,
+) -> Result<tb_search::hybrid::StaticEmbeddingModel, String> {
+    let mv = read_hybrid_model_file_json(model_path)?;
+    tb_search::hybrid::StaticEmbeddingModel::from_vectors(
+        mv.dim,
+        mv.vectors,
+        mv.use_char_ngram_fallback,
+        max_ram_bytes,
+    )
+    .map_err(|err| format!("hybrid model validation error: {err}"))
+}
+
 #[cfg(not(feature = "hybrid-rerank"))]
 struct PreparedHybridConfig;
 
@@ -1826,23 +2004,7 @@ struct PreparedHybridConfig;
 fn prepare_hybrid_cli_config(
     hybrid: &HybridCliArgs,
 ) -> Result<Option<PreparedHybridConfig>, String> {
-    use tb_search::hybrid::{
-        DEFAULT_HYBRID_IDLE_TTL_SECS, HybridRerankConfig, StaticEmbeddingModel,
-    };
-
-    const MAX_HYBRID_MODEL_FILE_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB bounded file cap (Rule #16)
-
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct ModelVectorsJson {
-        dim: usize,
-        vectors: std::collections::BTreeMap<String, Vec<f32>>,
-        #[serde(default = "default_true_hybrid")]
-        use_char_ngram_fallback: bool,
-    }
-    fn default_true_hybrid() -> bool {
-        true
-    }
+    use tb_search::hybrid::{DEFAULT_HYBRID_IDLE_TTL_SECS, HybridRerankConfig};
 
     if !hybrid.has_any_flag() {
         return Ok(None);
@@ -1871,42 +2033,7 @@ fn prepare_hybrid_cli_config(
         .checked_mul(1024 * 1024)
         .ok_or_else(|| format!("--hybrid-max-ram-mib '{max_ram_mib}' overflows usize"))?;
     let idle_ttl_secs = hybrid.idle_ttl_secs.unwrap_or(DEFAULT_HYBRID_IDLE_TTL_SECS);
-
-    let meta = std::fs::metadata(model_path).map_err(|err| {
-        format!(
-            "error reading --hybrid-model '{}': {err}",
-            model_path.display()
-        )
-    })?;
-    if !meta.is_file() {
-        return Err(format!(
-            "--hybrid-model '{}' must be a regular file",
-            model_path.display()
-        ));
-    }
-    if meta.len() > MAX_HYBRID_MODEL_FILE_BYTES {
-        return Err(format!(
-            "--hybrid-model '{}' ({} bytes) exceeds 128 MiB file size cap",
-            model_path.display(),
-            meta.len()
-        ));
-    }
-
-    let raw = std::fs::read_to_string(model_path).map_err(|err| {
-        format!(
-            "error reading --hybrid-model '{}': {err}",
-            model_path.display()
-        )
-    })?;
-    let mv: ModelVectorsJson = serde_json::from_str(&raw)
-        .map_err(|err| format!("error parsing --hybrid-model JSON: {err}"))?;
-    let model = StaticEmbeddingModel::from_vectors(
-        mv.dim,
-        mv.vectors,
-        mv.use_char_ngram_fallback,
-        max_ram_bytes,
-    )
-    .map_err(|err| format!("--hybrid-model validation error: {err}"))?;
+    let model = load_hybrid_model_file(model_path, max_ram_bytes)?;
 
     Ok(Some(PreparedHybridConfig {
         model: Arc::new(model),
@@ -2020,7 +2147,8 @@ fn run_daemon_start(workspace: &std::path::Path, hybrid: &HybridCliArgs) {
         }
     };
     let outcomes = Arc::new(FileOutcomeStore::for_workspace(&canonical));
-    let app = Arc::new(App::with_outcomes(store, snapshot, outcomes));
+    let task_store: Arc<dyn TaskStorePort> = Arc::new(FileTaskStore::for_workspace(&canonical));
+    let app = Arc::new(App::with_outcomes(store, snapshot, outcomes).with_task_store(task_store));
     let hybrid_sweep_ttl = match apply_prepared_hybrid(&app, prepared_hybrid) {
         Ok(ttl) => ttl,
         Err(err) => {
@@ -2378,150 +2506,34 @@ fn run_task_command(command: TaskCommand) {
                         std::process::exit(2);
                     }
                 };
-            if let Some((idx, _)) = candidates
-                .iter()
-                .enumerate()
-                .find(|(_, c)| c.route_kind.trim().is_empty())
-            {
-                eprintln!("error: candidates[{idx}].route_kind must be non-empty");
-                std::process::exit(2);
-            }
-            let resolved_gen = match source_generation {
-                Some(g) => g,
-                None => match std::fs::canonicalize(&workspace)
-                    .map_err(|e| e.to_string())
-                    .and_then(|canonical| {
-                        tb_fs_git::load_snapshot(&canonical).map_err(|e| e.to_string())
-                    }) {
-                    Ok((_, snap)) => {
-                        for repo in &pkt.scope_repos {
-                            if !snap.members.contains_key(repo) {
-                                eprintln!(
-                                    "error: task scope_repo '{repo}' does not exist in workspace"
-                                );
-                                std::process::exit(2);
-                            }
-                        }
-                        let mut buf = Vec::with_capacity(256);
-                        buf.extend_from_slice(b"2brain.task-scope-gen/v1\0");
-                        for (loc, file) in &snap.files {
-                            if !pkt.scope_repos.is_empty()
-                                && !pkt.scope_repos.iter().any(|r| r == &loc.repo)
-                            {
-                                continue;
-                            }
-                            buf.extend_from_slice(&(loc.repo.len() as u64).to_le_bytes());
-                            buf.extend_from_slice(loc.repo.as_bytes());
-                            buf.extend_from_slice(&(loc.path.len() as u64).to_le_bytes());
-                            buf.extend_from_slice(loc.path.as_bytes());
-                            let hex = file.sha256.to_hex();
-                            buf.extend_from_slice(hex.as_bytes());
-                        }
-                        let digest = tb_contracts::RevisionDigest::of_bytes(&buf).to_hex();
-                        u64::from_str_radix(&digest[..16], 16).unwrap_or(1)
-                    }
-                    Err(err) => {
-                        eprintln!("error loading workspace snapshot for source generation: {err}");
-                        std::process::exit(1);
-                    }
+            let (_, snap) = match std::fs::canonicalize(&workspace)
+                .map_err(|e| e.to_string())
+                .and_then(|canonical| {
+                    tb_fs_git::load_snapshot(&canonical).map_err(|e| e.to_string())
+                }) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    eprintln!("error loading workspace snapshot: {err}");
+                    std::process::exit(1);
+                }
+            };
+            let payload = match tb_app::evaluate_task_next_step(
+                &snap,
+                &pkt,
+                &candidates,
+                tb_app::TaskNextStepOptions {
+                    source_generation,
+                    policy_digest: &policy_digest,
+                    cancelled,
                 },
-            };
-
-            // Bind sorted `pkt.scope_repos` into `scope_policy_digest` so scope changes always
-            // invalidate `rejected_routes` even with explicit `--source-generation` (B7).
-            let mut sorted_scope = pkt.scope_repos.clone();
-            sorted_scope.sort();
-            sorted_scope.dedup();
-            let effective_policy_digest = if sorted_scope.is_empty() {
-                policy_digest
-            } else {
-                format!("{policy_digest}|scope={}", sorted_scope.join(","))
-            };
-
-            let mut mandatory: Vec<String> = Vec::new();
-            mandatory.extend(pkt.unchecked_steps.iter().cloned());
-            mandatory.extend(pkt.completed_steps.iter().cloned());
-            if mandatory.is_empty() {
-                mandatory.extend(
-                    pkt.obligations
-                        .iter()
-                        .map(|o| format!("{}={}", o.key, o.value)),
-                );
-            }
-            // TaskBudget tracks actions and tokens, not raw RPC call counts; keep calls unbounded
-            // so `estimated_calls > remaining_actions` does not trigger false `BudgetExhausted` (B7).
-            let budget = tb_cognition::InvestigationBudget {
-                max_actions: pkt.budget.max_actions,
-                max_calls: u32::MAX,
-                max_tokens: pkt.budget.max_tokens,
-                spent_actions: pkt.budget.spent_actions,
-                spent_calls: 0,
-                spent_tokens: pkt.budget.spent_tokens,
-            };
-            let mut session = tb_cognition::InvestigationSession::new(
-                pkt.task_id.clone(),
-                pkt.criterion_revision.clone(),
-                effective_policy_digest,
-                resolved_gen,
-                mandatory,
-                budget,
-            );
-            let unchecked_set: std::collections::HashSet<&str> =
-                pkt.unchecked_steps.iter().map(String::as_str).collect();
-            for step in &pkt.completed_steps {
-                if !unchecked_set.contains(step.as_str()) {
-                    session.resolved_obligations.insert(step.clone());
-                }
-            }
-            for fp in &pkt.rejected_routes {
-                session.exhausted_routes.insert(fp.clone());
-            }
-            session.pending_reconciliation = pkt.pending_operations.iter().any(|op| {
-                !matches!(
-                    op.state.trim().to_ascii_lowercase().as_str(),
-                    "committed" | "rejected" | "reconciled"
-                )
-            });
-
-            let effective_cancelled = cancelled || pkt.status == TaskStatus::Cancelled;
-            let decision = if session.pending_reconciliation {
-                session.decide_next(&candidates, effective_cancelled)
-            } else if pkt.status == TaskStatus::Completed && !effective_cancelled {
-                tb_cognition::ControllerDecision::Stop(
-                    tb_cognition::TerminationReason::CriterionMet,
-                )
-            } else {
-                session.decide_next(&candidates, effective_cancelled)
-            };
-            let payload = match &decision {
-                tb_cognition::ControllerDecision::Execute { route, fingerprint } => {
-                    serde_json::json!({
-                        "schema_version": "2brain.investigation-step/v1",
-                        "task_id": pkt.task_id,
-                        "task_revision": pkt.revision,
-                        "source_generation": resolved_gen,
-                        "decision": "execute",
-                        "route": route,
-                        "fingerprint": fingerprint,
-                        "active_obligations": pkt.obligations,
-                        "unmet_obligations": session.unmet_obligations(),
-                        "budget": session.budget,
-                    })
-                }
-                tb_cognition::ControllerDecision::Stop(reason) => {
-                    serde_json::json!({
-                        "schema_version": "2brain.investigation-step/v1",
-                        "task_id": pkt.task_id,
-                        "task_revision": pkt.revision,
-                        "source_generation": resolved_gen,
-                        "decision": "stop",
-                        "stop_reason": reason,
-                        "active_obligations": pkt.obligations,
-                        "unmet_obligations": session.unmet_obligations(),
-                        "budget": session.budget,
-                    })
+            ) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(2);
                 }
             };
+            let resolved_gen = payload["source_generation"].as_u64().unwrap_or(0);
             if json {
                 println!(
                     "{}",
@@ -2823,6 +2835,7 @@ fn run_experiment_command(command: ExperimentCommand) {
             model_vectors,
             alpha,
             auto_alpha,
+            repo,
             pool,
             top_k,
             min_should_match,
@@ -2835,6 +2848,7 @@ fn run_experiment_command(command: ExperimentCommand) {
             model_vectors.as_deref(),
             alpha,
             auto_alpha,
+            repo.as_deref(),
             pool,
             top_k,
             min_should_match,
@@ -3453,16 +3467,27 @@ fn run_replay_ranker(args: ReplayRankerArgs<'_>) {
 fn run_hybrid_eval(
     _workspace: &std::path::Path,
     _suite: &std::path::Path,
-    _model_vectors: Option<&std::path::Path>,
-    _alpha: f64,
-    _auto_alpha: bool,
-    _pool: usize,
+    model_vectors: Option<&std::path::Path>,
+    alpha: Option<f64>,
+    auto_alpha: bool,
+    _repo: Option<&str>,
+    pool: usize,
     _top_k: usize,
     _min_should_match: Option<usize>,
     _negation_guard: bool,
-    _max_ram_mib: usize,
+    max_ram_mib: usize,
     _json: bool,
 ) {
+    if let Err(err) = validate_hybrid_eval_args(alpha, auto_alpha, pool, max_ram_mib) {
+        eprintln!("error: {err}");
+        std::process::exit(2);
+    }
+    if let Some(path) = model_vectors
+        && let Err(err) = read_hybrid_model_file_json(path)
+    {
+        eprintln!("error: {err}");
+        std::process::exit(2);
+    }
     eprintln!(
         "error: '2brain experiment hybrid-eval' requires building with `--features hybrid-rerank` (U14 optional experiment arm is disabled in default serving builds)"
     );
@@ -3475,8 +3500,9 @@ fn run_hybrid_eval(
     workspace: &std::path::Path,
     suite: &std::path::Path,
     model_vectors: Option<&std::path::Path>,
-    alpha: f64,
+    alpha: Option<f64>,
     auto_alpha: bool,
+    repo: Option<&str>,
     pool: usize,
     top_k: usize,
     min_should_match: Option<usize>,
@@ -3489,16 +3515,26 @@ fn run_hybrid_eval(
         HybridDocVectors, HybridRerankConfig, StaticEmbeddingModel, rerank_hits,
     };
 
-    #[derive(serde::Deserialize)]
-    struct ModelVectorsJson {
-        dim: usize,
-        vectors: std::collections::BTreeMap<String, Vec<f32>>,
-        #[serde(default = "default_true")]
-        use_char_ngram_fallback: bool,
-    }
-    fn default_true() -> bool {
-        true
-    }
+    let (alpha, max_ram_bytes) =
+        match validate_hybrid_eval_args(alpha, auto_alpha, pool, max_ram_mib) {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(2);
+            }
+        };
+
+    // Validate explicit model vectors file BEFORE loading workspace snapshot (Rule #33).
+    let preloaded_model = match model_vectors {
+        Some(vec_path) => match load_hybrid_model_file(vec_path, max_ram_bytes) {
+            Ok(m) => Some(m),
+            Err(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(2);
+            }
+        },
+        None => None,
+    };
 
     let (_, snap) = match tb_fs_git::load_snapshot(workspace) {
         Ok(pair) => pair,
@@ -3522,53 +3558,26 @@ fn run_hybrid_eval(
         }
     };
 
-    let max_ram_bytes = max_ram_mib.saturating_mul(1024 * 1024);
-    let model = if let Some(vec_path) = model_vectors {
-        let raw = match std::fs::read_to_string(vec_path) {
-            Ok(s) => s,
-            Err(err) => {
-                eprintln!(
-                    "error reading model vectors '{}': {err}",
-                    vec_path.display()
-                );
-                std::process::exit(2);
-            }
-        };
-        let mv: ModelVectorsJson = match serde_json::from_str(&raw) {
-            Ok(v) => v,
-            Err(err) => {
-                eprintln!("error parsing model vectors JSON: {err}");
-                std::process::exit(2);
-            }
-        };
-        match StaticEmbeddingModel::from_vectors(
-            mv.dim,
-            mv.vectors,
-            mv.use_char_ngram_fallback,
-            max_ram_bytes,
-        ) {
-            Ok(m) => m,
-            Err(err) => {
-                eprintln!("model validation error: {err}");
-                std::process::exit(2);
-            }
+    let model = match preloaded_model {
+        Some(m) => m,
+        None => {
+            let cluster_refs: Vec<Vec<&str>> = parsed_suite
+                .synonym_clusters
+                .iter()
+                .map(|c| c.iter().map(String::as_str).collect())
+                .collect();
+            let slice_refs: Vec<&[&str]> = cluster_refs.iter().map(Vec::as_slice).collect();
+            StaticEmbeddingModel::deterministic_subword(128, &slice_refs)
         }
-    } else {
-        let cluster_refs: Vec<Vec<&str>> = parsed_suite
-            .synonym_clusters
-            .iter()
-            .map(|c| c.iter().map(String::as_str).collect())
-            .collect();
-        let slice_refs: Vec<&[&str]> = cluster_refs.iter().map(Vec::as_slice).collect();
-        StaticEmbeddingModel::deterministic_subword(128, &slice_refs)
     };
 
     let index_start = Instant::now();
     // Embed rich note text (stem/title + description + keywords/aliases + search_questions + body)
-    // via shared `tb_app::search_doc::render_hybrid_doc_text`.
+    // via shared `tb_app::search_doc::render_hybrid_doc_text`, respecting `--repo`.
     let rich_docs: Vec<(tb_contracts::Locator, String)> = snap
         .files
         .iter()
+        .filter(|(loc, _)| repo.is_none_or(|r| loc.repo == r))
         .map(|(loc, f)| (loc.clone(), tb_app::search_doc::render_hybrid_doc_text(f)))
         .collect();
     let doc_vecs = match HybridDocVectors::build(
@@ -3605,17 +3614,17 @@ fn run_hybrid_eval(
         let t0 = Instant::now();
         let base_hits = snap
             .search
-            .query(&task.query, false, min_should_match, None, k);
+            .query(&task.query, false, min_should_match, repo, k);
         base_total_us += t0.elapsed().as_secs_f64() * 1_000_000.0;
 
         let t1 = Instant::now();
-        // Use the exact same `min_should_match` as baseline so `alpha=0.0` is an exact
-        // identity and paired G5 evaluation is unconfounded.
+        // Use the exact same `min_should_match` and `repo` as baseline so `alpha=0.0` is an
+        // exact identity and paired G5 evaluation is unconfounded.
         let pool_hits = snap.search.query(
             &task.query,
             false,
             min_should_match,
-            None,
+            repo,
             cfg.candidate_pool.max(k),
         );
         let cand_hits = rerank_hits(&task.query, &pool_hits, &model, &doc_vecs, &cfg, k);
@@ -3803,7 +3812,10 @@ fn run_mcp_in_process(
         }
     };
     let outcomes = Arc::new(FileOutcomeStore::for_workspace(&canonical));
-    let app = Arc::new(App::with_outcomes(store, snapshot, outcomes));
+    let task_store: Arc<dyn TaskStorePort> = Arc::new(FileTaskStore::for_workspace(&canonical));
+    let app = Arc::new(
+        App::with_outcomes(store, snapshot, outcomes).with_task_store(Arc::clone(&task_store)),
+    );
     let hybrid_sweep_ttl = match apply_prepared_hybrid(&app, prepared_hybrid) {
         Ok(ttl) => ttl,
         Err(err) => {
@@ -3812,7 +3824,6 @@ fn run_mcp_in_process(
         }
     };
     let disp: Arc<dyn AppDispatcher> = Arc::clone(&app) as Arc<dyn AppDispatcher>;
-    let task_store: Arc<dyn TaskStorePort> = Arc::new(FileTaskStore::for_workspace(&canonical));
     let egress_blocked = policy
         .egress
         .as_ref()
@@ -4170,5 +4181,140 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(2), bridge).await;
         srv.abort();
         let _ = srv.await;
+    }
+
+    #[test]
+    fn hybrid_eval_args_and_model_json_fail_closed() {
+        assert!(validate_hybrid_eval_args(Some(1.5), false, 32, 32).is_err());
+        assert!(validate_hybrid_eval_args(Some(-0.1), false, 32, 32).is_err());
+        assert!(validate_hybrid_eval_args(Some(f64::NAN), false, 32, 32).is_err());
+        assert!(validate_hybrid_eval_args(Some(0.2), true, 32, 32).is_err());
+        assert!(validate_hybrid_eval_args(Some(0.25), false, 0, 32).is_err());
+        assert!(validate_hybrid_eval_args(Some(0.25), false, 32, 0).is_err());
+        assert!(validate_hybrid_eval_args(None, true, 32, 32).is_ok());
+        assert!(validate_hybrid_eval_args(Some(0.25), false, 32, 32).is_ok());
+
+        let tmp = tempfile::tempdir().unwrap();
+        // Directory is non-regular -> must fail closed.
+        let dir_err = read_hybrid_model_file_json(tmp.path()).err().unwrap();
+        assert!(dir_err.contains("regular file"), "got: {dir_err}");
+
+        // Unknown JSON field must fail closed via #[serde(deny_unknown_fields)].
+        let bad_json = tmp.path().join("bad_model.json");
+        std::fs::write(
+            &bad_json,
+            r#"{"dim": 2, "vectors": {"a": [1.0, 0.0]}, "unexpected_field": true}"#,
+        )
+        .unwrap();
+        let unk_err = read_hybrid_model_file_json(&bad_json).err().unwrap();
+        assert!(unk_err.contains("unknown field"), "got: {unk_err}");
+    }
+
+    #[test]
+    fn doc_tool_references_and_mcp_info_line_match_live_catalog() {
+        let sum = tb_mcp::catalog_summary();
+        let line = format_mcp_info_tools_line(&sum);
+        assert!(line.contains("54 core (38 read-only, 16 mutating)"));
+        assert!(line.contains("15 cognitive"));
+        assert!(line.contains("5 workflow"));
+
+        // Every `tb_*` identifier referenced across SKILL.md, docs/llms.txt, guide.rs, and
+        // built-in tb-skills MUST exist in TOOL_CATALOG (or be a facade router).
+        let valid_names: std::collections::HashSet<&str> = tb_mcp::TOOL_CATALOG
+            .iter()
+            .map(|s| s.name)
+            .chain(["tb_query", "tb_mutate", "tb_analyze", "tb_help"])
+            .collect();
+
+        let extract_tb_tokens = |text: &str| -> Vec<String> {
+            let bytes = text.as_bytes();
+            let mut out = Vec::new();
+            let mut i = 0usize;
+            while i + 3 < bytes.len() {
+                let boundary =
+                    i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                if boundary && &bytes[i..i + 3] == b"tb_" {
+                    let mut j = i + 3;
+                    while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_')
+                    {
+                        j += 1;
+                    }
+                    if j > i + 3 {
+                        out.push(text[i..j].to_owned());
+                    }
+                    i = j;
+                } else {
+                    i += 1;
+                }
+            }
+            out
+        };
+
+        let mut corpus: Vec<(String, String)> = Vec::new();
+        for &topic in guide::AVAILABLE_TOPICS {
+            let (name, body) = guide::render_guide(Some(topic)).unwrap();
+            corpus.push((format!("guide:{name}"), body.to_owned()));
+        }
+        let skill_cat = tb_skills::SkillCatalog::from_snapshot(&tb_app::VaultSnapshot::empty());
+        for skill in skill_cat.list() {
+            for f in &skill.files {
+                corpus.push((format!("tb-skills:{}", f.uri), f.content.clone()));
+            }
+        }
+
+        let mut total_checked = 0usize;
+        for (source, body) in &corpus {
+            for tok in extract_tb_tokens(body) {
+                total_checked += 1;
+                assert!(
+                    valid_names.contains(tok.as_str()),
+                    "stale/unknown MCP tool token '{tok}' found in {source}"
+                );
+            }
+        }
+        assert!(
+            total_checked >= 40,
+            "expected >= 40 tb_* doc references checked, got {total_checked}"
+        );
+    }
+
+    #[test]
+    fn read_hybrid_model_file_rejects_symlink_and_oversize() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let valid_path = dir.path().join("model.json");
+        let payload = r#"{"dim":2,"vectors":{"hello":[1.0,0.0]}}"#;
+        std::fs::write(&valid_path, payload).expect("write model");
+
+        // Regular file within cap succeeds.
+        let parsed = read_hybrid_model_file_json_with_cap(&valid_path, 1024)
+            .expect("valid model within cap");
+        assert_eq!(parsed.dim, 2);
+
+        // Symlink MUST be rejected fail-closed via O_NOFOLLOW.
+        let symlink_path = dir.path().join("model-link.json");
+        std::os::unix::fs::symlink(&valid_path, &symlink_path).expect("symlink");
+        let sym_err = read_hybrid_model_file_json_with_cap(&symlink_path, 1024)
+            .expect_err("symlink must be rejected");
+        assert!(
+            sym_err.contains("symlink") || sym_err.contains("ELOOP") || sym_err.contains("levels"),
+            "unexpected symlink error: {sym_err}"
+        );
+
+        // Oversize file (payload.len() > cap) MUST be rejected fail-closed.
+        let tiny_cap = (payload.len() as u64).saturating_sub(1);
+        let size_err = read_hybrid_model_file_json_with_cap(&valid_path, tiny_cap)
+            .expect_err("oversize file must be rejected");
+        assert!(
+            size_err.contains("cap"),
+            "unexpected oversize error: {size_err}"
+        );
+
+        // Non-regular file (directory) MUST be rejected fail-closed.
+        let dir_err = read_hybrid_model_file_json_with_cap(dir.path(), 1024)
+            .expect_err("directory must be rejected");
+        assert!(
+            dir_err.contains("regular file"),
+            "unexpected directory error: {dir_err}"
+        );
     }
 }

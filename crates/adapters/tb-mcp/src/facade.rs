@@ -15,105 +15,30 @@ use rmcp::model::Tool;
 use serde_json::{Map, Value, json};
 
 use crate::LaunchPolicy;
+use crate::catalog::{FacadeRouter, TOOL_CATALOG, ToolTier, find_tool_by_action};
 
-pub const QUERY_ACTIONS: &[&str] = &[
-    "overview",
-    "members",
-    "resolve_member",
-    "top_level_dirs",
-    "files",
-    "content",
-    "frontmatter",
-    "anchors",
-    "block_ids",
-    "semantic_tokens",
-    "types",
-    "type",
-    "type_tree",
-    "subtypes",
-    "typed",
-    "instances",
-    "instances_of",
-    "candidates",
-    "validate_value",
-    "diagnostics",
-    "search",
-    "grep",
-    "references",
-    "follow",
-    "resolved",
-    "children",
-    "imports",
-    "hubs",
-    "graph_health",
-    "neighborhood",
-    "context",
-    "preview_mutation",
-    "reconcile",
-    "mutation_outcome",
-    "rollback_preview",
-    "watch",
-    "response_ring",
-];
-
-pub const MUTATE_ACTIONS: &[&str] = &[
-    "create_file",
-    "write_file",
-    "edit_file",
-    "delete_file",
-    "rename",
-    "assign_block_id",
-    "rename_block_id",
-    "rename_type",
-    "inline",
-    "promote",
-    "batch",
-    "ingest",
-    "add_dep",
-    "remove_dep",
-    "add_workspace_member",
-    "remove_workspace_member",
-    "set_workspace_member_role",
-];
-
-pub const ANALYZE_ACTIONS: &[&str] = &[
-    "orient",
-    "wakeup",
-    "analyze_topology",
-    "detect_gaps",
-    "audit_bias",
-    "audit_contradictions",
-    "fragility_report",
-    "blast_radius",
-    "health_grade",
-    "doctor",
-    "surprising_connections",
-    "diff_graphs",
-    "record_decision",
-    "list_decisions",
-    "record_feedback",
-];
-
-pub const WORKFLOW_READ_ACTIONS: &[&str] = &["task_resume", "task_list"];
-
-pub const WORKFLOW_MUTATE_ACTIONS: &[&str] = &["task_checkpoint", "run_procedure"];
+fn actions_for_router(router: FacadeRouter, policy: &LaunchPolicy) -> Vec<&'static str> {
+    TOOL_CATALOG
+        .iter()
+        .filter(|spec| spec.facade_router == router && spec.is_searchable(policy))
+        .map(|spec| spec.action)
+        .collect()
+}
 
 fn schema_obj(v: Value) -> Arc<Map<String, Value>> {
     Arc::new(v.as_object().expect("schema object").clone())
 }
 
-/// Build the compact static facade catalog (2–4 router tools depending on launch grants).
+/// Build the compact static facade catalog (2–4 router tools depending on launch grants),
+/// driven directly from [`crate::catalog::TOOL_CATALOG`].
 #[must_use]
 pub fn build_facade_catalog(policy: &LaunchPolicy) -> Vec<Tool> {
-    let mut query_actions: Vec<&str> = QUERY_ACTIONS.to_vec();
-    if policy.allow_workflows {
-        query_actions.extend_from_slice(WORKFLOW_READ_ACTIONS);
-    }
+    let query_actions = actions_for_router(FacadeRouter::Query, policy);
 
     let mut tools = vec![
         Tool::new(
             "tb_query",
-            "Read-only knowledge graph router: search, context, content, grep, links, schema, diagnostics, and response_ring.",
+            "Read-only knowledge graph router: search, context, content, grep, links, schema, diagnostics, task_next_step/resume/list (when --allow-workflows), and response_ring.",
             schema_obj(json!({
                 "type": "object",
                 "required": ["action"],
@@ -133,45 +58,14 @@ pub fn build_facade_catalog(policy: &LaunchPolicy) -> Vec<Tool> {
                     "action": { "type": "string", "enum": ["capabilities", "describe_tool", "search_tools"] },
                     "name": { "type": "string", "description": "Underlying tool name for describe_tool (e.g. tb_context)" },
                     "query": { "type": "string", "description": "Search filter for search_tools" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 64 }
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
                 }
             })),
         ),
     ];
 
     if policy.allow_mutations || policy.allow_workflows {
-        let mut mut_actions = Vec::new();
-        if policy.allow_mutations {
-            mut_actions.extend([
-                "create_file",
-                "write_file",
-                "edit_file",
-                "delete_file",
-                "rename",
-                "assign_block_id",
-                "rename_block_id",
-                "rename_type",
-                "inline",
-                "promote",
-                "batch",
-            ]);
-            if policy.allow_ingest {
-                mut_actions.push("ingest");
-            }
-            if policy.allow_composition {
-                mut_actions.extend(["add_dep", "remove_dep"]);
-            }
-            if policy.allow_workspace_shape {
-                mut_actions.extend([
-                    "add_workspace_member",
-                    "remove_workspace_member",
-                    "set_workspace_member_role",
-                ]);
-            }
-        }
-        if policy.allow_workflows {
-            mut_actions.extend_from_slice(WORKFLOW_MUTATE_ACTIONS);
-        }
+        let mut_actions = actions_for_router(FacadeRouter::Mutate, policy);
         tools.push(Tool::new(
             "tb_mutate",
             "Fail-closed mutation and mutating-workflow router enforcing SEM-02 prior full read, CAS expected_hash/read_receipt, and atomic Git commits.",
@@ -187,14 +81,15 @@ pub fn build_facade_catalog(policy: &LaunchPolicy) -> Vec<Tool> {
     }
 
     if policy.allow_cognitive {
+        let analyze_actions = actions_for_router(FacadeRouter::Analyze, policy);
         tools.push(Tool::new(
             "tb_analyze",
-            "Cognitive graph analytics, wakeup digest, contradiction/gap/bias audits, review decisions, and scoped retrieval feedback.",
+            "Cognitive graph analytics, wakeup digest, doctor diagnostics, contradiction/gap/bias audits, review decisions, and scoped retrieval feedback.",
             schema_obj(json!({
                 "type": "object",
                 "required": ["action"],
                 "properties": {
-                    "action": { "type": "string", "enum": ANALYZE_ACTIONS },
+                    "action": { "type": "string", "enum": analyze_actions },
                     "args": { "type": "object", "description": "Arguments for the selected cognitive action" }
                 }
             })),
@@ -212,60 +107,55 @@ pub fn resolve_facade_action(
     policy: &LaunchPolicy,
 ) -> Result<String, String> {
     let clean = action.trim().strip_prefix("tb_").unwrap_or(action.trim());
-    match router {
-        "tb_query" => {
-            if QUERY_ACTIONS.contains(&clean) {
-                Ok(format!("tb_{clean}"))
-            } else if WORKFLOW_READ_ACTIONS.contains(&clean) {
-                if policy.allow_workflows {
-                    Ok(format!("tb_{clean}"))
-                } else {
-                    Err(format!(
-                        "policy/launch_grant: workflow action '{clean}' requires --allow-workflows"
-                    ))
-                }
+    let expected_router = match router {
+        "tb_query" => FacadeRouter::Query,
+        "tb_mutate" => FacadeRouter::Mutate,
+        "tb_analyze" => FacadeRouter::Analyze,
+        _ => return Err(format!("unknown facade router '{router}'")),
+    };
+
+    let Some(spec) = find_tool_by_action(clean) else {
+        return Err(format!(
+            "policy/arguments: unknown action '{action}' on '{router}'"
+        ));
+    };
+
+    if spec.facade_router != expected_router {
+        return Err(format!(
+            "policy/arguments: action '{action}' is not allowed on router '{router}'"
+        ));
+    }
+
+    match spec.tier {
+        ToolTier::ReadOnly | ToolTier::SessionInternal => Ok(spec.name.to_owned()),
+        ToolTier::Workflow => {
+            if policy.allow_workflows {
+                Ok(spec.name.to_owned())
             } else {
                 Err(format!(
-                    "policy/arguments: action '{action}' is not allowed on read-only router 'tb_query'"
+                    "policy/launch_grant: workflow action '{clean}' requires --allow-workflows"
                 ))
             }
         }
-        "tb_mutate" => {
-            if WORKFLOW_MUTATE_ACTIONS.contains(&clean) {
-                if policy.allow_workflows {
-                    Ok(format!("tb_{clean}"))
-                } else {
-                    Err(format!(
-                        "policy/launch_grant: workflow action '{clean}' requires --allow-workflows"
-                    ))
-                }
-            } else if MUTATE_ACTIONS.contains(&clean) {
-                if !policy.allow_mutations {
-                    return Err("policy/launch_grant: mutations are disabled".to_owned());
-                }
-                Ok(format!("tb_{clean}"))
-            } else {
-                Err(format!(
-                    "policy/arguments: unknown mutation action '{action}' on 'tb_mutate'"
-                ))
+        ToolTier::Mutation
+        | ToolTier::Composition
+        | ToolTier::WorkspaceShape
+        | ToolTier::Ingest => {
+            if !policy.allow_mutations {
+                return Err("policy/launch_grant: mutations are disabled".to_owned());
             }
+            Ok(spec.name.to_owned())
         }
-        "tb_analyze" => {
-            if !policy.allow_cognitive {
-                return Err(
+        ToolTier::Cognitive => {
+            if policy.allow_cognitive {
+                Ok(spec.name.to_owned())
+            } else {
+                Err(
                     "policy/launch_grant: cognitive analytics tools require --allow-cognitive"
                         .to_owned(),
-                );
-            }
-            if ANALYZE_ACTIONS.contains(&clean) {
-                Ok(format!("tb_{clean}"))
-            } else {
-                Err(format!(
-                    "policy/arguments: unknown cognitive action '{action}' on 'tb_analyze'"
-                ))
+                )
             }
         }
-        _ => Err(format!("unknown facade router '{router}'")),
     }
 }
 

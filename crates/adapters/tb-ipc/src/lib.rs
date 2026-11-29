@@ -671,6 +671,7 @@ impl AppDispatcher for IpcClient {
                 Some("compensated") => Some("compensated"),
                 Some("preview") => Some("preview"),
                 Some("failed") => Some("failed"),
+                Some("unknown") => Some("unknown"),
                 _ => None,
             };
             let replayed = reply
@@ -1023,6 +1024,89 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(fail_out.outcome_state, Some("failed"));
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ipc_preserves_unknown_outcome_state_in_mutation_response_and_task_next_step_read() {
+        struct Wave24Dispatcher;
+        impl AppDispatcher for Wave24Dispatcher {
+            fn call_read(&self, verb: &str, args: &Map<String, Value>) -> Result<Value, AppError> {
+                if verb == "task_next_step" {
+                    return Ok(json!({
+                        "schema_version": "2brain.investigation-step/v1",
+                        "task_id": args["packet"]["task_id"],
+                        "decision": "stop",
+                        "stop_reason": { "reason": "no_permitted_route" }
+                    }));
+                }
+                Ok(json!({}))
+            }
+            fn call_mutation(
+                &self,
+                verb: &str,
+                _args: &Map<String, Value>,
+            ) -> Result<IdempotentOutcome, AppError> {
+                if verb == "run_procedure" {
+                    return Ok(IdempotentOutcome {
+                        payload: json!({ "run_receipt": { "operation_outcome": "unknown" } }),
+                        outcome_state: Some("unknown"),
+                        replayed: false,
+                    });
+                }
+                Err(AppError::Unsupported(verb.to_owned()))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("tb-ipc-wave24-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("wave24.sock");
+        let disp: Arc<dyn AppDispatcher> = Arc::new(Wave24Dispatcher);
+        let sock_c = sock.clone();
+        let srv = tokio::spawn(async move {
+            let _ = serve_unix_socket(&sock_c, disp).await;
+        });
+        for _ in 0..40 {
+            if sock.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let client = IpcClient::new(sock.clone());
+
+        // 1. Mutation response carrying outcome_state: "unknown" must decode as Some("unknown"), not None.
+        let mut_res = tokio::task::spawn_blocking({
+            let c = client.clone();
+            move || c.call_mutation("run_procedure", &Map::new())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(mut_res.outcome_state, Some("unknown"));
+        assert_eq!(
+            mut_res.payload["run_receipt"]["operation_outcome"],
+            "unknown"
+        );
+
+        // 2. `task_next_step` read verb roundtrips cleanly over Unix socket.
+        let read_args = json!({
+            "packet": { "task_id": "t-ipc-1" },
+            "candidates": []
+        });
+        let read_res = tokio::task::spawn_blocking({
+            let c = client.clone();
+            let a = read_args.as_object().unwrap().clone();
+            move || c.call_read("task_next_step", &a)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(read_res["task_id"], "t-ipc-1");
+        assert_eq!(read_res["decision"], "stop");
 
         srv.abort();
         let _ = fs::remove_dir_all(&dir);

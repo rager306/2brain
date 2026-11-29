@@ -21,7 +21,7 @@ pub use context::{ContextOptions, ContextStrategy};
 pub use doctor::{
     DoctorApplyResult, DoctorFixEdit, DoctorFixPlan, DoctorOptions, DoctorRunOutput,
     HOST_CHECK_IDS, WORKSPACE_CHECK_IDS, apply_doctor_fix_plan, build_doctor_fix_plan,
-    filter_matches, run_workspace_doctor, validate_only_filters,
+    filter_governance_tasks, filter_matches, run_workspace_doctor, validate_only_filters,
 };
 pub use mutations::{
     BlockTarget, PromoteSource, WorkspaceMemberAction, validate_block_id, validate_member_role,
@@ -29,9 +29,9 @@ pub use mutations::{
 };
 pub use overlay::{OverlayLinkChange, OverlaySpec, SpeculativeOverlayReport, evaluate_overlay};
 pub use procedures::{
-    OperationStepResult, PROCEDURE_SCHEMA_VERSION, Postcondition, PostconditionResult,
-    ProcedureSpec, ProcedureStep, RUN_RECEIPT_SCHEMA_VERSION, RunReceipt, TaskScopeGuard,
-    TaskStorePort,
+    INVESTIGATION_STEP_SCHEMA_VERSION, OperationStepResult, PROCEDURE_SCHEMA_VERSION,
+    Postcondition, PostconditionResult, ProcedureSpec, ProcedureStep, RUN_RECEIPT_SCHEMA_VERSION,
+    RunReceipt, TaskNextStepOptions, TaskScopeGuard, TaskStorePort, evaluate_task_next_step,
 };
 
 use arc_swap::ArcSwap;
@@ -537,6 +537,7 @@ pub struct App<W: WorkspaceStore> {
     store: W,
     snapshot: ArcSwap<VaultSnapshot>,
     outcomes: Arc<dyn OutcomePort>,
+    task_store: Option<Arc<dyn TaskStorePort>>,
     orient_cache: Mutex<Option<(Generation, OrientHint)>>,
     topology_cache: Mutex<Option<(Generation, usize, usize, TopologyReport)>>,
     community_cache: CommunityCache,
@@ -556,6 +557,7 @@ impl<W: WorkspaceStore> App<W> {
             store,
             snapshot: ArcSwap::from_pointee(initial),
             outcomes: Arc::new(DisabledOutcomePort),
+            task_store: None,
             orient_cache: Mutex::new(None),
             topology_cache: Mutex::new(None),
             community_cache: Mutex::new(None),
@@ -575,6 +577,7 @@ impl<W: WorkspaceStore> App<W> {
             store,
             snapshot: ArcSwap::from_pointee(initial),
             outcomes,
+            task_store: None,
             orient_cache: Mutex::new(None),
             topology_cache: Mutex::new(None),
             community_cache: Mutex::new(None),
@@ -585,6 +588,14 @@ impl<W: WorkspaceStore> App<W> {
             hybrid_runtime: Mutex::new(None),
             watch_notify: (Mutex::new(gen0), Condvar::new()),
         }
+    }
+
+    /// Attach a durable [`TaskStorePort`] so daemon-backed `App::doctor` can inspect
+    /// `governance/open-work` task packets even for raw `.sock` MCP clients (NB3).
+    #[must_use]
+    pub fn with_task_store(mut self, task_store: Arc<dyn TaskStorePort>) -> Self {
+        self.task_store = Some(task_store);
+        self
     }
 
     /// Record bounded, non-poisonable scoped retrieval feedback (`Combo` + `Keyword` + `skip-above`).
@@ -988,16 +999,57 @@ impl<W: WorkspaceStore> App<W> {
         json!({ "types": types })
     }
 
-    /// `tb_type`
-    pub fn type_def(&self, repo: &str, name: &str) -> Result<Value, AppError> {
-        let snap = self.snapshot();
+    /// Helper resolving a type definition under optional Rule #18 `scope_repo` confinement.
+    fn resolve_type_scoped<'a>(
+        snap: &'a VaultSnapshot,
+        repo: &str,
+        type_ref: &str,
+        scope_repo: Option<&str>,
+    ) -> Result<&'a tb_schema::TypeDef, AppError> {
+        if let Some(allowed) = scope_repo {
+            if repo != allowed {
+                return Err(AppError::InvalidArguments(format!(
+                    "policy/revoked: access to repository '{repo}' is restricted to '{allowed}'"
+                )));
+            }
+            if let Some((_, explicit_repo)) = type_ref.split_once("::")
+                && explicit_repo.trim() != allowed
+            {
+                let qual = explicit_repo.trim();
+                return Err(AppError::InvalidArguments(format!(
+                    "policy/revoked: type reference '{type_ref}' targets repository '{qual}' outside scope '{allowed}'"
+                )));
+            }
+        }
         let def = snap
             .registry
-            .resolve(repo, name)
-            .ok_or_else(|| AppError::NotFound(format!("type '{name}' in '{repo}'")))?;
+            .resolve(repo, type_ref)
+            .ok_or_else(|| AppError::NotFound(format!("type '{type_ref}' in '{repo}'")))?;
+        if let Some(allowed) = scope_repo
+            && def.repo != allowed
+        {
+            return Err(AppError::NotFound(format!("type '{type_ref}' in '{repo}'")));
+        }
+        Ok(def)
+    }
+
+    /// `tb_type`
+    pub fn type_def(&self, repo: &str, name: &str) -> Result<Value, AppError> {
+        self.type_def_scoped(repo, name, None)
+    }
+
+    /// `tb_type` with optional Rule #18 `scope_repo` confinement.
+    pub fn type_def_scoped(
+        &self,
+        repo: &str,
+        name: &str,
+        scope_repo: Option<&str>,
+    ) -> Result<Value, AppError> {
+        let snap = self.snapshot();
+        let def = Self::resolve_type_scoped(&snap, repo, name, scope_repo)?;
         let effective = snap
             .registry
-            .effective_fields(&def.repo, &def.name)
+            .effective_fields_scoped(&def.repo, &def.name, scope_repo)
             .unwrap_or_else(|_| def.fields.clone());
         Ok(json!({
             "type": {
@@ -1016,16 +1068,28 @@ impl<W: WorkspaceStore> App<W> {
 
     /// `tb_type_tree`
     pub fn type_tree(&self, repo: Option<&str>) -> Value {
+        self.type_tree_scoped(repo, None)
+    }
+
+    /// `tb_type_tree` with optional Rule #18 `scope_repo` confinement.
+    pub fn type_tree_scoped(&self, repo: Option<&str>, scope_repo: Option<&str>) -> Value {
+        if let (Some(r), Some(allowed)) = (repo, scope_repo)
+            && r != allowed
+        {
+            return json!({ "type_tree": [] });
+        }
+        let effective_repo = scope_repo.or(repo);
         let snap = self.snapshot();
         let nodes: Vec<Value> = snap
             .registry
             .iter()
-            .filter(|t| repo.is_none_or(|r| t.repo == r))
+            .filter(|t| effective_repo.is_none_or(|r| t.repo == r))
             .map(|t| {
                 let children: Vec<String> = snap
                     .registry
                     .subtypes_of(&t.repo, &t.name)
                     .into_iter()
+                    .filter(|c| scope_repo.is_none_or(|allowed| c.repo == allowed))
                     .map(|c| c.name.clone())
                     .collect();
                 json!({
@@ -1041,14 +1105,45 @@ impl<W: WorkspaceStore> App<W> {
 
     /// `tb_subtypes`
     pub fn subtypes(&self, repo: &str, name: &str) -> Value {
+        self.subtypes_scoped(repo, name, None)
+            .unwrap_or_else(|_| json!({ "subtypes": [] }))
+    }
+
+    /// `tb_subtypes` with optional Rule #18 `scope_repo` confinement.
+    pub fn subtypes_scoped(
+        &self,
+        repo: &str,
+        name: &str,
+        scope_repo: Option<&str>,
+    ) -> Result<Value, AppError> {
+        let (base_name, explicit_repo) = match name.split_once("::") {
+            Some((n, r)) => (n.trim(), Some(r.trim())),
+            None => (name.trim(), None),
+        };
+        if let Some(allowed) = scope_repo {
+            if repo != allowed {
+                return Err(AppError::InvalidArguments(format!(
+                    "policy/revoked: access to repository '{repo}' is restricted to '{allowed}'"
+                )));
+            }
+            if let Some(qual) = explicit_repo
+                && qual != allowed
+            {
+                return Err(AppError::InvalidArguments(format!(
+                    "policy/revoked: type reference '{name}' targets repository '{qual}' outside scope '{allowed}'"
+                )));
+            }
+        }
         let snap = self.snapshot();
+        let target_repo = explicit_repo.unwrap_or(repo);
         let subs: Vec<Value> = snap
             .registry
-            .subtypes_of(repo, name)
+            .subtypes_of(target_repo, base_name)
             .into_iter()
+            .filter(|t| scope_repo.is_none_or(|allowed| t.repo == allowed))
             .map(|t| json!({ "repo": t.repo, "name": t.name }))
             .collect();
-        json!({ "subtypes": subs })
+        Ok(json!({ "subtypes": subs }))
     }
 
     /// `tb_typed` / `tb_instances`
@@ -1091,12 +1186,121 @@ impl<W: WorkspaceStore> App<W> {
         limit: usize,
         offset: usize,
     ) -> Value {
+        self.instances_of_scoped(repo, type_name, false, limit, offset, None)
+    }
+
+    /// `tb_instances_of` with normalized qualified type resolution (`finding.open::tb-govern`),
+    /// optional subtype matching, and strict Rule #18 `scope_repo` isolation.
+    pub fn instances_of_scoped(
+        &self,
+        repo: Option<&str>,
+        type_name: &str,
+        include_subtypes: bool,
+        limit: usize,
+        offset: usize,
+        scope_repo: Option<&str>,
+    ) -> Value {
+        if let (Some(r), Some(allowed)) = (repo, scope_repo)
+            && r != allowed
+        {
+            return json!({
+                "instances_of": [],
+                "total": 0,
+                "offset": offset,
+                "next_offset": Value::Null,
+            });
+        }
+        let (q_name, q_explicit_repo) = match type_name.split_once("::") {
+            Some((n, r)) => (n.trim(), Some(r.trim())),
+            None => (type_name.trim(), None),
+        };
+        if let (Some(allowed), Some(qr)) = (scope_repo, q_explicit_repo)
+            && qr != allowed
+        {
+            return json!({
+                "instances_of": [],
+                "total": 0,
+                "offset": offset,
+                "next_offset": Value::Null,
+            });
+        }
+
+        let effective_repo = scope_repo.or(repo);
         let snap = self.snapshot();
         let matched: Vec<&IndexedFile> = snap
             .files
             .values()
-            .filter(|f| f.declared_type.as_deref() == Some(type_name))
-            .filter(|f| repo.is_none_or(|r| f.locator.repo == r))
+            .filter(|f| effective_repo.is_none_or(|r| f.locator.repo == r))
+            .filter(|f| {
+                let Some(raw_decl) = f.declared_type.as_deref() else {
+                    return false;
+                };
+                if raw_decl == type_name {
+                    return true;
+                }
+                let f_def = snap
+                    .registry
+                    .resolve(&f.locator.repo, raw_decl)
+                    .filter(|d| scope_repo.is_none_or(|allowed| d.repo == allowed));
+                let q_def = snap
+                    .registry
+                    .resolve(&f.locator.repo, type_name)
+                    .or_else(|| {
+                        if scope_repo.is_none() {
+                            q_explicit_repo.and_then(|qr| snap.registry.resolve(qr, q_name))
+                        } else {
+                            None
+                        }
+                    })
+                    .filter(|d| scope_repo.is_none_or(|allowed| d.repo == allowed));
+
+                if let (Some(fd), Some(qd)) = (f_def, q_def) {
+                    if fd.repo == qd.repo && fd.name == qd.name {
+                        return true;
+                    }
+                    if include_subtypes {
+                        let mut visited = BTreeSet::new();
+                        let mut cur = fd;
+                        while visited.insert((cur.repo.clone(), cur.name.clone())) {
+                            let Some((ref p_name, ref p_repo)) = cur.extends else {
+                                break;
+                            };
+                            let parent_ref = match p_repo {
+                                Some(r) => format!("{p_name}::{r}"),
+                                None => p_name.clone(),
+                            };
+                            let Some(parent) = snap.registry.resolve(&cur.repo, &parent_ref) else {
+                                break;
+                            };
+                            if let Some(allowed) = scope_repo
+                                && parent.repo != allowed
+                            {
+                                break;
+                            }
+                            if parent.repo == qd.repo && parent.name == qd.name {
+                                return true;
+                            }
+                            cur = parent;
+                        }
+                    }
+                    return false;
+                }
+
+                // Fallback for unregistered types: normalize `name::repo` when repo matches.
+                let (d_name, d_repo) = match raw_decl.split_once("::") {
+                    Some((n, r)) => (n, Some(r)),
+                    None => (raw_decl, None),
+                };
+                if d_name != q_name {
+                    return false;
+                }
+                match (q_explicit_repo, d_repo) {
+                    (Some(qr), Some(dr)) => qr == dr,
+                    (Some(qr), None) => qr == f.locator.repo,
+                    (None, Some(dr)) => scope_repo.is_none_or(|allowed| dr == allowed),
+                    (None, None) => true,
+                }
+            })
             .collect();
         let total = matched.len();
         let page: Vec<Value> = matched
@@ -1129,14 +1333,23 @@ impl<W: WorkspaceStore> App<W> {
         limit: usize,
         offset: usize,
     ) -> Result<Value, AppError> {
+        self.candidates_scoped(repo, type_name, limit, offset, None)
+    }
+
+    /// `tb_candidates` with optional Rule #18 `scope_repo` confinement.
+    pub fn candidates_scoped(
+        &self,
+        repo: &str,
+        type_name: &str,
+        limit: usize,
+        offset: usize,
+        scope_repo: Option<&str>,
+    ) -> Result<Value, AppError> {
         let snap = self.snapshot();
-        let def = snap
-            .registry
-            .resolve(repo, type_name)
-            .ok_or_else(|| AppError::NotFound(format!("type '{type_name}' in '{repo}'")))?;
+        let def = Self::resolve_type_scoped(&snap, repo, type_name, scope_repo)?;
         let fields = snap
             .registry
-            .effective_fields(&def.repo, &def.name)
+            .effective_fields_scoped(&def.repo, &def.name, scope_repo)
             .map_err(AppError::InvalidArguments)?;
 
         let matched: Vec<&IndexedFile> = snap
@@ -1151,7 +1364,7 @@ impl<W: WorkspaceStore> App<W> {
                     None | Some(FrontmatterValue::Null) => spec.optional,
                     Some(v) => snap
                         .registry
-                        .validate_field_value(&def.repo, &spec.expr, v)
+                        .validate_field_value_scoped(&def.repo, &spec.expr, v, scope_repo)
                         .is_ok(),
                 })
             })
@@ -1180,14 +1393,23 @@ impl<W: WorkspaceStore> App<W> {
         field: &str,
         value: &Value,
     ) -> Result<Value, AppError> {
+        self.validate_value_scoped(repo, type_name, field, value, None)
+    }
+
+    /// `tb_validate_value` with optional Rule #18 `scope_repo` confinement.
+    pub fn validate_value_scoped(
+        &self,
+        repo: &str,
+        type_name: &str,
+        field: &str,
+        value: &Value,
+        scope_repo: Option<&str>,
+    ) -> Result<Value, AppError> {
         let snap = self.snapshot();
-        let def = snap
-            .registry
-            .resolve(repo, type_name)
-            .ok_or_else(|| AppError::NotFound(format!("type '{type_name}' in '{repo}'")))?;
+        let def = Self::resolve_type_scoped(&snap, repo, type_name, scope_repo)?;
         let fields = snap
             .registry
-            .effective_fields(&def.repo, &def.name)
+            .effective_fields_scoped(&def.repo, &def.name, scope_repo)
             .map_err(AppError::InvalidArguments)?;
         let spec = fields
             .get(field)
@@ -1195,7 +1417,7 @@ impl<W: WorkspaceStore> App<W> {
         let fm_val = json_to_fm_value(value);
         match snap
             .registry
-            .validate_field_value(&def.repo, &spec.expr, &fm_val)
+            .validate_field_value_scoped(&def.repo, &spec.expr, &fm_val, scope_repo)
         {
             Ok(()) => Ok(json!({ "validate_value": { "valid": true, "error": Value::Null } })),
             Err(err) => Ok(json!({ "validate_value": { "valid": false, "error": err } })),
@@ -1439,7 +1661,7 @@ impl<W: WorkspaceStore> App<W> {
     pub fn follow_scoped(&self, from_repo: &str, target: &str, scope_repo: Option<&str>) -> Value {
         let snap = self.snapshot();
         let (base, explicit_repo) = match target.split_once("::") {
-            Some((t, r)) => (t, Some(r)),
+            Some((t, r)) => (t.trim(), Some(r.trim())),
             None => (target, None),
         };
         let (base_target, anchor) = match base.split_once('#') {
@@ -2646,37 +2868,50 @@ impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
                     .map(str::to_owned)
                     .or_else(|| self.default_repo_name())
                     .ok_or_else(|| AppError::NotFound("no workspace member".into()))?;
-                self.type_def(&repo, req_str("type").or_else(|_| req_str("name"))?)
+                self.type_def_scoped(
+                    &repo,
+                    req_str("type").or_else(|_| req_str("name"))?,
+                    opt_str("scope_repo"),
+                )
             }
-            "type_tree" => Ok(self.type_tree(opt_str("repo"))),
+            "type_tree" => Ok(self.type_tree_scoped(opt_str("repo"), opt_str("scope_repo"))),
             "subtypes" => {
                 let repo = opt_str("repo")
                     .map(str::to_owned)
                     .or_else(|| self.default_repo_name())
                     .ok_or_else(|| AppError::NotFound("no workspace member".into()))?;
-                Ok(self.subtypes(&repo, req_str("type").or_else(|_| req_str("name"))?))
+                self.subtypes_scoped(
+                    &repo,
+                    req_str("type").or_else(|_| req_str("name"))?,
+                    opt_str("scope_repo"),
+                )
             }
             "typed" | "instances" => Ok(self.instances(
                 opt_str("repo"),
                 opt_usize("limit", 50).clamp(1, 500),
                 opt_usize("offset", 0),
             )),
-            "instances_of" => Ok(self.instances_of(
+            "instances_of" => Ok(self.instances_of_scoped(
                 opt_str("repo"),
                 req_str("type").or_else(|_| req_str("name"))?,
+                args.get("include_subtypes")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
                 opt_usize("limit", 50).clamp(1, 500),
                 opt_usize("offset", 0),
+                opt_str("scope_repo"),
             )),
             "candidates" => {
                 let repo = opt_str("repo")
                     .map(str::to_owned)
                     .or_else(|| self.default_repo_name())
                     .ok_or_else(|| AppError::NotFound("no workspace member".into()))?;
-                self.candidates(
+                self.candidates_scoped(
                     &repo,
                     req_str("type").or_else(|_| req_str("name"))?,
                     opt_usize("limit", 50).clamp(1, 500),
                     opt_usize("offset", 0),
+                    opt_str("scope_repo"),
                 )
             }
             "validate_value" => {
@@ -2687,7 +2922,13 @@ impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
                 let val = args
                     .get("value")
                     .ok_or_else(|| AppError::InvalidArguments("'value' is required".into()))?;
-                self.validate_value(&repo, req_str("type")?, req_str("field")?, val)
+                self.validate_value_scoped(
+                    &repo,
+                    req_str("type")?,
+                    req_str("field")?,
+                    val,
+                    opt_str("scope_repo"),
+                )
             }
             "diagnostics" => Ok(self.diagnostics(
                 opt_str("repo"),
@@ -2853,8 +3094,38 @@ impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
                         ));
                     }
                 };
+                let repo_filter = opt_str("repo");
+                let has_explicit_tasks = args.contains_key("governance_tasks")
+                    || args.contains_key("governance_task_error");
+                let (governance_tasks, governance_task_error, governance_tasks_unavailable) =
+                    if has_explicit_tasks {
+                        let tasks: Vec<tb_cognition::GovernanceTaskItem> =
+                            match args.get("governance_tasks") {
+                                None | Some(Value::Null) => Vec::new(),
+                                Some(raw) => serde_json::from_value(raw.clone()).map_err(|e| {
+                                    AppError::InvalidArguments(format!(
+                                        "invalid 'governance_tasks': {e}"
+                                    ))
+                                })?,
+                            };
+                        let err = opt_str("governance_task_error").map(str::to_owned);
+                        (tasks, err, false)
+                    } else if let Some(ref ts) = self.task_store {
+                        match ts.list_tasks() {
+                            Ok(tasks) => {
+                                (filter_governance_tasks(&tasks, repo_filter), None, false)
+                            }
+                            Err(err) => (Vec::new(), Some(err.to_string()), false),
+                        }
+                    } else {
+                        let unavail = args
+                            .get("governance_tasks_unavailable")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        (Vec::new(), None, unavail)
+                    };
                 self.doctor(DoctorOptions {
-                    repo_filter: opt_str("repo").map(str::to_owned),
+                    repo_filter: repo_filter.map(str::to_owned),
                     only,
                     strict: args.get("strict").and_then(Value::as_bool).unwrap_or(false),
                     limit: opt_usize("limit", 50).clamp(1, 500),
@@ -2862,7 +3133,34 @@ impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
                         .get("include_git_renames")
                         .and_then(Value::as_bool)
                         .unwrap_or(true),
+                    governance_tasks,
+                    governance_task_error,
+                    governance_tasks_unavailable,
                 })
+            }
+            "task_next_step" => {
+                let pkt_val = args.get("packet").ok_or_else(|| {
+                    AppError::InvalidArguments("'packet' object is required".into())
+                })?;
+                let pkt: tb_contracts::TaskPacket = serde_json::from_value(pkt_val.clone())
+                    .map_err(|e| AppError::InvalidArguments(format!("invalid 'packet': {e}")))?;
+                pkt.validate()
+                    .map_err(|e| AppError::InvalidArguments(e.to_string()))?;
+                let candidates: Vec<tb_cognition::CandidateRoute> = match args.get("candidates") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(raw) => serde_json::from_value(raw.clone()).map_err(|e| {
+                        AppError::InvalidArguments(format!("invalid 'candidates': {e}"))
+                    })?,
+                };
+                let opts = TaskNextStepOptions {
+                    source_generation: args.get("source_generation").and_then(Value::as_u64),
+                    policy_digest: opt_str("policy_digest").unwrap_or("policy-local"),
+                    cancelled: args
+                        .get("cancelled")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                };
+                evaluate_task_next_step(&self.snapshot(), &pkt, &candidates, opts)
             }
             "diff_graphs" => self.diff_graphs(
                 req_str("from_ref")?,
@@ -3113,13 +3411,16 @@ impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
                     })
                     .unwrap_or_default();
                 let grant_refs: Vec<&str> = grant_strings.iter().map(String::as_str).collect();
-                let receipt = self.run_procedure(&spec, &grant_refs)?;
+                let receipt =
+                    self.run_procedure_scoped(&spec, &grant_refs, opt_str("scope_repo"))?;
                 Ok(IdempotentOutcome {
                     payload: json!({ "run_receipt": receipt }),
                     outcome_state: Some(if receipt.dry_run {
                         "preview"
                     } else if receipt.operation_outcome == "committed" {
                         "committed"
+                    } else if receipt.operation_outcome == "unknown" {
+                        "unknown"
                     } else {
                         "failed"
                     }),
@@ -4403,5 +4704,185 @@ mod wave12_tests {
             )
             .expect("scoped follow");
         assert_eq!(flw_revoked["follow"]["status"], json!("unresolved"));
+    }
+
+    #[test]
+    fn instances_of_resolves_qualified_govern_types_and_scoped_schema_reads() {
+        let mut registry = SchemaRegistry::new();
+        registry.add_dep("vault", "tb-govern");
+        registry.add_dep("public", "revoked");
+        let insert_type = |reg: &mut SchemaRegistry, repo: &str, name: &str, ext: Option<&str>| {
+            let yaml = match ext {
+                Some(parent) => format!("extends: {parent}\nfields:\n  tldr: String\n"),
+                None => "fields:\n  tldr: String\n".to_owned(),
+            };
+            let def = tb_schema::parse_type_def(repo, name, &yaml).unwrap();
+            reg.insert(def);
+        };
+        insert_type(&mut registry, "tb-govern", "finding", None);
+        insert_type(&mut registry, "tb-govern", "finding.open", Some("finding"));
+        insert_type(&mut registry, "public", "base", None);
+        insert_type(&mut registry, "public", "pub_child", Some("base"));
+        insert_type(&mut registry, "revoked", "secret_type", None);
+        insert_type(&mut registry, "revoked", "rev_child", Some("base::public"));
+
+        let mut files = BTreeMap::new();
+        let loc_f = Locator::new("vault", "gov/f1.md").unwrap();
+        let raw_f = "---\ntype: finding.open\ntldr: Drift\n---\nBody\n";
+        files.insert(
+            loc_f.clone(),
+            IndexedFile {
+                locator: loc_f,
+                size_bytes: raw_f.len(),
+                raw_text: raw_f.to_owned(),
+                sha256: RevisionDigest::of_bytes(raw_f.as_bytes()),
+                short_hash: tb_contracts::WriteGuardHash::of_bytes(raw_f.as_bytes()).to_hex(),
+                declared_type: Some("finding.open".to_owned()),
+                description: Some("Drift".to_owned()),
+                doc: tb_syntax::parse_document(raw_f.as_bytes()).unwrap(),
+            },
+        );
+        let snap = VaultSnapshot {
+            generation: Generation(1),
+            members: BTreeMap::from([
+                (
+                    "vault".to_owned(),
+                    MemberMeta {
+                        repo: "vault".to_owned(),
+                        root: "/tmp/vault".to_owned(),
+                        role: "own".to_owned(),
+                        deps: vec!["tb-govern".to_owned()],
+                    },
+                ),
+                (
+                    "tb-govern".to_owned(),
+                    MemberMeta {
+                        repo: "tb-govern".to_owned(),
+                        root: "/tmp/tb-govern".to_owned(),
+                        role: "dependency".to_owned(),
+                        deps: Vec::new(),
+                    },
+                ),
+                (
+                    "public".to_owned(),
+                    MemberMeta {
+                        repo: "public".to_owned(),
+                        root: "/tmp/public".to_owned(),
+                        role: "own".to_owned(),
+                        deps: vec!["revoked".to_owned()],
+                    },
+                ),
+                (
+                    "revoked".to_owned(),
+                    MemberMeta {
+                        repo: "revoked".to_owned(),
+                        root: "/tmp/revoked".to_owned(),
+                        role: "own".to_owned(),
+                        deps: Vec::new(),
+                    },
+                ),
+            ]),
+            files,
+            registry,
+            ..VaultSnapshot::empty()
+        };
+        let app = App::new(NoopStore, snap);
+
+        // 1. Qualified `finding.open::tb-govern` resolves notes declaring `type: finding.open`!
+        let qual = app.instances_of(None, "finding.open::tb-govern", 50, 0);
+        assert_eq!(qual["total"], 1);
+        assert_eq!(qual["instances_of"][0]["path"], "gov/f1.md");
+
+        // Subtype lookup works when `include_subtypes = true`.
+        let parent_sub = app.instances_of_scoped(None, "finding::tb-govern", true, 50, 0, None);
+        assert_eq!(parent_sub["total"], 1);
+
+        // 2. Scoped schema reads reject `::revoked` and hide subtypes declared in `revoked`.
+        let err_type = app
+            .type_def_scoped("public", "secret_type::revoked", Some("public"))
+            .unwrap_err();
+        assert!(err_type.to_string().contains("policy/revoked"));
+
+        let err_sub = app
+            .subtypes_scoped("public", "secret_type::revoked", Some("public"))
+            .unwrap_err();
+        assert!(err_sub.to_string().contains("policy/revoked"));
+
+        let subs = app
+            .subtypes_scoped("public", "base", Some("public"))
+            .expect("scoped subtypes");
+        let subs_str = serde_json::to_string(&subs).unwrap();
+        assert!(subs_str.contains("pub_child"));
+        assert!(
+            !subs_str.contains("rev_child") && !subs_str.contains("revoked"),
+            "Rule #18: scoped subtypes leaked revoked subtype: {subs_str}"
+        );
+
+        let tree = app.type_tree_scoped(Some("public"), Some("public"));
+        let tree_str = serde_json::to_string(&tree).unwrap();
+        assert!(
+            !tree_str.contains("rev_child") && !tree_str.contains("revoked"),
+            "Rule #18: scoped type_tree leaked revoked subtype: {tree_str}"
+        );
+
+        let val_err = app
+            .validate_value_scoped(
+                "public",
+                "secret_type::revoked",
+                "tldr",
+                &json!("x"),
+                Some("public"),
+            )
+            .unwrap_err();
+        assert!(val_err.to_string().contains("policy/revoked"));
+
+        // B2: cross-repo extends + embedded TypeRef cannot leak revoked schema fields/enums.
+        let mut reg_b2 = SchemaRegistry::new();
+        reg_b2.add_dep("public", "revoked");
+        reg_b2.insert(
+            tb_schema::parse_type_def(
+                "revoked",
+                "secret_parent",
+                "fields:\n  secret_enum: [classified_alpha, classified_beta]\n",
+            )
+            .unwrap(),
+        );
+        reg_b2.insert(
+            tb_schema::parse_type_def(
+                "revoked",
+                "secret_embed",
+                "fields:\n  secret_key: [tok_x, tok_y]\n",
+            )
+            .unwrap(),
+        );
+        reg_b2.insert(
+            tb_schema::parse_type_def(
+                "public",
+                "pub_ext",
+                "extends: secret_parent::revoked\nfields:\n  title: String\n  nested: secret_embed::revoked\n",
+            )
+            .unwrap(),
+        );
+        let app_b2 = App::new(
+            NoopStore,
+            VaultSnapshot {
+                registry: reg_b2,
+                ..VaultSnapshot::empty()
+            },
+        );
+        let td_b2 = app_b2
+            .type_def_scoped("public", "pub_ext", Some("public"))
+            .unwrap();
+        let td_str = serde_json::to_string(&td_b2).unwrap();
+        assert!(td_str.contains("\"title\""));
+        assert!(!td_str.contains("secret_enum") && !td_str.contains("classified_alpha"));
+
+        let vv_b2 = app_b2
+            .validate_value_scoped("public", "pub_ext", "nested", &json!({}), Some("public"))
+            .unwrap();
+        assert_eq!(vv_b2["validate_value"]["valid"], false);
+        let err_s = vv_b2["validate_value"]["error"].as_str().unwrap();
+        assert!(err_s.contains("policy/revoked"));
+        assert!(!err_s.contains("secret_key") && !err_s.contains("tok_x"));
     }
 }

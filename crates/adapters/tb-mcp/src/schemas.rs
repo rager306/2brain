@@ -5,15 +5,35 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 
-/// Return the full JSON Schema object for any 2brain tool (54 core + 9 cognitive/decision).
+/// Return the full JSON Schema object for any 2brain tool in [`crate::catalog::TOOL_CATALOG`].
 #[must_use]
 pub fn full_schema_for(name: &str) -> Arc<Map<String, Value>> {
+    let schema =
+        explicit_schema_for(name).unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+    Arc::new(schema.as_object().expect("schema is a JSON object").clone())
+}
+
+/// Returns `true` if `name` has an explicit schema definition (not falling through to default).
+#[must_use]
+pub fn has_explicit_schema(name: &str) -> bool {
+    explicit_schema_for(name).is_some()
+}
+
+fn explicit_schema_for(name: &str) -> Option<Value> {
     let schema = match name {
         "tb_overview" | "tb_graph_health" | "tb_imports" | "tb_top_level_dirs" | "tb_types"
-        | "tb_type_tree" | "tb_typed" | "tb_instances" => json!({
+        | "tb_type_tree" => json!({
             "type": "object",
             "properties": {
                 "repo": { "type": "string", "description": "Optional workspace member repository slug" }
+            }
+        }),
+        "tb_typed" | "tb_instances" => json!({
+            "type": "object",
+            "properties": {
+                "repo": { "type": "string", "description": "Optional workspace member repository slug" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 500 },
+                "offset": { "type": "integer", "minimum": 0 }
             }
         }),
         "tb_members" => json!({
@@ -79,12 +99,33 @@ pub fn full_schema_for(name: &str) -> Arc<Map<String, Value>> {
                 "offset": { "type": "integer", "minimum": 0 }
             }
         }),
-        "tb_type" | "tb_subtypes" | "tb_instances_of" | "tb_candidates" => json!({
+        "tb_type" | "tb_subtypes" => json!({
             "type": "object",
             "required": ["type"],
             "properties": {
                 "repo": { "type": "string" },
                 "type": { "type": "string", "description": "Type name (or qualified name::repo)" }
+            }
+        }),
+        "tb_instances_of" => json!({
+            "type": "object",
+            "required": ["type"],
+            "properties": {
+                "repo": { "type": "string" },
+                "type": { "type": "string", "description": "Type name (or qualified name::repo, e.g. finding.open::tb-govern)" },
+                "include_subtypes": { "type": "boolean", "default": false, "description": "If true, also include notes declaring transitive subtypes" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 500 },
+                "offset": { "type": "integer", "minimum": 0 }
+            }
+        }),
+        "tb_candidates" => json!({
+            "type": "object",
+            "required": ["type"],
+            "properties": {
+                "repo": { "type": "string" },
+                "type": { "type": "string", "description": "Type name (or qualified name::repo)" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 500 },
+                "offset": { "type": "integer", "minimum": 0 }
             }
         }),
         "tb_validate_value" => json!({
@@ -117,7 +158,9 @@ pub fn full_schema_for(name: &str) -> Arc<Map<String, Value>> {
             "properties": {
                 "pattern": { "type": "string", "description": "Exact literal substring (SEM-09)" },
                 "repo": { "type": "string" },
-                "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+                "case_sensitive": { "type": "boolean", "default": false },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
+                "offset": { "type": "integer", "minimum": 0 }
             }
         }),
         "tb_context" => {
@@ -210,7 +253,7 @@ pub fn full_schema_for(name: &str) -> Arc<Map<String, Value>> {
             "required": ["query"],
             "properties": {
                 "query": { "type": "string" },
-                "limit": { "type": "integer", "minimum": 1, "maximum": 64 }
+                "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
             }
         }),
         "tb_mutation_outcome" => json!({
@@ -516,7 +559,7 @@ pub fn full_schema_for(name: &str) -> Arc<Map<String, Value>> {
                 "only": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Optional list of categories (env, journals, config, schema, links, content, graph) or exact check IDs"
+                    "description": "Optional list of categories (env, journals, config, schema, links, content, graph, governance) or exact check IDs"
                 },
                 "strict": { "type": "boolean", "default": false, "description": "Treat warnings as non-healthy (exit_code=1)" },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 50 },
@@ -632,6 +675,33 @@ pub fn full_schema_for(name: &str) -> Arc<Map<String, Value>> {
             "type": "object",
             "properties": {}
         }),
+        "tb_task_next_step" => json!({
+            "type": "object",
+            "required": ["task_id"],
+            "properties": {
+                "task_id": { "type": "string", "description": "Task identifier ([a-zA-Z0-9_-]{1,64})" },
+                "candidates": {
+                    "type": "array",
+                    "description": "Candidate investigation routes (route_kind, route_params, estimated_calls, estimated_tokens, permitted, missing_capability, targets)",
+                    "items": {
+                        "type": "object",
+                        "required": ["route_kind", "route_params", "estimated_calls", "estimated_tokens", "permitted"],
+                        "properties": {
+                            "route_kind": { "type": "string" },
+                            "route_params": { "type": "string" },
+                            "estimated_calls": { "type": "integer", "minimum": 0 },
+                            "estimated_tokens": { "type": "integer", "minimum": 0 },
+                            "permitted": { "type": "boolean" },
+                            "missing_capability": { "type": "string" },
+                            "targets": { "type": "array", "items": { "type": "string" } }
+                        }
+                    }
+                },
+                "source_generation": { "type": "integer", "minimum": 0, "description": "Optional explicit source generation override (defaults to scoped content digest)" },
+                "policy_digest": { "type": "string", "description": "Optional policy digest label (default 'policy-local')" },
+                "cancelled": { "type": "boolean", "default": false }
+            }
+        }),
         "tb_run_procedure" => json!({
             "type": "object",
             "required": ["spec"],
@@ -641,10 +711,10 @@ pub fn full_schema_for(name: &str) -> Arc<Map<String, Value>> {
                 "read_receipts": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Optional map of 'repo/path' -> stateless read_receipt for write/edit steps" }
             }
         }),
-        _ => json!({ "type": "object", "properties": {} }),
+        _ => return None,
     };
 
-    Arc::new(schema.as_object().expect("schema is a JSON object").clone())
+    Some(schema)
 }
 
 /// Classify an error string into a machine-readable `(reason_code, recovery_hint)` pair.
@@ -653,7 +723,7 @@ pub fn classify_error_with_hint(msg: &str) -> (&'static str, &'static str) {
     if msg.contains("policy/launch_grant") {
         (
             "launch_grant",
-            "Restart '2brain mcp' with the required capability flag (--allow-mutations, --allow-composition, --allow-workspace-shape, --allow-ingest, or --allow-cognitive).",
+            "Restart '2brain mcp' with the required capability flag (--allow-mutations, --allow-composition, --allow-workspace-shape, --allow-ingest, --allow-cognitive, or --allow-workflows).",
         )
     } else if msg.contains("policy/revoked") {
         (

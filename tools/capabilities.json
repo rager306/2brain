@@ -186,18 +186,23 @@
         "enabled": false
       },
       "limits": [
-        "InvestigationSession is wired via CLI '2brain task next-step' over persisted TaskPackets and scoped content hashes; MCP review tools (tb_detect_gaps, tb_record_decision) remain opt-in behind '--allow-cognitive', and no background host loop runs on the serving path."
+        "InvestigationSession is wired across both CLI ('2brain task next-step') and MCP ('tb_task_next_step' behind '--allow-workflows' and facade tb_query) over persisted TaskPackets and scoped content hashes; MCP review tools (tb_detect_gaps, tb_record_decision) remain opt-in behind '--allow-cognitive', and no background host loop runs on the serving path."
       ],
       "paths": [
         "crates/domain/tb-cognition/src/investigation.rs",
         "crates/domain/tb-cognition/src/lib.rs",
+        "crates/app/tb-app/src/procedures.rs",
         "crates/app/tb-app/src/lib.rs",
+        "crates/adapters/tb-mcp/src/catalog.rs",
+        "crates/adapters/tb-mcp/src/lib.rs",
         "crates/bin/two-brain/src/main.rs"
       ],
       "tests": [
         "controller_selects_cheapest_route_and_terminates_when_criterion_met",
         "stagnation_locks_route_until_material_dependency_changes",
         "resume_retains_budget_and_cancellation_preserves_pending_reconciliation",
+        "evaluate_task_next_step_matches_cli_and_reopens_on_content_change",
+        "tb_task_next_step_works_direct_facade_socket_and_enforces_rule18",
         "SEM-45",
         "AE07-26"
       ]
@@ -237,7 +242,7 @@
         "enabled": false
       },
       "limits": [
-        "CLI '2brain task' is always available, while MCP workflow tools (tb_task_checkpoint/resume/list) remain opt-in behind '--allow-workflows' by launch policy."
+        "CLI '2brain task' is always available, while MCP workflow tools (tb_task_checkpoint/resume/list/next_step) remain opt-in behind '--allow-workflows' by launch policy."
       ],
       "paths": [
         "crates/domain/tb-contracts/src/task.rs",

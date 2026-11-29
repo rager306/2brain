@@ -12,8 +12,9 @@ use rustix::fs::{
 use rustix::io::Errno;
 use serde::Serialize;
 use tb_app::{
-    AppDispatcher, DoctorApplyResult, DoctorFixPlan, DoctorOptions, apply_doctor_fix_plan,
-    build_doctor_fix_plan, filter_matches, run_workspace_doctor, validate_only_filters,
+    AppDispatcher, DoctorApplyResult, DoctorFixPlan, DoctorOptions, TaskStorePort,
+    apply_doctor_fix_plan, build_doctor_fix_plan, filter_governance_tasks, filter_matches,
+    run_workspace_doctor, validate_only_filters,
 };
 use tb_cognition::{
     CheckCategory, CheckStatus, DoctorCheck, DoctorFinding, DoctorReport, FixSafety,
@@ -86,12 +87,17 @@ pub fn run_doctor(args: &DoctorCliArgs) -> i32 {
         }
     };
 
+    let (governance_tasks, governance_task_error) =
+        load_governance_tasks(&canonical, args.repo.as_deref());
     let opts = DoctorOptions {
         repo_filter: args.repo.clone(),
         only: args.only.clone(),
         strict: args.strict,
         limit: args.limit.clamp(1, 500),
         include_git_renames: true,
+        governance_tasks,
+        governance_task_error,
+        governance_tasks_unavailable: false,
     };
 
     let mut output = match run_workspace_doctor(&store, &snap, &opts, host_checks) {
@@ -175,6 +181,17 @@ pub fn run_doctor(args: &DoctorCliArgs) -> i32 {
     }
 
     output.report.summary.exit_code
+}
+
+fn load_governance_tasks(
+    canonical: &Path,
+    repo_filter: Option<&str>,
+) -> (Vec<tb_cognition::GovernanceTaskItem>, Option<String>) {
+    let store = tb_journal::FileTaskStore::for_workspace(canonical);
+    match store.list_tasks() {
+        Ok(tasks) => (filter_governance_tasks(&tasks, repo_filter), None),
+        Err(err) => (Vec::new(), Some(err.to_string())),
+    }
 }
 
 fn run_host_checks(
@@ -1171,5 +1188,175 @@ mod tests {
         assert!(check.summary.contains("corrupt=1"));
         // Zero writes on read-only inspection: usage.json must NOT be created.
         assert!(!state_root.join("outcomes").join("usage.json").exists());
+    }
+
+    #[test]
+    fn doctor_governance_check_passes_clean_and_flags_open_findings_and_pending_tasks() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        fs::create_dir_all(root.join("public/.2brain")).unwrap();
+        fs::create_dir_all(root.join("secret/.2brain")).unwrap();
+        fs::write(
+            root.join("workspace.yaml"),
+            "members:\n  - name: public\n    path: public\n    role: own\n  - name: secret\n    path: secret\n    role: own\n",
+        )
+        .unwrap();
+        fs::write(root.join("public/.2brain/repo.yaml"), "name: public\n").unwrap();
+        fs::write(root.join("secret/.2brain/repo.yaml"), "name: secret\n").unwrap();
+        fs::write(
+            root.join("public/clean-a.md"),
+            "---\ndescription: Clean public architecture note linking to clean-b\n---\n# Clean Public Architecture\nHealthy public architecture note linking to [[clean-b]].\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("public/clean-b.md"),
+            "---\ndescription: Clean public companion note linking back to clean-a\n---\n# Clean Public Companion\nHealthy public companion note linking back to [[clean-a]].\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("secret/secret-a.md"),
+            "---\ndescription: Clean secret architecture note linking to secret-b\n---\n# Clean Secret Architecture\nHealthy secret architecture note linking to [[secret-b]].\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("secret/secret-b.md"),
+            "---\ndescription: Clean secret companion note linking back to secret-a\n---\n# Clean Secret Companion\nHealthy secret companion note linking back to [[secret-a]].\n",
+        )
+        .unwrap();
+
+        // 1. Clean workspace -> all 12 checks PASS (0 WARN, 0 ERROR).
+        let (store, snap) = tb_fs_git::load_snapshot(root).unwrap();
+        let mut host_fixes = Vec::new();
+        let cli_args = DoctorCliArgs {
+            path: root.to_path_buf(),
+            repo: None,
+            only: Vec::new(),
+            fix: false,
+            unsafe_fixes: false,
+            dry_run: false,
+            strict: true,
+            limit: 50,
+            audit_log: None,
+            json: true,
+        };
+        let host_checks = run_host_checks(root, &cli_args, &mut host_fixes);
+        let (gov_tasks, gov_err) = load_governance_tasks(root, None);
+        let clean_out = run_workspace_doctor(
+            &store,
+            &snap,
+            &DoctorOptions {
+                strict: true,
+                governance_tasks: gov_tasks,
+                governance_task_error: gov_err,
+                ..DoctorOptions::default()
+            },
+            host_checks,
+        )
+        .unwrap();
+        assert_eq!(clean_out.report.summary.total_checks, 12);
+        assert_eq!(clean_out.report.summary.passed, 12);
+        assert_eq!(clean_out.report.summary.warned, 0);
+        assert_eq!(clean_out.report.summary.errored, 0);
+        assert_eq!(clean_out.report.summary.exit_code, 0);
+
+        // 2. Add finding.open + correction.open in `secret` repo -> WARN unscoped, PASS for `--repo public`!
+        fs::write(
+            root.join("secret/f1.md"),
+            "---\ntype: finding.open\ntldr: Unresolved secret defect\ndescription: Secret defect\n---\nDetails.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("secret/c1.md"),
+            "---\ntype: correction.open\ntldr: Recurring friction\ndescription: Friction\nrecurs:\n  - \"[[c0]]\"\n---\nBody.\n",
+        )
+        .unwrap();
+        let (store2, snap2) = tb_fs_git::load_snapshot(root).unwrap();
+        let unscoped = run_workspace_doctor(
+            &store2,
+            &snap2,
+            &DoctorOptions {
+                only: vec!["governance".to_owned()],
+                ..DoctorOptions::default()
+            },
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(unscoped.report.checks.len(), 1);
+        assert_eq!(unscoped.report.checks[0].status, CheckStatus::Warn);
+        assert!(unscoped.report.checks[0].summary.contains("recurs=1"));
+
+        let scoped_pub = run_workspace_doctor(
+            &store2,
+            &snap2,
+            &DoctorOptions {
+                repo_filter: Some("public".to_owned()),
+                only: vec!["governance".to_owned()],
+                ..DoctorOptions::default()
+            },
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(scoped_pub.report.checks[0].status, CheckStatus::Pass);
+
+        // 3. Add TaskPacket with unresolved pending_operations scoped to `secret` -> ERROR unscoped, PASS for `--repo public`.
+        let tstore = tb_journal::FileTaskStore::for_workspace(root);
+        tstore
+            .create_task(tb_contracts::TaskPacket {
+                schema_version: tb_contracts::TASK_PACKET_SCHEMA_VERSION.to_owned(),
+                task_id: "t-pending-sec".to_owned(),
+                revision: 0,
+                title: "Pending secret op".to_owned(),
+                status: tb_contracts::TaskStatus::Open,
+                criterion_revision: "2brain.criterion/v1".to_owned(),
+                scope_repos: vec!["secret".to_owned()],
+                obligations: Vec::new(),
+                budget: tb_contracts::TaskBudget::default(),
+                completed_steps: Vec::new(),
+                unchecked_steps: vec!["verify".to_owned()],
+                rejected_routes: Vec::new(),
+                pending_operations: vec![tb_contracts::PendingOperationRef {
+                    request_id: "req-1".to_owned(),
+                    verb: "edit".to_owned(),
+                    target: "secret/clean.md".to_owned(),
+                    state: "unknown".to_owned(),
+                }],
+                evidence_digests: std::collections::BTreeMap::new(),
+                updated_by: "test".to_owned(),
+                updated_unix: 0,
+            })
+            .unwrap();
+
+        let (tasks_all, err_all) = load_governance_tasks(root, None);
+        let err_out = run_workspace_doctor(
+            &store2,
+            &snap2,
+            &DoctorOptions {
+                only: vec!["governance".to_owned()],
+                governance_tasks: tasks_all,
+                governance_task_error: err_all,
+                ..DoctorOptions::default()
+            },
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(err_out.report.checks[0].status, CheckStatus::Error);
+        assert_eq!(err_out.report.summary.exit_code, 1);
+
+        let (tasks_pub, err_pub) = load_governance_tasks(root, Some("public"));
+        let pub_out = run_workspace_doctor(
+            &store2,
+            &snap2,
+            &DoctorOptions {
+                repo_filter: Some("public".to_owned()),
+                only: vec!["governance".to_owned()],
+                governance_tasks: tasks_pub,
+                governance_task_error: err_pub,
+                ..DoctorOptions::default()
+            },
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(pub_out.report.checks[0].status, CheckStatus::Pass);
+        assert_eq!(pub_out.report.summary.exit_code, 0);
     }
 }

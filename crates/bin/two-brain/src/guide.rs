@@ -8,20 +8,35 @@ const TOPIC_SEARCH: &str = r#"# 2brain Guide: Search & Retrieval (SEM-09)
 
 - Use `tb_search` for ranked multi-term and conceptual recall:
   4-field sparse-safe BM25 (`body 1.0`, `description 3.0`, `keywords 2.2`, `search_questions 1.4`)
-  with type-aware freshness decay (durable types never decay; transient notes use half-life).
-- Use `tb_grep` for exact literal substrings, identifiers, file names, or error codes.
-- Override BM25 weights and freshness half-life in `workspace.yaml` (priority 1) or `.2brain/repo.yaml`
-  under `search.weights` and `search.freshness`.
-- Pass `max_bytes` or `max_tokens` to MCP tools to cap response size with graceful degradation.
+  with `QueryClass` channel lifting and type-aware freshness decay (durable types never decay; transient notes use half-life).
+- Use `tb_grep` for exact literal substrings, identifiers, file names, or error codes (supports `case_sensitive`, `limit`, `offset`).
+- Use `tb_context` (v2 kernel-seeded PPR + orthogonal slots + graded fidelity) with optional `strategy` (`v2`, `v2_cochange`, `baseline`), `criterion` (`2brain.criterion/v1`), `max_tokens`, and `if_none_match` ETag caching.
+- Record adaptive retrieval selections via `tb_record_feedback` (`--allow-cognitive`), and inspect/slice/grep cached full reads via `tb_response_ring`.
+- Optional resident F16 static-embedding reranker (`--features hybrid-rerank`): pass `--hybrid-model <path>` to `2brain daemon start` or `2brain mcp --in-process` (with `SEM-48` negation guard and 30m idle-TTL eviction).
+- Override BM25 weights and freshness half-life in `workspace.yaml` (priority 1) or `.2brain/repo.yaml` under `search.weights` and `search.freshness`.
+- Pass `max_bytes` or `max_tokens` to MCP tools to cap response size with graceful degradation, or launch MCP with `--tools facade` for 2–4 compact routers.
 "#;
 
-const TOPIC_MUTATE: &str = r#"# 2brain Guide: Fail-Closed Mutations (SEM-02)
+const TOPIC_MUTATE: &str = r#"# 2brain Guide: Fail-Closed Mutations (SEM-02) & Risk-Ack
 
-1. Read the target note completely with `tb_content` (`truncated == false`) to obtain `hash` (`sha256`) and `read_receipt`.
-2. Pass `expected_hash` and `read_receipt` to `tb_edit_file`, `tb_write_file`, `tb_delete_file`, or `tb_rename`.
-3. Mutations are refused by default unless the MCP server was launched with `--allow-mutations`.
-4. Read-only `dependency` members in `workspace.yaml` are always refused for writes and ingest.
-5. After editing, run `2brain check <workspace> --audit-descriptions --json` (done-when: `schema == 0`, `utf8_errors == 0`).
+1. Read the target note completely with `tb_content` (`truncated == false`) to obtain `hash` (`sha256`) and stateless `read_receipt`.
+2. Preview destructive or high fan-in edits with `tb_preview_mutation` (`tb_blast_radius` shows impact); under `--require-risk-ack`, pass the returned `risk_ack_token` to `tb_delete_file`, `tb_rename`, or `tb_rename_type`.
+3. Pass `expected_hash` and `read_receipt` to `tb_edit_file`, `tb_write_file`, `tb_delete_file`, `tb_rename`, or `tb_batch`.
+4. Mutations are refused by default unless the MCP server was launched with `--allow-mutations`.
+5. Read-only `dependency` members in `workspace.yaml` are always refused for writes and ingest.
+6. After editing, run `2brain doctor <workspace> --strict --json` (and `2brain health <workspace> --json`) — done-when: `0` errors, `0` warnings, clean `governance/open-work`.
+"#;
+
+const TOPIC_DOCTOR: &str = r#"# 2brain Guide: Doctor Diagnostics, Health & Governance
+
+- Run full read-only DAG diagnostics across host, journals, config, schema, 6-class broken links, anchors, content, graph health, and governance:
+  `2brain doctor <workspace> --strict --json` (MCP: `tb_doctor` under `--allow-cognitive`).
+- Scope to specific categories via `--only` (`env`, `journals`, `config`, `schema`, `links`, `content`, `graph`, `governance`) or exact check IDs (e.g. `governance/open-work`).
+- Preview or apply SpeculativeOverlay-verified Tier 1 Safe fixes (deterministic Git renames, case/folder drift, stale daemon sockets, recoverable outcome journals):
+  `2brain doctor <workspace> --fix --dry-run --json` then `2brain doctor <workspace> --fix`.
+- Inspect multi-axis vault health grade, blast radius, and surprising cross-community bridges:
+  `2brain health <workspace> --json` (`tb_health_grade`), `2brain blast-radius <workspace> <path> --json` (`tb_blast_radius`), `2brain surprising <workspace> --json` (`tb_surprising_connections`).
+- `governance/open-work` flags open `finding.open` and `correction.open` notes (with `recurs` recurrence counts), blocked tasks, and `ERROR` on unresolved `pending_operations`.
 "#;
 
 const TOPIC_ENRICH: &str = r#"# 2brain Guide: Offline Note Enrichment & G5 Gates
@@ -41,27 +56,38 @@ const TOPIC_INGEST: &str = r#"# 2brain Guide: Ingest & Recurring Error-Fix Atoms
 - Supported formats: `auto`, `md`, `txt`, `html`, `csv`, `json`, `jsonl`, `error-fix`.
 - Always preview with `--dry-run --json` before committing:
   `2brain ingest <ws> <source> --format error-fix --type error-fix --dest inbox/errors --dry-run --json`
+- MCP inline ingest is available via `tb_ingest` when launched with `--allow-mutations --allow-ingest`.
 - Extract recurring errors from logs/JSONL declaratively:
   `python3 scripts/extract_error_fixes.py --input <app.log> --min-occurrences 2 --workspace <ws>`
 "#;
 
-const TOPIC_WORKFLOWS: &str = r#"# 2brain Guide: Durable Workflows (D08/D09/D10) & Wakeup
+const TOPIC_WORKFLOWS: &str = r#"# 2brain Guide: Durable Workflows (D08/D09/D10/U8) & Wakeup
 
 - Orient in ~500 tokens at session start:
-  `2brain wakeup <ws> --max-tokens 500`
-- Persist cross-client task handoffs with CAS revisions:
-  `2brain task checkpoint` / `2brain task show` / `2brain task list` (MCP: `tb_task_checkpoint` / `tb_task_resume` / `tb_task_list`)
-- Run declarative procedures with independent postconditions and receipts:
-  `2brain procedure run <ws> <spec.json>`
+  `2brain wakeup <ws> --max-tokens 500` (MCP: `tb_wakeup` under `--allow-cognitive`).
+- Persist cross-client task handoffs with CAS revisions and completion guards (cannot mark `completed` with unchecked steps or unresolved pending operations):
+  `2brain task create|show|checkpoint|list` (MCP under `--allow-workflows`: `tb_task_checkpoint`, `tb_task_resume`, `tb_task_list`).
+- Evaluate the next bounded `InvestigationSession` step with content-bound `source_generation`:
+  `2brain task next-step <ws> <task-id> --candidates <json> --json` (MCP: `tb_task_next_step`, also routed via `tb_query(action="task_next_step")` in `--tools facade`).
+- Run declarative procedures with independent postconditions and `RunReceipt`:
+  `2brain procedure run <ws> <spec.json>` (MCP: `tb_run_procedure`).
 "#;
 
 const TOPIC_EVAL: &str = r#"# 2brain Guide: G5 Paired Evaluation & Semantic Suite
 
 - Paired arm evaluation (fail-closed on duplicate tasks, non-finite values, or regressions):
   `2brain experiment evaluate-arm <input.json> --json`
+- Verified experience lesson promotion (`U13`):
+  `2brain experiment evaluate-lesson <input.json> --baseline-grant read --json`
+- Offline ranker weight/freshness replay (`2brain.ranker-replay/v1`, Kendall tau / NDCG / MRR / Ratio12):
+  `2brain experiment replay-ranker <ws> --tasks <suite.json> --json`
+- Paired `tb_context` v2 vs baseline evaluation with null-graph Z-score control:
+  `2brain experiment context-eval <ws> --suite <suite.json> --json`
+- Optional F16 hybrid reranker paired evaluation (`--features hybrid-rerank`, supports `--repo` & `--auto-alpha`):
+  `2brain experiment hybrid-eval <ws> --suite <suite.json> --json`
 - Diagnostic bounded Personalized PageRank (origin-deduplicated, CV4 convergence trace):
   `2brain experiment ppr <ws> --seed <repo::path> --json`
-- Black-box semantic acceptance harness (21 cases + SEM-48 control):
+- Black-box semantic acceptance harness (23 cases + SEM-48 control):
   `python3 tools/semantic/run_semantic_suite.py --bin <path/to/2brain>`
 "#;
 
@@ -70,6 +96,7 @@ pub const AVAILABLE_TOPICS: &[&str] = &[
     "llms",
     "search",
     "mutate",
+    "doctor",
     "enrich",
     "ingest",
     "workflows",
@@ -88,6 +115,7 @@ pub fn render_guide(topic: Option<&str>) -> Result<(&'static str, &'static str),
         "llms" | "llms.txt" | "all" => Ok(("llms", LLMS_TXT)),
         "search" | "retrieval" => Ok(("search", TOPIC_SEARCH)),
         "mutate" | "mutations" | "write" => Ok(("mutate", TOPIC_MUTATE)),
+        "doctor" | "health" | "governance" => Ok(("doctor", TOPIC_DOCTOR)),
         "enrich" | "enrichment" => Ok(("enrich", TOPIC_ENRICH)),
         "ingest" | "error-fix" => Ok(("ingest", TOPIC_INGEST)),
         "workflows" | "workflow" | "wakeup" => Ok(("workflows", TOPIC_WORKFLOWS)),
