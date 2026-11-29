@@ -1162,6 +1162,12 @@ fn main() {
                         }
                     }
                 } else {
+                    if policy.allow_workflows {
+                        eprintln!(
+                            "error: --allow-workflows requires passing a workspace directory (not a raw .sock path) so TaskPacket storage can be opened"
+                        );
+                        std::process::exit(2);
+                    }
                     (target, None)
                 };
                 run_mcp_over_socket(&resolved_sock, policy, http_cfg, audit, task_store);
@@ -2497,6 +2503,7 @@ fn run_task_command(command: TaskCommand) {
                         "decision": "execute",
                         "route": route,
                         "fingerprint": fingerprint,
+                        "active_obligations": pkt.obligations,
                         "unmet_obligations": session.unmet_obligations(),
                         "budget": session.budget,
                     })
@@ -2509,6 +2516,7 @@ fn run_task_command(command: TaskCommand) {
                         "source_generation": resolved_gen,
                         "decision": "stop",
                         "stop_reason": reason,
+                        "active_obligations": pkt.obligations,
                         "unmet_obligations": session.unmet_obligations(),
                         "budget": session.budget,
                     })

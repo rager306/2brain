@@ -894,6 +894,7 @@ impl TwoBrainMcp {
                     | "tb_diff_graphs"
                     | "tb_list_decisions"
                     | "tb_record_decision"
+                    | "tb_graph_health"
                     | "tb_hubs"
                     | "tb_members"
                     | "tb_resolve_member"
@@ -921,6 +922,15 @@ impl TwoBrainMcp {
             {
                 return Err(format!(
                     "policy/revoked: tool '{name}' requires an explicit allowed 'repo' while repository access restrictions are active"
+                ));
+            }
+            if name == "tb_follow"
+                && let Some(target) = opt_str(args, "target")
+                && let Some((_, explicit_repo)) = target.split_once("::")
+                && egress.is_repo_revoked(explicit_repo)
+            {
+                return Err(format!(
+                    "policy/revoked: follow target references revoked repository '{explicit_repo}'"
                 ));
             }
             if name == "tb_record_feedback"
@@ -1417,6 +1427,20 @@ impl TwoBrainMcp {
                 let Some(verb) = other.strip_prefix("tb_") else {
                     return err_text(format!("unknown tool '{other}'"));
                 };
+                if matches!(
+                    verb,
+                    "references" | "children" | "neighborhood" | "follow" | "resolved"
+                ) && self
+                    .policy
+                    .egress
+                    .as_ref()
+                    .is_some_and(EgressPolicy::has_repo_restrictions)
+                    && let Some(repo) = opt_str(args, "repo")
+                {
+                    let mut scoped = args.clone();
+                    scoped.insert("scope_repo".into(), Value::String(repo.to_owned()));
+                    return map_app(self.dispatcher.call_read(verb, &scoped));
+                }
                 map_app(self.dispatcher.call_read(verb, args))
             }
         }
@@ -2016,10 +2040,15 @@ impl TwoBrainMcp {
                             if let Err(e) = self.signer.verify(r, repo, path, expected_hash) {
                                 return err_text(format!("step[{idx}]: {e}"));
                             }
-                        } else if let Ok(ledger) = self.ledger.lock()
-                            && let Err(e) = ledger.verify_write(repo, path, expected_hash)
-                        {
-                            return err_text(format!("step[{idx}]: {e}"));
+                        } else {
+                            let Ok(ledger) = self.ledger.lock() else {
+                                return err_text(format!(
+                                    "step[{idx}]: internal: read ledger lock poisoned"
+                                ));
+                            };
+                            if let Err(e) = ledger.verify_write(repo, path, expected_hash) {
+                                return err_text(format!("step[{idx}]: {e}"));
+                            }
                         }
                         to_invalidate.push((repo.clone(), path.clone()));
                     }
@@ -2310,10 +2339,13 @@ impl TwoBrainMcp {
             if let Err(reason) = self.signer.verify(receipt, repo, path, expected_hash) {
                 return err_text(reason);
             }
-        } else if let Ok(ledger) = self.ledger.lock()
-            && let Err(reason) = ledger.verify_write(repo, path, expected_hash)
-        {
-            return err_text(reason);
+        } else {
+            let Ok(ledger) = self.ledger.lock() else {
+                return err_text("internal: read ledger lock poisoned");
+            };
+            if let Err(reason) = ledger.verify_write(repo, path, expected_hash) {
+                return err_text(reason);
+            }
         }
 
         // Fail-closed Risk-Ack gate (when `--require-risk-ack` is enabled): require a signed
@@ -3209,6 +3241,14 @@ fn build_tool_catalog(policy: &LaunchPolicy) -> Vec<Tool> {
                 "Analyze articulation-point hub fragility and recommend overloaded MOC map+satellite splits.",
             ),
             make_tool(
+                "tb_blast_radius",
+                "Compute Epistemic Blast Radius and risk level for a target note (Rule #18 repo-isolated).",
+            ),
+            make_tool(
+                "tb_health_grade",
+                "Compute multi-axis Vault Health Grade (A-F, Gini degree inequality, K-Core depth, HITS authorities).",
+            ),
+            make_tool(
                 "tb_doctor",
                 "Run read-only DAG workspace diagnostics (config, schema, 6-class broken-link root causes, anchor drift, descriptions, graph health) with 2brain.doctor/v1 schema.",
             ),
@@ -3227,6 +3267,10 @@ fn build_tool_catalog(policy: &LaunchPolicy) -> Vec<Tool> {
             make_tool(
                 "tb_list_decisions",
                 "List persisted D07/D11 review decisions from workspace Negative Memory.",
+            ),
+            make_tool(
+                "tb_record_feedback",
+                "Record a retrieval selection feedback event (query, selected note, skipped_above) for adaptive re-ranking.",
             ),
         ]);
     }
@@ -3309,9 +3353,24 @@ mod tests {
             allow_cognitive: true,
             ..LaunchPolicy::default()
         });
-        assert_eq!(cognitive.len(), 50);
+        assert_eq!(cognitive.len(), 53);
         assert!(cognitive.iter().any(|t| t.name.as_ref() == "tb_wakeup"));
         assert!(cognitive.iter().any(|t| t.name.as_ref() == "tb_doctor"));
+        assert!(
+            cognitive
+                .iter()
+                .any(|t| t.name.as_ref() == "tb_blast_radius")
+        );
+        assert!(
+            cognitive
+                .iter()
+                .any(|t| t.name.as_ref() == "tb_health_grade")
+        );
+        assert!(
+            cognitive
+                .iter()
+                .any(|t| t.name.as_ref() == "tb_record_feedback")
+        );
         assert!(
             cognitive
                 .iter()
@@ -4501,5 +4560,129 @@ mod tests {
         let sc = &sc_res.structured_content.as_ref().unwrap()["surprising_connections"];
         assert_eq!(sc["schema_version"], json!("2brain.surprising/v1"));
         assert_eq!(sc["scope_repo"], json!("public"));
+    }
+
+    #[test]
+    fn wave19_schema_parity_rule18_link_isolation_and_poisoned_ledger_fail_closed() {
+        struct RecordingDispatcher {
+            calls: std::sync::Mutex<Vec<(String, Map<String, Value>)>>,
+        }
+        impl AppDispatcher for RecordingDispatcher {
+            fn call_read(&self, verb: &str, args: &Map<String, Value>) -> Result<Value, AppError> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((verb.to_owned(), args.clone()));
+                Ok(json!({ verb: { "ok": true, "scope_repo": args.get("scope_repo") } }))
+            }
+            fn call_mutation(
+                &self,
+                _verb: &str,
+                _args: &Map<String, Value>,
+            ) -> Result<tb_app::IdempotentOutcome, AppError> {
+                Ok(tb_app::IdempotentOutcome {
+                    payload: json!({ "ok": true }),
+                    outcome_state: Some("committed"),
+                    replayed: false,
+                })
+            }
+        }
+
+        let rec = Arc::new(RecordingDispatcher {
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let pol = LaunchPolicy {
+            allow_mutations: true,
+            allow_cognitive: true,
+            allow_workflows: true,
+            egress: Some(EgressPolicy {
+                revoked_repos: vec!["secret".to_owned()],
+                ..EgressPolicy::default()
+            }),
+            ..LaunchPolicy::default()
+        };
+        let mcp = TwoBrainMcp::new(Arc::clone(&rec) as Arc<dyn AppDispatcher>, pol);
+
+        // 1. P1 Rule #18: tb_graph_health blocked and tb_follow to ::secret denied.
+        let gh = mcp.dispatch_tool(
+            "tb_graph_health",
+            json!({ "repo": "public" }).as_object().unwrap(),
+        );
+        assert_eq!(gh.is_error, Some(true));
+
+        let flw = mcp.dispatch_tool(
+            "tb_follow",
+            json!({ "repo": "public", "target": "hidden::secret" })
+                .as_object()
+                .unwrap(),
+        );
+        assert_eq!(flw.is_error, Some(true));
+
+        // 2. P1 Rule #18: references/children/neighborhood/follow/resolved inject scope_repo="public".
+        for (tool, args) in [
+            ("tb_references", json!({ "repo": "public", "path": "a.md" })),
+            ("tb_children", json!({ "repo": "public", "path": "a.md" })),
+            (
+                "tb_neighborhood",
+                json!({ "repo": "public", "path": "a.md", "depth": 2 }),
+            ),
+            ("tb_resolved", json!({ "repo": "public", "path": "a.md" })),
+            ("tb_follow", json!({ "repo": "public", "target": "b" })),
+        ] {
+            let res = mcp.dispatch_tool(tool, args.as_object().unwrap());
+            assert_ne!(res.is_error, Some(true), "{tool} failed: {res:?}");
+        }
+        let logged = rec.calls.lock().unwrap();
+        assert_eq!(logged.len(), 5);
+        for (verb, forwarded) in logged.iter() {
+            assert_eq!(
+                forwarded.get("scope_repo").and_then(Value::as_str),
+                Some("public"),
+                "Rule #18: {verb} did not forward scope_repo='public'"
+            );
+        }
+        drop(logged);
+
+        // 3. P1 Poisoned ReadLedger fails closed on BOTH tb_write_file AND tb_run_procedure.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = mcp.ledger.lock().unwrap();
+            panic!("intentional poison");
+        }));
+        let write_denied = mcp.dispatch_tool(
+            "tb_write_file",
+            json!({
+                "repo": "public",
+                "path": "a.md",
+                "expected_hash": "0000000000000000",
+                "content": "poison bypass attempt"
+            })
+            .as_object()
+            .unwrap(),
+        );
+        assert_eq!(write_denied.is_error, Some(true));
+
+        let proc_denied = mcp.dispatch_tool(
+            "tb_run_procedure",
+            json!({
+                "spec": {
+                    "schema_version": "2brain.procedure/v1",
+                    "id": "p1",
+                    "title": "Poison test",
+                    "required_grants": ["mutations"],
+                    "dry_run": false,
+                    "steps": [{
+                        "op": "write_file",
+                        "repo": "public",
+                        "path": "a.md",
+                        "expected_hash": "0000000000000000",
+                        "content": "poison bypass"
+                    }],
+                    "postconditions": []
+                }
+            })
+            .as_object()
+            .unwrap(),
+        );
+        assert_eq!(proc_denied.is_error, Some(true));
     }
 }

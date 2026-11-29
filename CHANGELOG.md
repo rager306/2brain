@@ -2,6 +2,15 @@
 
 All notable changes to `2brain` (clean-room MIT single-binary typed knowledge graph and MCP 2.0 server) are documented in this file.
 
+## [v0.6.2] - 2026-11-30
+
+### Highlights
+- **Wave 19 — IPC Outcome Fidelity, MCP Schema/Catalog Parity & Rule #18 Graph-Read Isolation (`tb-ipc`, `tb-app`, `tb-mcp`, `two-brain`):**
+  - Fixed `tb-ipc::decode_ipc_error` and `IpcClient::call_mutation` to preserve `AppError::OutcomeUnknown` (`outcome_state == "unknown"`) as well as `"preview"`/`"failed"` states across the Unix daemon socket, preserving post-effect SEM-02 `ReadLedger`/`ResponseRing` invalidation and `RunReceipt` ambiguity reporting.
+  - Aligned `AppDispatcher` with `schemas.rs` required keys (`pattern` for `tb_grep`, `type` for `tb_type`/`tb_subtypes`, retaining legacy aliases `query`/`name`), and registered `tb_blast_radius`, `tb_health_grade`, and `tb_record_feedback` in `build_tool_catalog` under `--allow-cognitive` (`38` default read-only tools unchanged).
+  - Closed Rule #18 repo-isolation gaps under `--policy`: blocked workspace-wide `tb_graph_health`, rejected `::revoked` qualifiers in `tb_follow`, and confined `tb_references`, `tb_children`, `tb_neighborhood` (repo-scoped BFS), `tb_follow`, and `tb_resolved` to `scope_repo`.
+  - Fixed poisoned-mutex fail-open on SEM-02 `ReadLedger` verification in `handle_guarded_mutation` and `handle_run_procedure`, rejected `--allow-workflows` with raw `.sock` targets lacking a workspace path, included `active_obligations` in `2brain task next-step` output, and recorded Rule #35 in `CODING_STANDARDS.md`.
+
 ## [v0.6.1] - 2026-11-29
 
 ### Highlights

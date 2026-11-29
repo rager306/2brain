@@ -669,6 +669,8 @@ impl AppDispatcher for IpcClient {
                 Some("committed") => Some("committed"),
                 Some("rejected") => Some("rejected"),
                 Some("compensated") => Some("compensated"),
+                Some("preview") => Some("preview"),
+                Some("failed") => Some("failed"),
                 _ => None,
             };
             let replayed = reply
@@ -692,6 +694,7 @@ fn decode_ipc_error(reply: &Value) -> AppError {
         .unwrap_or("daemon error")
         .to_owned();
     match reply.get("outcome_state").and_then(Value::as_str) {
+        Some("unknown") => AppError::OutcomeUnknown(msg),
         Some("quota") => AppError::OutcomeQuota(msg),
         Some("conflict") => AppError::OutcomeConflict(msg),
         _ => {
@@ -933,6 +936,93 @@ mod tests {
         assert_eq!(reply["type"], "response");
         assert_eq!(reply["id"], 42);
         assert_eq!(reply["result"]["ok"], true);
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ipc_preserves_outcome_unknown_and_preview_failed_states() {
+        struct OutcomeStateDispatcher;
+        impl AppDispatcher for OutcomeStateDispatcher {
+            fn call_read(
+                &self,
+                _verb: &str,
+                _args: &Map<String, Value>,
+            ) -> Result<Value, AppError> {
+                Ok(json!({}))
+            }
+            fn call_mutation(
+                &self,
+                verb: &str,
+                _args: &Map<String, Value>,
+            ) -> Result<IdempotentOutcome, AppError> {
+                match verb {
+                    "ambiguous" => Err(AppError::OutcomeUnknown("partial step failure".into())),
+                    "preview_op" => Ok(IdempotentOutcome {
+                        payload: json!({ "preview": true }),
+                        outcome_state: Some("preview"),
+                        replayed: false,
+                    }),
+                    "failed_op" => Ok(IdempotentOutcome {
+                        payload: json!({ "failed": true }),
+                        outcome_state: Some("failed"),
+                        replayed: false,
+                    }),
+                    _ => Err(AppError::OutcomeQuota("quota hit".into())),
+                }
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("tb-ipc-outcome-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("outcome.sock");
+        let disp: Arc<dyn AppDispatcher> = Arc::new(OutcomeStateDispatcher);
+        let sock_c = sock.clone();
+        let srv = tokio::spawn(async move {
+            let _ = serve_unix_socket(&sock_c, disp).await;
+        });
+        for _ in 0..40 {
+            if sock.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let client = IpcClient::new(sock.clone());
+        let empty = Map::new();
+        let err = tokio::task::spawn_blocking({
+            let c = client.clone();
+            let a = empty.clone();
+            move || c.call_mutation("ambiguous", &a)
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(err, Err(AppError::OutcomeUnknown(ref m)) if m.contains("partial step failure")),
+            "expected OutcomeUnknown over IPC, got {err:?}"
+        );
+
+        let prev = tokio::task::spawn_blocking({
+            let c = client.clone();
+            let a = empty.clone();
+            move || c.call_mutation("preview_op", &a)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(prev.outcome_state, Some("preview"));
+
+        let fail_out = tokio::task::spawn_blocking({
+            let c = client.clone();
+            let a = empty.clone();
+            move || c.call_mutation("failed_op", &a)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(fail_out.outcome_state, Some("failed"));
 
         srv.abort();
         let _ = fs::remove_dir_all(&dir);

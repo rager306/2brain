@@ -1382,8 +1382,16 @@ impl<W: WorkspaceStore> App<W> {
         })
     }
 
-    /// `tb_references`
+    /// `tb_references` (optionally confined to `scope_repo` under Rule #18 repo restrictions).
     pub fn references(&self, locator: &Locator) -> Result<Value, AppError> {
+        self.references_scoped(locator, None)
+    }
+
+    pub fn references_scoped(
+        &self,
+        locator: &Locator,
+        scope_repo: Option<&str>,
+    ) -> Result<Value, AppError> {
         let snap = self.snapshot();
         let id = snap
             .graph
@@ -1396,6 +1404,9 @@ impl<W: WorkspaceStore> App<W> {
             .zip(out_kinds.iter())
             .filter_map(|(&nid, &kind)| {
                 let l = snap.graph.locator(nid)?;
+                if scope_repo.is_some_and(|r| l.repo != r) {
+                    return None;
+                }
                 Some(json!({ "repo": l.repo, "path": l.path, "kind": kind }))
             })
             .collect();
@@ -1404,6 +1415,9 @@ impl<W: WorkspaceStore> App<W> {
             .zip(in_kinds.iter())
             .filter_map(|(&nid, &kind)| {
                 let l = snap.graph.locator(nid)?;
+                if scope_repo.is_some_and(|r| l.repo != r) {
+                    return None;
+                }
                 Some(json!({ "repo": l.repo, "path": l.path, "kind": kind }))
             })
             .collect();
@@ -1417,8 +1431,12 @@ impl<W: WorkspaceStore> App<W> {
         }))
     }
 
-    /// `tb_follow`
+    /// `tb_follow` (optionally confined to `scope_repo` under Rule #18 repo restrictions).
     pub fn follow(&self, from_repo: &str, target: &str) -> Value {
+        self.follow_scoped(from_repo, target, None)
+    }
+
+    pub fn follow_scoped(&self, from_repo: &str, target: &str, scope_repo: Option<&str>) -> Value {
         let snap = self.snapshot();
         let (base, explicit_repo) = match target.split_once("::") {
             Some((t, r)) => (t, Some(r)),
@@ -1428,8 +1446,19 @@ impl<W: WorkspaceStore> App<W> {
             Some((t, a)) => (t, Some(a)),
             None => (base, None),
         };
+        // Rule #18: never probe revoked/out-of-scope repos as an existence oracle.
+        if let (Some(allowed), Some(target_repo)) = (scope_repo, explicit_repo)
+            && target_repo != allowed
+        {
+            return json!({
+                "follow": {
+                    "status": "unresolved",
+                    "target": target,
+                }
+            });
+        }
         match snap.resolve_link(from_repo, base_target, explicit_repo) {
-            LinkResolution::Resolved(loc) => json!({
+            LinkResolution::Resolved(loc) if scope_repo.is_none_or(|r| loc.repo == r) => json!({
                 "follow": {
                     "status": "resolved",
                     "repo": loc.repo,
@@ -1437,13 +1466,30 @@ impl<W: WorkspaceStore> App<W> {
                     "anchor": anchor,
                 }
             }),
-            LinkResolution::Ambiguous(candidates) => json!({
-                "follow": {
-                    "status": "ambiguous",
-                    "candidates": candidates,
+            LinkResolution::Ambiguous(candidates) => {
+                let filtered: Vec<Locator> = candidates
+                    .into_iter()
+                    .filter(|c| scope_repo.is_none_or(|r| c.repo == r))
+                    .collect();
+                match filtered.len() {
+                    0 => json!({ "follow": { "status": "unresolved", "target": target } }),
+                    1 => json!({
+                        "follow": {
+                            "status": "resolved",
+                            "repo": filtered[0].repo,
+                            "path": filtered[0].path,
+                            "anchor": anchor,
+                        }
+                    }),
+                    _ => json!({
+                        "follow": {
+                            "status": "ambiguous",
+                            "candidates": filtered,
+                        }
+                    }),
                 }
-            }),
-            LinkResolution::Unresolved => json!({
+            }
+            _ => json!({
                 "follow": {
                     "status": "unresolved",
                     "target": target,
@@ -1452,8 +1498,16 @@ impl<W: WorkspaceStore> App<W> {
         }
     }
 
-    /// `tb_resolved`
+    /// `tb_resolved` (optionally confined to `scope_repo` under Rule #18 repo restrictions).
     pub fn resolved(&self, locator: &Locator) -> Result<Value, AppError> {
+        self.resolved_scoped(locator, None)
+    }
+
+    pub fn resolved_scoped(
+        &self,
+        locator: &Locator,
+        scope_repo: Option<&str>,
+    ) -> Result<Value, AppError> {
         let snap = self.snapshot();
         let file = snap
             .files
@@ -1464,22 +1518,53 @@ impl<W: WorkspaceStore> App<W> {
             .wikilinks
             .iter()
             .map(|w| {
+                if let (Some(allowed), Some(target_repo)) = (scope_repo, w.repo.as_deref())
+                    && target_repo != allowed
+                {
+                    return json!({
+                        "target": w.target,
+                        "status": "unresolved",
+                        "kind": w.kind,
+                    });
+                }
                 let resolution = snap.resolve_link(&locator.repo, &w.target, w.repo.as_deref());
                 match resolution {
-                    LinkResolution::Resolved(t) => json!({
-                        "target": w.target,
-                        "status": "resolved",
-                        "resolved_repo": t.repo,
-                        "resolved_path": t.path,
-                        "kind": w.kind,
-                    }),
-                    LinkResolution::Ambiguous(c) => json!({
-                        "target": w.target,
-                        "status": "ambiguous",
-                        "candidates": c,
-                        "kind": w.kind,
-                    }),
-                    LinkResolution::Unresolved => json!({
+                    LinkResolution::Resolved(t) if scope_repo.is_none_or(|r| t.repo == r) => {
+                        json!({
+                            "target": w.target,
+                            "status": "resolved",
+                            "resolved_repo": t.repo,
+                            "resolved_path": t.path,
+                            "kind": w.kind,
+                        })
+                    }
+                    LinkResolution::Ambiguous(c) => {
+                        let filtered: Vec<Locator> = c
+                            .into_iter()
+                            .filter(|loc| scope_repo.is_none_or(|r| loc.repo == r))
+                            .collect();
+                        match filtered.len() {
+                            0 => json!({
+                                "target": w.target,
+                                "status": "unresolved",
+                                "kind": w.kind,
+                            }),
+                            1 => json!({
+                                "target": w.target,
+                                "status": "resolved",
+                                "resolved_repo": filtered[0].repo,
+                                "resolved_path": filtered[0].path,
+                                "kind": w.kind,
+                            }),
+                            _ => json!({
+                                "target": w.target,
+                                "status": "ambiguous",
+                                "candidates": filtered,
+                                "kind": w.kind,
+                            }),
+                        }
+                    }
+                    _ => json!({
                         "target": w.target,
                         "status": "unresolved",
                         "kind": w.kind,
@@ -1490,8 +1575,16 @@ impl<W: WorkspaceStore> App<W> {
         Ok(json!({ "resolved": links }))
     }
 
-    /// `tb_children`
+    /// `tb_children` (optionally confined to `scope_repo` under Rule #18 repo restrictions).
     pub fn children(&self, locator: &Locator) -> Result<Value, AppError> {
+        self.children_scoped(locator, None)
+    }
+
+    pub fn children_scoped(
+        &self,
+        locator: &Locator,
+        scope_repo: Option<&str>,
+    ) -> Result<Value, AppError> {
         let snap = self.snapshot();
         let id = snap
             .graph
@@ -1503,6 +1596,9 @@ impl<W: WorkspaceStore> App<W> {
             .zip(out_kinds.iter())
             .filter_map(|(&nid, &kind)| {
                 let l = snap.graph.locator(nid)?;
+                if scope_repo.is_some_and(|r| l.repo != r) {
+                    return None;
+                }
                 Some(json!({ "repo": l.repo, "path": l.path, "kind": kind }))
             })
             .collect();
@@ -1545,19 +1641,93 @@ impl<W: WorkspaceStore> App<W> {
         })
     }
 
-    /// `tb_neighborhood`
+    /// `tb_neighborhood` (optionally confined strictly to `scope_repo` without traversing
+    /// revoked cross-repo bridges, Rule #18).
     pub fn neighborhood(
         &self,
         locator: &Locator,
         depth: u8,
         limit: usize,
     ) -> Result<Value, AppError> {
+        self.neighborhood_scoped(locator, depth, limit, None)
+    }
+
+    pub fn neighborhood_scoped(
+        &self,
+        locator: &Locator,
+        depth: u8,
+        limit: usize,
+        scope_repo: Option<&str>,
+    ) -> Result<Value, AppError> {
         let snap = self.snapshot();
-        let sub = snap
+        let Some(allowed) = scope_repo else {
+            let sub = snap
+                .graph
+                .neighborhood(locator, depth as usize, Direction::Both, limit)
+                .ok_or_else(|| AppError::NotFound(format!("{}/{}", locator.repo, locator.path)))?;
+            return Ok(json!({ "neighborhood": sub }));
+        };
+        if locator.repo != allowed {
+            return Err(AppError::NotFound(format!(
+                "{}/{}",
+                locator.repo, locator.path
+            )));
+        }
+        let start = snap
             .graph
-            .neighborhood(locator, depth as usize, Direction::Both, limit)
+            .node_id(locator)
             .ok_or_else(|| AppError::NotFound(format!("{}/{}", locator.repo, locator.path)))?;
-        Ok(json!({ "neighborhood": sub }))
+        let max_depth = depth as usize;
+        let max_nodes = limit.max(1);
+        let mut visited: HashSet<tb_contracts::NodeId> = HashSet::new();
+        let mut queue: std::collections::VecDeque<(tb_contracts::NodeId, usize)> =
+            std::collections::VecDeque::new();
+        let mut nodes: Vec<Locator> = Vec::new();
+        visited.insert(start);
+        queue.push_back((start, 0));
+        while let Some((u, d)) = queue.pop_front() {
+            if let Some(loc) = snap.graph.locator(u) {
+                nodes.push(loc.clone());
+            }
+            if nodes.len() >= max_nodes || d >= max_depth {
+                continue;
+            }
+            let (out_ids, _) = snap.graph.out_neighbors(u);
+            let (in_ids, _) = snap.graph.in_neighbors(u);
+            for &v in out_ids.iter().chain(in_ids.iter()) {
+                if snap.graph.locator(v).is_some_and(|l| l.repo == allowed) && visited.insert(v) {
+                    queue.push_back((v, d + 1));
+                    if visited.len() >= max_nodes {
+                        break;
+                    }
+                }
+            }
+        }
+        let mut edges: Vec<Value> = Vec::new();
+        let mut seen_edges: HashSet<(tb_contracts::NodeId, tb_contracts::NodeId)> = HashSet::new();
+        for &u in &visited {
+            let Some(from_loc) = snap.graph.locator(u) else {
+                continue;
+            };
+            let (out_ids, out_kinds) = snap.graph.out_neighbors(u);
+            for (&v, &kind) in out_ids.iter().zip(out_kinds.iter()) {
+                if visited.contains(&v)
+                    && seen_edges.insert((u, v))
+                    && let Some(to_loc) = snap.graph.locator(v)
+                {
+                    edges.push(json!({ "from": from_loc, "to": to_loc, "kind": kind }));
+                }
+            }
+        }
+        Ok(json!({
+            "neighborhood": {
+                "center": locator,
+                "depth": max_depth,
+                "nodes": nodes,
+                "edges": edges,
+                "truncated": nodes.len() >= max_nodes,
+            }
+        }))
     }
 
     /// `tb_mutation_outcome`
@@ -2476,7 +2646,7 @@ impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
                     .map(str::to_owned)
                     .or_else(|| self.default_repo_name())
                     .ok_or_else(|| AppError::NotFound("no workspace member".into()))?;
-                self.type_def(&repo, req_str("name")?)
+                self.type_def(&repo, req_str("type").or_else(|_| req_str("name"))?)
             }
             "type_tree" => Ok(self.type_tree(opt_str("repo"))),
             "subtypes" => {
@@ -2484,7 +2654,7 @@ impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
                     .map(str::to_owned)
                     .or_else(|| self.default_repo_name())
                     .ok_or_else(|| AppError::NotFound("no workspace member".into()))?;
-                Ok(self.subtypes(&repo, req_str("name")?))
+                Ok(self.subtypes(&repo, req_str("type").or_else(|_| req_str("name"))?))
             }
             "typed" | "instances" => Ok(self.instances(
                 opt_str("repo"),
@@ -2540,7 +2710,7 @@ impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
                 opt_usize("offset", 0),
             ),
             "grep" => Ok(self.grep(
-                req_str("query")?,
+                req_str("pattern").or_else(|_| req_str("query"))?,
                 opt_str("repo"),
                 args.get("case_sensitive")
                     .and_then(Value::as_bool)
@@ -2548,23 +2718,30 @@ impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
                 opt_usize("limit", 20).clamp(1, 200),
                 opt_usize("offset", 0),
             )),
-            "references" => self.references(&self.parse_locator_arg(args)?),
+            "references" => {
+                self.references_scoped(&self.parse_locator_arg(args)?, opt_str("scope_repo"))
+            }
             "follow" => {
                 let repo = opt_str("repo")
                     .map(str::to_owned)
                     .or_else(|| self.default_repo_name())
                     .ok_or_else(|| AppError::NotFound("no workspace member".into()))?;
-                Ok(self.follow(&repo, req_str("target")?))
+                Ok(self.follow_scoped(&repo, req_str("target")?, opt_str("scope_repo")))
             }
-            "resolved" => self.resolved(&self.parse_locator_arg(args)?),
-            "children" => self.children(&self.parse_locator_arg(args)?),
+            "resolved" => {
+                self.resolved_scoped(&self.parse_locator_arg(args)?, opt_str("scope_repo"))
+            }
+            "children" => {
+                self.children_scoped(&self.parse_locator_arg(args)?, opt_str("scope_repo"))
+            }
             "imports" => Ok(self.imports(opt_str("repo"))),
             "hubs" => Ok(self.hubs(opt_usize("limit", 20).clamp(1, 200))),
             "graph_health" => Ok(self.graph_health(opt_str("repo"))),
-            "neighborhood" => self.neighborhood(
+            "neighborhood" => self.neighborhood_scoped(
                 &self.parse_locator_arg(args)?,
                 opt_usize("depth", 1).clamp(1, 4) as u8,
                 opt_usize("limit", 30).clamp(1, 200),
+                opt_str("scope_repo"),
             ),
             "context" => {
                 let strategy = match opt_str("strategy") {
@@ -4174,5 +4351,57 @@ mod wave12_tests {
                 .all(|h| h["source"] != "review_decision"),
             "Rule #18: repo-scoped context must not project unscoped workspace review decisions"
         );
+
+        // 4. Wave 19: AppDispatcher schema-key parity (`pattern` for grep, `type` for type/subtypes)
+        //    and Rule #18 repo-scoped graph/link reads never leak `secret` repo!
+        let grep_pat = app
+            .call_read(
+                "grep",
+                json!({ "repo": "own", "pattern": "core" })
+                    .as_object()
+                    .unwrap(),
+            )
+            .expect("grep with schema key 'pattern'");
+        assert!(grep_pat["grep"]["matches"].is_array());
+
+        let refs_scoped = app
+            .call_read(
+                "references",
+                json!({ "repo": "own", "path": "core.md", "scope_repo": "own" })
+                    .as_object()
+                    .unwrap(),
+            )
+            .expect("scoped references");
+        assert!(
+            !serde_json::to_string(&refs_scoped)
+                .unwrap()
+                .contains("secret"),
+            "Rule #18: scoped references leaked secret repo: {refs_scoped}"
+        );
+
+        let nb_scoped = app
+            .call_read(
+                "neighborhood",
+                json!({ "repo": "own", "path": "core.md", "depth": 2, "scope_repo": "own" })
+                    .as_object()
+                    .unwrap(),
+            )
+            .expect("scoped neighborhood");
+        assert!(
+            !serde_json::to_string(&nb_scoped)
+                .unwrap()
+                .contains("secret"),
+            "Rule #18: scoped neighborhood leaked secret repo: {nb_scoped}"
+        );
+
+        let flw_revoked = app
+            .call_read(
+                "follow",
+                json!({ "repo": "own", "target": "secret-ref::secret", "scope_repo": "own" })
+                    .as_object()
+                    .unwrap(),
+            )
+            .expect("scoped follow");
+        assert_eq!(flw_revoked["follow"]["status"], json!("unresolved"));
     }
 }
