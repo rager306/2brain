@@ -541,14 +541,11 @@ pub const TOOL_CATALOG: &[ToolSpec] = &[
             "Return a compact ~400-token structural contextual hint (communities, gateways, peel bridges, gaps).",
         )
     },
-    ToolSpec {
-        blocked_under_repo_policy: true,
-        ..cog(
-            "tb_wakeup",
-            "wakeup",
-            "Return a deterministic ~500-token cold-start Markdown digest (scale, fast top communities, hubs, diagnostics).",
-        )
-    },
+    cog(
+        "tb_wakeup",
+        "wakeup",
+        "Return a deterministic ~500-token cold-start Markdown digest (scale, active governance, fast top communities, hubs, diagnostics; Rule #18 repo-isolated).",
+    ),
     ToolSpec {
         blocked_under_repo_policy: true,
         ..cog(

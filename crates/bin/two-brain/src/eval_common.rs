@@ -18,6 +18,10 @@ pub struct EvalSuite {
     pub min_utility_gain: f64,
     #[serde(default = "default_max_overhead")]
     pub max_token_overhead_ratio: f64,
+    #[serde(default = "default_true")]
+    pub reject_rank_regression: bool,
+    #[serde(default = "default_true")]
+    pub require_positive_lift: bool,
     #[cfg_attr(
         not(feature = "hybrid-rerank"),
         expect(
@@ -54,13 +58,20 @@ fn default_max_overhead() -> f64 {
 fn default_budget_cap() -> u64 {
     4000
 }
+fn default_true() -> bool {
+    true
+}
 
 /// Match either a repo-qualified spec (`repo::path`) or a repo-relative path (`path`).
 #[must_use]
 pub fn matches_locator_spec(spec: &str, loc: &Locator) -> bool {
-    match spec.split_once("::") {
-        Some((r, p)) => loc.repo == r && loc.path == p,
-        None => loc.path == spec,
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    match trimmed.split_once("::") {
+        Some((r, p)) => loc.repo == r.trim() && loc.path == p.trim(),
+        None => loc.path == trimmed,
     }
 }
 

@@ -1,0 +1,551 @@
+//! Wave 26A integration test: verifies `2brain schema [subcommand] [--json]` (`2brain.cli-schema/v1`)
+//! against live `--json` outputs of every JSON-capable CLI subcommand.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use serde_json::{Value, json};
+
+fn bin() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_2brain"))
+}
+
+fn run_json(args: &[&str]) -> Value {
+    let out = bin().args(args).output().expect("spawn 2brain");
+    assert!(
+        out.status.success(),
+        "2brain {} failed (status={:?})\nstdout={}\nstderr={}",
+        args.join(" "),
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "invalid JSON from `2brain {}`: {e}\nraw={}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stdout)
+        )
+    })
+}
+
+fn resolve_path<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
+    let mut cur = root;
+    for seg in path.split('.') {
+        cur = cur.get(seg)?;
+    }
+    Some(cur)
+}
+
+fn assert_matches_schema(schema: &Value, live: &Value) {
+    let cmd = schema["command"].as_str().unwrap();
+    let root_kind = schema["root_kind"].as_str().unwrap();
+    match root_kind {
+        "object" => {
+            let obj = live
+                .as_object()
+                .unwrap_or_else(|| panic!("command '{cmd}' expected JSON object, got {live}"));
+            let required: BTreeSet<&str> = schema["top_level_keys"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            let optional: BTreeSet<&str> = schema["optional_top_level_keys"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+
+            for &req in &required {
+                assert!(
+                    obj.contains_key(req),
+                    "command '{cmd}' live JSON missing required top-level key '{req}'; actual keys: {:?}",
+                    obj.keys().collect::<Vec<_>>()
+                );
+            }
+            for key in obj.keys() {
+                assert!(
+                    required.contains(key.as_str()) || optional.contains(key.as_str()),
+                    "command '{cmd}' emitted undeclared top-level key '{key}' (declared required={required:?}, optional={optional:?})"
+                );
+            }
+        }
+        "array" => {
+            assert!(
+                live.is_array(),
+                "command '{cmd}' expected JSON array, got {live}"
+            );
+        }
+        other => panic!("unexpected root_kind '{other}' for '{cmd}'"),
+    }
+
+    if let Some(expected_ver) = schema["payload_schema_version"].as_str() {
+        assert_eq!(
+            live.get("schema_version").and_then(Value::as_str),
+            Some(expected_ver),
+            "command '{cmd}' payload schema_version mismatch"
+        );
+    }
+
+    for field in schema["key_paths"].as_array().unwrap() {
+        let optional = field["optional"].as_bool().unwrap();
+        if optional {
+            continue;
+        }
+        let path = field["path"].as_str().unwrap();
+        assert!(
+            resolve_path(live, path).is_some(),
+            "command '{cmd}' missing declared non-optional key_path '{path}' in live JSON:\n{live}"
+        );
+    }
+}
+
+fn init_git_workspace(root: &Path) {
+    fs::create_dir_all(root.join(".2brain")).unwrap();
+    fs::write(
+        root.join(".2brain/repo.yaml"),
+        "name: primary\nrole: primary\ndeps: []\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("alpha.md"),
+        "---\ndescription: Alpha architecture note describing retry backoff and graph topology.\n---\n\n# Alpha\n\nAlpha links to [[beta]] and [[release-index]].\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("beta.md"),
+        "---\ndescription: Beta operations note covering socket confinement and exponential jitter.\n---\n\n# Beta\n\nBeta links back to [[alpha]].\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("release-index.md"),
+        "---\ndescription: Index of verified 2brain release waves.\n---\n\n# Release Index\n\nTracks releases.\n",
+    )
+    .unwrap();
+
+    for git_args in [
+        vec!["init", "-q"],
+        vec!["config", "user.email", "test@2brain.local"],
+        vec!["config", "user.name", "Test"],
+        vec!["add", "."],
+        vec!["commit", "-q", "-m", "initial"],
+    ] {
+        let st = Command::new("git")
+            .current_dir(root)
+            .args(&git_args)
+            .status()
+            .expect("run git");
+        assert!(st.success(), "git {:?} failed", git_args);
+    }
+}
+
+#[test]
+fn schema_lists_all_commands_and_matches_live_json_outputs() {
+    // 1. `2brain schema --json` lists all declarative schemas.
+    let all_schemas = run_json(&["schema", "--json"]);
+    assert_eq!(all_schemas["schema_version"], "2brain.cli-schema/v1");
+    let cmds = all_schemas["commands"].as_array().unwrap();
+    assert!(
+        cmds.len() >= 30,
+        "expected >= 30 CLI schemas, got {}",
+        cmds.len()
+    );
+
+    let mut by_cmd: BTreeMap<String, Value> = BTreeMap::new();
+    for entry in cmds {
+        let name = entry["command"].as_str().unwrap().to_owned();
+        by_cmd.insert(name, entry.clone());
+    }
+
+    // Verify self-schema + separator normalization + unknown exit 2.
+    assert_matches_schema(&by_cmd["schema"], &all_schemas);
+    let spaced = run_json(&["schema", "experiment", "replay-ranker"]);
+    let slashed = run_json(&["schema", "experiment/replay-ranker"]);
+    assert_eq!(spaced, slashed);
+    assert_eq!(spaced["command"], "experiment replay-ranker");
+
+    let nope = bin().args(["schema", "nope"]).output().unwrap();
+    assert_eq!(nope.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&nope.stderr).contains("unknown schema command"));
+
+    // 2. Build temp Git workspace + helper fixtures and exercise live CLI commands with `--json`.
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    init_git_workspace(&ws);
+    let ws_s = ws.to_str().unwrap();
+
+    // Core read & analytics commands (including the 4 newly added --json commands).
+    assert_matches_schema(&by_cmd["info"], &run_json(&["info", "--json"]));
+    assert_matches_schema(&by_cmd["wakeup"], &run_json(&["wakeup", ws_s, "--json"]));
+    assert_matches_schema(&by_cmd["check"], &run_json(&["check", ws_s, "--json"]));
+    assert_matches_schema(&by_cmd["doctor"], &run_json(&["doctor", ws_s, "--json"]));
+    assert_matches_schema(&by_cmd["health"], &run_json(&["health", ws_s, "--json"]));
+    assert_matches_schema(
+        &by_cmd["surprising"],
+        &run_json(&["surprising", ws_s, "--json"]),
+    );
+    assert_matches_schema(
+        &by_cmd["blast-radius"],
+        &run_json(&["blast-radius", ws_s, "alpha.md", "--json"]),
+    );
+    assert_matches_schema(&by_cmd["analyze"], &run_json(&["analyze", ws_s, "--json"]));
+    assert_matches_schema(
+        &by_cmd["audit-claims"],
+        &run_json(&["audit-claims", ws_s, "--json"]),
+    );
+    assert_matches_schema(
+        &by_cmd["fragility"],
+        &run_json(&["fragility", ws_s, "--json"]),
+    );
+    assert_matches_schema(
+        &by_cmd["diff"],
+        &run_json(&["diff", ws_s, "HEAD", "--json"]),
+    );
+    assert_matches_schema(
+        &by_cmd["outcomes status"],
+        &run_json(&["outcomes", "status", ws_s, "--json"]),
+    );
+    assert_matches_schema(
+        &by_cmd["bench"],
+        &run_json(&["bench", ws_s, "--iterations", "1", "--json"]),
+    );
+
+    // Backup & Restore
+    let bak_dir = tmp.path().join("bak");
+    let restore_dir = tmp.path().join("restored");
+    assert_matches_schema(
+        &by_cmd["backup"],
+        &run_json(&["backup", ws_s, "--out", bak_dir.to_str().unwrap(), "--json"]),
+    );
+    assert_matches_schema(
+        &by_cmd["restore"],
+        &run_json(&[
+            "restore",
+            bak_dir.to_str().unwrap(),
+            "--to",
+            restore_dir.to_str().unwrap(),
+            "--json",
+        ]),
+    );
+
+    // Task create / show / list / checkpoint / next-step
+    let created = run_json(&[
+        "task",
+        "create",
+        ws_s,
+        "--id",
+        "t-schema-1",
+        "--title",
+        "Schema test task",
+        "--scope-repo",
+        "primary",
+        "--obligation",
+        "verify=alpha",
+        "--json",
+    ]);
+    assert_matches_schema(&by_cmd["task create"], &created);
+    assert_matches_schema(
+        &by_cmd["task show"],
+        &run_json(&["task", "show", ws_s, "t-schema-1", "--json"]),
+    );
+    assert_matches_schema(
+        &by_cmd["task list"],
+        &run_json(&["task", "list", ws_s, "--json"]),
+    );
+
+    let pkt_file = tmp.path().join("pkt.json");
+    fs::write(&pkt_file, serde_json::to_string_pretty(&created).unwrap()).unwrap();
+    assert_matches_schema(
+        &by_cmd["task checkpoint"],
+        &run_json(&[
+            "task",
+            "checkpoint",
+            ws_s,
+            "--expected-revision",
+            "1",
+            "--packet",
+            pkt_file.to_str().unwrap(),
+            "--json",
+        ]),
+    );
+
+    let cands_file = tmp.path().join("cands.json");
+    fs::write(
+        &cands_file,
+        serde_json::to_string(&json!([
+            {
+                "route_kind": "tb_search",
+                "route_params": "alpha",
+                "estimated_calls": 1,
+                "estimated_tokens": 50,
+                "permitted": true,
+                "missing_capability": null,
+                "targets": ["verify"]
+            }
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_matches_schema(
+        &by_cmd["task next-step"],
+        &run_json(&[
+            "task",
+            "next-step",
+            ws_s,
+            "t-schema-1",
+            "--candidates",
+            cands_file.to_str().unwrap(),
+            "--json",
+        ]),
+    );
+
+    // Procedure run --dry-run
+    let proc_spec = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../tools/procedures/release-wave-v1.json");
+    assert_matches_schema(
+        &by_cmd["procedure run"],
+        &run_json(&[
+            "procedure",
+            "run",
+            ws_s,
+            proc_spec.to_str().unwrap(),
+            "--dry-run",
+            "--grant",
+            "mutations",
+            "--grant",
+            "procedures",
+            "--json",
+        ]),
+    );
+
+    // Ingest --dry-run
+    let src_md = tmp.path().join("draft.md");
+    fs::write(
+        &src_md,
+        "---\ndescription: Draft ingest note describing retry policy and graph links.\n---\n\nLinks to [[alpha]].\n",
+    )
+    .unwrap();
+    assert_matches_schema(
+        &by_cmd["ingest"],
+        &run_json(&[
+            "ingest",
+            ws_s,
+            src_md.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ]),
+    );
+
+    // Enrich plan / heuristic / apply --dry-run / evaluate
+    let cache_path = tmp.path().join("enrich.jsonl");
+    let suite_path = tmp.path().join("suite.json");
+    fs::write(
+        &suite_path,
+        serde_json::to_string_pretty(&json!({
+            "experiment_id": "exp-schema-test",
+            "rollback_ref": "git:HEAD",
+            "min_tasks": 2,
+            "min_families": 2,
+            "min_utility_gain": 0.0,
+            "max_token_overhead_ratio": 1.5,
+            "tasks": [
+                {
+                    "task_id": "t1",
+                    "family": "f1",
+                    "query": "alpha architecture retry",
+                    "expected_paths": ["alpha.md"]
+                },
+                {
+                    "task_id": "t2",
+                    "family": "f2",
+                    "query": "beta socket jitter",
+                    "expected_paths": ["beta.md"]
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    assert_matches_schema(
+        &by_cmd["enrich plan"],
+        &run_json(&[
+            "enrich",
+            "plan",
+            ws_s,
+            "--cache",
+            cache_path.to_str().unwrap(),
+            "--json",
+        ]),
+    );
+    assert_matches_schema(
+        &by_cmd["enrich heuristic"],
+        &run_json(&[
+            "enrich",
+            "heuristic",
+            ws_s,
+            "--cache",
+            cache_path.to_str().unwrap(),
+            "--json",
+        ]),
+    );
+    assert_matches_schema(
+        &by_cmd["enrich apply"],
+        &run_json(&[
+            "enrich",
+            "apply",
+            ws_s,
+            "--cache",
+            cache_path.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ]),
+    );
+    assert_matches_schema(
+        &by_cmd["enrich evaluate"],
+        &run_json(&[
+            "enrich",
+            "evaluate",
+            ws_s,
+            "--cache",
+            cache_path.to_str().unwrap(),
+            "--suite",
+            suite_path.to_str().unwrap(),
+            "--json",
+        ]),
+    );
+
+    // Experiment evaluate-lesson / evaluate-arm / ppr / context-eval / replay-ranker / hybrid-eval
+    let lesson_in = tmp.path().join("lesson.json");
+    fs::write(
+        &lesson_in,
+        serde_json::to_string(&json!({
+            "lesson": {
+                "lesson_id": "l1",
+                "scope_label": "primary",
+                "source_episode_ids": [],
+                "source_families": [],
+                "requested_grants": [],
+                "rollback_ref": "git:HEAD"
+            },
+            "observations": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_matches_schema(
+        &by_cmd["experiment evaluate-lesson"],
+        &run_json(&[
+            "experiment",
+            "evaluate-lesson",
+            lesson_in.to_str().unwrap(),
+            "--json",
+        ]),
+    );
+
+    let arm_in = tmp.path().join("arm.json");
+    fs::write(
+        &arm_in,
+        serde_json::to_string(&json!({
+            "policy": {
+                "experiment_id": "e1",
+                "arm_name": "a1",
+                "rollback_ref": "git:HEAD",
+                "min_tasks": 2,
+                "min_families": 2,
+                "min_utility_gain": 0.0,
+                "max_token_overhead_ratio": 1.25,
+                "min_null_z_score": null
+            },
+            "outcomes": [
+                {
+                    "task_id": "t1",
+                    "family": "f1",
+                    "budget_cap_tokens": 1000,
+                    "baseline_fulfilled": true,
+                    "candidate_fulfilled": true,
+                    "baseline_critical_violation": false,
+                    "candidate_critical_violation": false,
+                    "baseline_rank_score": 0.5,
+                    "candidate_rank_score": 1.0,
+                    "baseline_ndcg": 0.5,
+                    "candidate_ndcg": 1.0,
+                    "baseline_tokens": 100,
+                    "candidate_tokens": 100
+                },
+                {
+                    "task_id": "t2",
+                    "family": "f2",
+                    "budget_cap_tokens": 1000,
+                    "baseline_fulfilled": true,
+                    "candidate_fulfilled": true,
+                    "baseline_critical_violation": false,
+                    "candidate_critical_violation": false,
+                    "baseline_rank_score": 0.5,
+                    "candidate_rank_score": 1.0,
+                    "baseline_ndcg": 0.5,
+                    "candidate_ndcg": 1.0,
+                    "baseline_tokens": 100,
+                    "candidate_tokens": 100
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_matches_schema(
+        &by_cmd["experiment evaluate-arm"],
+        &run_json(&[
+            "experiment",
+            "evaluate-arm",
+            arm_in.to_str().unwrap(),
+            "--json",
+        ]),
+    );
+
+    assert_matches_schema(
+        &by_cmd["experiment ppr"],
+        &run_json(&["experiment", "ppr", ws_s, "--seed", "alpha.md", "--json"]),
+    );
+    assert_matches_schema(
+        &by_cmd["experiment context-eval"],
+        &run_json(&[
+            "experiment",
+            "context-eval",
+            ws_s,
+            "--suite",
+            suite_path.to_str().unwrap(),
+            "--skip-null-z",
+            "--json",
+        ]),
+    );
+    assert_matches_schema(
+        &by_cmd["experiment replay-ranker"],
+        &run_json(&[
+            "experiment",
+            "replay-ranker",
+            ws_s,
+            "--suite",
+            suite_path.to_str().unwrap(),
+            "--json",
+        ]),
+    );
+
+    #[cfg(feature = "hybrid-rerank")]
+    assert_matches_schema(
+        &by_cmd["experiment hybrid-eval"],
+        &run_json(&[
+            "experiment",
+            "hybrid-eval",
+            ws_s,
+            "--suite",
+            suite_path.to_str().unwrap(),
+            "--json",
+        ]),
+    );
+}

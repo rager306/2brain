@@ -4,7 +4,8 @@
 
 ## Quick Orientation & Diagnostics
 - `2brain info --json` / `2brain mcp --info` — live version, build features, and single-source MCP tool catalog counts (`38` RO / `54` core + `15` cognitive + `1` ingest + `5` workflows).
-- `2brain wakeup <workspace> [--max-tokens 500] [--json]` — deterministic ~500-token digest (scale, fast top communities, hubs, diagnostics; MCP: `tb_wakeup`).
+- `2brain schema [command] [--json]` — declarative `2brain.cli-schema/v1` introspection of exact top-level keys, key paths, and `jq` selectors for all 33 JSON-capable CLI commands.
+- `2brain wakeup <workspace> [--repo <slug>] [--max-tokens 500] [--json]` — deterministic ~500-token digest (scale, active `tb-govern` `correction.open` / `finding.open` when non-empty, fast top communities, hubs, diagnostics; MCP: `tb_wakeup`, repo-isolated under `--policy`).
 - `2brain doctor <workspace> [--only <cat|id>] [--fix] [--dry-run] [--strict] [--json]` — DAG diagnostics across host, journals, config, schema, 6-class broken links, anchors, content, graph health, and `governance/open-work` (MCP: `tb_doctor`).
 - `2brain health <workspace> [--json]` (`tb_health_grade`), `2brain blast-radius <workspace> <path> [--json]` (`tb_blast_radius`), `2brain surprising <workspace> [--json]` (`tb_surprising_connections`).
 - `2brain check <workspace> [--audit-descriptions] [--json]` — read-only parse, schema, graph, and description audit.
@@ -15,7 +16,7 @@
 - `tb_grep`: exact literal substring match (use for identifiers, codes, URLs — SEM-09; supports `case_sensitive`, `limit`, `offset`).
 - `tb_context` / `tb_neighborhood`: bounded multi-hop graph expansion with v2 kernel-seeded PPR (`strategy: v2|v2_cochange|baseline`), `criterion` (`2brain.criterion/v1`), `max_tokens`, and `if_none_match` ETag delta caching.
 - `tb_response_ring` (`peek`/`slice`/`grep`/`savings`) + `tb_record_feedback` (`--allow-cognitive`) + `--tools concise|full|facade` (2–4 effect-partitioned routers).
-- Optional `--features hybrid-rerank`: pure-domain F16 static embedding reranker (`--hybrid-model`) with `SEM-48` negation polarity guard, 30m idle-TTL sweeper, and hard RAM cap.
+- Optional `--features hybrid-rerank`: pure-domain flat-slab F16 static embedding reranker (`--hybrid-model` auto-detecting streaming binary `.tbvec` `TBVEC\x00\x01` or legacy JSON) with `SEM-48` negation polarity guard, 30m idle-TTL sweeper, and hard RAM cap.
 
 ## Safe Mutations (Fail-Closed)
 - Always call `tb_content` with no truncation (`truncated == false`) before calling mutating tools (`tb_edit_file`, `tb_write_file`, `tb_delete_file`, `tb_rename`, `tb_batch`).
@@ -30,5 +31,6 @@
 - `scripts/extract_error_fixes.py` extracts recurring error signatures from logs/JSONL into `2brain ingest --format error-fix` (MCP: `tb_ingest` behind `--allow-ingest`).
 
 ## Durable Workflows & Cognitive Analytics
-- `2brain analyze` (`tb_analyze_topology`, `tb_detect_gaps`, `tb_orient`), `2brain audit-claims` (`tb_audit_contradictions`), `2brain fragility` (`tb_fragility_report`), `2brain diff` (`tb_diff_graphs`).
-- `2brain task create|show|checkpoint|list|next-step` (D08 `TaskPacket` CAS checkpoints + U8 `InvestigationSession`; MCP under `--allow-workflows`: `tb_task_checkpoint`, `tb_task_resume`, `tb_task_list`, `tb_task_next_step`) and `2brain procedure run` (`tb_run_procedure`).
+- `2brain analyze --json` (`tb_analyze_topology`, `tb_detect_gaps`, `tb_orient`), `2brain audit-claims --json` (`tb_audit_contradictions`), `2brain fragility --json` (`tb_fragility_report`), `2brain diff --json` (`tb_diff_graphs`).
+- `2brain task create|show|checkpoint|list|next-step` (D08 `TaskPacket` CAS checkpoints + U8 `InvestigationSession`; MCP under `--allow-workflows`: `tb_task_checkpoint`, `tb_task_resume`, `tb_task_list`, `tb_task_next_step`) and `2brain procedure run` (`tb_run_procedure`, template: `tools/procedures/release-wave-v1.json`).
+- Offline governance capture: `python3 tools/extract_transcript_corrections.py --transcript <path>` scans AGY JSONL transcripts into `correction.open::tb-govern` drafts.

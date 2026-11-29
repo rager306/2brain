@@ -1,0 +1,49 @@
+{
+  "schema_version": "2brain.procedure/v1",
+  "id": "release-wave-v1",
+  "title": "Record a verified 2brain wave release note with independent postconditions",
+  "required_grants": [
+    "mutations",
+    "procedures"
+  ],
+  "dry_run": true,
+  "steps": [
+    {
+      "op": "create_file",
+      "repo": "primary",
+      "path": "releases/wave-release-note.md",
+      "content": "---\ntldr: Verified wave release note recorded by D09 release-wave-v1 procedure.\ndescription: Release verification record capturing gate, Miri, and semantic suite checks for a 2brain wave.\n---\n\n# Wave Release Verification\n\nTracked in [[release-index]].\n\n## Verification Gates\n\n- `just gate`: passed\n- `just miri tb-search` & `just miri tb-cognition`: passed\n- `tools/semantic/run_semantic_suite.py`: passed\n",
+      "request_id": "release-wave-v1-note"
+    }
+  ],
+  "postconditions": [
+    {
+      "kind": "file_exists",
+      "repo": "primary",
+      "path": "releases/wave-release-note.md"
+    },
+    {
+      "kind": "contains_text",
+      "repo": "primary",
+      "path": "releases/wave-release-note.md",
+      "needle": "just gate"
+    },
+    {
+      "kind": "not_contains_text",
+      "repo": "primary",
+      "path": "releases/wave-release-note.md",
+      "needle": "TODO"
+    },
+    {
+      "kind": "zero_diagnostics",
+      "repo": "primary",
+      "path": "releases/wave-release-note.md"
+    },
+    {
+      "kind": "link_resolves",
+      "repo": "primary",
+      "path": "releases/wave-release-note.md",
+      "target": "release-index"
+    }
+  ]
+}

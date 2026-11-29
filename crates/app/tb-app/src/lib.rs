@@ -42,10 +42,10 @@ use tb_cognition::{
     TopologyReport, VaultHealthInput, analyze_fragility as run_fragility,
     analyze_topology as run_topology, audit_contradictions as run_contradictions,
     audit_response_bias as run_bias_audit, compute_blast_radius, compute_health_grade,
-    diff_snapshots as run_diff, fast_top_communities, is_claim_relevant,
+    diff_snapshots as run_diff, fast_top_communities_scoped, is_claim_relevant,
 };
 use tb_contracts::{
-    CasVerified, EvidenceReceipt, Generation, Locator, RevisionDigest, WriteIntent,
+    CasVerified, EvidenceReceipt, Generation, Locator, NodeId, RevisionDigest, WriteIntent,
 };
 use tb_graph::{Direction, TypedLinkGraph};
 use tb_schema::{Diagnostic, SchemaRegistry};
@@ -2015,26 +2015,94 @@ impl<W: WorkspaceStore> App<W> {
     }
 
     /// Build a deterministic `~500`-token Markdown wakeup digest of the workspace
-    /// (scale, top communities, top hubs, and diagnostic hotspots) for cold-start orientation.
+    /// (scale, active governance if non-empty, top communities, top hubs, and diagnostic hotspots)
+    /// for cold-start orientation.
     pub fn wakeup(&self, max_tokens: usize) -> Result<Value, AppError> {
+        self.wakeup_scoped(max_tokens, None)
+    }
+
+    /// Repo-scoped variant of [`App::wakeup`] enforcing Rule #18 isolation across all sections
+    /// (members, notes, types, graph shape, hubs, compacted communities, diagnostics, governance,
+    /// and review decisions).
+    ///
+    /// Zero-noise invariant: when no open `tb-govern` `correction.open` or `finding.open` notes
+    /// exist in scope, neither `## Active Governance` nor JSON `"governance"` is emitted.
+    pub fn wakeup_scoped(
+        &self,
+        max_tokens: usize,
+        repo_filter: Option<&str>,
+    ) -> Result<Value, AppError> {
         let snap = self.snapshot();
         let gen_before = snap.generation;
-        let shape = snap.graph.shape();
-        let hubs = snap.graph.hubs(5);
-        let communities = fast_top_communities(&snap.graph, 4);
 
-        let error_diags = snap
+        let (shape, hubs) = if let Some(allowed) = repo_filter {
+            let scoped_nodes: Vec<Locator> = (0..snap.graph.node_count())
+                .filter_map(|i| {
+                    #[expect(clippy::cast_possible_truncation, reason = "node index fits u32")]
+                    let loc = snap.graph.locator(NodeId(i as u32))?;
+                    (loc.repo == allowed).then(|| loc.clone())
+                })
+                .collect();
+            let mut scoped_edges = Vec::new();
+            for i in 0..snap.graph.node_count() {
+                #[expect(clippy::cast_possible_truncation, reason = "node index fits u32")]
+                let id = NodeId(i as u32);
+                let Some(from_loc) = snap.graph.locator(id) else {
+                    continue;
+                };
+                if from_loc.repo != allowed {
+                    continue;
+                }
+                let (targets, kinds) = snap.graph.out_neighbors(id);
+                for (&t, &k) in targets.iter().zip(kinds.iter()) {
+                    if let Some(to_loc) = snap.graph.locator(t)
+                        && to_loc.repo == allowed
+                    {
+                        scoped_edges.push((from_loc.clone(), to_loc.clone(), k));
+                    }
+                }
+            }
+            let scoped_graph = TypedLinkGraph::build(scoped_nodes, &scoped_edges);
+            (scoped_graph.shape(), scoped_graph.hubs(5))
+        } else {
+            (snap.graph.shape(), snap.graph.hubs(5))
+        };
+
+        let communities = fast_top_communities_scoped(&snap.graph, repo_filter, 4);
+        let (open_findings, open_corrections) =
+            doctor::collect_open_governance_notes(&snap, repo_filter);
+
+        let scoped_diags: Vec<&Diagnostic> = snap
             .diagnostics
+            .iter()
+            .filter(|d| repo_filter.is_none_or(|r| d.repo == r))
+            .collect();
+        let error_diags = scoped_diags
             .iter()
             .filter(|d| d.severity == tb_schema::Severity::Error)
             .count();
-        let warn_diags = snap
-            .diagnostics
+        let warn_diags = scoped_diags
             .iter()
             .filter(|d| d.severity == tb_schema::Severity::Warning)
             .count();
 
-        let members_list: Vec<&str> = snap.members.keys().map(String::as_str).collect();
+        let members_list: Vec<&str> = snap
+            .members
+            .keys()
+            .filter(|m| repo_filter.is_none_or(|r| m.as_str() == r))
+            .map(String::as_str)
+            .collect();
+        let notes_count = snap
+            .files
+            .keys()
+            .filter(|loc| repo_filter.is_none_or(|r| loc.repo == r))
+            .count();
+        let types_count = snap
+            .registry
+            .iter()
+            .filter(|def| repo_filter.is_none_or(|r| def.repo == r))
+            .count();
+
         let mut md = String::new();
         let _ = std::fmt::Write::write_fmt(
             &mut md,
@@ -2043,8 +2111,8 @@ impl<W: WorkspaceStore> App<W> {
                 gen_before.0,
                 members_list.len(),
                 members_list.join(", "),
-                snap.files.len(),
-                snap.registry.len(),
+                notes_count,
+                types_count,
                 shape.edge_count,
                 shape.edges_structural,
                 shape.edges_navigational,
@@ -2055,6 +2123,52 @@ impl<W: WorkspaceStore> App<W> {
                 warn_diags,
             ),
         );
+
+        let has_governance = !open_findings.is_empty() || !open_corrections.is_empty();
+        if has_governance {
+            let _ = std::fmt::Write::write_fmt(
+                &mut md,
+                format_args!(
+                    "\n## Active Governance\n- open findings: {} | open corrections: {}\n",
+                    open_findings.len(),
+                    open_corrections.len(),
+                ),
+            );
+            for c in open_corrections.iter().take(3) {
+                if let Some(raw_summary) = c.summary.as_deref() {
+                    let collapsed: String =
+                        raw_summary.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let truncated_summary: String = if collapsed.chars().count() > 100 {
+                        let mut s: String = collapsed.chars().take(99).collect();
+                        s.push('…');
+                        s
+                    } else {
+                        collapsed
+                    };
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut md,
+                        format_args!(
+                            "- [recurs={}] `{}` — {}\n",
+                            c.recurs_count, c.locator.path, truncated_summary
+                        ),
+                    );
+                } else {
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut md,
+                        format_args!("- [recurs={}] `{}`\n", c.recurs_count, c.locator.path),
+                    );
+                }
+            }
+            if open_corrections.len() > 3 {
+                let rem = open_corrections.len() - 3;
+                let _ = std::fmt::Write::write_fmt(
+                    &mut md,
+                    format_args!(
+                        "- _… +{rem} more open correction(s); run `2brain doctor --only governance`_\n"
+                    ),
+                );
+            }
+        }
 
         if !communities.is_empty() {
             md.push_str("\n## Top Communities\n");
@@ -2083,9 +2197,9 @@ impl<W: WorkspaceStore> App<W> {
             }
         }
 
-        if !snap.diagnostics.is_empty() {
+        if !scoped_diags.is_empty() {
             md.push_str("\n## Attention (Diagnostics)\n");
-            for d in snap.diagnostics.iter().take(5) {
+            for d in scoped_diags.iter().take(5) {
                 let _ = std::fmt::Write::write_fmt(
                     &mut md,
                     format_args!("- [{}] `{}`: {}\n", d.code, d.path, d.message),
@@ -2093,7 +2207,9 @@ impl<W: WorkspaceStore> App<W> {
             }
         }
 
-        if let Ok(decisions) = self.store.load_review_decisions()
+        // Rule #18 / Rule #30: omit workspace-wide review-decisions.jsonl under repo_filter.
+        if repo_filter.is_none()
+            && let Ok(decisions) = self.store.load_review_decisions()
             && !decisions.is_empty()
         {
             let mut latest: BTreeMap<(String, String), ReviewDecision> = BTreeMap::new();
@@ -2120,18 +2236,24 @@ impl<W: WorkspaceStore> App<W> {
         let max_chars = max_tokens.saturating_mul(4);
         let notice_chars = TRUNC_NOTICE.chars().count();
         let (digest, truncated) = if md.chars().count() > max_chars {
-            let body_char_budget = max_chars.saturating_sub(notice_chars);
-            let cut_bound = md
-                .char_indices()
-                .nth(body_char_budget)
-                .map_or(md.len(), |(idx, _)| idx);
-            let cut = md[..cut_bound]
-                .rfind('\n')
-                .filter(|&pos| pos >= cut_bound / 2)
-                .unwrap_or(cut_bound);
-            let mut out = md[..cut].to_owned();
-            out.push_str(TRUNC_NOTICE);
-            (out, true)
+            if max_chars == 0 {
+                (String::new(), true)
+            } else if max_chars < notice_chars {
+                (TRUNC_NOTICE.chars().take(max_chars).collect(), true)
+            } else {
+                let body_char_budget = max_chars - notice_chars;
+                let cut_bound = md
+                    .char_indices()
+                    .nth(body_char_budget)
+                    .map_or(md.len(), |(idx, _)| idx);
+                let cut = md[..cut_bound]
+                    .rfind('\n')
+                    .filter(|&pos| pos >= cut_bound / 2)
+                    .unwrap_or(cut_bound);
+                let mut out = md[..cut].to_owned();
+                out.push_str(TRUNC_NOTICE);
+                (out, true)
+            }
         } else {
             (md, false)
         };
@@ -2140,15 +2262,35 @@ impl<W: WorkspaceStore> App<W> {
         if self.snapshot.load().generation != gen_before {
             return Err(AppError::SnapshotStale);
         }
-        Ok(json!({
-            "wakeup": {
-                "generation": gen_before.0,
-                "max_tokens": max_tokens,
-                "estimated_tokens": estimated_tokens,
-                "truncated": truncated,
-                "digest": digest,
-            }
-        }))
+        let mut wakeup_obj = serde_json::Map::new();
+        wakeup_obj.insert("generation".into(), json!(gen_before.0));
+        wakeup_obj.insert("max_tokens".into(), json!(max_tokens));
+        wakeup_obj.insert("estimated_tokens".into(), json!(estimated_tokens));
+        wakeup_obj.insert("truncated".into(), json!(truncated));
+        wakeup_obj.insert("digest".into(), json!(digest));
+        if has_governance {
+            let top_corrections: Vec<Value> = open_corrections
+                .iter()
+                .take(3)
+                .map(|c| {
+                    json!({
+                        "repo": c.locator.repo,
+                        "path": c.locator.path,
+                        "recurs_count": c.recurs_count,
+                        "summary": c.summary,
+                    })
+                })
+                .collect();
+            wakeup_obj.insert(
+                "governance".into(),
+                json!({
+                    "open_findings_count": open_findings.len(),
+                    "open_corrections_count": open_corrections.len(),
+                    "top_corrections": top_corrections,
+                }),
+            );
+        }
+        Ok(json!({ "wakeup": Value::Object(wakeup_obj) }))
     }
 
     /// `tb_analyze_topology`: generation-fenced Brandes, Gateways, Leiden+NMI+Null, Callon, Peel.
@@ -3197,7 +3339,7 @@ impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
             }
             "wakeup" => {
                 let max_tokens = opt_usize("max_tokens", 500).clamp(128, 4_000);
-                self.wakeup(max_tokens)
+                self.wakeup_scoped(max_tokens, opt_str("repo"))
             }
             "record_feedback" => {
                 let query = req_str("query")?;
@@ -4884,5 +5026,263 @@ mod wave12_tests {
         let err_s = vv_b2["validate_value"]["error"].as_str().unwrap();
         assert!(err_s.contains("policy/revoked"));
         assert!(!err_s.contains("secret_key") && !err_s.contains("tok_x"));
+    }
+
+    #[test]
+    fn wakeup_scoped_injects_top3_corrections_obeys_budget_and_repo_isolation() {
+        struct ReviewDecisionStore;
+        impl WorkspaceStore for ReviewDecisionStore {
+            fn read_exact(
+                &self,
+                _locator: &Locator,
+            ) -> Result<(Vec<u8>, EvidenceReceipt), StoreError> {
+                Err(StoreError::NotFound("noop".into()))
+            }
+            fn commit_verified(
+                &self,
+                _intent: WriteIntent<CasVerified>,
+            ) -> Result<String, StoreError> {
+                Err(StoreError::Unsupported("noop".into()))
+            }
+            fn load_review_decisions(&self) -> Result<Vec<ReviewDecision>, StoreError> {
+                Ok(vec![ReviewDecision {
+                    id: "secret-review-id".into(),
+                    target_kind: "question".into(),
+                    decision: "dismiss".into(),
+                    rationale: "SECRET_DECISION_RATIONALE".into(),
+                    decided_at: "2026-11-29T00:00:00Z".into(),
+                    principal: Some("tester".into()),
+                    evidence_fingerprint: None,
+                }])
+            }
+        }
+
+        let insert_note = |snap: &mut VaultSnapshot,
+                           repo: &str,
+                           path: &str,
+                           raw: &str,
+                           decl_type: Option<&str>| {
+            let loc = Locator::new(repo, path).unwrap();
+            let doc = tb_syntax::parse_document(raw.as_bytes()).unwrap();
+            let stem = file_stem(&loc.path).to_owned();
+            snap.path_index
+                .insert((loc.repo.clone(), loc.path.clone()), loc.clone());
+            snap.stem_index
+                .entry((loc.repo.clone(), stem))
+                .or_default()
+                .push(loc.clone());
+            snap.files.insert(
+                loc.clone(),
+                IndexedFile {
+                    locator: loc.clone(),
+                    sha256: RevisionDigest::of_bytes(raw.as_bytes()),
+                    short_hash: "abcd1234".into(),
+                    size_bytes: raw.len(),
+                    raw_text: raw.to_owned(),
+                    doc,
+                    description: None,
+                    declared_type: decl_type.map(str::to_owned),
+                },
+            );
+            loc
+        };
+
+        // (a) Clean vault: zero governance lines or JSON keys.
+        let mut clean = VaultSnapshot::empty();
+        clean.members.insert(
+            "public".into(),
+            MemberMeta {
+                repo: "public".into(),
+                root: "/public".into(),
+                role: "own".into(),
+                deps: Vec::new(),
+            },
+        );
+        let p_base = insert_note(&mut clean, "public", "index.md", "# Index\n", None);
+        clean.graph = TypedLinkGraph::build(vec![p_base.clone()], &[]);
+        let clean_app = App::new(NoopStore, clean);
+        let clean_res = clean_app.wakeup(500).unwrap();
+        let clean_wk = &clean_res["wakeup"];
+        assert!(clean_wk.get("governance").is_none());
+        assert!(
+            !clean_wk["digest"]
+                .as_str()
+                .unwrap()
+                .contains("Active Governance")
+        );
+
+        // (b) 5 correction.open + 2 finding.open in `public` plus secret governance/hubs/diags in `secret`.
+        let mut snap = VaultSnapshot::empty();
+        for repo in ["public", "secret"] {
+            snap.members.insert(
+                repo.into(),
+                MemberMeta {
+                    repo: repo.into(),
+                    root: format!("/{repo}"),
+                    role: "own".into(),
+                    deps: Vec::new(),
+                },
+            );
+        }
+        let pub_hub = insert_note(&mut snap, "public", "pub-hub.md", "# Pub Hub\n", None);
+        let sec_hub = insert_note(&mut snap, "secret", "sec-hub.md", "# Secret Hub\n", None);
+        let sec_leaf = insert_note(
+            &mut snap,
+            "secret",
+            "sec-leaf.md",
+            "See [[sec-hub]]\n",
+            None,
+        );
+
+        // 5 open corrections with distinct recurs chains (including trimmed ` :: tb-govern` Debt #5).
+        let c1 = insert_note(
+            &mut snap,
+            "public",
+            "gov/c1.md",
+            "---\ntype: correction.open :: tb-govern\ntldr: Re-read files after cargo fmt before edit_file\n---\n",
+            Some("correction.open :: tb-govern"),
+        );
+        let c2 = insert_note(
+            &mut snap,
+            "public",
+            "gov/c2.md",
+            "---\ntype: correction.open::tb-govern\ntldr: Chain level 1\nrecurs:\n  - \"[[c1]]\"\n---\n",
+            Some("correction.open::tb-govern"),
+        );
+        let c3 = insert_note(
+            &mut snap,
+            "public",
+            "gov/c3.md",
+            "---\ntype: correction.open::tb-govern\ntldr: Chain level 2\nrecurs:\n  - \"[[c2]]\"\n---\n",
+            Some("correction.open::tb-govern"),
+        );
+        let c4 = insert_note(
+            &mut snap,
+            "public",
+            "gov/c4.md",
+            "---\ntype: correction.open::tb-govern\ntldr: Standalone correction alpha\n---\n",
+            Some("correction.open::tb-govern"),
+        );
+        let c5 = insert_note(
+            &mut snap,
+            "public",
+            "gov/c5.md",
+            "---\ntype: correction.open::tb-govern\ntldr: Standalone correction beta\n---\n",
+            Some("correction.open::tb-govern"),
+        );
+        let f1 = insert_note(
+            &mut snap,
+            "public",
+            "gov/f1.md",
+            "---\ntype: finding.open::tb-govern\ntldr: Finding one\n---\n",
+            Some("finding.open::tb-govern"),
+        );
+        let f2 = insert_note(
+            &mut snap,
+            "public",
+            "gov/f2.md",
+            "---\ntype: finding.open::tb-govern\ntldr: Finding two\n---\n",
+            Some("finding.open::tb-govern"),
+        );
+        let sec_corr = insert_note(
+            &mut snap,
+            "secret",
+            "gov/secret-corr.md",
+            "---\ntype: correction.open::tb-govern\ntldr: CLASSIFIED_SECRET_CORRECTION\n---\n",
+            Some("correction.open::tb-govern"),
+        );
+        let sec_find = insert_note(
+            &mut snap,
+            "secret",
+            "gov/secret-find.md",
+            "---\ntype: finding.open::tb-govern\ntldr: CLASSIFIED_SECRET_FINDING\n---\n",
+            Some("finding.open::tb-govern"),
+        );
+
+        snap.diagnostics.push(Diagnostic {
+            repo: "secret".into(),
+            path: "secret-diag.md".into(),
+            byte_start: 0,
+            code: "SEC_DIAG".into(),
+            severity: tb_schema::Severity::Error,
+            message: "CLASSIFIED_SECRET_DIAG".into(),
+        });
+
+        snap.graph = TypedLinkGraph::build(
+            vec![
+                pub_hub.clone(),
+                sec_hub.clone(),
+                sec_leaf.clone(),
+                c1.clone(),
+                c2.clone(),
+                c3.clone(),
+                c4.clone(),
+                c5.clone(),
+                f1,
+                f2,
+                sec_corr,
+                sec_find,
+            ],
+            &[
+                (c1, pub_hub.clone(), tb_syntax::EdgeKind::Navigational),
+                (c2, pub_hub.clone(), tb_syntax::EdgeKind::Navigational),
+                (sec_leaf, sec_hub, tb_syntax::EdgeKind::Navigational),
+            ],
+        );
+
+        let app = App::new(ReviewDecisionStore, snap);
+
+        // (d) Rule #18 multi-repo scoped wakeup on `public` excludes all `secret` data & global review decisions.
+        let scoped = app.wakeup_scoped(500, Some("public")).unwrap();
+        let sw = &scoped["wakeup"];
+        let sdigest = sw["digest"].as_str().unwrap();
+        assert!(sdigest.contains("## Active Governance"));
+        assert!(sdigest.contains("- open findings: 2 | open corrections: 5"));
+        assert!(sdigest.contains("+2 more open correction(s)"));
+        assert!(!sdigest.contains("secret"));
+        assert!(!sdigest.contains("CLASSIFIED_SECRET"));
+        assert!(!sdigest.contains("SECRET_DECISION_RATIONALE"));
+
+        let gov = &sw["governance"];
+        assert_eq!(gov["open_findings_count"], 2);
+        assert_eq!(gov["open_corrections_count"], 5);
+        let top = gov["top_corrections"].as_array().unwrap();
+        assert_eq!(top.len(), 3);
+        // Sorted by recurs_count DESC (c3=2, c2=1, c1=0), then locator ASC.
+        assert_eq!(top[0]["path"], "gov/c3.md");
+        assert_eq!(top[0]["recurs_count"], 2);
+        assert_eq!(top[1]["path"], "gov/c2.md");
+        assert_eq!(top[1]["recurs_count"], 1);
+        assert_eq!(top[2]["path"], "gov/c1.md");
+        assert_eq!(top[2]["recurs_count"], 0);
+
+        // (c) Tight max_tokens=128 strictly respects budget and sets truncated=true.
+        let tight = app.wakeup_scoped(128, Some("public")).unwrap();
+        let tw = &tight["wakeup"];
+        assert_eq!(tw["truncated"], true);
+        assert!(tw["estimated_tokens"].as_u64().unwrap() <= 128);
+        assert!(
+            tw["digest"]
+                .as_str()
+                .unwrap()
+                .contains("## Active Governance"),
+            "Active Governance must sit right after Scale so it survives tight budgets"
+        );
+
+        // B3 regression: extreme small budgets (max_tokens = 0 and 10) must strictly satisfy
+        // `estimated_tokens <= max_tokens` without overflowing via TRUNC_NOTICE.
+        for tiny_budget in [0usize, 10] {
+            let res = app.wakeup_scoped(tiny_budget, Some("public")).unwrap();
+            let w = &res["wakeup"];
+            assert_eq!(w["truncated"], true);
+            assert!(
+                w["estimated_tokens"].as_u64().unwrap() <= tiny_budget as u64,
+                "estimated_tokens {} exceeded max_tokens {tiny_budget}",
+                w["estimated_tokens"]
+            );
+            if tiny_budget == 0 {
+                assert_eq!(w["digest"].as_str().unwrap(), "");
+            }
+        }
     }
 }

@@ -317,6 +317,10 @@ pub fn run_bounded_ppr_solver(
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// One paired baseline-vs-candidate observation under matched task & budget (`AE19`/`AE20`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PairedTaskOutcome {
@@ -327,9 +331,14 @@ pub struct PairedTaskOutcome {
     pub candidate_fulfilled: bool,
     pub baseline_critical_violation: bool,
     pub candidate_critical_violation: bool,
-    /// Candidate retrieval/ranking metric (e.g. recall/nDCG) reported SEPARATELY from task answer!
+    /// Candidate retrieval/ranking metric (e.g. MRR@K) reported SEPARATELY from task answer!
     pub baseline_rank_score: f64,
     pub candidate_rank_score: f64,
+    /// Optional paired NDCG@K metric (must be populated on both arms across all tasks or omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_ndcg: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_ndcg: Option<f64>,
     pub baseline_tokens: u64,
     pub candidate_tokens: u64,
 }
@@ -348,6 +357,12 @@ pub struct ExperimentPolicy {
     pub max_token_overhead_ratio: f64,
     /// Optional null-model Z-score floor when evaluating community/graph discovery (`AE20`).
     pub min_null_z_score: Option<f64>,
+    /// Reject candidate if mean rank score (`rank_delta`) or mean NDCG (`ndcg_delta`) regresses (`< -1e-9`).
+    #[serde(default = "default_true")]
+    pub reject_rank_regression: bool,
+    /// Reject zero-lift ties when utility gain, rank delta, and NDCG delta show no positive lift.
+    #[serde(default = "default_true")]
+    pub require_positive_lift: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -372,6 +387,14 @@ pub struct ExperimentEvaluation {
     pub utility_gain: Option<f64>,
     pub baseline_mean_rank: Option<f64>,
     pub candidate_mean_rank: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank_delta: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_mean_ndcg: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_mean_ndcg: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ndcg_delta: Option<f64>,
     pub token_overhead_ratio: Option<f64>,
     pub null_z_score: Option<f64>,
     pub notes: Vec<String>,
@@ -430,6 +453,22 @@ pub fn evaluate_paired_experiment(
             reject_notes.push(format!("non-finite rank score in task '{}'", o.task_id));
             continue;
         }
+        match (o.baseline_ndcg, o.candidate_ndcg) {
+            (Some(bn), Some(cn)) => {
+                if !bn.is_finite() || !cn.is_finite() {
+                    reject_notes.push(format!("non-finite NDCG score in task '{}'", o.task_id));
+                    continue;
+                }
+            }
+            (None, None) => {}
+            _ => {
+                reject_notes.push(format!(
+                    "half-populated NDCG pair in task '{}' (both baseline_ndcg and candidate_ndcg must be set or omitted)",
+                    o.task_id
+                ));
+                continue;
+            }
+        }
         if o.candidate_critical_violation && !o.baseline_critical_violation {
             reject_notes.push(format!(
                 "critical violation introduced by candidate arm on task '{}'",
@@ -476,7 +515,18 @@ pub fn evaluate_paired_experiment(
         }
     }
 
-    let (base_rate, cand_rate, utility_gain, base_rank, cand_rank, overhead) = if n > 0 {
+    let (
+        base_rate,
+        cand_rate,
+        utility_gain,
+        base_rank,
+        cand_rank,
+        rank_delta,
+        base_ndcg,
+        cand_ndcg,
+        ndcg_delta,
+        overhead,
+    ) = if n > 0 {
         let nf = n as f64;
         let b_ok = valid_outcomes
             .iter()
@@ -500,9 +550,55 @@ pub fn evaluate_paired_experiment(
             .map(|o| o.candidate_rank_score)
             .sum::<f64>()
             / nf;
-        if !b_rk.is_finite() || !c_rk.is_finite() {
+        let rk_delta = if b_rk.is_finite() && c_rk.is_finite() {
+            let d = c_rk - b_rk;
+            if d.is_finite() {
+                Some(d)
+            } else {
+                reject_notes.push("aggregated rank delta overflowed to non-finite".to_owned());
+                None
+            }
+        } else {
             reject_notes.push("aggregated rank mean is non-finite".to_owned());
-        }
+            None
+        };
+
+        let ndcg_present = valid_outcomes
+            .iter()
+            .filter(|o| o.baseline_ndcg.is_some())
+            .count();
+        let (b_nd_opt, c_nd_opt, nd_delta_opt) = if ndcg_present == 0 {
+            (None, None, None)
+        } else if ndcg_present != n {
+            reject_notes.push(
+                "mixed NDCG presence across paired tasks (must be present on all tasks or none)"
+                    .to_owned(),
+            );
+            (None, None, None)
+        } else {
+            let b_nd = valid_outcomes
+                .iter()
+                .filter_map(|o| o.baseline_ndcg)
+                .sum::<f64>()
+                / nf;
+            let c_nd = valid_outcomes
+                .iter()
+                .filter_map(|o| o.candidate_ndcg)
+                .sum::<f64>()
+                / nf;
+            if !b_nd.is_finite() || !c_nd.is_finite() {
+                reject_notes.push("aggregated NDCG mean is non-finite".to_owned());
+                (None, None, None)
+            } else {
+                let d = c_nd - b_nd;
+                if !d.is_finite() {
+                    reject_notes.push("aggregated NDCG delta overflowed to non-finite".to_owned());
+                    (Some(b_nd), Some(c_nd), None)
+                } else {
+                    (Some(b_nd), Some(c_nd), Some(d))
+                }
+            }
+        };
 
         let mut b_tok: u128 = 0;
         let mut c_tok: u128 = 0;
@@ -561,16 +657,47 @@ pub fn evaluate_paired_experiment(
                 policy.min_utility_gain
             ));
         }
+        if policy.reject_rank_regression {
+            if let Some(rd) = rk_delta
+                && rd < -1e-9
+            {
+                reject_notes.push(format!(
+                    "candidate regressed mean rank score (delta={rd:+.4} < 0); retain baseline"
+                ));
+            }
+            if let Some(nd) = nd_delta_opt
+                && nd < -1e-9
+            {
+                reject_notes.push(format!(
+                    "candidate regressed mean NDCG (delta={nd:+.4} < 0); retain baseline"
+                ));
+            }
+        }
+        if policy.require_positive_lift {
+            let has_lift = ug > 1e-12
+                || rk_delta.is_some_and(|rd| rd > 1e-9)
+                || nd_delta_opt.is_some_and(|nd| nd > 1e-9);
+            if !has_lift {
+                reject_notes.push(
+                    "no measurable improvement over baseline (utility_gain, rank, and ndcg unchanged); retain simpler baseline"
+                        .to_owned(),
+                );
+            }
+        }
         (
             Some(br),
             Some(cr),
             Some(ug),
             b_rk.is_finite().then_some(b_rk),
             c_rk.is_finite().then_some(c_rk),
+            rk_delta,
+            b_nd_opt,
+            c_nd_opt,
+            nd_delta_opt,
             ov,
         )
     } else {
-        (None, None, None, None, None, None)
+        (None, None, None, None, None, None, None, None, None, None)
     };
 
     let (verdict, notes) = if !reject_notes.is_empty() {
@@ -595,6 +722,10 @@ pub fn evaluate_paired_experiment(
         utility_gain,
         baseline_mean_rank: base_rank,
         candidate_mean_rank: cand_rank,
+        rank_delta,
+        baseline_mean_ndcg: base_ndcg,
+        candidate_mean_ndcg: cand_ndcg,
+        ndcg_delta,
         token_overhead_ratio: overhead,
         null_z_score,
         notes,
@@ -1186,6 +1317,8 @@ mod tests {
             min_utility_gain: 0.10,
             max_token_overhead_ratio: 1.50,
             min_null_z_score: Some(2.0),
+            reject_rank_regression: true,
+            require_positive_lift: true,
         };
         let outcomes = vec![
             PairedTaskOutcome {
@@ -1198,6 +1331,8 @@ mod tests {
                 candidate_critical_violation: false,
                 baseline_rank_score: 0.50,
                 candidate_rank_score: 0.95,
+                baseline_ndcg: None,
+                candidate_ndcg: None,
                 baseline_tokens: 500,
                 candidate_tokens: 520,
             },
@@ -1211,6 +1346,8 @@ mod tests {
                 candidate_critical_violation: false,
                 baseline_rank_score: 0.60,
                 candidate_rank_score: 0.98,
+                baseline_ndcg: None,
+                candidate_ndcg: None,
                 baseline_tokens: 500,
                 candidate_tokens: 510,
             },
@@ -1242,6 +1379,160 @@ mod tests {
                 .iter()
                 .any(|n| n.contains("duplicate paired task_id"))
         );
+    }
+
+    #[test]
+    fn g5_rejects_rank_regression_ndcg_regression_and_zero_lift() {
+        let policy = ExperimentPolicy {
+            experiment_id: "exp-g5-strict".to_owned(),
+            arm_name: "candidate".to_owned(),
+            rollback_ref: "git:HEAD".to_owned(),
+            min_tasks: 2,
+            min_families: 2,
+            min_utility_gain: 0.0,
+            max_token_overhead_ratio: 1.25,
+            min_null_z_score: None,
+            reject_rank_regression: true,
+            require_positive_lift: true,
+        };
+        let make = |id: &str, fam: &str, br: f64, cr: f64, bn: Option<f64>, cn: Option<f64>| {
+            PairedTaskOutcome {
+                task_id: id.to_owned(),
+                family: fam.to_owned(),
+                budget_cap_tokens: 2000,
+                baseline_fulfilled: true,
+                candidate_fulfilled: true,
+                baseline_critical_violation: false,
+                candidate_critical_violation: false,
+                baseline_rank_score: br,
+                candidate_rank_score: cr,
+                baseline_ndcg: bn,
+                candidate_ndcg: cn,
+                baseline_tokens: 200,
+                candidate_tokens: 200,
+            }
+        };
+
+        // (a) mrr_delta = -0.0375 -> RetainBaseline
+        let rank_reg = evaluate_paired_experiment(
+            &policy,
+            &[
+                make("t1", "f1", 0.80, 0.725, Some(0.80), Some(0.80)),
+                make("t2", "f2", 0.80, 0.80, Some(0.80), Some(0.80)),
+            ],
+            None,
+        );
+        assert_eq!(rank_reg.verdict, ExperimentVerdict::RetainBaseline);
+        assert!(rank_reg.rank_delta.unwrap() < -0.03);
+        assert!(
+            rank_reg
+                .notes
+                .iter()
+                .any(|n| n.contains("regressed mean rank score"))
+        );
+
+        // (b) mrr_delta = 0.0, ndcg_delta = -0.01 -> RetainBaseline
+        let ndcg_reg = evaluate_paired_experiment(
+            &policy,
+            &[
+                make("t1", "f1", 0.80, 0.80, Some(0.80), Some(0.78)),
+                make("t2", "f2", 0.80, 0.80, Some(0.80), Some(0.80)),
+            ],
+            None,
+        );
+        assert_eq!(ndcg_reg.verdict, ExperimentVerdict::RetainBaseline);
+        assert!((ndcg_reg.ndcg_delta.unwrap() + 0.01).abs() < 1e-12);
+        assert!(
+            ndcg_reg
+                .notes
+                .iter()
+                .any(|n| n.contains("regressed mean NDCG"))
+        );
+
+        // (c) ug = 0, mrr_delta = 0, ndcg_delta = 0 -> RetainBaseline
+        let zero_lift = evaluate_paired_experiment(
+            &policy,
+            &[
+                make("t1", "f1", 0.80, 0.80, Some(0.80), Some(0.80)),
+                make("t2", "f2", 0.70, 0.70, Some(0.70), Some(0.70)),
+            ],
+            None,
+        );
+        assert_eq!(zero_lift.verdict, ExperimentVerdict::RetainBaseline);
+        assert!(
+            zero_lift
+                .notes
+                .iter()
+                .any(|n| n.contains("no measurable improvement"))
+        );
+
+        // (d) ug = 0, mrr_delta = +0.05, ndcg_delta >= 0 -> PromoteCandidate
+        let positive_lift = evaluate_paired_experiment(
+            &policy,
+            &[
+                make("t1", "f1", 0.70, 0.80, Some(0.70), Some(0.75)),
+                make("t2", "f2", 0.80, 0.80, Some(0.80), Some(0.80)),
+            ],
+            None,
+        );
+        assert_eq!(positive_lift.verdict, ExperimentVerdict::PromoteCandidate);
+        assert!((positive_lift.rank_delta.unwrap() - 0.05).abs() < 1e-12);
+        assert!((positive_lift.ndcg_delta.unwrap() - 0.025).abs() < 1e-12);
+
+        // (e) half-populated NDCG, mixed presence, or NaN -> RetainBaseline
+        let half = evaluate_paired_experiment(
+            &policy,
+            &[
+                make("t1", "f1", 0.70, 0.80, Some(0.70), None),
+                make("t2", "f2", 0.80, 0.90, Some(0.80), Some(0.90)),
+            ],
+            None,
+        );
+        assert_eq!(half.verdict, ExperimentVerdict::RetainBaseline);
+
+        let mixed = evaluate_paired_experiment(
+            &policy,
+            &[
+                make("t1", "f1", 0.70, 0.80, Some(0.70), Some(0.80)),
+                make("t2", "f2", 0.80, 0.90, None, None),
+            ],
+            None,
+        );
+        assert_eq!(mixed.verdict, ExperimentVerdict::RetainBaseline);
+
+        let nan_ndcg = evaluate_paired_experiment(
+            &policy,
+            &[
+                make("t1", "f1", 0.70, 0.80, Some(f64::NAN), Some(0.80)),
+                make("t2", "f2", 0.80, 0.90, Some(0.80), Some(0.90)),
+            ],
+            None,
+        );
+        assert_eq!(nan_ndcg.verdict, ExperimentVerdict::RetainBaseline);
+
+        // (f) B2 regression: opposite-sign extreme finite inputs (±1e308) whose difference
+        // overflows to +Inf must fail closed to RetainBaseline with None delta.
+        let inf_rank_delta = evaluate_paired_experiment(
+            &policy,
+            &[
+                make("t1", "f1", -1e308, 1e308, Some(0.80), Some(0.80)),
+                make("t2", "f2", -1e308, 1e308, Some(0.80), Some(0.80)),
+            ],
+            None,
+        );
+        assert_eq!(inf_rank_delta.verdict, ExperimentVerdict::RetainBaseline);
+        assert!(inf_rank_delta.rank_delta.is_none());
+
+        let inf_ndcg_delta = evaluate_paired_experiment(
+            &policy,
+            &[
+                make("t1", "f1", 0.80, 0.80, Some(-1e308), Some(1e308)),
+                make("t2", "f2", 0.80, 0.80, Some(-1e308), Some(1e308)),
+            ],
+            None,
+        );
+        assert_eq!(inf_ndcg_delta.verdict, ExperimentVerdict::RetainBaseline);
+        assert!(inf_ndcg_delta.ndcg_delta.is_none());
     }
 
     #[test]

@@ -5039,4 +5039,88 @@ mod tests {
                 .contains("SPOOFED_ATTACKER_ERROR")
         );
     }
+
+    #[test]
+    fn tb_wakeup_allowed_with_explicit_repo_under_policy_and_blocked_without() {
+        let mut snap = VaultSnapshot::empty();
+        for repo in ["public", "secret"] {
+            snap.members.insert(
+                repo.into(),
+                tb_app::MemberMeta {
+                    repo: repo.into(),
+                    root: format!("/{repo}"),
+                    role: "own".into(),
+                    deps: Vec::new(),
+                },
+            );
+        }
+        for (repo, path, summary, decl) in [
+            (
+                "public",
+                "gov/pub-corr.md",
+                "Public governance reminder",
+                Some("correction.open::tb-govern"),
+            ),
+            (
+                "secret",
+                "gov/sec-corr.md",
+                "SECRET_CORRECTION_LEAK",
+                Some("correction.open::tb-govern"),
+            ),
+        ] {
+            let loc = Locator::new(repo, path).unwrap();
+            let raw = format!("---\ntype: {}\ntldr: {summary}\n---\n", decl.unwrap());
+            let doc = tb_syntax::parse_document(raw.as_bytes()).unwrap();
+            snap.path_index
+                .insert((loc.repo.clone(), loc.path.clone()), loc.clone());
+            snap.files.insert(
+                loc.clone(),
+                tb_app::IndexedFile {
+                    locator: loc,
+                    sha256: tb_contracts::RevisionDigest::of_bytes(raw.as_bytes()),
+                    short_hash: "abcd1234".into(),
+                    size_bytes: raw.len(),
+                    raw_text: raw,
+                    doc,
+                    description: None,
+                    declared_type: decl.map(str::to_owned),
+                },
+            );
+        }
+
+        let app = Arc::new(App::new(DummyStore, snap));
+        let mcp = TwoBrainMcp::new(
+            app,
+            LaunchPolicy {
+                allow_cognitive: true,
+                egress: Some(EgressPolicy {
+                    allowed_repos: vec!["public".into()],
+                    revoked_repos: vec!["secret".into()],
+                    ..EgressPolicy::default()
+                }),
+                ..LaunchPolicy::default()
+            },
+        );
+
+        // Missing repo is blocked under repo policy.
+        let no_repo = mcp.dispatch_entrypoint("tb_wakeup", &Map::new());
+        assert_eq!(no_repo.is_error, Some(true));
+
+        // Revoked repo is blocked.
+        let mut bad_args = Map::new();
+        bad_args.insert("repo".into(), json!("secret"));
+        let rev_res = mcp.dispatch_entrypoint("tb_wakeup", &bad_args);
+        assert_eq!(rev_res.is_error, Some(true));
+
+        // Explicit allowed repo succeeds with zero secret leakage.
+        let mut ok_args = Map::new();
+        ok_args.insert("repo".into(), json!("public"));
+        let ok_res = mcp.dispatch_entrypoint("tb_wakeup", &ok_args);
+        assert_ne!(ok_res.is_error, Some(true));
+        let sc = ok_res.structured_content.as_ref().unwrap();
+        let sc_str = serde_json::to_string(sc).unwrap();
+        assert!(sc_str.contains("Public governance reminder"));
+        assert!(!sc_str.contains("SECRET_CORRECTION_LEAK"));
+        assert!(!sc_str.contains("secret"));
+    }
 }

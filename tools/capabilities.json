@@ -19,10 +19,14 @@
       ],
       "paths": [
         "crates/domain/tb-contracts/src/lib.rs",
+        "crates/bin/two-brain/src/schema_cmd.rs",
         "tools/capabilities.json",
         "tools/check_capabilities.py"
       ],
-      "tests": ["SEM-18"]
+      "tests": [
+        "schema_lists_all_commands_and_matches_live_json_outputs",
+        "SEM-18"
+      ]
     },
     {
       "id": "U2",
@@ -274,11 +278,13 @@
       "paths": [
         "crates/app/tb-app/src/procedures.rs",
         "crates/adapters/tb-mcp/src/lib.rs",
-        "crates/bin/two-brain/src/main.rs"
+        "crates/bin/two-brain/src/main.rs",
+        "tools/procedures/release-wave-v1.json"
       ],
       "tests": [
         "procedure_enforces_grants_preview_and_separates_commit_from_postcondition",
         "workflow_tools_are_opt_in_and_enforce_launch_grants",
+        "release_wave_d09_template_validates_and_dry_runs",
         "AE15"
       ]
     },
@@ -351,21 +357,29 @@
         "enabled": false
       },
       "limits": [
-        "G5 paired experiment evaluator, replay-ranker, origin-dedup PPR solver, and feature-gated F16 hybrid reranker (--features hybrid-rerank) are shipped; optional serving arms remain disabled by default pending G5 evidence."
+        "Strict G5 paired experiment evaluator (rejecting rank/NDCG regressions and zero-lift ties), replay-ranker, origin-dedup PPR solver, and feature-gated flat-slab F16 streaming `.tbvec` hybrid reranker (--features hybrid-rerank) are shipped; optional serving arms remain disabled by default pending G5 evidence."
       ],
       "paths": [
         "crates/domain/tb-cognition/src/experiment.rs",
         "crates/domain/tb-cognition/src/replay.rs",
+        "crates/domain/tb-search/src/tbvec.rs",
         "crates/domain/tb-search/src/hybrid.rs",
         "crates/bin/two-brain/src/main.rs",
         "tools/eval/run_u14_experiments.py",
         "tools/eval/export_model2vec.py",
+        "tools/extract_transcript_corrections.py",
         "tools/semantic/capture.py",
         "tools/semantic/scorer.py"
       ],
       "tests": [
         "ppr_deduplicates_ten_copy_origin_amplification_and_rejects_unresolved_seeds",
         "improved_ranking_with_worse_supported_answer_and_duplicate_or_nan_inputs_retain_baseline",
+        "g5_rejects_rank_regression_ndcg_regression_and_zero_lift",
+        "replay_g5_verdict_matches_advisory_action_on_zero_lift_and_mrr_drop",
+        "tbvec_v1_roundtrip_and_trigram_table",
+        "tbvec_v1_rejects_corrupt_headers_nan_inf_truncation_trailing_oom",
+        "wakeup_scoped_injects_top3_corrections_obeys_budget_and_repo_isolation",
+        "tb_wakeup_allowed_with_explicit_repo_under_policy_and_blocked_without",
         "hybrid_rerank_lifts_paraphrase_match_and_respects_ram_budget",
         "sem48_negation_guard_prevents_embedding_inversion",
         "AE19-20"

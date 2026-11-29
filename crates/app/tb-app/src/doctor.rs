@@ -1437,14 +1437,16 @@ fn count_recurs_chain(snap: &VaultSnapshot, start: &Locator, repo_filter: Option
     count
 }
 
-fn build_governance_check(
+/// Collect open `tb-govern` notes (`finding.open`, `correction.open`) scoped to `repo_filter`.
+///
+/// Enforces Rule #36 whitespace-trimmed `::repo` qualifier parsing and Rule #18 repo isolation
+/// (both note filtering and cycle-safe `recurs` chain counting). Returns `(open_findings,
+/// open_corrections)` sorted deterministically (`open_findings` by `locator ASC`;
+/// `open_corrections` by `recurs_count DESC, locator ASC`).
+pub(crate) fn collect_open_governance_notes(
     snap: &VaultSnapshot,
     repo_filter: Option<&str>,
-    governance_tasks: &[GovernanceTaskItem],
-    governance_task_error: Option<&str>,
-    governance_tasks_unavailable: bool,
-    cap: usize,
-) -> DoctorCheck {
+) -> (Vec<GovernanceNoteItem>, Vec<GovernanceNoteItem>) {
     let mut open_findings: Vec<GovernanceNoteItem> = Vec::new();
     let mut open_corrections: Vec<GovernanceNoteItem> = Vec::new();
 
@@ -1457,7 +1459,9 @@ fn build_governance_check(
         let Some(raw_type) = file.declared_type.as_deref() else {
             continue;
         };
-        let base_type = raw_type.split_once("::").map_or(raw_type, |(n, _)| n);
+        let base_type = raw_type
+            .split_once("::")
+            .map_or(raw_type.trim(), |(n, _)| n.trim());
         let tldr = file
             .doc
             .frontmatter
@@ -1486,6 +1490,25 @@ fn build_governance_check(
             });
         }
     }
+
+    open_findings.sort_by(|a, b| a.locator.cmp(&b.locator));
+    open_corrections.sort_by(|a, b| {
+        b.recurs_count
+            .cmp(&a.recurs_count)
+            .then_with(|| a.locator.cmp(&b.locator))
+    });
+    (open_findings, open_corrections)
+}
+
+fn build_governance_check(
+    snap: &VaultSnapshot,
+    repo_filter: Option<&str>,
+    governance_tasks: &[GovernanceTaskItem],
+    governance_task_error: Option<&str>,
+    governance_tasks_unavailable: bool,
+    cap: usize,
+) -> DoctorCheck {
+    let (open_findings, open_corrections) = collect_open_governance_notes(snap, repo_filter);
 
     let mut check =
         evaluate_governance_check(&open_findings, &open_corrections, governance_tasks, cap);

@@ -4,7 +4,7 @@ Clean-room, **MIT-licensed**, single-binary typed knowledge graph and cognitive 
 
 ## Highlights
 
-- **Single binary (`2brain`)**: combines the workspace daemon (`2brain daemon`), stdio & Streamable HTTP MCP 2.0 server (`2brain mcp` with `--policy`, `--payload`, `--tools concise|full|facade`, `--audit-log`, `--require-risk-ack`, `--allow-cognitive`, `--allow-ingest`, `--allow-workflows`, optional `--hybrid-model`, and `resources/subscribe` push updates in both in-process and daemon socket modes), DAG workspace diagnostics & SpeculativeOverlay-verified auto-fixer (`2brain doctor`, including `governance/open-work`), multi-axis vault health (`2brain health`), epistemic blast radius (`2brain blast-radius`), surprising cross-community bridges (`2brain surprising`), cold-start digest (`2brain wakeup`), offline agent guides (`2brain guide`), clean-room fail-closed ingest pipeline (`2brain ingest`, including `--format error-fix`), offline note enrichment (`2brain enrich` + `scripts/enrich_llm.py`), SHA-256 verified backup/restore (`2brain backup` / `2brain restore`), durable outcome registry management (`2brain outcomes`), cross-client `TaskPacket` handoff & bounded investigation (`2brain task next-step`), granted procedures with independent postconditions (`2brain procedure`), G5 experiment harness (`2brain experiment evaluate-arm|evaluate-lesson|replay-ranker|context-eval|hybrid-eval|ppr`), read-only benchmark profiler (`2brain bench`), and standalone graph/epistemic analytics CLI (`check --audit-descriptions`, `analyze`, `audit-claims`, `fragility`, `diff`).
+- **Single binary (`2brain`)**: combines the workspace daemon (`2brain daemon`), stdio & Streamable HTTP MCP 2.0 server (`2brain mcp` with `--policy`, `--payload`, `--tools concise|full|facade`, `--audit-log`, `--require-risk-ack`, `--allow-cognitive`, `--allow-ingest`, `--allow-workflows`, optional `--hybrid-model` supporting streaming binary `.tbvec` and legacy JSON, and `resources/subscribe` push updates in both in-process and daemon socket modes), DAG workspace diagnostics & SpeculativeOverlay-verified auto-fixer (`2brain doctor`, including `governance/open-work`), multi-axis vault health (`2brain health`), epistemic blast radius (`2brain blast-radius`), surprising cross-community bridges (`2brain surprising`), repo-scoped cold-start digest with active governance surfacing (`2brain wakeup`), declarative CLI JSON schema introspection (`2brain schema`), offline agent guides (`2brain guide`), clean-room fail-closed ingest pipeline (`2brain ingest`, including `--format error-fix`), offline note enrichment (`2brain enrich` + `scripts/enrich_llm.py`), SHA-256 verified backup/restore (`2brain backup` / `2brain restore`), durable outcome registry management (`2brain outcomes`), cross-client `TaskPacket` handoff & bounded investigation (`2brain task next-step`), granted procedures with independent postconditions (`2brain procedure`, including `tools/procedures/release-wave-v1.json`), strict G5 experiment harness (`2brain experiment evaluate-arm|evaluate-lesson|replay-ranker|context-eval|hybrid-eval|ppr`), read-only benchmark profiler (`2brain bench`), and standalone graph/epistemic analytics CLI (`check --audit-descriptions`, `analyze --json`, `audit-claims --json`, `fragility --json`, `diff --json`).
 - **Hexagonal / Onion monorepo (13 crates)** with CI-enforced compile-time layer boundaries (`scripts/check_layer_deps.py`):
   - **`crates/domain/*`** (zero I/O, zero `tokio`, `miri`-verified):
     - `tb-contracts`: 5 distinct identities (`NodeId`, `TermId`, `TypeId`, `Generation`, `RevisionDigest`), `Assessment<T>`, typestate `WriteIntent<Unchecked -> ReadVerified -> CasVerified>`, `OutcomeState`.
@@ -28,11 +28,12 @@ Clean-room, **MIT-licensed**, single-binary typed knowledge graph and cognitive 
 # Build release binary
 cargo build --release -p two-brain --bin 2brain
 
-# Inspect build, protocol surface, and live MCP catalog counts
+# Inspect build, protocol surface, CLI JSON schemas, and live MCP catalog counts
 2brain info --json
+2brain schema --json
 2brain guide doctor
 
-# Cold-start orientation, DAG diagnostics, vault health, blast radius, and surprising bridges
+# Cold-start orientation (with active governance & optional --repo), DAG diagnostics, vault health, blast radius, and surprising bridges
 2brain wakeup /path/to/vault --max-tokens 500
 2brain doctor /path/to/vault --strict --json
 2brain health /path/to/vault --json

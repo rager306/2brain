@@ -2,6 +2,17 @@
 
 All notable changes to `2brain` (clean-room MIT single-binary typed knowledge graph and MCP 2.0 server) are documented in this file.
 
+## [v0.6.4] - 2026-11-30
+
+### Highlights
+- **Waves 25 + 26 — Streaming Binary `.tbvec` Format, Strict G5 Gate, Declarative `2brain schema`, Active Governance Wakeup & Operator Tooling (`tb-search`, `tb-cognition`, `tb-app`, `tb-mcp`, `two-brain`, `tools/`):**
+  - **Streaming Binary `TBVEC\x00\x01` Codec & Flat F16 Slab (`tb-search::tbvec`, `tb-search::hybrid`, `two-brain`, `tools/eval/export_model2vec.py`):** refactored `StaticEmbeddingModel` from per-token `Vec<u16>` allocations to one contiguous flat `Vec<u16>` slab (+ optional explicit char-trigram table), eliminating 50k+ tiny allocations and JSON peak-RSS spikes. Added pure-domain Miri-clean `from_tbvec_reader` / `from_tbvec_bytes` / `write_tbvec` / `validate_tbvec_header_and_stream` with pre-allocation `checked_mul` + `max_ram_bytes` bounds, O(1) NaN/Inf rejection, norm validation, and strict EOF checks. Auto-detected `.tbvec` vs legacy JSON via shared single-FD `open_regular_file_nofollow_bounded` + `BoundedReader` (also eliminating `TaskCommand::NextStep` path-to-FD TOCTOU), updated `export_model2vec.py` to default to `--format binary` with corrected `out_dim * 2 + 48` f16 RAM reporting and `--selftest`.
+  - **Strict G5 Gate (`tb-cognition::experiment`, `tb-cognition::replay`, `two-brain`):** added `reject_rank_regression` and `require_positive_lift` (default `true`) to `ExperimentPolicy` and `EvalSuite`, optional paired `baseline_ndcg`/`candidate_ndcg` with fail-closed finiteness/pair validation, and `rank_delta`/`baseline_mean_ndcg`/`candidate_mean_ndcg`/`ndcg_delta` on `ExperimentEvaluation`; rejected rank/NDCG regressions (`< -1e-9`) and zero-lift ties; computed `ndcg_at_k` in `run_hybrid_eval`; and synchronized `RankerReplayReport::g5_evaluation.verdict` with `recommendation.action` on every downgrade.
+  - **Declarative CLI JSON Schema Introspection (`2brain schema [cmd]`) & Missing `--json` Parity:** added `--json` to `analyze`, `audit-claims`, `fragility`, and `diff`; shipped `2brain schema [COMMAND...] [--json]` (`2brain.cli-schema/v1`) covering all 33 JSON-capable CLI commands with live CLI integration verification (`tests/schema_cli.rs`).
+  - **Scoped Active Governance Injection in `2brain wakeup` / `tb_wakeup`:** extracted shared whitespace-trimmed `collect_open_governance_notes`, added Miri-clean compacted `fast_top_communities_scoped`, implemented `App::wakeup_scoped(max_tokens, repo_filter)` injecting `## Active Governance` (top 3 `correction.open` sorted by `recurs_count DESC, locator ASC` + open `finding.open` count) strictly when non-empty (zero extra noise on clean vaults) while obeying `max_tokens` and Rule #18 isolation; added `--repo` to `2brain wakeup` & `tb_wakeup` and enabled `tb_wakeup` with explicit allowed `repo` under `--policy`.
+  - **Pure Tooling Additions (`tools/`):** added `tools/extract_transcript_corrections.py` (Python 3 stdlib only, 6 recurring failure detectors, fail-closed JSONL parsing, valid `correction.open::tb-govern` Markdown drafts, `--selftest`) and `tools/procedures/release-wave-v1.json` (`2brain.procedure/v1`, `dry_run: true` default, validated & dry-run tested in `tests/wave25_cli.rs`).
+  - Recorded Wave 25+26 structural invariants as Rule #37 in `CODING_STANDARDS.md`.
+
 ## [v0.6.3] - 2026-11-30
 
 ### Highlights

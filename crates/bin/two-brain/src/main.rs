@@ -7,6 +7,7 @@ mod enrich;
 mod eval_common;
 mod guide;
 mod ingest;
+mod schema_cmd;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -53,10 +54,22 @@ enum Command {
         #[arg(long = "list")]
         list: bool,
     },
-    /// Emit a deterministic ~500-token Markdown digest of a workspace (scale, top communities, hubs, diagnostics).
+    /// Inspect declarative `--json` output schemas (`2brain.cli-schema/v1`) for CLI commands.
+    Schema {
+        /// Optional command name (e.g. `doctor`, `health`, `experiment replay-ranker`).
+        #[arg(trailing_var_arg = true)]
+        command: Vec<String>,
+        /// Emit machine-readable JSON output (`2brain.cli-schema/v1`).
+        #[arg(long = "json")]
+        json: bool,
+    },
+    /// Emit a deterministic ~500-token Markdown digest of a workspace (scale, active governance, top communities, hubs, diagnostics).
     Wakeup {
         /// Path to the workspace directory.
         path: PathBuf,
+        /// Optional repository slug to scope the wakeup digest (Rule #18 isolation).
+        #[arg(long = "repo")]
+        repo: Option<String>,
         /// Token budget ceiling (default: 500).
         #[arg(long = "max-tokens", default_value_t = 500)]
         max_tokens: usize,
@@ -120,6 +133,9 @@ enum Command {
         /// Maximum rows per section.
         #[arg(long = "limit", default_value_t = 5)]
         limit: usize,
+        /// Emit machine-readable JSON output.
+        #[arg(long = "json")]
+        json: bool,
     },
     /// Audit D03 claims, R14 temporal validity, and Polysingularity contradictions.
     AuditClaims {
@@ -131,6 +147,9 @@ enum Command {
         /// Maximum conflicts to print.
         #[arg(long = "limit", default_value_t = 25)]
         limit: usize,
+        /// Emit machine-readable JSON output.
+        #[arg(long = "json")]
+        json: bool,
     },
     /// Analyze Hub Fragility (articulation points & overloaded MOC map+satellite splits).
     Fragility {
@@ -139,6 +158,9 @@ enum Command {
         /// Maximum fragile hubs to print.
         #[arg(long = "limit", default_value_t = 15)]
         limit: usize,
+        /// Emit machine-readable JSON output.
+        #[arg(long = "json")]
+        json: bool,
     },
     /// Compute transparent multi-axis Vault Health Grade (A-F, Gini degree balance, K-Core depth, HITS authorities).
     Health {
@@ -198,6 +220,9 @@ enum Command {
         /// Maximum rows per section.
         #[arg(long = "limit", default_value_t = 10)]
         limit: usize,
+        /// Emit machine-readable JSON output.
+        #[arg(long = "json")]
+        json: bool,
     },
     /// Run or inspect the Unix-socket workspace daemon.
     Daemon {
@@ -790,8 +815,12 @@ fn main() {
                 }
             }
         }
+        Command::Schema { command, json } => {
+            schema_cmd::run_schema_command(&command, json);
+        }
         Command::Wakeup {
             path,
+            repo,
             max_tokens,
             json,
         } => {
@@ -803,7 +832,7 @@ fn main() {
                 }
             };
             let app = App::new(store, snapshot);
-            let out = match app.wakeup(max_tokens.clamp(128, 4_000)) {
+            let out = match app.wakeup_scoped(max_tokens.clamp(128, 4_000), repo.as_deref()) {
                 Ok(v) => v,
                 Err(err) => {
                     eprintln!("error building wakeup digest: {err}");
@@ -861,11 +890,17 @@ fn main() {
             path,
             peel_top_k,
             limit,
-        } => run_analyze(&path, peel_top_k, limit),
-        Command::AuditClaims { path, as_of, limit } => {
-            run_audit_claims(&path, as_of.as_deref(), limit);
+            json,
+        } => run_analyze(&path, peel_top_k, limit, json),
+        Command::AuditClaims {
+            path,
+            as_of,
+            limit,
+            json,
+        } => {
+            run_audit_claims(&path, as_of.as_deref(), limit, json);
         }
-        Command::Fragility { path, limit } => run_fragility(&path, limit),
+        Command::Fragility { path, limit, json } => run_fragility(&path, limit, json),
         Command::Health { path, repo, json } => run_health(&path, repo.as_deref(), json),
         Command::Surprising {
             path,
@@ -895,7 +930,8 @@ fn main() {
             from_ref,
             to_ref,
             limit,
-        } => run_diff(&path, &from_ref, to_ref.as_deref(), limit),
+            json,
+        } => run_diff(&path, &from_ref, to_ref.as_deref(), limit, json),
         Command::Daemon { command } => match command {
             DaemonCommand::Start { workspace, hybrid } => run_daemon_start(&workspace, &hybrid),
             DaemonCommand::Status { workspace } => run_daemon_status(&workspace),
@@ -1209,7 +1245,7 @@ fn main() {
     }
 }
 
-fn run_analyze(path: &std::path::Path, peel_top_k: usize, limit: usize) {
+fn run_analyze(path: &std::path::Path, peel_top_k: usize, limit: usize, json_out: bool) {
     let load_start = Instant::now();
     let (_, snap) = match tb_fs_git::load_snapshot(path) {
         Ok(pair) => pair,
@@ -1233,6 +1269,19 @@ fn run_analyze(path: &std::path::Path, peel_top_k: usize, limit: usize) {
         limit,
     );
     let gap_ms = gap_start.elapsed().as_secs_f64() * 1000.0;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "topology": topo,
+                "gaps": gaps,
+                "elapsed_ms": load_ms + topo_ms + gap_ms,
+            }))
+            .expect("json serialization")
+        );
+        return;
+    }
 
     println!(
         "2brain analyze (load={load_ms:.1} ms, topology={topo_ms:.1} ms, gaps={gap_ms:.1} ms)"
@@ -1303,7 +1352,7 @@ fn run_analyze(path: &std::path::Path, peel_top_k: usize, limit: usize) {
     }
 }
 
-fn run_audit_claims(path: &std::path::Path, as_of: Option<&str>, limit: usize) {
+fn run_audit_claims(path: &std::path::Path, as_of: Option<&str>, limit: usize, json_out: bool) {
     let validated_as_of = match as_of {
         None => None,
         Some(raw) => match tb_cognition::parse_iso_date_prefix(raw) {
@@ -1325,6 +1374,17 @@ fn run_audit_claims(path: &std::path::Path, as_of: Option<&str>, limit: usize) {
     let claims = tb_app::extract_claims(&snap);
     let report = tb_cognition::audit_contradictions(&claims, validated_as_of, limit);
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "contradiction_audit": report,
+                "elapsed_ms": elapsed_ms,
+            }))
+            .expect("json serialization")
+        );
+        return;
+    }
     println!("2brain audit-claims ({elapsed_ms:.1} ms)");
     println!(
         "  claims       total={} active={} expired={} not_yet_valid={} not_yet_known={} superseded={} unknown_window={} as_of={}",
@@ -1346,7 +1406,7 @@ fn run_audit_claims(path: &std::path::Path, as_of: Option<&str>, limit: usize) {
     }
 }
 
-fn run_fragility(path: &std::path::Path, limit: usize) {
+fn run_fragility(path: &std::path::Path, limit: usize, json_out: bool) {
     let started = Instant::now();
     let (_, snap) = match tb_fs_git::load_snapshot(path) {
         Ok(pair) => pair,
@@ -1362,6 +1422,17 @@ fn run_fragility(path: &std::path::Path, limit: usize) {
         .collect();
     let report = tb_cognition::analyze_fragility(&snap.graph, &kinds, limit);
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "fragility": report,
+                "elapsed_ms": elapsed_ms,
+            }))
+            .expect("json serialization")
+        );
+        return;
+    }
     println!("2brain fragility ({elapsed_ms:.1} ms)");
     println!(
         "  summary      nodes={} edges={} articulation_points={} bridges={} overloaded_hubs={}",
@@ -1600,7 +1671,13 @@ fn run_blast_radius(
     }
 }
 
-fn run_diff(path: &std::path::Path, from_ref: &str, to_ref: Option<&str>, limit: usize) {
+fn run_diff(
+    path: &std::path::Path,
+    from_ref: &str,
+    to_ref: Option<&str>,
+    limit: usize,
+    json_out: bool,
+) {
     let started = Instant::now();
     let before = match tb_fs_git::load_snapshot_at_git_ref(path, from_ref) {
         Ok(snap) => snap,
@@ -1635,6 +1712,19 @@ fn run_diff(path: &std::path::Path, from_ref: &str, to_ref: Option<&str>, limit:
         limit,
     );
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "diff": diff,
+                "from_ref": from_ref,
+                "to_ref": to_ref.unwrap_or("WORKTREE"),
+                "elapsed_ms": elapsed_ms,
+            }))
+            .expect("json serialization")
+        );
+        return;
+    }
     println!(
         "2brain diff {} -> {} ({elapsed_ms:.1} ms)",
         from_ref,
@@ -1903,57 +1993,201 @@ fn validate_hybrid_eval_args(
     Ok((resolved_alpha, max_ram_bytes))
 }
 
+/// Open a regular file strictly via single-FD `openat(O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)`
+/// and `fstat` regular-file/size checks (Rule #16 / #36: zero path-to-FD TOCTOU, no symlink traversal,
+/// and no FIFO blocking).
+fn open_regular_file_nofollow_bounded(
+    path: &std::path::Path,
+    max_bytes: u64,
+    label: &str,
+) -> Result<(std::fs::File, u64), String> {
+    use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
+
+    let fd = openat(
+        CWD,
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )
+    .map_err(|err| {
+        format!(
+            "error opening {label} '{}' (symlinks are forbidden): {err}",
+            path.display()
+        )
+    })?;
+    let stat = fstat(&fd)
+        .map_err(|err| format!("error inspecting {label} '{}': {err}", path.display()))?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return Err(format!(
+            "{label} '{}' must be a regular file",
+            path.display()
+        ));
+    }
+    if stat.st_size < 0 || (stat.st_size as u64) > max_bytes {
+        return Err(format!(
+            "{label} '{}' ({} bytes) exceeds {} byte file size cap",
+            path.display(),
+            stat.st_size,
+            max_bytes
+        ));
+    }
+    Ok((std::fs::File::from(fd), stat.st_size as u64))
+}
+
+struct BoundedReader<R> {
+    inner: R,
+    max_bytes: u64,
+    bytes_read: u64,
+    label: String,
+}
+
+impl<R> BoundedReader<R> {
+    fn new(inner: R, max_bytes: u64, label: String) -> Self {
+        Self {
+            inner,
+            max_bytes,
+            bytes_read: 0,
+            label,
+        }
+    }
+}
+
+impl<R: std::io::Read> std::io::Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let n = self.inner.read(buf)?;
+        self.bytes_read = self.bytes_read.saturating_add(n as u64);
+        if self.bytes_read > self.max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "{} exceeds {} byte file size cap",
+                    self.label, self.max_bytes
+                ),
+            ));
+        }
+        Ok(n)
+    }
+}
+
+fn read_regular_file_to_string_nofollow(
+    path: &std::path::Path,
+    max_bytes: u64,
+    label: &str,
+) -> Result<String, String> {
+    use std::io::Read;
+
+    let (file, size_hint) = open_regular_file_nofollow_bounded(path, max_bytes, label)?;
+    let mut reader = BoundedReader::new(
+        file.take(max_bytes.saturating_add(1)),
+        max_bytes,
+        format!("{label} '{}'", path.display()),
+    );
+    let mut buf = Vec::with_capacity((size_hint as usize).min(max_bytes as usize));
+    reader
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("error reading {label} '{}': {err}", path.display()))?;
+    String::from_utf8(buf).map_err(|err| {
+        format!(
+            "error decoding {label} '{}' as UTF-8: {err}",
+            path.display()
+        )
+    })
+}
+
+fn read_prefix_up_to<R: std::io::Read>(
+    reader: &mut R,
+    max_len: usize,
+) -> Result<Vec<u8>, std::io::Error> {
+    let mut prefix = vec![0u8; max_len];
+    let mut filled = 0usize;
+    while filled < max_len {
+        match reader.read(&mut prefix[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    prefix.truncate(filled);
+    Ok(prefix)
+}
+
+#[cfg(any(test, not(feature = "hybrid-rerank")))]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "tested directly for legacy JSON path regressions")
+)]
 fn read_hybrid_model_file_json(
     model_path: &std::path::Path,
 ) -> Result<HybridModelVectorsJson, String> {
     read_hybrid_model_file_json_with_cap(model_path, MAX_HYBRID_MODEL_FILE_BYTES)
 }
 
+#[cfg(any(test, not(feature = "hybrid-rerank")))]
 fn read_hybrid_model_file_json_with_cap(
     model_path: &std::path::Path,
     max_bytes: u64,
 ) -> Result<HybridModelVectorsJson, String> {
-    use std::io::Read;
+    let raw = read_regular_file_to_string_nofollow(model_path, max_bytes, "hybrid model")?;
+    let mv: HybridModelVectorsJson = serde_json::from_str(&raw)
+        .map_err(|err| format!("error parsing hybrid model JSON: {err}"))?;
+    if mv.dim == 0 || mv.vectors.is_empty() {
+        return Err("hybrid model JSON must declare dim >= 1 and non-empty vectors".to_owned());
+    }
+    Ok(mv)
+}
 
-    use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
-
-    // Single-FD open with O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK to prevent symlink traversal,
-    // FIFO blocking, and path-to-FD TOCTOU races between metadata check and read.
-    let fd = openat(
-        CWD,
-        model_path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-        Mode::empty(),
+/// Validate a hybrid model file (either streaming binary `TBVEC\x00\x01` or legacy JSON) via
+/// single-FD `O_NOFOLLOW` open + bounded reader. Used both in `#[cfg(not(feature = "hybrid-rerank"))]`
+/// preflight checks and unit tests.
+#[cfg_attr(
+    feature = "hybrid-rerank",
+    cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by non-hybrid builds and unit tests")
     )
-    .map_err(|err| {
-        format!(
-            "error opening hybrid model '{}' (symlinks are forbidden): {err}",
-            model_path.display()
-        )
-    })?;
-    let stat = fstat(&fd).map_err(|err| {
-        format!(
-            "error inspecting hybrid model '{}': {err}",
-            model_path.display()
-        )
-    })?;
-    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
-        return Err(format!(
-            "hybrid model '{}' must be a regular file",
-            model_path.display()
-        ));
+)]
+fn validate_hybrid_model_file_with_cap(
+    model_path: &std::path::Path,
+    max_bytes: u64,
+    max_ram_bytes: usize,
+) -> Result<(), String> {
+    use std::io::{BufReader, Cursor, Read};
+
+    let (file, size_hint) =
+        open_regular_file_nofollow_bounded(model_path, max_bytes, "hybrid model")?;
+    let mut reader = BufReader::with_capacity(
+        64 * 1024,
+        BoundedReader::new(
+            file.take(max_bytes.saturating_add(1)),
+            max_bytes,
+            format!("hybrid model '{}'", model_path.display()),
+        ),
+    );
+    let prefix =
+        read_prefix_up_to(&mut reader, tb_search::tbvec::TBVEC_MAGIC_V1.len()).map_err(|err| {
+            format!(
+                "error reading hybrid model '{}': {err}",
+                model_path.display()
+            )
+        })?;
+
+    if prefix.as_slice() == tb_search::tbvec::TBVEC_MAGIC_V1 {
+        let chained = Cursor::new(prefix).chain(reader);
+        tb_search::tbvec::validate_tbvec_header_and_stream(chained, max_ram_bytes)
+            .map_err(|err| format!("hybrid model TBVEC validation error: {err}"))?;
+        return Ok(());
     }
-    if stat.st_size < 0 || (stat.st_size as u64) > max_bytes {
-        return Err(format!(
-            "hybrid model '{}' ({} bytes) exceeds {} byte file size cap",
-            model_path.display(),
-            stat.st_size,
-            max_bytes
-        ));
+    if prefix.starts_with(b"TBVEC") {
+        return Err("unsupported TBVEC format version".to_owned());
     }
-    let file = std::fs::File::from(fd);
-    let mut buf = Vec::with_capacity((stat.st_size as usize).min(max_bytes as usize));
-    file.take(max_bytes.saturating_add(1))
+
+    let mut buf = Vec::with_capacity((size_hint as usize).min(max_bytes as usize));
+    Cursor::new(prefix)
+        .chain(reader)
         .read_to_end(&mut buf)
         .map_err(|err| {
             format!(
@@ -1961,13 +2195,6 @@ fn read_hybrid_model_file_json_with_cap(
                 model_path.display()
             )
         })?;
-    if (buf.len() as u64) > max_bytes {
-        return Err(format!(
-            "hybrid model '{}' exceeds {} byte file size cap",
-            model_path.display(),
-            max_bytes
-        ));
-    }
     let raw = String::from_utf8(buf).map_err(|err| {
         format!(
             "error decoding hybrid model '{}' as UTF-8: {err}",
@@ -1979,7 +2206,7 @@ fn read_hybrid_model_file_json_with_cap(
     if mv.dim == 0 || mv.vectors.is_empty() {
         return Err("hybrid model JSON must declare dim >= 1 and non-empty vectors".to_owned());
     }
-    Ok(mv)
+    Ok(())
 }
 
 #[cfg(feature = "hybrid-rerank")]
@@ -1987,7 +2214,66 @@ fn load_hybrid_model_file(
     model_path: &std::path::Path,
     max_ram_bytes: usize,
 ) -> Result<tb_search::hybrid::StaticEmbeddingModel, String> {
-    let mv = read_hybrid_model_file_json(model_path)?;
+    load_hybrid_model_file_with_cap(model_path, MAX_HYBRID_MODEL_FILE_BYTES, max_ram_bytes)
+}
+
+#[cfg(feature = "hybrid-rerank")]
+fn load_hybrid_model_file_with_cap(
+    model_path: &std::path::Path,
+    max_bytes: u64,
+    max_ram_bytes: usize,
+) -> Result<tb_search::hybrid::StaticEmbeddingModel, String> {
+    use std::io::{BufReader, Cursor, Read};
+
+    let (file, size_hint) =
+        open_regular_file_nofollow_bounded(model_path, max_bytes, "hybrid model")?;
+    let mut reader = BufReader::with_capacity(
+        64 * 1024,
+        BoundedReader::new(
+            file.take(max_bytes.saturating_add(1)),
+            max_bytes,
+            format!("hybrid model '{}'", model_path.display()),
+        ),
+    );
+    let prefix =
+        read_prefix_up_to(&mut reader, tb_search::tbvec::TBVEC_MAGIC_V1.len()).map_err(|err| {
+            format!(
+                "error reading hybrid model '{}': {err}",
+                model_path.display()
+            )
+        })?;
+
+    if prefix.as_slice() == tb_search::tbvec::TBVEC_MAGIC_V1 {
+        // Zero-copy streaming decode straight into the flat f16 slab (0 full-file JSON buffer).
+        let chained = Cursor::new(prefix).chain(reader);
+        return tb_search::hybrid::StaticEmbeddingModel::from_tbvec_reader(chained, max_ram_bytes)
+            .map_err(|err| format!("hybrid model validation error: {err}"));
+    }
+    if prefix.starts_with(b"TBVEC") {
+        return Err("unsupported TBVEC format version".to_owned());
+    }
+
+    let mut buf = Vec::with_capacity((size_hint as usize).min(max_bytes as usize));
+    Cursor::new(prefix)
+        .chain(reader)
+        .read_to_end(&mut buf)
+        .map_err(|err| {
+            format!(
+                "error reading hybrid model '{}': {err}",
+                model_path.display()
+            )
+        })?;
+    let raw = String::from_utf8(buf).map_err(|err| {
+        format!(
+            "error decoding hybrid model '{}' as UTF-8: {err}",
+            model_path.display()
+        )
+    })?;
+    let mv: HybridModelVectorsJson = serde_json::from_str(&raw)
+        .map_err(|err| format!("error parsing hybrid model JSON: {err}"))?;
+    if mv.dim == 0 || mv.vectors.is_empty() {
+        return Err("hybrid model JSON must declare dim >= 1 and non-empty vectors".to_owned());
+    }
     tb_search::hybrid::StaticEmbeddingModel::from_vectors(
         mv.dim,
         mv.vectors,
@@ -2470,31 +2756,14 @@ fn run_task_command(command: TaskCommand) {
                 }
             };
             const MAX_CANDIDATES_BYTES: u64 = 4 * 1024 * 1024;
-            let cand_meta = match std::fs::symlink_metadata(&candidates_file) {
-                Ok(m) => m,
-                Err(err) => {
-                    eprintln!(
-                        "error stating candidates '{}': {err}",
-                        candidates_file.display()
-                    );
-                    std::process::exit(2);
-                }
-            };
-            if !cand_meta.file_type().is_file() || cand_meta.len() > MAX_CANDIDATES_BYTES {
-                eprintln!(
-                    "error: candidates file '{}' must be a regular file <= {} bytes",
-                    candidates_file.display(),
-                    MAX_CANDIDATES_BYTES
-                );
-                std::process::exit(2);
-            }
-            let raw_cands = match std::fs::read_to_string(&candidates_file) {
+            let raw_cands = match read_regular_file_to_string_nofollow(
+                &candidates_file,
+                MAX_CANDIDATES_BYTES,
+                "candidates file",
+            ) {
                 Ok(s) => s,
                 Err(err) => {
-                    eprintln!(
-                        "error reading candidates '{}': {err}",
-                        candidates_file.display()
-                    );
+                    eprintln!("error: {err}");
                     std::process::exit(2);
                 }
             };
@@ -3064,6 +3333,8 @@ fn run_context_eval(
             candidate_critical_violation: c_crit,
             baseline_rank_score: b_rr,
             candidate_rank_score: c_rr,
+            baseline_ndcg: None,
+            candidate_ndcg: None,
             baseline_tokens: b_tok,
             candidate_tokens: c_tok,
         });
@@ -3085,6 +3356,8 @@ fn run_context_eval(
         // Always require null-graph Z >= 2.0 for graph-based context evaluation so `--skip-null-z`
         // reports `Inconclusive` and non-finite Z reports `RetainBaseline` (Rule #20).
         min_null_z_score: Some(2.0),
+        reject_rank_regression: parsed_suite.reject_rank_regression,
+        require_positive_lift: parsed_suite.require_positive_lift,
     };
     let evaluation = tb_cognition::evaluate_paired_experiment(&policy, &outcomes, null_z_score);
 
@@ -3397,6 +3670,8 @@ fn run_replay_ranker(args: ReplayRankerArgs<'_>) {
             min_utility_gain: parsed_suite.min_utility_gain,
             max_token_overhead_ratio: parsed_suite.max_token_overhead_ratio,
             min_null_z_score: None,
+            reject_rank_regression: parsed_suite.reject_rank_regression,
+            require_positive_lift: parsed_suite.require_positive_lift,
         },
         baseline_config: tb_cognition::RankerConfigSnapshot {
             weights: base_weights,
@@ -3478,12 +3753,17 @@ fn run_hybrid_eval(
     max_ram_mib: usize,
     _json: bool,
 ) {
-    if let Err(err) = validate_hybrid_eval_args(alpha, auto_alpha, pool, max_ram_mib) {
-        eprintln!("error: {err}");
-        std::process::exit(2);
-    }
+    let (_alpha, max_ram_bytes) =
+        match validate_hybrid_eval_args(alpha, auto_alpha, pool, max_ram_mib) {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(2);
+            }
+        };
     if let Some(path) = model_vectors
-        && let Err(err) = read_hybrid_model_file_json(path)
+        && let Err(err) =
+            validate_hybrid_model_file_with_cap(path, MAX_HYBRID_MODEL_FILE_BYTES, max_ram_bytes)
     {
         eprintln!("error: {err}");
         std::process::exit(2);
@@ -3632,6 +3912,22 @@ fn run_hybrid_eval(
 
         let (b_ok, b_crit, b_rr, b_tok) = evaluate_search_hits(&snap, task, &base_hits);
         let (c_ok, c_crit, c_rr, c_tok) = evaluate_search_hits(&snap, task, &cand_hits);
+        let b_replay: Vec<tb_cognition::ReplayRankedItem> = base_hits
+            .iter()
+            .map(|h| tb_cognition::ReplayRankedItem {
+                locator: h.locator.clone(),
+                score: h.score,
+            })
+            .collect();
+        let c_replay: Vec<tb_cognition::ReplayRankedItem> = cand_hits
+            .iter()
+            .map(|h| tb_cognition::ReplayRankedItem {
+                locator: h.locator.clone(),
+                score: h.score,
+            })
+            .collect();
+        let b_ndcg = tb_cognition::ndcg_at_k(&b_replay, &task.expected_paths, k);
+        let c_ndcg = tb_cognition::ndcg_at_k(&c_replay, &task.expected_paths, k);
         outcomes.push(tb_cognition::PairedTaskOutcome {
             task_id: task.task_id.clone(),
             family: task.family.clone(),
@@ -3642,6 +3938,8 @@ fn run_hybrid_eval(
             candidate_critical_violation: c_crit,
             baseline_rank_score: b_rr,
             candidate_rank_score: c_rr,
+            baseline_ndcg: Some(b_ndcg),
+            candidate_ndcg: Some(c_ndcg),
             baseline_tokens: b_tok,
             candidate_tokens: c_tok,
         });
@@ -3666,6 +3964,8 @@ fn run_hybrid_eval(
         min_utility_gain: parsed_suite.min_utility_gain,
         max_token_overhead_ratio: parsed_suite.max_token_overhead_ratio,
         min_null_z_score: None,
+        reject_rank_regression: parsed_suite.reject_rank_regression,
+        require_positive_lift: parsed_suite.require_positive_lift,
     };
     let evaluation = tb_cognition::evaluate_paired_experiment(&policy, &outcomes, None);
 
@@ -3691,7 +3991,7 @@ fn run_hybrid_eval(
         );
     } else {
         println!(
-            "hybrid-eval arm='{}' verdict={:?} tasks={} ram_kb={:.1} build_ms={:.2} base_rate={:?} cand_rate={:?} base_mrr={:?} cand_mrr={:?}",
+            "hybrid-eval arm='{}' verdict={:?} tasks={} ram_kb={:.1} build_ms={:.2} base_rate={:?} cand_rate={:?} base_mrr={:?} cand_mrr={:?} base_ndcg={:?} cand_ndcg={:?}",
             evaluation.arm_name,
             evaluation.verdict,
             evaluation.task_count,
@@ -3700,7 +4000,9 @@ fn run_hybrid_eval(
             evaluation.baseline_fulfillment_rate,
             evaluation.candidate_fulfillment_rate,
             evaluation.baseline_mean_rank,
-            evaluation.candidate_mean_rank
+            evaluation.candidate_mean_rank,
+            evaluation.baseline_mean_ndcg,
+            evaluation.candidate_mean_ndcg,
         );
         for note in &evaluation.notes {
             println!("  note: {note}");
@@ -4316,5 +4618,60 @@ mod tests {
             dir_err.contains("regular file"),
             "unexpected directory error: {dir_err}"
         );
+    }
+
+    #[test]
+    fn hybrid_loader_autodetects_tbvec_and_legacy_json_nofollow() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. Legacy JSON
+        let json_path = dir.path().join("legacy.json");
+        std::fs::write(&json_path, r#"{"dim":2,"vectors":{"hello":[1.0,0.0]}}"#)
+            .expect("write json");
+        validate_hybrid_model_file_with_cap(&json_path, 4096, 64 * 1024)
+            .expect("legacy JSON validates");
+
+        // 2. Binary TBVEC v1
+        let tbvec_path = dir.path().join("model.tbvec");
+        let mut wire = Vec::new();
+        wire.extend_from_slice(tb_search::tbvec::TBVEC_MAGIC_V1);
+        wire.push(tb_search::tbvec::TBVEC_FLAG_USE_CHAR_NGRAM_FALLBACK);
+        wire.extend_from_slice(&2u16.to_le_bytes());
+        wire.extend_from_slice(&1u32.to_le_bytes());
+        wire.extend_from_slice(&0u16.to_le_bytes());
+        wire.extend_from_slice(&5u16.to_le_bytes());
+        wire.extend_from_slice(b"hello");
+        wire.extend_from_slice(&tb_search::tbvec::f32_to_f16(1.0).to_le_bytes());
+        wire.extend_from_slice(&tb_search::tbvec::f32_to_f16(0.0).to_le_bytes());
+        std::fs::write(&tbvec_path, &wire).expect("write tbvec");
+
+        validate_hybrid_model_file_with_cap(&tbvec_path, 4096, 64 * 1024)
+            .expect("binary TBVEC validates");
+
+        // 3. Symlink to TBVEC rejected via O_NOFOLLOW
+        let sym_tbvec = dir.path().join("link.tbvec");
+        std::os::unix::fs::symlink(&tbvec_path, &sym_tbvec).expect("symlink");
+        assert!(validate_hybrid_model_file_with_cap(&sym_tbvec, 4096, 64 * 1024).is_err());
+
+        // 4. Unsupported TBVEC version rejected
+        let bad_ver = dir.path().join("bad-ver.tbvec");
+        let mut bad_wire = wire.clone();
+        bad_wire[6] = 0x02;
+        std::fs::write(&bad_ver, &bad_wire).expect("write bad ver");
+        let err = validate_hybrid_model_file_with_cap(&bad_ver, 4096, 64 * 1024).unwrap_err();
+        assert!(err.contains("unsupported TBVEC format version"));
+
+        // 5. Hybrid-rerank streaming load succeeds for BOTH .tbvec and legacy .json
+        #[cfg(feature = "hybrid-rerank")]
+        {
+            let m_bin =
+                load_hybrid_model_file_with_cap(&tbvec_path, 4096, 64 * 1024).expect("load .tbvec");
+            let m_json =
+                load_hybrid_model_file_with_cap(&json_path, 4096, 64 * 1024).expect("load .json");
+            assert_eq!(m_bin.dim(), 2);
+            assert_eq!(m_bin.vocab_len(), 1);
+            assert_eq!(m_bin.encode("hello"), m_json.encode("hello"));
+            assert!(load_hybrid_model_file_with_cap(&sym_tbvec, 4096, 64 * 1024).is_err());
+        }
     }
 }

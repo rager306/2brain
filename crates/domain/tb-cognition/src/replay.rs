@@ -506,8 +506,10 @@ pub fn evaluate_ranker_replay(
             candidate_fulfilled: c_ok,
             baseline_critical_violation: b_crit,
             candidate_critical_violation: c_crit,
-            baseline_rank_score: b_ndcg,
-            candidate_rank_score: c_ndcg,
+            baseline_rank_score: b_mrr,
+            candidate_rank_score: c_mrr,
+            baseline_ndcg: Some(b_ndcg),
+            candidate_ndcg: Some(c_ndcg),
             baseline_tokens: task.baseline_tokens,
             candidate_tokens: task.candidate_tokens,
         });
@@ -630,7 +632,7 @@ pub fn evaluate_ranker_replay(
         AdvisoryAction::RetainBaseline
     } else if configs_identical {
         let msg = "candidate SearchWeights/FreshnessPolicy match baseline (identity replay)";
-        if g5_evaluation.verdict == ExperimentVerdict::PromoteCandidate {
+        if g5_evaluation.verdict != ExperimentVerdict::RetainBaseline {
             g5_evaluation.verdict = ExperimentVerdict::RetainBaseline;
             g5_evaluation.notes.push(msg.to_owned());
         }
@@ -641,15 +643,18 @@ pub fn evaluate_ranker_replay(
             ExperimentVerdict::PromoteCandidate => {
                 let utility_gain = g5_evaluation.utility_gain.unwrap_or(0.0);
                 if ndcg_delta < -1e-9 || mrr_delta < -1e-9 {
-                    rationale.push(format!(
+                    let msg = format!(
                         "G5 fulfillment passed but ranking regressed (ndcg_delta={ndcg_delta:+.4}, mrr_delta={mrr_delta:+.4}); retain baseline"
-                    ));
+                    );
+                    g5_evaluation.verdict = ExperimentVerdict::RetainBaseline;
+                    g5_evaluation.notes.push(msg.clone());
+                    rationale.push(msg);
                     AdvisoryAction::RetainBaseline
                 } else if utility_gain <= 1e-12 && ndcg_delta <= 1e-9 && mrr_delta <= 1e-9 {
-                    rationale.push(
-                        "no measurable improvement over baseline (utility_gain, ndcg, and mrr unchanged); retain simpler baseline"
-                            .to_owned(),
-                    );
+                    let msg = "no measurable improvement over baseline (utility_gain, ndcg, and mrr unchanged); retain simpler baseline".to_owned();
+                    g5_evaluation.verdict = ExperimentVerdict::RetainBaseline;
+                    g5_evaluation.notes.push(msg.clone());
+                    rationale.push(msg);
                     AdvisoryAction::RetainBaseline
                 } else {
                     rationale.push(format!(
@@ -732,6 +737,8 @@ mod tests {
             min_utility_gain: 0.0,
             max_token_overhead_ratio: 1.25,
             min_null_z_score: None,
+            reject_rank_regression: true,
+            require_positive_lift: true,
         }
     }
 
@@ -1006,5 +1013,152 @@ mod tests {
             "identical tiny positive scores must flag low confidence"
         );
         assert!((tiny_r12.unwrap() - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn replay_g5_verdict_matches_advisory_action_on_zero_lift_and_mrr_drop() {
+        let base = RankerConfigSnapshot::default();
+        let mut cand = base;
+        cand.weights.keywords = 2.8;
+
+        // Even with relaxed policy flags, replay must keep g5_evaluation.verdict and
+        // recommendation.action strictly aligned on zero-lift ties and MRR drops.
+        for strict_flags in [true, false] {
+            let mut pol = base_policy();
+            pol.reject_rank_regression = strict_flags;
+            pol.require_positive_lift = strict_flags;
+            let cfg = RankerReplayConfig {
+                k: 5,
+                ratio12_low_confidence_threshold: 1.25,
+                policy: pol,
+                baseline_config: base,
+                candidate_config: cand,
+            };
+
+            // (a) Tied tasks -> both RetainBaseline
+            let tied = vec![
+                ReplayTaskInput {
+                    task_id: "t1".into(),
+                    family: "f1".into(),
+                    query: "q1".into(),
+                    expected_paths: vec!["a.md".into()],
+                    forbidden_top1_paths: vec![],
+                    budget_cap_tokens: 1000,
+                    baseline_hits: vec![hit("a.md", 2.0), hit("b.md", 1.0)],
+                    candidate_hits: vec![hit("a.md", 2.1), hit("b.md", 1.0)],
+                    baseline_tokens: 100,
+                    candidate_tokens: 100,
+                },
+                ReplayTaskInput {
+                    task_id: "t2".into(),
+                    family: "f2".into(),
+                    query: "q2".into(),
+                    expected_paths: vec!["c.md".into()],
+                    forbidden_top1_paths: vec![],
+                    budget_cap_tokens: 1000,
+                    baseline_hits: vec![hit("c.md", 2.0)],
+                    candidate_hits: vec![hit("c.md", 2.0)],
+                    baseline_tokens: 100,
+                    candidate_tokens: 100,
+                },
+            ];
+            let rep_tied = evaluate_ranker_replay(&cfg, &tied);
+            assert_eq!(
+                rep_tied.g5_evaluation.verdict,
+                ExperimentVerdict::RetainBaseline
+            );
+            assert_eq!(
+                rep_tied.recommendation.action,
+                AdvisoryAction::RetainBaseline
+            );
+
+            // (b) MRR drops on t1 (rank 1 -> rank 2) while fulfillment stays 100% -> both RetainBaseline
+            let mrr_drop = vec![
+                ReplayTaskInput {
+                    task_id: "t1".into(),
+                    family: "f1".into(),
+                    query: "q1".into(),
+                    expected_paths: vec!["a.md".into(), "b.md".into()],
+                    forbidden_top1_paths: vec![],
+                    budget_cap_tokens: 1000,
+                    baseline_hits: vec![hit("a.md", 3.0), hit("x.md", 2.0), hit("y.md", 1.0)],
+                    candidate_hits: vec![hit("x.md", 3.0), hit("a.md", 2.0), hit("b.md", 1.0)],
+                    baseline_tokens: 100,
+                    candidate_tokens: 100,
+                },
+                ReplayTaskInput {
+                    task_id: "t2".into(),
+                    family: "f2".into(),
+                    query: "q2".into(),
+                    expected_paths: vec!["c.md".into()],
+                    forbidden_top1_paths: vec![],
+                    budget_cap_tokens: 1000,
+                    baseline_hits: vec![hit("c.md", 2.0)],
+                    candidate_hits: vec![hit("c.md", 2.0)],
+                    baseline_tokens: 100,
+                    candidate_tokens: 100,
+                },
+            ];
+            let rep_drop = evaluate_ranker_replay(&cfg, &mrr_drop);
+            assert!(rep_drop.summary.mrr_delta < 0.0);
+            assert_eq!(
+                rep_drop.g5_evaluation.verdict,
+                ExperimentVerdict::RetainBaseline
+            );
+            assert_eq!(
+                rep_drop.recommendation.action,
+                AdvisoryAction::RetainBaseline
+            );
+        }
+
+        // B1 regression: identity replay (baseline == candidate) with empty or insufficient tasks
+        // must synchronize g5_evaluation.verdict == RetainBaseline with recommendation.action.
+        let mut relaxed_pol = base_policy();
+        relaxed_pol.require_positive_lift = false;
+        let id_cfg = RankerReplayConfig {
+            k: 5,
+            ratio12_low_confidence_threshold: 1.25,
+            policy: relaxed_pol,
+            baseline_config: base,
+            candidate_config: base,
+        };
+        let empty_id = evaluate_ranker_replay(&id_cfg, &[]);
+        assert_eq!(
+            empty_id.g5_evaluation.verdict,
+            ExperimentVerdict::RetainBaseline
+        );
+        assert_eq!(
+            empty_id.recommendation.action,
+            AdvisoryAction::RetainBaseline
+        );
+        assert!(
+            empty_id
+                .g5_evaluation
+                .notes
+                .iter()
+                .any(|n| n.contains("identity replay"))
+        );
+
+        let one_task = vec![ReplayTaskInput {
+            task_id: "t-only".into(),
+            family: "f1".into(),
+            query: "q".into(),
+            expected_paths: vec!["a.md".into()],
+            forbidden_top1_paths: vec![],
+            budget_cap_tokens: 1000,
+            baseline_hits: vec![hit("a.md", 2.0)],
+            candidate_hits: vec![hit("a.md", 2.0)],
+            baseline_tokens: 100,
+            candidate_tokens: 100,
+        }];
+        let short_id = evaluate_ranker_replay(&id_cfg, &one_task);
+        assert_eq!(
+            short_id.g5_evaluation.verdict,
+            ExperimentVerdict::RetainBaseline
+        );
+        assert_eq!(
+            short_id.recommendation.action,
+            AdvisoryAction::RetainBaseline
+        );
     }
 }

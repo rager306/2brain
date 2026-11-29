@@ -457,29 +457,45 @@ pub fn fast_top_communities(
     graph: &TypedLinkGraph,
     limit: usize,
 ) -> Vec<(usize, usize, Option<Locator>)> {
+    fast_top_communities_scoped(graph, None, limit)
+}
+
+/// Repo-scoped variant of [`fast_top_communities`] enforcing Rule #18 / Rule #31 isolation:
+/// compacts the graph strictly to nodes in `repo_filter` BEFORE community detection so revoked
+/// repositories can never alter community IDs, sizes, anchor selection, or shuffle order.
+#[must_use]
+pub fn fast_top_communities_scoped(
+    graph: &TypedLinkGraph,
+    repo_filter: Option<&str>,
+    limit: usize,
+) -> Vec<(usize, usize, Option<Locator>)> {
     if limit == 0 || graph.node_count() == 0 {
         return Vec::new();
     }
-    let adj = build_masked_adj(graph, None);
+    let (adj, orig_nodes) = build_compacted_adj(graph, repo_filter);
+    if orig_nodes.is_empty() {
+        return Vec::new();
+    }
     let (labels, _) = detect_connected_communities(&adj, 0x51a7_c0de);
     let mut members: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for (u, &c) in labels.iter().enumerate() {
-        members.entry(c).or_default().push(u);
+    for (compact_u, &c) in labels.iter().enumerate() {
+        members.entry(c).or_default().push(compact_u);
     }
     let mut rows: Vec<(usize, usize, Option<Locator>)> = members
         .into_iter()
         .map(|(cid, nodes)| {
-            let best_node = nodes.iter().copied().max_by(|&a, &b| {
+            let best_compact = nodes.iter().copied().max_by(|&a, &b| {
                 adj.neighbors[a]
                     .len()
                     .cmp(&adj.neighbors[b].len())
                     .then_with(|| {
-                        let la = graph.locator(NodeId(a as u32));
-                        let lb = graph.locator(NodeId(b as u32));
+                        let la = graph.locator(NodeId(orig_nodes[a] as u32));
+                        let lb = graph.locator(NodeId(orig_nodes[b] as u32));
                         lb.cmp(&la)
                     })
             });
-            let anchor = best_node.and_then(|u| graph.locator(NodeId(u as u32)).cloned());
+            let anchor =
+                best_compact.and_then(|cu| graph.locator(NodeId(orig_nodes[cu] as u32)).cloned());
             (cid, nodes.len(), anchor)
         })
         .collect();

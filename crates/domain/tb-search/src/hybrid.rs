@@ -11,6 +11,7 @@
 //! - Preserves freshness multipliers and deterministic canonical `Locator` tie-breaking.
 
 use std::collections::{BTreeMap, HashMap};
+use std::io::{Read, Write};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -18,11 +19,14 @@ use tb_contracts::Locator;
 use tb_syntax::tokenize;
 
 use crate::SearchHit;
+pub use crate::tbvec::{
+    MAX_EMBEDDING_DIM, TBVEC_FLAG_HAS_TRIGRAM_TABLE, TBVEC_FLAG_USE_CHAR_NGRAM_FALLBACK,
+    TBVEC_MAGIC_V1, f16_to_f32, f32_to_f16, validate_tbvec_header_and_stream,
+};
 
 const DEFAULT_MAX_RAM_BYTES: usize = 32 * 1024 * 1024; // 32 MiB default hard ceiling
 /// Default idle eviction TTL for resident packed f16 document vectors (`30m` = `1800s`).
 pub const DEFAULT_HYBRID_IDLE_TTL_SECS: u64 = 30 * 60;
-pub const MAX_EMBEDDING_DIM: usize = 1024;
 
 fn default_idle_ttl_secs() -> u64 {
     DEFAULT_HYBRID_IDLE_TTL_SECS
@@ -96,12 +100,15 @@ impl Default for HybridRerankConfig {
     }
 }
 
-/// Pure-domain Model2Vec-compatible static embedding table stored in packed IEEE-754 binary16
-/// (`token -> [u16; dim]`) to halve resident RAM with on-the-fly `f16 -> f32` decoding.
+/// Pure-domain Model2Vec-compatible static embedding table stored in a single contiguous packed
+/// IEEE-754 binary16 slab (`data: Vec<u16>`, `vocab: token -> row_idx`) to eliminate per-token
+/// heap fragmentation and halve resident RAM with on-the-fly `f16 -> f32` decoding.
 #[derive(Clone, Debug)]
 pub struct StaticEmbeddingModel {
     dim: usize,
-    vocab: HashMap<String, Vec<u16>>,
+    vocab: HashMap<String, u32>,
+    data: Vec<u16>,
+    trigrams: Option<(HashMap<String, u32>, Vec<u16>)>,
     use_char_ngram_fallback: bool,
 }
 
@@ -109,7 +116,7 @@ impl StaticEmbeddingModel {
     /// Load a validated static embedding vocabulary (e.g., exported from Model2Vec `potion-*`).
     ///
     /// Fails closed on zero dimension, mismatched vector lengths, non-finite weights, or
-    /// exceeding `max_ram_bytes`. Vectors are L2-normalized and stored in packed IEEE-754 f16.
+    /// exceeding `max_ram_bytes`. Vectors are L2-normalized and stored in a flat packed f16 slab.
     pub fn from_vectors(
         dim: usize,
         vectors: BTreeMap<String, Vec<f32>>,
@@ -121,15 +128,25 @@ impl StaticEmbeddingModel {
                 "invalid embedding dim {dim} (expected 1..={MAX_EMBEDDING_DIM})"
             ));
         }
+        let per_row = dim
+            .checked_mul(std::mem::size_of::<u16>())
+            .and_then(|v| v.checked_add(48))
+            .ok_or_else(|| "static embedding row size calculation overflow".to_owned())?;
         let est_bytes = vectors
             .len()
-            .saturating_mul(dim.saturating_mul(std::mem::size_of::<u16>()) + 48);
+            .checked_mul(per_row)
+            .ok_or_else(|| "static embedding table RAM estimate overflow".to_owned())?;
         if est_bytes > max_ram_bytes {
             return Err(format!(
                 "static embedding table ({est_bytes} bytes) exceeds RAM budget ({max_ram_bytes} bytes)"
             ));
         }
-        let mut vocab = HashMap::with_capacity(vectors.len());
+        let slab_elems = vectors
+            .len()
+            .checked_mul(dim)
+            .ok_or_else(|| "static embedding slab element count overflow".to_owned())?;
+        let mut vocab: HashMap<String, u32> = HashMap::with_capacity(vectors.len());
+        let mut data: Vec<u16> = Vec::with_capacity(slab_elems);
         for (tok, vec) in vectors {
             if vec.len() != dim {
                 return Err(format!(
@@ -142,14 +159,131 @@ impl StaticEmbeddingModel {
                     "token '{tok}' contains non-finite embedding weight"
                 ));
             }
+            let norm_sq: f64 = vec.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+            if !norm_sq.is_finite() || norm_sq <= 1e-12 {
+                return Err(format!("token '{tok}' has zero or non-finite norm"));
+            }
             let norm = l2_normalize(&vec);
-            vocab.insert(tok.to_ascii_lowercase(), pack_f16_slice(&norm));
+            let packed = pack_f16_slice(&norm);
+            let lower = tok.to_ascii_lowercase();
+            if let Some(&existing_idx) = vocab.get(&lower) {
+                let start = (existing_idx as usize) * dim;
+                data[start..start + dim].copy_from_slice(&packed);
+            } else {
+                let row_idx = u32::try_from(vocab.len())
+                    .map_err(|_| "vocabulary size exceeds u32::MAX".to_owned())?;
+                vocab.insert(lower, row_idx);
+                data.extend_from_slice(&packed);
+            }
         }
         Ok(Self {
             dim,
             vocab,
+            data,
+            trigrams: None,
             use_char_ngram_fallback,
         })
+    }
+
+    /// Stream-decode a binary `TBVEC\x00\x01` static embedding table directly into a single flat
+    /// packed f16 slab under strict pre-allocation `checked_mul` + `max_ram_bytes` guards.
+    pub fn from_tbvec_reader<R: Read>(reader: R, max_ram_bytes: usize) -> Result<Self, String> {
+        let parsed = crate::tbvec::parse_tbvec_reader(reader, max_ram_bytes)?;
+        Ok(Self {
+            dim: parsed.dim,
+            vocab: parsed.vocab,
+            data: parsed.data,
+            trigrams: parsed.trigrams,
+            use_char_ngram_fallback: parsed.use_char_ngram_fallback,
+        })
+    }
+
+    /// Decode a binary `TBVEC\x00\x01` byte slice into a flat packed f16 static embedding table.
+    pub fn from_tbvec_bytes(bytes: &[u8], max_ram_bytes: usize) -> Result<Self, String> {
+        Self::from_tbvec_reader(bytes, max_ram_bytes)
+    }
+
+    /// Serialize this static embedding table (and optional explicit char-trigram table) into the
+    /// deterministic little-endian `TBVEC\x00\x01` binary wire format.
+    pub fn write_tbvec<W: Write>(&self, writer: W) -> Result<(), String> {
+        crate::tbvec::write_tbvec_impl(
+            self.dim,
+            self.use_char_ngram_fallback,
+            &self.vocab,
+            &self.data,
+            self.trigrams.as_ref(),
+            writer,
+        )
+    }
+
+    /// Attach a validated explicit 3-character trigram embedding table (serialized when
+    /// `TBVEC_FLAG_HAS_TRIGRAM_TABLE` is set), enforcing the combined `max_ram_bytes` ceiling.
+    pub fn with_trigrams(
+        mut self,
+        trigrams: BTreeMap<String, Vec<f32>>,
+        max_ram_bytes: usize,
+    ) -> Result<Self, String> {
+        if trigrams.is_empty() {
+            return Err("explicit trigram table must be non-empty".to_owned());
+        }
+        let per_row = self
+            .dim
+            .checked_mul(std::mem::size_of::<u16>())
+            .and_then(|v| v.checked_add(48))
+            .ok_or_else(|| "trigram row size calculation overflow".to_owned())?;
+        let total_rows = self
+            .vocab
+            .len()
+            .checked_add(trigrams.len())
+            .ok_or_else(|| "combined vocab + trigram row count overflow".to_owned())?;
+        let total_est = total_rows
+            .checked_mul(per_row)
+            .ok_or_else(|| "combined vocab + trigram RAM estimate overflow".to_owned())?;
+        if total_est > max_ram_bytes {
+            return Err(format!(
+                "static embedding table with trigrams ({total_est} bytes) exceeds RAM budget ({max_ram_bytes} bytes)"
+            ));
+        }
+        let slab_elems = trigrams
+            .len()
+            .checked_mul(self.dim)
+            .ok_or_else(|| "trigram slab element count overflow".to_owned())?;
+        let mut tri_map: HashMap<String, u32> = HashMap::with_capacity(trigrams.len());
+        let mut tri_data: Vec<u16> = Vec::with_capacity(slab_elems);
+        for (tri, vec) in trigrams {
+            let lower = tri.to_ascii_lowercase();
+            if lower.len() > 12 || lower.chars().count() != 3 {
+                return Err(format!(
+                    "invalid trigram '{tri}': expected 3 characters within 12 UTF-8 bytes"
+                ));
+            }
+            if vec.len() != self.dim {
+                return Err(format!(
+                    "trigram '{tri}' has dimension {}, expected {}",
+                    vec.len(),
+                    self.dim
+                ));
+            }
+            if vec.iter().any(|v| !v.is_finite()) {
+                return Err(format!("trigram '{tri}' contains non-finite weight"));
+            }
+            let norm = l2_normalize(&vec);
+            if norm.iter().all(|&v| v == 0.0) {
+                return Err(format!("trigram '{tri}' has zero norm"));
+            }
+            let packed = pack_f16_slice(&norm);
+            if let Some(&existing_idx) = tri_map.get(&lower) {
+                let start = (existing_idx as usize) * self.dim;
+                tri_data[start..start + self.dim].copy_from_slice(&packed);
+            } else {
+                let row_idx = u32::try_from(tri_map.len())
+                    .map_err(|_| "trigram table size exceeds u32::MAX".to_owned())?;
+                tri_map.insert(lower, row_idx);
+                tri_data.extend_from_slice(&packed);
+            }
+        }
+        self.trigrams = Some((tri_map, tri_data));
+        Ok(self)
     }
 
     /// Construct a deterministic zero-weight hashed subword/char-trigram projection model
@@ -158,7 +292,8 @@ impl StaticEmbeddingModel {
     #[must_use]
     pub fn deterministic_subword(dim: usize, synonym_clusters: &[&[&str]]) -> Self {
         let d = dim.clamp(16, MAX_EMBEDDING_DIM);
-        let mut vocab: HashMap<String, Vec<u16>> = HashMap::new();
+        let mut vocab: HashMap<String, u32> = HashMap::new();
+        let mut data: Vec<u16> = Vec::new();
         for (cluster_idx, cluster) in synonym_clusters.iter().enumerate() {
             let mut proto = vec![0.0f32; d];
             // Deterministic orthogonal-like cluster basis vector via splitmix64 PRNG.
@@ -172,12 +307,22 @@ impl StaticEmbeddingModel {
             }
             let packed = pack_f16_slice(&l2_normalize(&proto));
             for &word in *cluster {
-                vocab.insert(word.to_ascii_lowercase(), packed.clone());
+                let lower = word.to_ascii_lowercase();
+                if let Some(&existing_idx) = vocab.get(&lower) {
+                    let start = (existing_idx as usize) * d;
+                    data[start..start + d].copy_from_slice(&packed);
+                } else {
+                    let row_idx = vocab.len() as u32;
+                    vocab.insert(lower, row_idx);
+                    data.extend_from_slice(&packed);
+                }
             }
         }
         Self {
             dim: d,
             vocab,
+            data,
+            trigrams: None,
             use_char_ngram_fallback: true,
         }
     }
@@ -192,12 +337,28 @@ impl StaticEmbeddingModel {
         self.vocab.len()
     }
 
-    /// Estimated heap footprint of the packed f16 static vocabulary table in bytes.
+    #[must_use]
+    pub fn trigram_len(&self) -> usize {
+        self.trigrams.as_ref().map_or(0, |(m, _)| m.len())
+    }
+
+    #[must_use]
+    pub fn use_char_ngram_fallback(&self) -> bool {
+        self.use_char_ngram_fallback
+    }
+
+    /// Estimated heap footprint of the packed f16 static vocabulary table (plus optional trigram
+    /// table) in bytes.
     #[must_use]
     pub fn estimated_ram_bytes(&self) -> usize {
+        let per_row = self
+            .dim
+            .saturating_mul(std::mem::size_of::<u16>())
+            .saturating_add(48);
         self.vocab
             .len()
-            .saturating_mul(self.dim.saturating_mul(std::mem::size_of::<u16>()) + 48)
+            .saturating_add(self.trigram_len())
+            .saturating_mul(per_row)
     }
 
     /// Encode arbitrary text via Model2Vec static mean-pooling + L2 normalization.
@@ -207,21 +368,59 @@ impl StaticEmbeddingModel {
         let mut count = 0usize;
 
         for tok in tokenize(text) {
-            if let Some(vec) = self.vocab.get(&tok.term) {
-                for (a, &bits) in acc.iter_mut().zip(vec.iter()) {
+            if let Some(&row_idx) = self.vocab.get(&tok.term) {
+                let start = (row_idx as usize) * self.dim;
+                let row = &self.data[start..start + self.dim];
+                for (a, &bits) in acc.iter_mut().zip(row.iter()) {
                     *a += f16_to_f32(bits);
                 }
                 count += 1;
-            } else if self.use_char_ngram_fallback && tok.term.chars().count() >= 3 {
-                let mut oov = vec![0.0f32; self.dim];
-                project_char_trigrams(&tok.term, &mut oov);
-                let norm_oov = l2_normalize(&oov);
-                // Weight OOV character-trigram fallback below exact static vocab vectors
-                // so domain synonym vectors are not drowned out by long OOV prose tokens.
-                for (a, &v) in acc.iter_mut().zip(norm_oov.iter()) {
-                    *a += 0.25 * v;
+            } else {
+                let mut matched_explicit_trigram = false;
+                if let Some((tri_map, tri_data)) = &self.trigrams {
+                    let chars: Vec<char> = tok.term.chars().collect();
+                    if chars.len() >= 3 {
+                        let mut oov = vec![0.0f32; self.dim];
+                        let mut tri_hits = 0usize;
+                        let mut tri_buf = String::with_capacity(12);
+                        for win in chars.windows(3) {
+                            tri_buf.clear();
+                            tri_buf.push(win[0]);
+                            tri_buf.push(win[1]);
+                            tri_buf.push(win[2]);
+                            if let Some(&tri_idx) = tri_map.get(&tri_buf) {
+                                let start = (tri_idx as usize) * self.dim;
+                                let row = &tri_data[start..start + self.dim];
+                                for (o, &bits) in oov.iter_mut().zip(row.iter()) {
+                                    *o += f16_to_f32(bits);
+                                }
+                                tri_hits += 1;
+                            }
+                        }
+                        if tri_hits > 0 {
+                            let norm_oov = l2_normalize(&oov);
+                            for (a, &v) in acc.iter_mut().zip(norm_oov.iter()) {
+                                *a += 0.25 * v;
+                            }
+                            count += 1;
+                            matched_explicit_trigram = true;
+                        }
+                    }
                 }
-                count += 1;
+                if !matched_explicit_trigram
+                    && self.use_char_ngram_fallback
+                    && tok.term.chars().count() >= 3
+                {
+                    let mut oov = vec![0.0f32; self.dim];
+                    project_char_trigrams(&tok.term, &mut oov);
+                    let norm_oov = l2_normalize(&oov);
+                    // Weight OOV character-trigram fallback below exact static vocab vectors
+                    // so domain synonym vectors are not drowned out by long OOV prose tokens.
+                    for (a, &v) in acc.iter_mut().zip(norm_oov.iter()) {
+                        *a += 0.25 * v;
+                    }
+                    count += 1;
+                }
             }
         }
 
@@ -700,90 +899,6 @@ pub fn contains_negation_cue(text: &str) -> bool {
     false
 }
 
-/// Encode an IEEE-754 `f32` into IEEE-754 binary16 (`u16`) with round-to-nearest-even.
-#[must_use]
-pub fn f32_to_f16(value: f32) -> u16 {
-    let bits = value.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xff) as i32;
-    let mant = bits & 0x007f_ffff;
-
-    if exp == 255 {
-        // Inf or NaN
-        return if mant == 0 {
-            sign | 0x7c00
-        } else {
-            sign | 0x7e00 | ((mant >> 13) as u16)
-        };
-    }
-
-    let unbiased = exp - 127 + 15;
-    if unbiased >= 31 {
-        // Clamp finite overflow to max finite f16 (65504.0) to avoid introducing Inf into dot products.
-        return sign | 0x7bff;
-    }
-    if unbiased <= 0 {
-        if unbiased < -10 {
-            return sign;
-        }
-        // Subnormal f16
-        let full_mant = mant | 0x0080_0000;
-        let shift = (14 - unbiased) as u32;
-        let half_mant = full_mant >> shift;
-        let remainder = full_mant & ((1u32 << shift) - 1);
-        let halfway = 1u32 << (shift - 1);
-        let rounded = if remainder > halfway || (remainder == halfway && (half_mant & 1) != 0) {
-            half_mant + 1
-        } else {
-            half_mant
-        };
-        return sign | (rounded as u16);
-    }
-
-    let half_mant = mant >> 13;
-    let remainder = mant & 0x1fff;
-    let mut result = sign | ((unbiased as u16) << 10) | (half_mant as u16);
-    if remainder > 0x1000 || (remainder == 0x1000 && (half_mant & 1) != 0) {
-        result = result.wrapping_add(1);
-    }
-    // Guard against mantissa carry from max finite f16 (`0x7bff`) overflowing into +/-Inf (`0x7c00`).
-    if (result & 0x7fff) >= 0x7c00 {
-        return sign | 0x7bff;
-    }
-    result
-}
-
-/// Decode an IEEE-754 binary16 (`u16`) back to `f32`.
-#[must_use]
-pub fn f16_to_f32(bits: u16) -> f32 {
-    let sign = u32::from(bits & 0x8000) << 16;
-    let exp = u32::from((bits >> 10) & 0x1f);
-    let mant = u32::from(bits & 0x03ff);
-
-    let f32_bits = if exp == 0 {
-        if mant == 0 {
-            sign
-        } else {
-            // Subnormal binary16 -> normal f32
-            let mut m = mant;
-            let mut e: i32 = -14;
-            while (m & 0x0400) == 0 {
-                m <<= 1;
-                e -= 1;
-            }
-            m &= 0x03ff;
-            let f_exp = ((e + 127) as u32) << 23;
-            sign | f_exp | (m << 13)
-        }
-    } else if exp == 31 {
-        sign | 0x7f80_0000 | (mant << 13)
-    } else {
-        let f_exp = (exp + 127 - 15) << 23;
-        sign | f_exp | (mant << 13)
-    };
-    f32::from_bits(f32_bits)
-}
-
 fn pack_f16_slice(v: &[f32]) -> Vec<u16> {
     v.iter().map(|&x| f32_to_f16(x)).collect()
 }
@@ -1120,5 +1235,167 @@ mod tests {
         resident.clear_for_generation(7);
         assert!(!resident.install(6, 5000, stale));
         assert!(resident.get_or_build(7, 5001, build).is_ok());
+    }
+
+    #[test]
+    fn tbvec_v1_roundtrip_and_trigram_table() {
+        let mut vecs = BTreeMap::new();
+        vecs.insert("Alpha".to_owned(), vec![1.0, 0.0, 0.0, 0.0]);
+        // Duplicate ASCII-case collapse overwrites existing slab slot cleanly.
+        vecs.insert("alpha".to_owned(), vec![0.0, 1.0, 0.0, 0.0]);
+        vecs.insert("beta".to_owned(), vec![0.0, 0.0, 1.0, 0.0]);
+        vecs.insert("сеть".to_owned(), vec![0.0, 0.0, 0.0, 1.0]);
+
+        let mut tris = BTreeMap::new();
+        tris.insert("xyz".to_owned(), vec![0.6, 0.8, 0.0, 0.0]);
+        tris.insert("сет".to_owned(), vec![0.0, 0.0, 0.6, 0.8]);
+
+        let model = StaticEmbeddingModel::from_vectors(4, vecs, true, 64 * 1024)
+            .unwrap()
+            .with_trigrams(tris, 64 * 1024)
+            .unwrap();
+        assert_eq!(model.dim(), 4);
+        assert_eq!(model.vocab_len(), 3);
+        assert_eq!(model.trigram_len(), 2);
+        assert_eq!(model.data.len(), 3 * 4);
+        assert_eq!(model.estimated_ram_bytes(), (3 + 2) * (4 * 2 + 48));
+
+        let mut wire = Vec::new();
+        model.write_tbvec(&mut wire).unwrap();
+        assert_eq!(&wire[0..7], TBVEC_MAGIC_V1);
+
+        let decoded = StaticEmbeddingModel::from_tbvec_bytes(&wire, 64 * 1024).unwrap();
+        assert_eq!(decoded.dim(), model.dim());
+        assert_eq!(decoded.vocab_len(), model.vocab_len());
+        assert_eq!(decoded.trigram_len(), model.trigram_len());
+        assert!(decoded.use_char_ngram_fallback());
+        assert_eq!(decoded.estimated_ram_bytes(), model.estimated_ram_bytes());
+
+        for sample in ["alpha beta", "сеть", "xyzzy", "unseenword"] {
+            let a = model.encode(sample);
+            let b = decoded.encode(sample);
+            assert_eq!(a.len(), b.len());
+            for (x, y) in a.iter().zip(b.iter()) {
+                assert!(
+                    (x - y).abs() <= 1e-5,
+                    "roundtrip encode mismatch for '{sample}': {x} vs {y}"
+                );
+            }
+        }
+
+        // Verify explicit trigram table matches OOV word "xyzzy" strongly along trigram "xyz".
+        let oov_vec = decoded.encode("xyzzy");
+        assert!(oov_vec[0] > 0.5 && oov_vec[1] > 0.7);
+    }
+
+    #[test]
+    fn tbvec_v1_rejects_corrupt_headers_nan_inf_truncation_trailing_oom() {
+        let mut vecs = BTreeMap::new();
+        vecs.insert("alpha".to_owned(), vec![1.0, 0.0, 0.0, 0.0]);
+        vecs.insert("beta".to_owned(), vec![0.0, 1.0, 0.0, 0.0]);
+        let model = StaticEmbeddingModel::from_vectors(4, vecs, false, 64 * 1024).unwrap();
+        let mut valid = Vec::new();
+        model.write_tbvec(&mut valid).unwrap();
+
+        // 1. Bad magic
+        let mut bad_magic = valid.clone();
+        bad_magic[0] = b'X';
+        assert!(StaticEmbeddingModel::from_tbvec_bytes(&bad_magic, 64 * 1024).is_err());
+
+        // 2. Unsupported version 2
+        let mut bad_ver = valid.clone();
+        bad_ver[6] = 0x02;
+        assert!(StaticEmbeddingModel::from_tbvec_bytes(&bad_ver, 64 * 1024).is_err());
+
+        // 3. Reserved flags bit set
+        let mut bad_flags = valid.clone();
+        bad_flags[7] = 0x04;
+        assert!(StaticEmbeddingModel::from_tbvec_bytes(&bad_flags, 64 * 1024).is_err());
+
+        // 4. Reserved header bytes non-zero
+        let mut bad_res = valid.clone();
+        bad_res[14] = 1;
+        assert!(StaticEmbeddingModel::from_tbvec_bytes(&bad_res, 64 * 1024).is_err());
+
+        // 5. dim = 0 and dim = 1025
+        let mut dim_zero = valid.clone();
+        dim_zero[8..10].copy_from_slice(&0u16.to_le_bytes());
+        assert!(StaticEmbeddingModel::from_tbvec_bytes(&dim_zero, 64 * 1024).is_err());
+
+        let mut dim_huge = valid.clone();
+        dim_huge[8..10].copy_from_slice(&1025u16.to_le_bytes());
+        assert!(StaticEmbeddingModel::from_tbvec_bytes(&dim_huge, 64 * 1024).is_err());
+
+        // 6. vocab_count = 0 and vocab_count = u32::MAX (checked_mul + max_ram_bytes guard)
+        let mut vc_zero = valid.clone();
+        vc_zero[10..14].copy_from_slice(&0u32.to_le_bytes());
+        assert!(StaticEmbeddingModel::from_tbvec_bytes(&vc_zero, 64 * 1024).is_err());
+
+        let mut vc_max = valid.clone();
+        vc_max[10..14].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(StaticEmbeddingModel::from_tbvec_bytes(&vc_max, 64 * 1024 * 1024).is_err());
+        assert!(StaticEmbeddingModel::from_tbvec_bytes(&vc_max, 1024 * 1024 * 1024).is_err());
+
+        // 7. Exceeds tight max_ram_bytes
+        assert!(StaticEmbeddingModel::from_tbvec_bytes(&valid, 32).is_err());
+
+        // 8. Truncated EOF
+        assert!(
+            StaticEmbeddingModel::from_tbvec_bytes(&valid[..valid.len() - 1], 64 * 1024).is_err()
+        );
+
+        // 9. Trailing byte
+        let mut trailing = valid.clone();
+        trailing.push(0xAA);
+        assert!(StaticEmbeddingModel::from_tbvec_bytes(&trailing, 64 * 1024).is_err());
+
+        // 10. NaN (0x7e00) and +Inf (0x7c00) lanes rejected
+        let vec_offset = 16 + 2 + "alpha".len();
+        for bad_bits in [0x7c00u16, 0x7e00u16, 0xfc00u16] {
+            let mut bad_f16 = valid.clone();
+            bad_f16[vec_offset..vec_offset + 2].copy_from_slice(&bad_bits.to_le_bytes());
+            assert!(
+                StaticEmbeddingModel::from_tbvec_bytes(&bad_f16, 64 * 1024).is_err(),
+                "expected rejection for f16 bits {bad_bits:#06x}"
+            );
+        }
+
+        // 11. Zero-norm vector rejected in BOTH from_tbvec_bytes and from_vectors (roundtrip parity)
+        let mut zero_vec = valid.clone();
+        for b in &mut zero_vec[vec_offset..vec_offset + 8] {
+            *b = 0;
+        }
+        assert!(StaticEmbeddingModel::from_tbvec_bytes(&zero_vec, 64 * 1024).is_err());
+        let mut zero_map = BTreeMap::new();
+        zero_map.insert("zero".to_owned(), vec![0.0f32; 4]);
+        assert!(StaticEmbeddingModel::from_vectors(4, zero_map, false, 64 * 1024).is_err());
+
+        // 12. Duplicate normalized token ("alpha" and "ALPHA") rejected
+        let mut dup = Vec::new();
+        dup.extend_from_slice(TBVEC_MAGIC_V1);
+        dup.push(0);
+        dup.extend_from_slice(&2u16.to_le_bytes());
+        dup.extend_from_slice(&2u32.to_le_bytes());
+        dup.extend_from_slice(&0u16.to_le_bytes());
+        for tok in [b"alpha".as_slice(), b"ALPHA".as_slice()] {
+            dup.extend_from_slice(&(tok.len() as u16).to_le_bytes());
+            dup.extend_from_slice(tok);
+            dup.extend_from_slice(&f32_to_f16(1.0).to_le_bytes());
+            dup.extend_from_slice(&f32_to_f16(0.0).to_le_bytes());
+        }
+        assert!(StaticEmbeddingModel::from_tbvec_bytes(&dup, 64 * 1024).is_err());
+
+        // 13. Invalid UTF-8 token rejected
+        let mut bad_utf8 = Vec::new();
+        bad_utf8.extend_from_slice(TBVEC_MAGIC_V1);
+        bad_utf8.push(0);
+        bad_utf8.extend_from_slice(&2u16.to_le_bytes());
+        bad_utf8.extend_from_slice(&1u32.to_le_bytes());
+        bad_utf8.extend_from_slice(&0u16.to_le_bytes());
+        bad_utf8.extend_from_slice(&2u16.to_le_bytes());
+        bad_utf8.extend_from_slice(&[0xff, 0xfe]);
+        bad_utf8.extend_from_slice(&f32_to_f16(1.0).to_le_bytes());
+        bad_utf8.extend_from_slice(&f32_to_f16(0.0).to_le_bytes());
+        assert!(StaticEmbeddingModel::from_tbvec_bytes(&bad_utf8, 64 * 1024).is_err());
     }
 }

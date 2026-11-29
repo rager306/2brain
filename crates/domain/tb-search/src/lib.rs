@@ -23,6 +23,7 @@ pub mod feedback;
 #[cfg(feature = "hybrid-rerank")]
 pub mod hybrid;
 pub mod query_class;
+pub mod tbvec;
 
 pub use feedback::{
     FeedbackLedger, FeedbackStats, MAX_COMBO_BOOST, MAX_FORCE_INJECT, MAX_KEYWORD_BOOST,

@@ -1,0 +1,1341 @@
+//! Declarative CLI `--json` contract introspection (`2brain schema [COMMAND...] [--json]`).
+//!
+//! Eliminates schema guesswork for agents and shell pipelines by advertising exact top-level keys,
+//! optional top-level keys, nested `key_paths`, payload `schema_version`, and copy-pasteable `jq`
+//! selectors (`2brain.cli-schema/v1`).
+
+use serde::Serialize;
+
+pub const CLI_SCHEMA_VERSION: &str = "2brain.cli-schema/v1";
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct CliFieldSpec {
+    pub path: &'static str,
+    pub kind: &'static str,
+    pub optional: bool,
+    pub description: &'static str,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct CliCommandSchema {
+    pub command: &'static str,
+    pub payload_schema_version: Option<&'static str>,
+    pub root_kind: &'static str,
+    pub top_level_keys: &'static [&'static str],
+    pub optional_top_level_keys: &'static [&'static str],
+    pub key_paths: &'static [CliFieldSpec],
+    pub example_jq: &'static str,
+}
+
+pub static CLI_SCHEMAS: &[CliCommandSchema] = &[
+    CliCommandSchema {
+        command: "info",
+        payload_schema_version: Some("2brain.info/v1"),
+        root_kind: "object",
+        top_level_keys: &[
+            "schema_version",
+            "version",
+            "license",
+            "architecture",
+            "protocol",
+            "features",
+            "mcp_catalog",
+        ],
+        optional_top_level_keys: &[],
+        key_paths: &[
+            CliFieldSpec {
+                path: "schema_version",
+                kind: "string",
+                optional: false,
+                description: "Info schema version ('2brain.info/v1')",
+            },
+            CliFieldSpec {
+                path: "version",
+                kind: "string",
+                optional: false,
+                description: "2brain semver release string",
+            },
+            CliFieldSpec {
+                path: "mcp_catalog.readonly",
+                kind: "integer",
+                optional: false,
+                description: "Read-only MCP tool count",
+            },
+            CliFieldSpec {
+                path: "mcp_catalog.core_total",
+                kind: "integer",
+                optional: false,
+                description: "Core MCP tool count",
+            },
+            CliFieldSpec {
+                path: "mcp_catalog.advertised_max",
+                kind: "integer",
+                optional: false,
+                description: "Maximum advertised MCP tool count across all tiers",
+            },
+        ],
+        example_jq: "2brain info --json | jq '{version, tools: .mcp_catalog}'",
+    },
+    CliCommandSchema {
+        command: "wakeup",
+        payload_schema_version: None,
+        root_kind: "object",
+        top_level_keys: &["wakeup"],
+        optional_top_level_keys: &[],
+        key_paths: &[
+            CliFieldSpec {
+                path: "wakeup.generation",
+                kind: "integer",
+                optional: false,
+                description: "Snapshot generation counter",
+            },
+            CliFieldSpec {
+                path: "wakeup.max_tokens",
+                kind: "integer",
+                optional: false,
+                description: "Requested token budget ceiling",
+            },
+            CliFieldSpec {
+                path: "wakeup.estimated_tokens",
+                kind: "integer",
+                optional: false,
+                description: "Estimated tokens of rendered digest",
+            },
+            CliFieldSpec {
+                path: "wakeup.truncated",
+                kind: "boolean",
+                optional: false,
+                description: "Whether the digest was truncated to fit max_tokens",
+            },
+            CliFieldSpec {
+                path: "wakeup.digest",
+                kind: "string",
+                optional: false,
+                description: "Cold-start Markdown digest",
+            },
+            CliFieldSpec {
+                path: "wakeup.governance.open_corrections_count",
+                kind: "integer",
+                optional: true,
+                description: "Count of open tb-govern correction.open notes (present only when governance items exist)",
+            },
+            CliFieldSpec {
+                path: "wakeup.governance.open_findings_count",
+                kind: "integer",
+                optional: true,
+                description: "Count of open tb-govern finding.open notes (present only when governance items exist)",
+            },
+        ],
+        example_jq: "2brain wakeup /path/to/vault --json | jq -r '.wakeup.digest'",
+    },
+    CliCommandSchema {
+        command: "check",
+        payload_schema_version: None,
+        root_kind: "object",
+        top_level_keys: &[
+            "repo",
+            "elapsed_ms",
+            "corpus",
+            "diagnostics",
+            "graph_shape",
+            "graph_health",
+            "descriptions",
+        ],
+        optional_top_level_keys: &[],
+        key_paths: &[
+            CliFieldSpec {
+                path: "corpus.markdown_files",
+                kind: "integer",
+                optional: false,
+                description: "Total indexed markdown files",
+            },
+            CliFieldSpec {
+                path: "diagnostics.broken_links",
+                kind: "integer",
+                optional: false,
+                description: "Count of unresolved local links",
+            },
+            CliFieldSpec {
+                path: "graph_shape.node_count",
+                kind: "integer",
+                optional: false,
+                description: "Graph node count",
+            },
+            CliFieldSpec {
+                path: "graph_health.directed_cycles",
+                kind: "integer",
+                optional: false,
+                description: "Number of non-trivial directed SCC cycles",
+            },
+        ],
+        example_jq: "2brain check /path/to/vault --json | jq '{corpus, diagnostics}'",
+    },
+    CliCommandSchema {
+        command: "doctor",
+        payload_schema_version: Some("2brain.doctor/v1"),
+        root_kind: "object",
+        top_level_keys: &[
+            "schema_version",
+            "scope_repo",
+            "strict",
+            "healthy",
+            "summary",
+            "checks",
+            "broken_link_breakdown",
+            "placeholder_directories",
+            "high_demand_stubs",
+            "elapsed_ms",
+        ],
+        optional_top_level_keys: &["host_fixes_applied", "fix_plan", "apply_result"],
+        key_paths: &[
+            CliFieldSpec {
+                path: "schema_version",
+                kind: "string",
+                optional: false,
+                description: "Doctor report schema ('2brain.doctor/v1')",
+            },
+            CliFieldSpec {
+                path: "healthy",
+                kind: "boolean",
+                optional: false,
+                description: "True when no blocking issues were found",
+            },
+            CliFieldSpec {
+                path: "summary.passed",
+                kind: "integer",
+                optional: false,
+                description: "Count of passing checks",
+            },
+            CliFieldSpec {
+                path: "summary.warned",
+                kind: "integer",
+                optional: false,
+                description: "Count of warning checks",
+            },
+            CliFieldSpec {
+                path: "summary.errored",
+                kind: "integer",
+                optional: false,
+                description: "Count of error checks",
+            },
+            CliFieldSpec {
+                path: "checks",
+                kind: "array",
+                optional: false,
+                description: "Per-check findings array",
+            },
+        ],
+        example_jq: "2brain doctor /path/to/vault --json | jq '{healthy, summary}'",
+    },
+    CliCommandSchema {
+        command: "health",
+        payload_schema_version: None,
+        root_kind: "object",
+        top_level_keys: &["health_grade", "elapsed_ms"],
+        optional_top_level_keys: &[],
+        key_paths: &[
+            CliFieldSpec {
+                path: "health_grade.grade",
+                kind: "string",
+                optional: false,
+                description: "Letter grade A-F",
+            },
+            CliFieldSpec {
+                path: "health_grade.score",
+                kind: "number",
+                optional: false,
+                description: "Composite score 0..=100",
+            },
+            CliFieldSpec {
+                path: "health_grade.gini_degree",
+                kind: "number",
+                optional: false,
+                description: "Gini coefficient of degree distribution",
+            },
+            CliFieldSpec {
+                path: "health_grade.max_core",
+                kind: "integer",
+                optional: false,
+                description: "Maximum k-core depth",
+            },
+            CliFieldSpec {
+                path: "health_grade.axes",
+                kind: "array",
+                optional: false,
+                description: "Transparent per-axis scores and weights",
+            },
+        ],
+        example_jq: "2brain health /path/to/vault --json | jq '.health_grade | {grade, score, gini_degree, max_core}'",
+    },
+    CliCommandSchema {
+        command: "surprising",
+        payload_schema_version: None,
+        root_kind: "object",
+        top_level_keys: &["surprising_connections", "elapsed_ms"],
+        optional_top_level_keys: &[],
+        key_paths: &[
+            CliFieldSpec {
+                path: "surprising_connections.schema_version",
+                kind: "string",
+                optional: false,
+                description: "Surprising connections schema ('2brain.surprising/v1')",
+            },
+            CliFieldSpec {
+                path: "surprising_connections.community_count",
+                kind: "integer",
+                optional: false,
+                description: "Detected community count",
+            },
+            CliFieldSpec {
+                path: "surprising_connections.connections",
+                kind: "array",
+                optional: false,
+                description: "Ranked rare cross-community bridges",
+            },
+        ],
+        example_jq: "2brain surprising /path/to/vault --json | jq '.surprising_connections.connections[:5]'",
+    },
+    CliCommandSchema {
+        command: "blast-radius",
+        payload_schema_version: None,
+        root_kind: "object",
+        top_level_keys: &["blast_radius", "elapsed_ms"],
+        optional_top_level_keys: &[],
+        key_paths: &[
+            CliFieldSpec {
+                path: "blast_radius.target_present",
+                kind: "boolean",
+                optional: false,
+                description: "Whether the target note exists in snapshot",
+            },
+            CliFieldSpec {
+                path: "blast_radius.risk_level",
+                kind: "string",
+                optional: false,
+                description: "Computed risk classification",
+            },
+            CliFieldSpec {
+                path: "blast_radius.requires_risk_ack",
+                kind: "boolean",
+                optional: false,
+                description: "Whether destructive mutations require risk_ack_token",
+            },
+            CliFieldSpec {
+                path: "blast_radius.total_affected",
+                kind: "integer",
+                optional: false,
+                description: "Total reverse-reachable dependents",
+            },
+        ],
+        example_jq: "2brain blast-radius /path/to/vault note.md --json | jq '.blast_radius | {risk_level, total_affected}'",
+    },
+    CliCommandSchema {
+        command: "analyze",
+        payload_schema_version: None,
+        root_kind: "object",
+        top_level_keys: &["topology", "gaps", "elapsed_ms"],
+        optional_top_level_keys: &[],
+        key_paths: &[
+            CliFieldSpec {
+                path: "topology.node_count",
+                kind: "integer",
+                optional: false,
+                description: "Analyzed graph node count",
+            },
+            CliFieldSpec {
+                path: "topology.communities.modularity",
+                kind: "number",
+                optional: false,
+                description: "Leiden modularity Q",
+            },
+            CliFieldSpec {
+                path: "topology.top_gateways",
+                kind: "array",
+                optional: false,
+                description: "Top conceptual gateways (betweenness / degree)",
+            },
+            CliFieldSpec {
+                path: "gaps.gaps",
+                kind: "array",
+                optional: false,
+                description: "Dual-layer structural gaps",
+            },
+        ],
+        example_jq: "2brain analyze /path/to/vault --json | jq '{Q: .topology.communities.modularity, gaps: (.gaps.gaps | length)}'",
+    },
+    CliCommandSchema {
+        command: "audit-claims",
+        payload_schema_version: None,
+        root_kind: "object",
+        top_level_keys: &["contradiction_audit", "elapsed_ms"],
+        optional_top_level_keys: &[],
+        key_paths: &[
+            CliFieldSpec {
+                path: "contradiction_audit.total_conflicts",
+                kind: "integer",
+                optional: false,
+                description: "Detected contradiction count",
+            },
+            CliFieldSpec {
+                path: "contradiction_audit.temporal_summary.total_claims",
+                kind: "integer",
+                optional: false,
+                description: "Total extracted claims",
+            },
+            CliFieldSpec {
+                path: "contradiction_audit.conflicts",
+                kind: "array",
+                optional: false,
+                description: "Conflict details array",
+            },
+        ],
+        example_jq: "2brain audit-claims /path/to/vault --json | jq '.contradiction_audit | {total_conflicts, temporal_summary}'",
+    },
+    CliCommandSchema {
+        command: "fragility",
+        payload_schema_version: None,
+        root_kind: "object",
+        top_level_keys: &["fragility", "elapsed_ms"],
+        optional_top_level_keys: &[],
+        key_paths: &[
+            CliFieldSpec {
+                path: "fragility.total_nodes",
+                kind: "integer",
+                optional: false,
+                description: "Total graph nodes",
+            },
+            CliFieldSpec {
+                path: "fragility.articulation_point_count",
+                kind: "integer",
+                optional: false,
+                description: "Count of Tarjan articulation points",
+            },
+            CliFieldSpec {
+                path: "fragility.bridge_edge_count",
+                kind: "integer",
+                optional: false,
+                description: "Count of graph bridge edges",
+            },
+            CliFieldSpec {
+                path: "fragility.fragile_hubs",
+                kind: "array",
+                optional: false,
+                description: "Fragile hubs and map+satellite split hints",
+            },
+        ],
+        example_jq: "2brain fragility /path/to/vault --json | jq '.fragility | {articulation_point_count, overloaded_hub_count}'",
+    },
+    CliCommandSchema {
+        command: "diff",
+        payload_schema_version: None,
+        root_kind: "object",
+        top_level_keys: &["diff", "from_ref", "to_ref", "elapsed_ms"],
+        optional_top_level_keys: &[],
+        key_paths: &[
+            CliFieldSpec {
+                path: "from_ref",
+                kind: "string",
+                optional: false,
+                description: "Baseline Git ref",
+            },
+            CliFieldSpec {
+                path: "to_ref",
+                kind: "string",
+                optional: false,
+                description: "Target Git ref or 'WORKTREE'",
+            },
+            CliFieldSpec {
+                path: "diff.added_nodes",
+                kind: "array",
+                optional: false,
+                description: "Added node locators",
+            },
+            CliFieldSpec {
+                path: "diff.removed_nodes",
+                kind: "array",
+                optional: false,
+                description: "Removed node locators",
+            },
+        ],
+        example_jq: "2brain diff /path/to/vault HEAD~1 --json | jq '{from_ref, to_ref, added: (.diff.added_nodes | length)}'",
+    },
+    CliCommandSchema {
+        command: "outcomes status",
+        payload_schema_version: None,
+        root_kind: "object",
+        top_level_keys: &["root", "enabled", "live_records", "total_bytes"],
+        optional_top_level_keys: &[],
+        key_paths: &[
+            CliFieldSpec {
+                path: "enabled",
+                kind: "boolean",
+                optional: false,
+                description: "Whether the durable outcome registry is enabled",
+            },
+            CliFieldSpec {
+                path: "live_records",
+                kind: "integer",
+                optional: false,
+                description: "Active outcome record count",
+            },
+            CliFieldSpec {
+                path: "total_bytes",
+                kind: "integer",
+                optional: false,
+                description: "Total registry byte size",
+            },
+        ],
+        example_jq: "2brain outcomes status /path/to/vault --json | jq '{enabled, live_records}'",
+    },
+    CliCommandSchema {
+        command: "backup",
+        payload_schema_version: Some("2brain.backup/v1"),
+        root_kind: "object",
+        top_level_keys: &[
+            "workspace",
+            "output_dir",
+            "schema_version",
+            "file_count",
+            "total_bytes",
+            "manifest_digest",
+        ],
+        optional_top_level_keys: &[],
+        key_paths: &[
+            CliFieldSpec {
+                path: "schema_version",
+                kind: "string",
+                optional: false,
+                description: "Backup manifest schema version",
+            },
+            CliFieldSpec {
+                path: "file_count",
+                kind: "integer",
+                optional: false,
+                description: "Backed-up regular file count",
+            },
+            CliFieldSpec {
+                path: "manifest_digest",
+                kind: "string",
+                optional: false,
+                description: "SHA-256 hex digest of manifest.sha256.json",
+            },
+        ],
+        example_jq: "2brain backup /path/to/vault --out /tmp/bak --json | jq '{file_count, manifest_digest}'",
+    },
+    CliCommandSchema {
+        command: "restore",
+        payload_schema_version: None,
+        root_kind: "object",
+        top_level_keys: &[
+            "backup_dir",
+            "target_dir",
+            "manifest_digest",
+            "restored_files",
+            "restored_bytes",
+            "verified_workspace_files",
+            "verified_workspace_types",
+            "verified_workspace_diagnostics",
+        ],
+        optional_top_level_keys: &[],
+        key_paths: &[
+            CliFieldSpec {
+                path: "restored_files",
+                kind: "integer",
+                optional: false,
+                description: "Restored regular file count",
+            },
+            CliFieldSpec {
+                path: "verified_workspace_files",
+                kind: "integer",
+                optional: false,
+                description: "Verified markdown notes loaded from restored workspace",
+            },
+        ],
+        example_jq: "2brain restore /tmp/bak --to /tmp/restored --json | jq '{restored_files, verified_workspace_files}'",
+    },
+    CliCommandSchema {
+        command: "task create",
+        payload_schema_version: Some("2brain.task-packet/v1"),
+        root_kind: "object",
+        top_level_keys: &[
+            "schema_version",
+            "task_id",
+            "revision",
+            "title",
+            "status",
+            "criterion_revision",
+            "scope_repos",
+            "obligations",
+            "budget",
+            "completed_steps",
+            "unchecked_steps",
+            "rejected_routes",
+            "pending_operations",
+            "evidence_digests",
+            "updated_by",
+            "updated_unix",
+        ],
+        optional_top_level_keys: &[],
+        key_paths: &[
+            CliFieldSpec {
+                path: "schema_version",
+                kind: "string",
+                optional: false,
+                description: "TaskPacket schema ('2brain.task-packet/v1')",
+            },
+            CliFieldSpec {
+                path: "task_id",
+                kind: "string",
+                optional: false,
+                description: "Stable task identifier",
+            },
+            CliFieldSpec {
+                path: "revision",
+                kind: "integer",
+                optional: false,
+                description: "Monotonic CAS revision number",
+            },
+            CliFieldSpec {
+                path: "status",
+                kind: "string",
+                optional: false,
+                description: "Task lifecycle state",
+            },
+        ],
+        example_jq: "2brain task create /path/to/vault --id t1 --title 'Audit' --json | jq '{task_id, revision, status}'",
+    },
+    CliCommandSchema {
+        command: "task show",
+        payload_schema_version: Some("2brain.task-packet/v1"),
+        root_kind: "object",
+        top_level_keys: &[
+            "schema_version",
+            "task_id",
+            "revision",
+            "title",
+            "status",
+            "criterion_revision",
+            "scope_repos",
+            "obligations",
+            "budget",
+            "completed_steps",
+            "unchecked_steps",
+            "rejected_routes",
+            "pending_operations",
+            "evidence_digests",
+            "updated_by",
+            "updated_unix",
+        ],
+        optional_top_level_keys: &[],
+        key_paths: &[
+            CliFieldSpec {
+                path: "task_id",
+                kind: "string",
+                optional: false,
+                description: "Task identifier",
+            },
+            CliFieldSpec {
+                path: "revision",
+                kind: "integer",
+                optional: false,
+                description: "Current CAS revision",
+            },
+            CliFieldSpec {
+                path: "budget.spent_actions",
+                kind: "integer",
+                optional: false,
+                description: "Spent action count",
+            },
+        ],
+        example_jq: "2brain task show /path/to/vault t1 --json | jq '{task_id, revision, status, budget}'",
+    },
+    CliCommandSchema {
+        command: "task list",
+        payload_schema_version: None,
+        root_kind: "array",
+        top_level_keys: &[],
+        optional_top_level_keys: &[],
+        key_paths: &[
+            CliFieldSpec {
+                path: "[].task_id",
+                kind: "string",
+                optional: true,
+                description: "Task identifier of each listed TaskPacket",
+            },
+            CliFieldSpec {
+                path: "[].status",
+                kind: "string",
+                optional: true,
+                description: "Task status of each listed TaskPacket",
+            },
+        ],
+        example_jq: "2brain task list /path/to/vault --json | jq 'map({task_id, revision, status})'",
+    },
+    CliCommandSchema {
+        command: "task checkpoint",
+        payload_schema_version: Some("2brain.task-packet/v1"),
+        root_kind: "object",
+        top_level_keys: &[
+            "schema_version",
+            "task_id",
+            "revision",
+            "title",
+            "status",
+            "criterion_revision",
+            "scope_repos",
+            "obligations",
+            "budget",
+            "completed_steps",
+            "unchecked_steps",
+            "rejected_routes",
+            "pending_operations",
+            "evidence_digests",
+            "updated_by",
+            "updated_unix",
+        ],
+        optional_top_level_keys: &[],
+        key_paths: &[
+            CliFieldSpec {
+                path: "task_id",
+                kind: "string",
+                optional: false,
+                description: "Checkpointed task identifier",
+            },
+            CliFieldSpec {
+                path: "revision",
+                kind: "integer",
+                optional: false,
+                description: "Incremented CAS revision",
+            },
+        ],
+        example_jq: "2brain task checkpoint /path/to/vault --expected-revision 1 --packet pkt.json --json | jq '{task_id, revision}'",
+    },
+    CliCommandSchema {
+        command: "task next-step",
+        payload_schema_version: Some("2brain.investigation-step/v1"),
+        root_kind: "object",
+        top_level_keys: &[
+            "schema_version",
+            "task_id",
+            "task_revision",
+            "source_generation",
+            "decision",
+            "active_obligations",
+            "unmet_obligations",
+            "budget",
+        ],
+        optional_top_level_keys: &["route", "fingerprint", "stop_reason"],
+        key_paths: &[
+            CliFieldSpec {
+                path: "schema_version",
+                kind: "string",
+                optional: false,
+                description: "Investigation step schema ('2brain.investigation-step/v1')",
+            },
+            CliFieldSpec {
+                path: "decision",
+                kind: "string",
+                optional: false,
+                description: "'execute' or 'stop'",
+            },
+            CliFieldSpec {
+                path: "unmet_obligations",
+                kind: "array",
+                optional: false,
+                description: "Remaining unresolved obligations",
+            },
+        ],
+        example_jq: "2brain task next-step /path/to/vault t1 --candidates c.json --json | jq '{decision, route, stop_reason}'",
+    },
+    CliCommandSchema {
+        command: "procedure run",
+        payload_schema_version: Some("2brain.run-receipt/v1"),
+        root_kind: "object",
+        top_level_keys: &[
+            "schema_version",
+            "procedure_id",
+            "dry_run",
+            "operation_outcome",
+            "postcondition_outcome",
+            "verified_success",
+            "steps",
+            "postconditions",
+            "receipt_sha256",
+        ],
+        optional_top_level_keys: &[],
+        key_paths: &[
+            CliFieldSpec {
+                path: "schema_version",
+                kind: "string",
+                optional: false,
+                description: "RunReceipt schema ('2brain.run-receipt/v1')",
+            },
+            CliFieldSpec {
+                path: "operation_outcome",
+                kind: "string",
+                optional: false,
+                description: "'committed', 'preview', 'failed', or 'unknown'",
+            },
+            CliFieldSpec {
+                path: "verified_success",
+                kind: "boolean",
+                optional: false,
+                description: "True iff committed and all postconditions verified",
+            },
+        ],
+        example_jq: "2brain procedure run /path/to/vault proc.json --dry-run --json | jq '{procedure_id, operation_outcome, verified_success}'",
+    },
+    CliCommandSchema {
+        command: "experiment evaluate-lesson",
+        payload_schema_version: Some("2brain.experience-promotion/v1"),
+        root_kind: "object",
+        top_level_keys: &[
+            "schema_version",
+            "lesson_id",
+            "scope_label",
+            "verdict",
+            "rollback_ref",
+            "excluded_training_observations",
+            "paired_holdout_tasks",
+            "holdout_families",
+            "no_memory_rate",
+            "raw_episode_rate",
+            "candidate_rate",
+            "gain_vs_no_memory",
+            "gain_vs_raw_episode",
+            "token_overhead_ratio",
+            "reasons",
+        ],
+        optional_top_level_keys: &[],
+        key_paths: &[
+            CliFieldSpec {
+                path: "schema_version",
+                kind: "string",
+                optional: false,
+                description: "Promotion evaluation schema ('2brain.experience-promotion/v1')",
+            },
+            CliFieldSpec {
+                path: "verdict",
+                kind: "string",
+                optional: false,
+                description: "'promote', 'reject', or 'inconclusive'",
+            },
+        ],
+        example_jq: "2brain experiment evaluate-lesson lesson.json --json | jq '{lesson_id, verdict, reasons}'",
+    },
+    CliCommandSchema {
+        command: "experiment evaluate-arm",
+        payload_schema_version: Some("2brain.experiment-eval/v1"),
+        root_kind: "object",
+        top_level_keys: &[
+            "schema_version",
+            "experiment_id",
+            "arm_name",
+            "rollback_ref",
+            "verdict",
+            "task_count",
+            "families",
+            "baseline_fulfillment_rate",
+            "candidate_fulfillment_rate",
+            "utility_gain",
+            "baseline_mean_rank",
+            "candidate_mean_rank",
+            "token_overhead_ratio",
+            "null_z_score",
+            "notes",
+        ],
+        optional_top_level_keys: &[
+            "rank_delta",
+            "baseline_mean_ndcg",
+            "candidate_mean_ndcg",
+            "ndcg_delta",
+        ],
+        key_paths: &[
+            CliFieldSpec {
+                path: "schema_version",
+                kind: "string",
+                optional: false,
+                description: "Experiment evaluation schema ('2brain.experiment-eval/v1')",
+            },
+            CliFieldSpec {
+                path: "verdict",
+                kind: "string",
+                optional: false,
+                description: "'promote_candidate', 'retain_baseline', or 'inconclusive'",
+            },
+            CliFieldSpec {
+                path: "rank_delta",
+                kind: "number",
+                optional: true,
+                description: "Candidate minus baseline mean rank score",
+            },
+            CliFieldSpec {
+                path: "ndcg_delta",
+                kind: "number",
+                optional: true,
+                description: "Candidate minus baseline mean NDCG (when paired NDCG provided)",
+            },
+        ],
+        example_jq: "2brain experiment evaluate-arm arm.json --json | jq '{verdict, utility_gain, rank_delta, ndcg_delta}'",
+    },
+    CliCommandSchema {
+        command: "experiment ppr",
+        payload_schema_version: None,
+        root_kind: "object",
+        top_level_keys: &[
+            "diagnostic_only",
+            "residual_definition",
+            "damping",
+            "tolerance",
+            "max_iterations",
+            "iterations_run",
+            "final_residual",
+            "stop_reason",
+            "unique_seed_origins",
+            "unverified_seed_origins",
+            "ranked",
+        ],
+        optional_top_level_keys: &[],
+        key_paths: &[
+            CliFieldSpec {
+                path: "diagnostic_only",
+                kind: "boolean",
+                optional: false,
+                description: "Always true (convergence is diagnostic, not semantic proof)",
+            },
+            CliFieldSpec {
+                path: "stop_reason",
+                kind: "string|object",
+                optional: false,
+                description: "Solver termination reason",
+            },
+            CliFieldSpec {
+                path: "ranked",
+                kind: "array",
+                optional: false,
+                description: "Top-K ranked PPR entries",
+            },
+        ],
+        example_jq: "2brain experiment ppr /path/to/vault --seed a.md --json | jq '{stop_reason, top: .ranked[:5]}'",
+    },
+    CliCommandSchema {
+        command: "experiment hybrid-eval",
+        payload_schema_version: None,
+        root_kind: "object",
+        top_level_keys: &[
+            "feature",
+            "dim",
+            "auto_alpha",
+            "vocab_len",
+            "docs_indexed",
+            "vector_build_ms",
+            "estimated_ram_bytes",
+            "max_ram_bytes",
+            "baseline_mean_query_us",
+            "candidate_mean_query_us",
+            "policy",
+            "outcomes",
+            "evaluation",
+        ],
+        optional_top_level_keys: &[],
+        key_paths: &[
+            CliFieldSpec {
+                path: "evaluation.verdict",
+                kind: "string",
+                optional: false,
+                description: "Strict G5 verdict ('promote_candidate', 'retain_baseline', 'inconclusive')",
+            },
+            CliFieldSpec {
+                path: "evaluation.rank_delta",
+                kind: "number",
+                optional: true,
+                description: "Candidate minus baseline MRR@K delta (present when task_count >= 1)",
+            },
+            CliFieldSpec {
+                path: "evaluation.ndcg_delta",
+                kind: "number",
+                optional: true,
+                description: "Candidate minus baseline NDCG@K delta (present when task_count >= 1)",
+            },
+            CliFieldSpec {
+                path: "estimated_ram_bytes",
+                kind: "integer",
+                optional: false,
+                description: "Combined static model + document vector RAM estimate",
+            },
+        ],
+        example_jq: "2brain experiment hybrid-eval /path/to/vault --suite s.json --json | jq '.evaluation | {verdict, rank_delta, ndcg_delta}'",
+    },
+    CliCommandSchema {
+        command: "experiment context-eval",
+        payload_schema_version: None,
+        root_kind: "object",
+        top_level_keys: &[
+            "feature",
+            "max_notes",
+            "max_chars_per_note",
+            "max_tokens",
+            "bridges_added_total",
+            "baseline_mean_ms",
+            "candidate_mean_ms",
+            "null_z_score",
+            "policy",
+            "outcomes",
+            "evaluation",
+        ],
+        optional_top_level_keys: &[],
+        key_paths: &[
+            CliFieldSpec {
+                path: "evaluation.verdict",
+                kind: "string",
+                optional: false,
+                description: "G5 verdict for context packing comparison",
+            },
+            CliFieldSpec {
+                path: "bridges_added_total",
+                kind: "integer",
+                optional: false,
+                description: "Total PPR bridges injected across tasks",
+            },
+        ],
+        example_jq: "2brain experiment context-eval /path/to/vault --suite s.json --json | jq '.evaluation | {verdict, utility_gain, null_z_score}'",
+    },
+    CliCommandSchema {
+        command: "experiment replay-ranker",
+        payload_schema_version: Some("2brain.ranker-replay/v1"),
+        root_kind: "object",
+        top_level_keys: &[
+            "schema_version",
+            "advisory_only",
+            "auto_applied",
+            "summary",
+            "g5_evaluation",
+            "recommendation",
+            "tasks",
+        ],
+        optional_top_level_keys: &[],
+        key_paths: &[
+            CliFieldSpec {
+                path: "schema_version",
+                kind: "string",
+                optional: false,
+                description: "Replay report schema ('2brain.ranker-replay/v1')",
+            },
+            CliFieldSpec {
+                path: "g5_evaluation.verdict",
+                kind: "string",
+                optional: false,
+                description: "Synchronized G5 verdict",
+            },
+            CliFieldSpec {
+                path: "recommendation.action",
+                kind: "string",
+                optional: false,
+                description: "Advisory action ('recommend_manual_update', 'retain_baseline', 'collect_more_evidence')",
+            },
+            CliFieldSpec {
+                path: "summary.ndcg_delta",
+                kind: "number",
+                optional: false,
+                description: "Mean NDCG@K delta",
+            },
+            CliFieldSpec {
+                path: "summary.mrr_delta",
+                kind: "number",
+                optional: false,
+                description: "Mean MRR@K delta",
+            },
+        ],
+        example_jq: "2brain experiment replay-ranker /path/to/vault --suite s.json --json | jq '{verdict: .g5_evaluation.verdict, action: .recommendation.action, summary}'",
+    },
+    CliCommandSchema {
+        command: "bench",
+        payload_schema_version: None,
+        root_kind: "object",
+        top_level_keys: &[
+            "version",
+            "workspace",
+            "iterations",
+            "counts",
+            "timings_ms",
+            "memory_kib",
+        ],
+        optional_top_level_keys: &[],
+        key_paths: &[
+            CliFieldSpec {
+                path: "counts.files",
+                kind: "integer",
+                optional: false,
+                description: "Indexed markdown files",
+            },
+            CliFieldSpec {
+                path: "memory_kib.vm_hwm",
+                kind: "integer|null",
+                optional: false,
+                description: "Peak resident set size (VmHWM KiB)",
+            },
+        ],
+        example_jq: "2brain bench /path/to/vault --json | jq '{counts, memory_kib}'",
+    },
+    CliCommandSchema {
+        command: "ingest",
+        payload_schema_version: None,
+        root_kind: "object",
+        top_level_keys: &[
+            "ok",
+            "dry_run",
+            "workspace",
+            "repo",
+            "total_drafts",
+            "admitted",
+            "rejected",
+            "written",
+            "conversion_errors",
+            "write_errors",
+            "reports",
+        ],
+        optional_top_level_keys: &[],
+        key_paths: &[
+            CliFieldSpec {
+                path: "ok",
+                kind: "boolean",
+                optional: false,
+                description: "True when all drafts admitted and committed (or previewed)",
+            },
+            CliFieldSpec {
+                path: "admitted",
+                kind: "integer",
+                optional: false,
+                description: "Number of admitted note drafts",
+            },
+            CliFieldSpec {
+                path: "rejected",
+                kind: "integer",
+                optional: false,
+                description: "Number of rejected note drafts",
+            },
+        ],
+        example_jq: "2brain ingest /path/to/vault a.md --dry-run --json | jq '{ok, admitted, rejected}'",
+    },
+    CliCommandSchema {
+        command: "enrich plan",
+        payload_schema_version: None,
+        root_kind: "object",
+        top_level_keys: &[
+            "model",
+            "prompt_version",
+            "total_notes",
+            "cached_hits",
+            "pending_misses",
+            "already_enriched",
+            "empty_body",
+            "items",
+        ],
+        optional_top_level_keys: &[],
+        key_paths: &[
+            CliFieldSpec {
+                path: "total_notes",
+                kind: "integer",
+                optional: false,
+                description: "Total notes evaluated in plan",
+            },
+            CliFieldSpec {
+                path: "pending_misses",
+                kind: "integer",
+                optional: false,
+                description: "Notes missing cached enrichment",
+            },
+        ],
+        example_jq: "2brain enrich plan /path/to/vault --cache c.jsonl --json | jq '{total_notes, cached_hits, pending_misses}'",
+    },
+    CliCommandSchema {
+        command: "enrich heuristic",
+        payload_schema_version: None,
+        root_kind: "object",
+        top_level_keys: &[
+            "cache",
+            "model",
+            "prompt_version",
+            "generated",
+            "cache_hits",
+            "total_cache_entries",
+        ],
+        optional_top_level_keys: &[],
+        key_paths: &[
+            CliFieldSpec {
+                path: "generated",
+                kind: "integer",
+                optional: false,
+                description: "Newly generated heuristic cache entries",
+            },
+            CliFieldSpec {
+                path: "total_cache_entries",
+                kind: "integer",
+                optional: false,
+                description: "Total records persisted in cache JSONL",
+            },
+        ],
+        example_jq: "2brain enrich heuristic /path/to/vault --cache c.jsonl --json | jq '{generated, total_cache_entries}'",
+    },
+    CliCommandSchema {
+        command: "enrich apply",
+        payload_schema_version: None,
+        root_kind: "object",
+        top_level_keys: &[
+            "ok",
+            "dry_run",
+            "model",
+            "prompt_version",
+            "planned_writes",
+            "written",
+            "skipped_unchanged",
+            "skipped_already_enriched",
+            "skipped_missing_cache",
+            "errors",
+        ],
+        optional_top_level_keys: &[],
+        key_paths: &[
+            CliFieldSpec {
+                path: "ok",
+                kind: "boolean",
+                optional: false,
+                description: "True when apply/preview completed with zero errors",
+            },
+            CliFieldSpec {
+                path: "planned_writes",
+                kind: "integer",
+                optional: false,
+                description: "Notes scheduled for frontmatter splicing",
+            },
+        ],
+        example_jq: "2brain enrich apply /path/to/vault --cache c.jsonl --dry-run --json | jq '{ok, planned_writes, written}'",
+    },
+    CliCommandSchema {
+        command: "enrich evaluate",
+        payload_schema_version: None,
+        root_kind: "object",
+        top_level_keys: &[
+            "enriched_notes_in_simulation",
+            "policy",
+            "outcomes",
+            "evaluation",
+        ],
+        optional_top_level_keys: &[],
+        key_paths: &[
+            CliFieldSpec {
+                path: "enriched_notes_in_simulation",
+                kind: "integer",
+                optional: false,
+                description: "Count of notes enriched in simulated candidate index",
+            },
+            CliFieldSpec {
+                path: "evaluation.verdict",
+                kind: "string",
+                optional: false,
+                description: "Strict G5 verdict",
+            },
+        ],
+        example_jq: "2brain enrich evaluate /path/to/vault --cache c.jsonl --suite s.json --json | jq '.evaluation | {verdict, utility_gain, rank_delta}'",
+    },
+    CliCommandSchema {
+        command: "schema",
+        payload_schema_version: Some(CLI_SCHEMA_VERSION),
+        root_kind: "object",
+        top_level_keys: &["schema_version", "commands"],
+        optional_top_level_keys: &[],
+        key_paths: &[
+            CliFieldSpec {
+                path: "schema_version",
+                kind: "string",
+                optional: false,
+                description: "CLI schema introspection version ('2brain.cli-schema/v1')",
+            },
+            CliFieldSpec {
+                path: "commands",
+                kind: "array",
+                optional: false,
+                description: "Declarative list of JSON-capable CLI command schemas",
+            },
+        ],
+        example_jq: "2brain schema --json | jq '.commands | map(.command)'",
+    },
+];
+
+/// Normalize user command selector tokens (e.g. `["experiment", "replay-ranker"]`,
+/// `["experiment/replay-ranker"]`, or `["experiment:replay-ranker"]`) into canonical
+/// space-separated lowercase form.
+#[must_use]
+pub fn normalize_command_selector(tokens: &[String]) -> String {
+    tokens
+        .iter()
+        .flat_map(|t| t.split([' ', '/', ':']))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[must_use]
+pub fn find_command_schema(selector: &str) -> Option<&'static CliCommandSchema> {
+    CLI_SCHEMAS.iter().find(|s| s.command == selector)
+}
+
+pub fn run_schema_command(command: &[String], as_json: bool) {
+    if command.is_empty() {
+        if as_json {
+            let payload = serde_json::json!({
+                "schema_version": CLI_SCHEMA_VERSION,
+                "commands": CLI_SCHEMAS,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload).expect("json serialization")
+            );
+        } else {
+            println!("2brain CLI JSON schemas ({CLI_SCHEMA_VERSION})");
+            println!(
+                "  {:<28} {:<30} {:<8} TOP-LEVEL KEYS",
+                "COMMAND", "PAYLOAD SCHEMA", "ROOT"
+            );
+            for s in CLI_SCHEMAS {
+                println!(
+                    "  {:<28} {:<30} {:<8} {}",
+                    s.command,
+                    s.payload_schema_version.unwrap_or("-"),
+                    s.root_kind,
+                    s.top_level_keys.join(", ")
+                );
+            }
+            println!(
+                "\nTip: run `2brain schema <command>` (e.g. `2brain schema doctor`) for detailed JSON contract."
+            );
+        }
+        return;
+    }
+
+    let normalized = normalize_command_selector(command);
+    let Some(spec) = find_command_schema(&normalized) else {
+        let available: Vec<&str> = CLI_SCHEMAS.iter().map(|s| s.command).collect();
+        eprintln!(
+            "error: unknown schema command '{normalized}'\navailable commands: {}",
+            available.join(", ")
+        );
+        std::process::exit(2);
+    };
+
+    let payload = serde_json::json!({
+        "schema_version": CLI_SCHEMA_VERSION,
+        "command": spec.command,
+        "payload_schema_version": spec.payload_schema_version,
+        "root_kind": spec.root_kind,
+        "top_level_keys": spec.top_level_keys,
+        "optional_top_level_keys": spec.optional_top_level_keys,
+        "key_paths": spec.key_paths,
+        "example_jq": spec.example_jq,
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&payload).expect("json serialization")
+    );
+}

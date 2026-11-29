@@ -521,6 +521,8 @@ pub fn run_enrich_command(command: EnrichCommand) {
                     candidate_critical_violation: c_crit,
                     baseline_rank_score: b_rr,
                     candidate_rank_score: c_rr,
+                    baseline_ndcg: None,
+                    candidate_ndcg: None,
                     baseline_tokens: b_tok,
                     candidate_tokens: c_tok,
                 });
@@ -535,6 +537,8 @@ pub fn run_enrich_command(command: EnrichCommand) {
                 min_utility_gain: parsed_suite.min_utility_gain,
                 max_token_overhead_ratio: parsed_suite.max_token_overhead_ratio,
                 min_null_z_score: None,
+                reject_rank_regression: parsed_suite.reject_rank_regression,
+                require_positive_lift: parsed_suite.require_positive_lift,
             };
             let evaluation = evaluate_paired_experiment(&policy, &outcomes, None);
 

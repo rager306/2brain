@@ -490,7 +490,8 @@ fn explicit_schema_for(name: &str) -> Option<Value> {
         "tb_wakeup" => json!({
             "type": "object",
             "properties": {
-                "max_tokens": { "type": "integer", "minimum": 128, "maximum": 4000, "default": 500 }
+                "max_tokens": { "type": "integer", "minimum": 128, "maximum": 4000, "default": 500 },
+                "repo": { "type": "string", "description": "Optional repository filter (required under --policy repository restrictions)." }
             }
         }),
         "tb_analyze_topology" => json!({
