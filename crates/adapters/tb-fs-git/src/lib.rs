@@ -1012,6 +1012,104 @@ impl WorkspaceStore for FsWorkspaceStore {
         }
         Ok(all_commits)
     }
+
+    fn load_git_renames(
+        &self,
+        repo_filter: Option<&str>,
+        max_commits: usize,
+    ) -> Result<Vec<Vec<(Locator, Locator)>>, StoreError> {
+        let cap = max_commits.clamp(1, 2000);
+        let limit_arg = cap.to_string();
+        let mut commits: Vec<Vec<(Locator, Locator)>> = Vec::new();
+        let repo_names: Vec<String> = self
+            .members
+            .read()
+            .map(|guard| {
+                guard
+                    .keys()
+                    .filter(|r| repo_filter.is_none_or(|allowed| r.as_str() == allowed))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        for repo in &repo_names {
+            let Ok(canonical_root) = self.root_for(repo) else {
+                continue;
+            };
+            // NUL-delimited `--name-status -z` with `--pretty=format:__2BRAIN_COMMIT__` preserves
+            // exact per-commit boundaries so simultaneous same-commit shifts/swaps never collapse
+            // into false transitive chains, while `--relative -- .` confines history to this repo.
+            let Ok(out) = Command::new("git")
+                .arg("-C")
+                .arg(&canonical_root)
+                .args([
+                    "-c",
+                    "core.quotepath=false",
+                    "log",
+                    "--no-merges",
+                    "--diff-filter=R",
+                    "-M",
+                    "--name-status",
+                    "-z",
+                    "--relative",
+                    "--pretty=format:__2BRAIN_COMMIT__",
+                    "-n",
+                    &limit_arg,
+                    "--",
+                    ".",
+                ])
+                .output()
+            else {
+                continue;
+            };
+            if !out.status.success() {
+                continue;
+            }
+            let mut current: Vec<(Locator, Locator)> = Vec::new();
+            let mut iter = out.stdout.split(|&b| b == 0);
+            while let Some(raw_token) = iter.next() {
+                let token = String::from_utf8_lossy(raw_token);
+                let mut trimmed = token.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                // `--pretty=format:__2BRAIN_COMMIT__` followed by `-z` prefixes the first status
+                // of a commit as `__2BRAIN_COMMIT__\nR100` (with no NUL between marker and status).
+                while let Some(rest) = trimmed.strip_prefix("__2BRAIN_COMMIT__") {
+                    if !current.is_empty() {
+                        commits.push(std::mem::take(&mut current));
+                    }
+                    trimmed = rest.trim_start();
+                }
+                if trimmed.starts_with('R') {
+                    let Some(raw_old) = iter.next() else {
+                        break;
+                    };
+                    let Some(raw_new) = iter.next() else {
+                        break;
+                    };
+                    let Ok(old_path) = std::str::from_utf8(raw_old) else {
+                        continue;
+                    };
+                    let Ok(new_path) = std::str::from_utf8(raw_new) else {
+                        continue;
+                    };
+                    if !old_path.ends_with(".md") || !new_path.ends_with(".md") {
+                        continue;
+                    }
+                    if let (Ok(old_loc), Ok(new_loc)) =
+                        (Locator::new(repo, old_path), Locator::new(repo, new_path))
+                    {
+                        current.push((old_loc, new_loc));
+                    }
+                }
+            }
+            if !current.is_empty() {
+                commits.push(current);
+            }
+        }
+        Ok(commits)
+    }
 }
 
 fn parse_review_decisions_strict(

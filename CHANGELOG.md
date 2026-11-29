@@ -2,6 +2,17 @@
 
 All notable changes to `2brain` (clean-room MIT single-binary typed knowledge graph and MCP 2.0 server) are documented in this file.
 
+## [v0.5.7] - 2026-11-29
+
+### Highlights
+- **Wave 14A — `2brain doctor` & MCP `tb_doctor` (`tb-cognition`, `tb-fs-git`, `tb-journal`, `tb-app`, `tb-mcp`, `two-brain`):**
+  - Added pure-domain `tb-cognition::doctor` (`0` I/O, Miri-clean) implementing the versioned `2brain.doctor/v1` structured check contract (`PASS | WARN | ERROR | SKIP`), fixed-point DAG `cascade-skip` evaluation with `--limit`-invariant summary counts, 3-tier fix safety (`Manual`, `Safe`, `Unsafe`), 6-class broken-link root-cause classifier (`TemplatePlaceholder`, `GitRenamed`, `CaseOrFolderDrift`, `FuzzyAliasOrMoc`, `BrokenAnchor`, `MissingConcept`), hub-authority-aware fuzzy MOC ranker (`FUZZY_AUTOFIX_MIN_SCORE = 0.85`), heading/`^block-id` anchor-drift probe, and unknown schema-type suggestions.
+  - Added `analyze_fragility_scoped` (`tb-cognition::evolution`) with iterative masked Tarjan articulation/bridge discovery and `extract_claims_scoped` (`tb-app`) so Rule #18 repo-restricted doctor runs never leak cross-repo degrees, member existence oracles, claim relevance counts, or raw `review-decisions.jsonl` parse details.
+  - Added per-commit NUL-delimited offline Git rename history (`FsWorkspaceStore::load_git_renames` using `git log --diff-filter=R -M --name-status -z --pretty=format:__2BRAIN_COMMIT__ --relative -- .`) preserving simultaneous same-commit shifts/swaps, and zero-write `Registry::inspect_readonly` (`tb-journal`) detecting recoverable/executing/corrupt outcome journals without touching `usage.json`.
+  - Built `tb-app::doctor` DAG orchestrator + span-exact `SpeculativeOverlay`-verified `DoctorFixPlan` preserving canonical `[[target[:field][::repo][#anchor][|alias]]]` grammar, skipping YAML inline comments, rejecting YAML breakage or wikilink-count drift, enforcing `--only`/cascade-skip guards and writable-role allowlists, and reporting `AppError::OutcomeUnknown` on multi-repo partial apply failures.
+  - Exposed read-only `tb_doctor` under `--allow-cognitive` and on the `--tools facade` `tb_analyze` router (preserving the default 38-tool read-only baseline), and shipped CLI `2brain doctor [workspace] [--repo] [--only] [--fix] [--unsafe-fixes] [--dry-run] [--strict] [--limit] [--audit-log] [--json]` with TOCTOU-free host checks (`env/daemon-socket`, `env/legacy-drift`, `journals/outcome-registry`, `journals/audit-log`), honest post-fix rescan, and POSIX exit codes `0/1/2`.
+  - Documented Wave 14A defect classes as Rule #30 in `CODING_STANDARDS.md`.
+
 ## [v0.5.6] - 2026-11-29
 
 ### Highlights

@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Condvar, Mutex};
 
 pub mod context;
+pub mod doctor;
 pub mod enrich;
 pub mod ingest;
 pub mod mutations;
@@ -15,6 +16,11 @@ pub mod overlay;
 pub mod procedures;
 pub mod search_doc;
 pub use context::{ContextOptions, ContextStrategy};
+pub use doctor::{
+    DoctorApplyResult, DoctorFixEdit, DoctorFixPlan, DoctorOptions, DoctorRunOutput,
+    HOST_CHECK_IDS, WORKSPACE_CHECK_IDS, apply_doctor_fix_plan, build_doctor_fix_plan,
+    filter_matches, run_workspace_doctor, validate_only_filters,
+};
 pub use mutations::{
     BlockTarget, PromoteSource, WorkspaceMemberAction, validate_block_id, validate_member_role,
     validate_slug,
@@ -300,6 +306,17 @@ pub trait WorkspaceStore: Send + Sync {
         _repo_filter: Option<&str>,
         _max_commits: usize,
     ) -> Result<Vec<Vec<Locator>>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    /// Extract bounded offline Git rename pairs grouped per commit (ordered newest-first)
+    /// via `git log --diff-filter=R -M --name-status -z --relative -- .` (Rule #18 repo-scoped).
+    /// Non-Git workspaces return `Ok(Vec::new())`.
+    fn load_git_renames(
+        &self,
+        _repo_filter: Option<&str>,
+        _max_commits: usize,
+    ) -> Result<Vec<Vec<(Locator, Locator)>>, StoreError> {
         Ok(Vec::new())
     }
 }
@@ -2500,6 +2517,53 @@ impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
                 self.blast_radius(&loc, max_hops, scope_repo, limit)
             }
             "health_grade" => self.health_grade(opt_str("repo")),
+            "doctor" => {
+                let only = match args.get("only") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(Value::String(s)) => {
+                        let t = s.trim();
+                        if t.is_empty() {
+                            return Err(AppError::InvalidArguments(
+                                "'only' must not be empty or whitespace".into(),
+                            ));
+                        }
+                        vec![t.to_owned()]
+                    }
+                    Some(Value::Array(arr)) => {
+                        let mut out = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            let Some(s) = item.as_str() else {
+                                return Err(AppError::InvalidArguments(
+                                    "'only' entries must be strings".into(),
+                                ));
+                            };
+                            let t = s.trim();
+                            if t.is_empty() {
+                                return Err(AppError::InvalidArguments(
+                                    "'only' must not contain empty entries".into(),
+                                ));
+                            }
+                            out.push(t.to_owned());
+                        }
+                        out
+                    }
+                    Some(_) => {
+                        return Err(AppError::InvalidArguments(
+                            "'only' must be a string or array of strings".into(),
+                        ));
+                    }
+                };
+                self.doctor(DoctorOptions {
+                    repo_filter: opt_str("repo").map(str::to_owned),
+                    only,
+                    strict: args.get("strict").and_then(Value::as_bool).unwrap_or(false),
+                    limit: opt_usize("limit", 50).clamp(1, 500),
+                    include_git_renames: args
+                        .get("include_git_renames")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true),
+                })
+            }
             "diff_graphs" => self.diff_graphs(
                 req_str("from_ref")?,
                 opt_str("to_ref"),
@@ -3113,8 +3177,19 @@ pub fn snapshot_node_meta(snap: &VaultSnapshot) -> Vec<SnapshotNodeMeta> {
 /// Extract normalized `D03`/`R14` [`ClaimRecord`]s from a [`VaultSnapshot`].
 #[must_use]
 pub fn extract_claims(snap: &VaultSnapshot) -> Vec<ClaimRecord> {
+    extract_claims_scoped(snap, None)
+}
+
+/// Extract normalized claims from `snap`, strictly confined to `repo_filter` BEFORE
+/// resolving `supersedes`/`conflicts_with` and evaluating `is_claim_relevant` (Rule #18).
+pub fn extract_claims_scoped(snap: &VaultSnapshot, repo_filter: Option<&str>) -> Vec<ClaimRecord> {
     let mut claims = Vec::new();
     for f in snap.files.values() {
+        if let Some(allowed) = repo_filter
+            && f.locator.repo != allowed
+        {
+            continue;
+        }
         let fm = f.doc.frontmatter.as_ref();
         let kind = f.declared_type.clone().or_else(|| {
             fm.and_then(|m| m.get("kind"))
@@ -3162,7 +3237,7 @@ pub fn extract_claims(snap: &VaultSnapshot) -> Vec<ClaimRecord> {
             .map(str::to_owned);
 
         let mut ambiguous_references = Vec::new();
-        let supersedes = fm
+        let mut supersedes = fm
             .and_then(|m| m.get("supersedes"))
             .map(|v| {
                 resolve_fm_targets(
@@ -3174,7 +3249,7 @@ pub fn extract_claims(snap: &VaultSnapshot) -> Vec<ClaimRecord> {
                 )
             })
             .unwrap_or_default();
-        let conflicts_with = fm
+        let mut conflicts_with = fm
             .and_then(|m| m.get("conflicts_with"))
             .map(|v| {
                 resolve_fm_targets(
@@ -3186,6 +3261,14 @@ pub fn extract_claims(snap: &VaultSnapshot) -> Vec<ClaimRecord> {
                 )
             })
             .unwrap_or_default();
+        if let Some(allowed) = repo_filter {
+            supersedes.retain(|l| l.repo == allowed);
+            conflicts_with.retain(|l| l.repo == allowed);
+            for amb in &mut ambiguous_references {
+                amb.candidates.retain(|l| l.repo == allowed);
+            }
+            ambiguous_references.retain(|amb| !amb.candidates.is_empty());
+        }
 
         let relevant = is_claim_relevant(
             kind.as_deref(),

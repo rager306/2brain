@@ -186,6 +186,7 @@ fn is_cognitive_tool(name: &str) -> bool {
             | "tb_fragility_report"
             | "tb_blast_radius"
             | "tb_health_grade"
+            | "tb_doctor"
             | "tb_diff_graphs"
             | "tb_record_decision"
             | "tb_list_decisions"
@@ -1391,6 +1392,7 @@ impl TwoBrainMcp {
             | "tb_audit_contradictions"
             | "tb_fragility_report"
             | "tb_health_grade"
+            | "tb_doctor"
             | "tb_diff_graphs"
             | "tb_list_decisions"
             | "tb_record_feedback" => {
@@ -3205,6 +3207,10 @@ fn build_tool_catalog(policy: &LaunchPolicy) -> Vec<Tool> {
                 "Analyze articulation-point hub fragility and recommend overloaded MOC map+satellite splits.",
             ),
             make_tool(
+                "tb_doctor",
+                "Run read-only DAG workspace diagnostics (config, schema, 6-class broken-link root causes, anchor drift, descriptions, graph health) with 2brain.doctor/v1 schema.",
+            ),
+            make_tool(
                 "tb_diff_graphs",
                 "Compare two Git snapshots (G(T1) -> G(T2)) for topological drift and Change-Driven Decay.",
             ),
@@ -3297,8 +3303,9 @@ mod tests {
             allow_cognitive: true,
             ..LaunchPolicy::default()
         });
-        assert_eq!(cognitive.len(), 48);
+        assert_eq!(cognitive.len(), 49);
         assert!(cognitive.iter().any(|t| t.name.as_ref() == "tb_wakeup"));
+        assert!(cognitive.iter().any(|t| t.name.as_ref() == "tb_doctor"));
 
         let full_schema_cat = build_tool_catalog(&LaunchPolicy {
             full_schemas: true,
@@ -4386,5 +4393,78 @@ mod tests {
         assert_eq!(s["context_etag_credits"], json!(1));
         assert_eq!(s["repeat_hits_uncapped"], json!(2));
         assert!(s["credited_saved_tokens"].as_u64().unwrap() > 500);
+    }
+
+    #[test]
+    fn tb_doctor_requires_cognitive_grant_works_via_facade_and_enforces_repo_isolation() {
+        let mut snap = VaultSnapshot::empty();
+        for repo in ["public", "secret"] {
+            snap.members.insert(
+                repo.to_owned(),
+                tb_app::MemberMeta {
+                    repo: repo.to_owned(),
+                    root: format!("/tmp/{repo}"),
+                    role: "own".to_owned(),
+                    deps: Vec::new(),
+                },
+            );
+        }
+
+        let app = Arc::new(App::new(DummyStore, snap));
+        // 1. Default read-only policy preserves 38-tool baseline and rejects tb_doctor.
+        let ro_mcp = TwoBrainMcp::new(
+            Arc::clone(&app) as Arc<dyn AppDispatcher>,
+            LaunchPolicy::default(),
+        );
+        assert_eq!(ro_mcp.tools.len(), 38);
+        assert_eq!(
+            ro_mcp
+                .dispatch_entrypoint("tb_doctor", &Map::new())
+                .is_error,
+            Some(true)
+        );
+
+        // 2. Facade + allow_cognitive + repo revocation enforces Rule #18 on tb_doctor.
+        let pol = LaunchPolicy {
+            allow_cognitive: true,
+            facade_mode: true,
+            egress: Some(EgressPolicy {
+                revoked_repos: vec!["secret".to_owned()],
+                ..EgressPolicy::default()
+            }),
+            ..LaunchPolicy::default()
+        };
+        let mcp = TwoBrainMcp::new(app, pol);
+
+        // Missing repo fails closed under repo restrictions.
+        let mut missing_repo = Map::new();
+        missing_repo.insert("action".into(), json!("doctor"));
+        missing_repo.insert("args".into(), json!({}));
+        assert_eq!(
+            mcp.dispatch_entrypoint("tb_analyze", &missing_repo)
+                .is_error,
+            Some(true)
+        );
+
+        // Revoked repo fails closed.
+        let mut revoked_call = Map::new();
+        revoked_call.insert("action".into(), json!("doctor"));
+        revoked_call.insert("args".into(), json!({ "repo": "secret" }));
+        assert_eq!(
+            mcp.dispatch_entrypoint("tb_analyze", &revoked_call)
+                .is_error,
+            Some(true)
+        );
+
+        // Allowed repo succeeds and returns valid 2brain.doctor/v1 scoped report.
+        let mut ok_call = Map::new();
+        ok_call.insert("action".into(), json!("doctor"));
+        ok_call.insert("args".into(), json!({ "repo": "public" }));
+        let res = mcp.dispatch_entrypoint("tb_analyze", &ok_call);
+        assert_ne!(res.is_error, Some(true));
+        let doc = &res.structured_content.as_ref().unwrap()["doctor"];
+        assert_eq!(doc["schema_version"], json!("2brain.doctor/v1"));
+        assert_eq!(doc["scope_repo"], json!("public"));
+        assert_eq!(doc["summary"]["errored"], json!(0));
     }
 }

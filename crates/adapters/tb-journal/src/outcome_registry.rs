@@ -286,6 +286,16 @@ pub struct OutcomeRecovery {
     pub corrupt: usize,
 }
 
+/// Read-only inspection snapshot of the outcome registry directory (zero disk writes).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct OutcomeInspection {
+    pub live_records: usize,
+    pub total_bytes: u64,
+    pub reserved_recoverable: usize,
+    pub unresolved: usize,
+    pub corrupt: usize,
+}
+
 /// The outcome registry of one engine state root.
 #[derive(Clone, Debug)]
 pub struct Registry {
@@ -606,6 +616,72 @@ impl Registry {
             self.rebuild_usage_index_locked(&lock)?;
         }
         Ok(compacted)
+    }
+
+    /// Inspect all outcome journals and tombstones strictly read-only without acquiring locks,
+    /// modifying `usage.json`, or creating any files on disk.
+    pub fn inspect_readonly(&self) -> Result<OutcomeInspection, RegistryError> {
+        let root = outcomes_dir(&self.root);
+        if !root.exists() {
+            return Ok(OutcomeInspection::default());
+        }
+        let mut report = OutcomeInspection::default();
+        let mut directories = vec![root];
+        while let Some(directory) = directories.pop() {
+            for entry in fs::read_dir(&directory)? {
+                let entry = entry?;
+                let file_type = entry.file_type()?;
+                if file_type.is_symlink() {
+                    report.corrupt += 1;
+                    continue;
+                }
+                if file_type.is_dir() {
+                    directories.push(entry.path());
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let meta = entry.metadata()?;
+                if let Some(stem) = name.strip_suffix(".journal") {
+                    report.live_records += 1;
+                    report.total_bytes = report.total_bytes.saturating_add(meta.len());
+                    let Ok(id) = RequestId::parse(stem) else {
+                        report.corrupt += 1;
+                        continue;
+                    };
+                    let records = match self.read_records(&id) {
+                        Ok(Some(records)) => records,
+                        Ok(None) => {
+                            // Misplaced `.journal` outside its canonical shard directory.
+                            report.corrupt += 1;
+                            continue;
+                        }
+                        Err(RegistryError::Corrupt(_)) => {
+                            report.corrupt += 1;
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    match journal_state(&records) {
+                        Ok(JournalState::Reserved) => report.reserved_recoverable += 1,
+                        Ok(
+                            JournalState::Unknown
+                            | JournalState::Prepared
+                            | JournalState::Executing
+                            | JournalState::Compensating,
+                        ) => report.unresolved += 1,
+                        Ok(
+                            JournalState::Committed
+                            | JournalState::Rejected
+                            | JournalState::Compensated,
+                        ) => {}
+                        Err(_) => report.corrupt += 1,
+                    }
+                } else if name.ends_with(".tombstone") {
+                    report.total_bytes = report.total_bytes.saturating_add(meta.len());
+                }
+            }
+        }
+        Ok(report)
     }
 
     /// Close journals that cannot have started an effect, and count the rest.

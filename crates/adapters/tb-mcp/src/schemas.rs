@@ -460,6 +460,21 @@ pub fn full_schema_for(name: &str) -> Arc<Map<String, Value>> {
                 "async_task": { "type": "boolean" }
             }
         }),
+        "tb_doctor" => json!({
+            "type": "object",
+            "properties": {
+                "repo": { "type": "string", "description": "Optional repository slug (required under repo restrictions)" },
+                "only": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional list of categories (env, journals, config, schema, links, content, graph) or exact check IDs"
+                },
+                "strict": { "type": "boolean", "default": false, "description": "Treat warnings as non-healthy (exit_code=1)" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 50 },
+                "include_git_renames": { "type": "boolean", "default": true },
+                "async_task": { "type": "boolean" }
+            }
+        }),
         "tb_diff_graphs" => json!({
             "type": "object",
             "required": ["from_ref"],

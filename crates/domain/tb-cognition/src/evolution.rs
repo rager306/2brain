@@ -384,24 +384,85 @@ pub fn analyze_fragility(
     kind_by_locator: &BTreeMap<Locator, Option<String>>,
     limit: usize,
 ) -> FragilityReport {
+    analyze_fragility_scoped(graph, kind_by_locator, None, limit)
+}
+
+/// Repo-scoped variant of [`analyze_fragility`] enforcing Rule #18 isolation: when
+/// `repo_filter` is `Some(allowed)`, nodes outside `allowed` are completely masked out before
+/// articulation-point discovery, Brandes betweenness, degree, and fragmentation BFS so revoked
+/// repositories can never influence degrees, counts, or top-`limit` hub selection.
+#[must_use]
+pub fn analyze_fragility_scoped(
+    graph: &TypedLinkGraph,
+    kind_by_locator: &BTreeMap<Locator, Option<String>>,
+    repo_filter: Option<&str>,
+    limit: usize,
+) -> FragilityReport {
     let limit = limit.clamp(1, 200);
-    let shape = graph.shape();
-    let health = graph.health();
-    let bc = brandes_betweenness(graph, None);
     let n = graph.node_count();
+    let masked: Vec<bool> = match repo_filter {
+        Some(allowed) => (0..n)
+            .map(|u| {
+                #[expect(clippy::cast_possible_truncation, reason = "node index fits u32")]
+                let id = NodeId(u as u32);
+                !graph.locator(id).is_some_and(|loc| loc.repo == allowed)
+            })
+            .collect(),
+        None => vec![false; n],
+    };
+
+    let (total_nodes, total_edges, art_nodes, bridge_edge_count) = if repo_filter.is_some() {
+        let mut active_nodes = 0usize;
+        let mut directed_edges = 0usize;
+        for (u, &is_m) in masked.iter().enumerate() {
+            if is_m {
+                continue;
+            }
+            active_nodes += 1;
+            #[expect(clippy::cast_possible_truncation, reason = "node index fits u32")]
+            let uid = NodeId(u as u32);
+            for &dst in graph.out_neighbors(uid).0 {
+                if !masked[dst.0 as usize] {
+                    directed_edges += 1;
+                }
+            }
+        }
+        let (arts, bridges) = find_scoped_articulations_and_bridges(graph, &masked);
+        (active_nodes, directed_edges, arts, bridges)
+    } else {
+        let shape = graph.shape();
+        let health = graph.health();
+        let arts: Vec<usize> = health
+            .articulation_points
+            .iter()
+            .filter_map(|loc| graph.node_id(loc).map(|id| id.0 as usize))
+            .collect();
+        (
+            shape.node_count,
+            shape.edge_count,
+            arts,
+            health.bridges.len(),
+        )
+    };
+
+    let bc = brandes_betweenness(graph, repo_filter.map(|_| masked.as_slice()));
 
     let mut hubs: Vec<HubFragilityEntry> = Vec::new();
     let mut visited = vec![0u32; n];
     let mut epoch = 0u32;
     let mut queue = VecDeque::new();
 
-    for art_loc in &health.articulation_points {
-        let Some(art_id) = graph.node_id(art_loc) else {
+    for &u in &art_nodes {
+        if masked[u] {
+            continue;
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "node index fits u32")]
+        let art_id = NodeId(u as u32);
+        let Some(art_loc) = graph.locator(art_id) else {
             continue;
         };
-        let u = art_id.0 as usize;
         let neighbors = graph.undirected_neighbors(art_id);
-        let degree = neighbors.len();
+        let degree = neighbors.iter().filter(|nb| !masked[nb.0 as usize]).count();
         if degree < 2 {
             continue;
         }
@@ -413,11 +474,11 @@ pub fn analyze_fragility(
         }
         visited[u] = epoch;
 
-        // Explore connected components reachable from u's neighbors without passing through u.
+        // Explore connected components reachable from u's unmasked neighbors without passing through u.
         let mut fragments: Vec<(usize, usize)> = Vec::new(); // (size, representative_node)
         for &nb in neighbors {
             let nb_i = nb.0 as usize;
-            if visited[nb_i] == epoch {
+            if masked[nb_i] || visited[nb_i] == epoch {
                 continue;
             }
             visited[nb_i] = epoch;
@@ -425,19 +486,27 @@ pub fn analyze_fragility(
             queue.push_back(nb_i);
             let mut size = 0usize;
             let mut best_rep = nb_i;
-            let mut best_deg = graph.undirected_neighbors(nb).len();
+            let mut best_deg = graph
+                .undirected_neighbors(nb)
+                .iter()
+                .filter(|x| !masked[x.0 as usize])
+                .count();
             while let Some(cur) = queue.pop_front() {
                 size += 1;
                 #[expect(clippy::cast_possible_truncation, reason = "node index fits u32")]
                 let cur_id = NodeId(cur as u32);
-                let cur_deg = graph.undirected_neighbors(cur_id).len();
+                let cur_deg = graph
+                    .undirected_neighbors(cur_id)
+                    .iter()
+                    .filter(|x| !masked[x.0 as usize])
+                    .count();
                 if cur_deg > best_deg || (cur_deg == best_deg && cur < best_rep) {
                     best_deg = cur_deg;
                     best_rep = cur;
                 }
                 for &nxt in graph.undirected_neighbors(cur_id) {
                     let nxt_i = nxt.0 as usize;
-                    if visited[nxt_i] != epoch {
+                    if !masked[nxt_i] && visited[nxt_i] != epoch {
                         visited[nxt_i] = epoch;
                         queue.push_back(nxt_i);
                     }
@@ -498,13 +567,83 @@ pub fn analyze_fragility(
     hubs.truncate(limit);
 
     FragilityReport {
-        total_nodes: shape.node_count,
-        total_edges: shape.edge_count,
-        articulation_point_count: health.articulation_points.len(),
-        bridge_edge_count: health.bridges.len(),
+        total_nodes,
+        total_edges,
+        articulation_point_count: art_nodes.len(),
+        bridge_edge_count,
         overloaded_hub_count,
         fragile_hubs: hubs,
     }
+}
+
+/// Iterative Tarjan articulation points & bridge counter over the unmasked undirected subgraph.
+fn find_scoped_articulations_and_bridges(
+    graph: &TypedLinkGraph,
+    masked: &[bool],
+) -> (Vec<usize>, usize) {
+    let n = graph.node_count();
+    let mut disc = vec![0u32; n];
+    let mut low = vec![0u32; n];
+    let mut parent = vec![usize::MAX; n];
+    let mut is_art = vec![false; n];
+    let mut root_children = vec![0usize; n];
+    let mut timer = 0u32;
+    let mut bridges = 0usize;
+
+    for start in 0..n {
+        if masked[start] || disc[start] != 0 {
+            continue;
+        }
+        // Iterative DFS stack: (node, next_neighbor_idx)
+        let mut stack: Vec<(usize, usize)> = vec![(start, 0)];
+        timer += 1;
+        disc[start] = timer;
+        low[start] = timer;
+
+        while let Some((u, idx)) = stack.last_mut() {
+            let u_val = *u;
+            #[expect(clippy::cast_possible_truncation, reason = "node index fits u32")]
+            let nbs = graph.undirected_neighbors(NodeId(u_val as u32));
+            if *idx < nbs.len() {
+                let v = nbs[*idx].0 as usize;
+                *idx += 1;
+                if masked[v] || v == u_val {
+                    continue;
+                }
+                if disc[v] == 0 {
+                    parent[v] = u_val;
+                    if u_val == start {
+                        root_children[start] += 1;
+                    }
+                    timer += 1;
+                    disc[v] = timer;
+                    low[v] = timer;
+                    stack.push((v, 0));
+                } else if v != parent[u_val] {
+                    low[u_val] = low[u_val].min(disc[v]);
+                }
+            } else {
+                let finished = u_val;
+                stack.pop();
+                let p = parent[finished];
+                if p != usize::MAX {
+                    low[p] = low[p].min(low[finished]);
+                    if p != start && low[finished] >= disc[p] {
+                        is_art[p] = true;
+                    }
+                    if low[finished] > disc[p] {
+                        bridges += 1;
+                    }
+                }
+            }
+        }
+        if root_children[start] > 1 {
+            is_art[start] = true;
+        }
+    }
+
+    let arts = (0..n).filter(|&i| is_art[i]).collect();
+    (arts, bridges)
 }
 
 #[cfg(test)]

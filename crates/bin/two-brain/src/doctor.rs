@@ -1,0 +1,1175 @@
+//! CLI `2brain doctor`: host-level checks (daemon socket, legacy drift, outcome registry,
+//! audit hash-chain) + workspace DAG checks + SpeculativeOverlay-verified `--fix` / `--unsafe-fixes`.
+
+use std::fs;
+use std::os::unix::fs::FileTypeExt;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use rustix::fs::{
+    AtFlags, FileType, FlockOperation, Mode, OFlags, fchmod, flock, openat, statat, unlinkat,
+};
+use rustix::io::Errno;
+use serde::Serialize;
+use tb_app::{
+    AppDispatcher, DoctorApplyResult, DoctorFixPlan, DoctorOptions, apply_doctor_fix_plan,
+    build_doctor_fix_plan, filter_matches, run_workspace_doctor, validate_only_filters,
+};
+use tb_cognition::{
+    CheckCategory, CheckStatus, DoctorCheck, DoctorFinding, DoctorReport, FixSafety,
+};
+use tb_ipc::{DaemonLock, IpcClient, IpcError};
+
+#[derive(Clone, Debug)]
+pub struct DoctorCliArgs {
+    pub path: PathBuf,
+    pub repo: Option<String>,
+    pub only: Vec<String>,
+    pub fix: bool,
+    pub unsafe_fixes: bool,
+    pub dry_run: bool,
+    pub strict: bool,
+    pub limit: usize,
+    pub audit_log: Option<PathBuf>,
+    pub json: bool,
+}
+
+#[derive(Serialize)]
+struct CliDoctorJson<'a> {
+    #[serde(flatten)]
+    report: &'a DoctorReport,
+    elapsed_ms: f64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    host_fixes_applied: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fix_plan: Option<&'a DoctorFixPlan>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    apply_result: Option<&'a DoctorApplyResult>,
+}
+
+/// Run `2brain doctor` and return the POSIX exit code (`0` healthy, `1` actionable issues, `2` fault).
+pub fn run_doctor(args: &DoctorCliArgs) -> i32 {
+    let started = Instant::now();
+
+    if args.unsafe_fixes && !args.fix {
+        eprintln!("error: --unsafe-fixes requires --fix");
+        return 2;
+    }
+    if let Err(err) = validate_only_filters(&args.only, true) {
+        eprintln!("error: {err}");
+        return 2;
+    }
+
+    let canonical = match fs::canonicalize(&args.path) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("error resolving workspace '{}': {err}", args.path.display());
+            return 2;
+        }
+    };
+    if !canonical.is_dir() {
+        eprintln!(
+            "error: workspace path '{}' is not a directory",
+            canonical.display()
+        );
+        return 2;
+    }
+
+    let mut host_fixes_applied: Vec<String> = Vec::new();
+    let host_checks = run_host_checks(&canonical, args, &mut host_fixes_applied);
+
+    let (store, snap) = match tb_fs_git::load_snapshot(&canonical) {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!("error loading workspace '{}': {err}", canonical.display());
+            return 2;
+        }
+    };
+
+    let opts = DoctorOptions {
+        repo_filter: args.repo.clone(),
+        only: args.only.clone(),
+        strict: args.strict,
+        limit: args.limit.clamp(1, 500),
+        include_git_renames: true,
+    };
+
+    let mut output = match run_workspace_doctor(&store, &snap, &opts, host_checks) {
+        Ok(out) => out,
+        Err(err) => {
+            eprintln!("error running doctor: {err}");
+            return 2;
+        }
+    };
+
+    let mut fix_plan: Option<DoctorFixPlan> = None;
+    let mut apply_result: Option<DoctorApplyResult> = None;
+
+    if args.fix || args.dry_run {
+        let plan = build_doctor_fix_plan(&snap, &output, args.repo.as_deref(), args.unsafe_fixes);
+        if args.fix {
+            match apply_doctor_fix_plan(&store, &snap, &plan, args.dry_run) {
+                Ok(res) => {
+                    // NB4: after successful workspace mutations, reload and recompute the honest
+                    // post-fix report and exit code so `2brain doctor --fix` exits 0 when clean.
+                    if res.applied
+                        && let Ok((fresh_store, fresh_snap)) = tb_fs_git::load_snapshot(&canonical)
+                    {
+                        let mut noop = Vec::new();
+                        let post_host = run_host_checks(
+                            &canonical,
+                            &DoctorCliArgs {
+                                fix: false,
+                                dry_run: true,
+                                ..args.clone()
+                            },
+                            &mut noop,
+                        );
+                        if let Ok(fresh_out) =
+                            run_workspace_doctor(&fresh_store, &fresh_snap, &opts, post_host)
+                        {
+                            output = fresh_out;
+                        }
+                    }
+                    apply_result = Some(res);
+                }
+                Err(err) => {
+                    eprintln!("error applying doctor fix plan: {err}");
+                    return 2;
+                }
+            }
+        }
+        fix_plan = Some(plan);
+    }
+
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    if args.json {
+        let payload = CliDoctorJson {
+            report: &output.report,
+            elapsed_ms,
+            host_fixes_applied,
+            fix_plan: fix_plan.as_ref(),
+            apply_result: apply_result.as_ref(),
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).expect("json serialization")
+        );
+    } else {
+        render_human_report(
+            &canonical,
+            &output.report,
+            elapsed_ms,
+            &host_fixes_applied,
+            fix_plan.as_ref(),
+            apply_result.as_ref(),
+        );
+    }
+
+    if let Some(ref plan) = fix_plan
+        && args.fix
+        && !args.dry_run
+        && !plan.monotonic
+    {
+        return 1;
+    }
+
+    output.report.summary.exit_code
+}
+
+fn run_host_checks(
+    canonical: &Path,
+    args: &DoctorCliArgs,
+    host_fixes_applied: &mut Vec<String>,
+) -> Vec<DoctorCheck> {
+    let mut host_checks = Vec::new();
+    if filter_matches(&args.only, "env/daemon-socket", CheckCategory::Env) {
+        host_checks.push(check_daemon_socket(
+            canonical,
+            args.fix,
+            args.dry_run,
+            host_fixes_applied,
+        ));
+    }
+    if filter_matches(&args.only, "env/legacy-drift", CheckCategory::Env) {
+        host_checks.push(check_legacy_drift(canonical));
+    }
+    if filter_matches(
+        &args.only,
+        "journals/outcome-registry",
+        CheckCategory::Journals,
+    ) {
+        host_checks.push(check_outcome_registry(
+            canonical,
+            args.fix,
+            args.dry_run,
+            host_fixes_applied,
+        ));
+    }
+    if filter_matches(&args.only, "journals/audit-log", CheckCategory::Journals) {
+        host_checks.push(check_audit_log(canonical, args.audit_log.as_deref()));
+    }
+    host_checks
+}
+
+fn make_error_check(id: &str, cat: CheckCategory, cause: &str, msg: String) -> DoctorCheck {
+    DoctorCheck {
+        id: id.to_owned(),
+        category: cat,
+        depends_on: Vec::new(),
+        status: CheckStatus::Error,
+        summary: msg.clone(),
+        fix_safety: FixSafety::Manual,
+        issue_count: 1,
+        safe_fix_count: 0,
+        unsafe_fix_count: 0,
+        manual_issue_count: 1,
+        skip_reason: None,
+        findings: vec![DoctorFinding {
+            check_id: id.to_owned(),
+            category: cat,
+            severity: CheckStatus::Error,
+            locator: None,
+            line: None,
+            cause: cause.to_owned(),
+            message: msg,
+            fix_safety: FixSafety::Manual,
+            suggestions: Vec::new(),
+            fix_command: None,
+        }],
+    }
+}
+
+/// Probe whether `lock_path` is held by a live daemon strictly READ-ONLY without creating files.
+/// Returns `Ok(true)` if locked by another process, `Ok(false)` if unlocked or absent.
+fn is_daemon_lock_held_readonly(
+    dir_fd: &rustix::fd::OwnedFd,
+    lock_name: &str,
+) -> Result<bool, String> {
+    match openat(
+        dir_fd,
+        lock_name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => match flock(&fd, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => {
+                // Immediately release on drop; no live process held the lock.
+                Ok(false)
+            }
+            Err(Errno::WOULDBLOCK) => Ok(true),
+            Err(err) => Err(format!("flock probe failed: {err}")),
+        },
+        Err(Errno::NOENT) => Ok(false),
+        Err(Errno::LOOP) => Err(format!("refusing symlink lock '{lock_name}'")),
+        Err(err) => Err(format!("open lock '{lock_name}' failed: {err}")),
+    }
+}
+
+fn check_daemon_socket(
+    canonical: &Path,
+    fix: bool,
+    dry_run: bool,
+    host_fixes_applied: &mut Vec<String>,
+) -> DoctorCheck {
+    let sock_path = tb_ipc::socket_path_for(canonical);
+    let lock_path = sock_path.with_extension("lock");
+    let Some(run_dir) = sock_path.parent() else {
+        return make_error_check(
+            "env/daemon-socket",
+            CheckCategory::Env,
+            "invalid-run-dir",
+            format!("invalid daemon socket path '{}'", sock_path.display()),
+        );
+    };
+    let Some(sock_name) = sock_path.file_name().and_then(|s| s.to_str()) else {
+        return make_error_check(
+            "env/daemon-socket",
+            CheckCategory::Env,
+            "invalid-socket-name",
+            format!("invalid daemon socket filename '{}'", sock_path.display()),
+        );
+    };
+    let Some(lock_name) = lock_path.file_name().and_then(|s| s.to_str()) else {
+        return make_error_check(
+            "env/daemon-socket",
+            CheckCategory::Env,
+            "invalid-lock-name",
+            format!("invalid daemon lock filename '{}'", lock_path.display()),
+        );
+    };
+
+    // B7 / Rule #8: open run_dir strictly with O_DIRECTORY | O_NOFOLLOW; abort immediately on symlink.
+    let dir_fd = match openat(
+        rustix::fs::CWD,
+        run_dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => {
+            return DoctorCheck {
+                id: "env/daemon-socket".to_owned(),
+                category: CheckCategory::Env,
+                depends_on: Vec::new(),
+                status: CheckStatus::Pass,
+                summary: "no active daemon socket (in-process mode)".to_owned(),
+                fix_safety: FixSafety::Manual,
+                issue_count: 0,
+                safe_fix_count: 0,
+                unsafe_fix_count: 0,
+                manual_issue_count: 0,
+                skip_reason: None,
+                findings: Vec::new(),
+            };
+        }
+        Err(Errno::LOOP | Errno::NOTDIR) => {
+            return make_error_check(
+                "env/daemon-socket",
+                CheckCategory::Env,
+                "symlink-run-dir",
+                format!(
+                    "daemon run dir '{}' is a symlink or non-directory (refusing further probes)",
+                    run_dir.display()
+                ),
+            );
+        }
+        Err(err) => {
+            return make_error_check(
+                "env/daemon-socket",
+                CheckCategory::Env,
+                "run-dir-open-error",
+                format!("cannot open daemon run dir '{}': {err}", run_dir.display()),
+            );
+        }
+    };
+
+    // Check symlink refusal on socket & lock via dirfd-relative `statat(..., SYMLINK_NOFOLLOW)`.
+    for (label, name, full) in [
+        ("socket", sock_name, &sock_path),
+        ("lock", lock_name, &lock_path),
+    ] {
+        if let Ok(st) = statat(&dir_fd, name, AtFlags::SYMLINK_NOFOLLOW)
+            && FileType::from_raw_mode(st.st_mode) == FileType::Symlink
+        {
+            return make_error_check(
+                "env/daemon-socket",
+                CheckCategory::Env,
+                "symlink-daemon-file",
+                format!(
+                    "daemon {label} path '{}' is a symlink (refusing further probes)",
+                    full.display()
+                ),
+            );
+        }
+    }
+
+    let mut findings = Vec::new();
+    let mut errors = 0usize;
+    let mut warns = 0usize;
+    let mut safe_fix_count = 0usize;
+    let mut manual_issue_count = 0usize;
+
+    // Check & optionally fix run_dir permissions strictly via descriptor-based `fchmod` (0 TOCTOU).
+    if let Ok(st) = rustix::fs::fstat(&dir_fd) {
+        let mode = st.st_mode & 0o777;
+        if (mode & 0o077) != 0 {
+            if fix && !dry_run && fchmod(&dir_fd, Mode::from_raw_mode(0o700)).is_ok() {
+                host_fixes_applied.push(format!("fchmod 0700 {}", run_dir.display()));
+            } else {
+                warns += 1;
+                safe_fix_count += 1;
+                findings.push(DoctorFinding {
+                    check_id: "env/daemon-socket".to_owned(),
+                    category: CheckCategory::Env,
+                    severity: CheckStatus::Warn,
+                    locator: None,
+                    line: None,
+                    cause: "permissive-run-dir".to_owned(),
+                    message: format!(
+                        "daemon run dir '{}' has mode {:04o} (expected 0700)",
+                        run_dir.display(),
+                        mode
+                    ),
+                    fix_safety: FixSafety::Safe,
+                    suggestions: vec![format!("chmod 0700 {}", run_dir.display())],
+                    fix_command: Some("2brain doctor --fix".to_owned()),
+                });
+            }
+        }
+    }
+
+    let mut daemon_state = "no active daemon socket (in-process mode)".to_owned();
+    if let Ok(st) = statat(&dir_fd, sock_name, AtFlags::SYMLINK_NOFOLLOW) {
+        let ftype = FileType::from_raw_mode(st.st_mode);
+        if ftype != FileType::Socket {
+            errors += 1;
+            manual_issue_count += 1;
+            daemon_state = format!("non-socket file at {}", sock_path.display());
+            findings.push(DoctorFinding {
+                check_id: "env/daemon-socket".to_owned(),
+                category: CheckCategory::Env,
+                severity: CheckStatus::Error,
+                locator: None,
+                line: None,
+                cause: "unexpected-socket-file-type".to_owned(),
+                message: format!(
+                    "expected Unix socket at '{}' but found non-socket entry",
+                    sock_path.display()
+                ),
+                fix_safety: FixSafety::Manual,
+                suggestions: Vec::new(),
+                fix_command: None,
+            });
+        } else {
+            let mode = st.st_mode & 0o777;
+            let client = IpcClient::new(sock_path.clone());
+            match client.call_read("overview", &serde_json::Map::new()) {
+                Ok(_) => {
+                    daemon_state = format!("daemon active at {}", sock_path.display());
+                    if (mode & 0o077) != 0 {
+                        // Avoid pathname chmod TOCTOU on a live socket; instruct safe restart.
+                        warns += 1;
+                        manual_issue_count += 1;
+                        findings.push(DoctorFinding {
+                            check_id: "env/daemon-socket".to_owned(),
+                            category: CheckCategory::Env,
+                            severity: CheckStatus::Warn,
+                            locator: None,
+                            line: None,
+                            cause: "permissive-socket".to_owned(),
+                            message: format!(
+                                "daemon socket '{}' has mode {:04o} (expected 0600)",
+                                sock_path.display(),
+                                mode
+                            ),
+                            fix_safety: FixSafety::Manual,
+                            suggestions: vec![
+                                "restart 2brain daemon to rebind socket with 0600 permissions"
+                                    .to_owned(),
+                            ],
+                            fix_command: None,
+                        });
+                    }
+                }
+                Err(_) if !fix || dry_run => {
+                    // B7: strict read-only probe — never create .lock files during read-only / --dry-run.
+                    match is_daemon_lock_held_readonly(&dir_fd, lock_name) {
+                        Ok(false) => {
+                            warns += 1;
+                            safe_fix_count += 1;
+                            daemon_state = format!("stale socket at {}", sock_path.display());
+                            findings.push(DoctorFinding {
+                                check_id: "env/daemon-socket".to_owned(),
+                                category: CheckCategory::Env,
+                                severity: CheckStatus::Warn,
+                                locator: None,
+                                line: None,
+                                cause: "stale-daemon-socket".to_owned(),
+                                message: format!(
+                                    "stale daemon socket '{}' (no live process holds lock)",
+                                    sock_path.display()
+                                ),
+                                fix_safety: FixSafety::Safe,
+                                suggestions: vec![format!("rm {}", sock_path.display())],
+                                fix_command: Some("2brain doctor --fix".to_owned()),
+                            });
+                        }
+                        Ok(true) => {
+                            errors += 1;
+                            manual_issue_count += 1;
+                            daemon_state =
+                                format!("unresponsive locked daemon at {}", sock_path.display());
+                            findings.push(DoctorFinding {
+                                check_id: "env/daemon-socket".to_owned(),
+                                category: CheckCategory::Env,
+                                severity: CheckStatus::Error,
+                                locator: None,
+                                line: None,
+                                cause: "unresponsive-daemon".to_owned(),
+                                message: format!(
+                                    "daemon lock is held for '{}' but overview RPC failed",
+                                    sock_path.display()
+                                ),
+                                fix_safety: FixSafety::Manual,
+                                suggestions: vec!["inspect 2brain-engine.service logs".to_owned()],
+                                fix_command: None,
+                            });
+                        }
+                        Err(msg) => {
+                            errors += 1;
+                            manual_issue_count += 1;
+                            findings.push(DoctorFinding {
+                                check_id: "env/daemon-socket".to_owned(),
+                                category: CheckCategory::Env,
+                                severity: CheckStatus::Error,
+                                locator: None,
+                                line: None,
+                                cause: "daemon-lock-error".to_owned(),
+                                message: msg,
+                                fix_safety: FixSafety::Manual,
+                                suggestions: Vec::new(),
+                                fix_command: None,
+                            });
+                        }
+                    }
+                }
+                Err(_) => {
+                    // `--fix` (non-dry-run): acquire exclusive DaemonLock, re-verify socket type
+                    // via dirfd-relative `statat`, and `unlinkat` strictly inside dir_fd.
+                    match DaemonLock::try_acquire(&sock_path) {
+                        Ok(_lock) => {
+                            let still_socket =
+                                statat(&dir_fd, sock_name, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(
+                                    |s| FileType::from_raw_mode(s.st_mode) == FileType::Socket,
+                                );
+                            if still_socket
+                                && unlinkat(&dir_fd, sock_name, AtFlags::empty()).is_ok()
+                            {
+                                host_fixes_applied
+                                    .push(format!("removed stale socket {}", sock_path.display()));
+                                daemon_state = "stale daemon socket cleaned".to_owned();
+                            } else {
+                                errors += 1;
+                                manual_issue_count += 1;
+                                findings.push(DoctorFinding {
+                                    check_id: "env/daemon-socket".to_owned(),
+                                    category: CheckCategory::Env,
+                                    severity: CheckStatus::Error,
+                                    locator: None,
+                                    line: None,
+                                    cause: "stale-socket-unlink-failed".to_owned(),
+                                    message: format!(
+                                        "failed to safely unlink stale socket '{}'",
+                                        sock_path.display()
+                                    ),
+                                    fix_safety: FixSafety::Manual,
+                                    suggestions: Vec::new(),
+                                    fix_command: None,
+                                });
+                            }
+                        }
+                        Err(IpcError::AlreadyRunning(_)) => {
+                            errors += 1;
+                            manual_issue_count += 1;
+                            daemon_state =
+                                format!("unresponsive locked daemon at {}", sock_path.display());
+                            findings.push(DoctorFinding {
+                                check_id: "env/daemon-socket".to_owned(),
+                                category: CheckCategory::Env,
+                                severity: CheckStatus::Error,
+                                locator: None,
+                                line: None,
+                                cause: "unresponsive-daemon".to_owned(),
+                                message: format!(
+                                    "daemon lock is held for '{}' but overview RPC failed",
+                                    sock_path.display()
+                                ),
+                                fix_safety: FixSafety::Manual,
+                                suggestions: vec!["inspect 2brain-engine.service logs".to_owned()],
+                                fix_command: None,
+                            });
+                        }
+                        Err(err) => {
+                            errors += 1;
+                            manual_issue_count += 1;
+                            findings.push(DoctorFinding {
+                                check_id: "env/daemon-socket".to_owned(),
+                                category: CheckCategory::Env,
+                                severity: CheckStatus::Error,
+                                locator: None,
+                                line: None,
+                                cause: "daemon-lock-error".to_owned(),
+                                message: format!("failed to acquire daemon lock: {err}"),
+                                fix_safety: FixSafety::Manual,
+                                suggestions: Vec::new(),
+                                fix_command: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let status = if errors > 0 {
+        CheckStatus::Error
+    } else if warns > 0 {
+        CheckStatus::Warn
+    } else {
+        CheckStatus::Pass
+    };
+    let fix_safety = if safe_fix_count > 0 {
+        FixSafety::Safe
+    } else {
+        FixSafety::Manual
+    };
+    DoctorCheck {
+        id: "env/daemon-socket".to_owned(),
+        category: CheckCategory::Env,
+        depends_on: Vec::new(),
+        status,
+        summary: daemon_state,
+        fix_safety,
+        issue_count: errors + warns,
+        safe_fix_count,
+        unsafe_fix_count: 0,
+        manual_issue_count,
+        skip_reason: None,
+        findings,
+    }
+}
+
+fn two_brain_home_dir() -> Option<PathBuf> {
+    if let Ok(home) = std::env::var("2BRAIN_HOME")
+        && !home.is_empty()
+    {
+        return Some(PathBuf::from(home));
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        return Some(PathBuf::from(home).join(".2brain"));
+    }
+    None
+}
+
+fn check_legacy_drift(canonical: &Path) -> DoctorCheck {
+    let mut findings = Vec::new();
+    let legacy_db = canonical.join(".2brain").join("diagnostics.db");
+    if let Ok(meta) = fs::symlink_metadata(&legacy_db) {
+        findings.push(DoctorFinding {
+            check_id: "env/legacy-drift".to_owned(),
+            category: CheckCategory::Env,
+            severity: CheckStatus::Warn,
+            locator: None,
+            line: None,
+            cause: "legacy-diagnostics-db".to_owned(),
+            message: format!(
+                "legacy SQLite artifact '{}' ({} bytes) is unused by 2brain v2",
+                legacy_db.display(),
+                meta.len()
+            ),
+            fix_safety: FixSafety::Manual,
+            suggestions: vec![format!("remove unused {}", legacy_db.display())],
+            fix_command: None,
+        });
+    }
+
+    // NB6: respect `$2BRAIN_HOME` with fallback to `$HOME/.2brain`.
+    if let Some(tb_home) = two_brain_home_dir() {
+        let health_script = tb_home.join("bin").join("tb-engine-health.sh");
+        if let Ok(meta) = fs::symlink_metadata(&health_script)
+            && meta.file_type().is_file()
+            && !meta.file_type().is_socket()
+            && meta.len() <= 128 * 1024
+            && let Ok(text) = fs::read_to_string(&health_script)
+            && text.contains("tb-mcp-rs/scripts/install.sh")
+        {
+            findings.push(DoctorFinding {
+                check_id: "env/legacy-drift".to_owned(),
+                category: CheckCategory::Env,
+                severity: CheckStatus::Warn,
+                locator: None,
+                line: None,
+                cause: "legacy-health-script-fallback".to_owned(),
+                message: format!(
+                    "host health script '{}' still references legacy 'tb-mcp-rs/scripts/install.sh' fallback",
+                    health_script.display()
+                ),
+                fix_safety: FixSafety::Manual,
+                suggestions: vec![
+                    "update fallback in tb-engine-health.sh to build/install 2brain v2".to_owned(),
+                ],
+                fix_command: None,
+            });
+        }
+    }
+
+    let status = if findings.is_empty() {
+        CheckStatus::Pass
+    } else {
+        CheckStatus::Warn
+    };
+    let summary = if findings.is_empty() {
+        "No legacy host/workspace drift detected".to_owned()
+    } else {
+        format!("{} legacy drift item(s) detected", findings.len())
+    };
+    let count = findings.len();
+    DoctorCheck {
+        id: "env/legacy-drift".to_owned(),
+        category: CheckCategory::Env,
+        depends_on: Vec::new(),
+        status,
+        summary,
+        fix_safety: FixSafety::Manual,
+        issue_count: count,
+        safe_fix_count: 0,
+        unsafe_fix_count: 0,
+        manual_issue_count: count,
+        skip_reason: None,
+        findings,
+    }
+}
+
+fn check_outcome_registry(
+    canonical: &Path,
+    fix: bool,
+    dry_run: bool,
+    host_fixes_applied: &mut Vec<String>,
+) -> DoctorCheck {
+    let root = tb_journal::outcome_registry_root(canonical);
+    let reg = tb_journal::open_registry(&root);
+    if !reg.is_enabled() {
+        return DoctorCheck {
+            id: "journals/outcome-registry".to_owned(),
+            category: CheckCategory::Journals,
+            depends_on: Vec::new(),
+            status: CheckStatus::Pass,
+            summary: "Outcome registry disabled (opt-in)".to_owned(),
+            fix_safety: FixSafety::Manual,
+            issue_count: 0,
+            safe_fix_count: 0,
+            unsafe_fix_count: 0,
+            manual_issue_count: 0,
+            skip_reason: None,
+            findings: Vec::new(),
+        };
+    }
+
+    if fix && !dry_run {
+        match tb_journal::recover_outcome_registry(canonical) {
+            Ok(rec) => {
+                if rec.rejected > 0 {
+                    host_fixes_applied.push(format!(
+                        "recovered {} pre-effect outcome journal(s)",
+                        rec.rejected
+                    ));
+                }
+                let mut findings = Vec::new();
+                if rec.unresolved > 0 || rec.corrupt > 0 {
+                    findings.push(DoctorFinding {
+                        check_id: "journals/outcome-registry".to_owned(),
+                        category: CheckCategory::Journals,
+                        severity: CheckStatus::Error,
+                        locator: None,
+                        line: None,
+                        cause: "outcome-registry-unresolved".to_owned(),
+                        message: format!(
+                            "outcome registry has {} unresolved executing and {} corrupt journal(s)",
+                            rec.unresolved, rec.corrupt
+                        ),
+                        fix_safety: FixSafety::Manual,
+                        suggestions: vec![
+                            "reconcile executing mutations via tb_reconcile before retrying"
+                                .to_owned(),
+                        ],
+                        fix_command: None,
+                    });
+                }
+                let status = if findings.is_empty() {
+                    CheckStatus::Pass
+                } else {
+                    CheckStatus::Error
+                };
+                let count = findings.len();
+                return DoctorCheck {
+                    id: "journals/outcome-registry".to_owned(),
+                    category: CheckCategory::Journals,
+                    depends_on: Vec::new(),
+                    status,
+                    summary: format!(
+                        "Outcome registry enabled: recovered={} executing={} corrupt={}",
+                        rec.rejected, rec.unresolved, rec.corrupt
+                    ),
+                    fix_safety: FixSafety::Manual,
+                    issue_count: count,
+                    safe_fix_count: 0,
+                    unsafe_fix_count: 0,
+                    manual_issue_count: count,
+                    skip_reason: None,
+                    findings,
+                };
+            }
+            Err(err) => {
+                return make_error_check(
+                    "journals/outcome-registry",
+                    CheckCategory::Journals,
+                    "outcome-registry-error",
+                    format!("outcome registry recovery failed: {err}"),
+                );
+            }
+        }
+    }
+
+    // B7: strict read-only inspection without mutating `usage.json` or acquiring locks.
+    match reg.inspect_readonly() {
+        Ok(insp) => {
+            let mut findings = Vec::new();
+            let mut safe_fix_count = 0usize;
+            let mut manual_issue_count = 0usize;
+            if insp.reserved_recoverable > 0 {
+                safe_fix_count += insp.reserved_recoverable;
+                findings.push(DoctorFinding {
+                    check_id: "journals/outcome-registry".to_owned(),
+                    category: CheckCategory::Journals,
+                    severity: CheckStatus::Warn,
+                    locator: None,
+                    line: None,
+                    cause: "outcome-registry-recoverable".to_owned(),
+                    message: format!(
+                        "{} pre-effect reserved outcome journal(s) can be safely recovered",
+                        insp.reserved_recoverable
+                    ),
+                    fix_safety: FixSafety::Safe,
+                    suggestions: vec![
+                        "run `2brain doctor --fix` or `2brain outcomes recover`".to_owned(),
+                    ],
+                    fix_command: Some("2brain doctor --fix".to_owned()),
+                });
+            }
+            if insp.unresolved > 0 || insp.corrupt > 0 {
+                manual_issue_count += insp.unresolved + insp.corrupt;
+                findings.push(DoctorFinding {
+                    check_id: "journals/outcome-registry".to_owned(),
+                    category: CheckCategory::Journals,
+                    severity: CheckStatus::Error,
+                    locator: None,
+                    line: None,
+                    cause: "outcome-registry-unresolved".to_owned(),
+                    message: format!(
+                        "outcome registry has {} unresolved executing and {} corrupt journal(s)",
+                        insp.unresolved, insp.corrupt
+                    ),
+                    fix_safety: FixSafety::Manual,
+                    suggestions: vec![
+                        "reconcile executing mutations via tb_reconcile before retrying".to_owned(),
+                    ],
+                    fix_command: None,
+                });
+            }
+            let status = if insp.unresolved > 0 || insp.corrupt > 0 {
+                CheckStatus::Error
+            } else if insp.reserved_recoverable > 0 {
+                CheckStatus::Warn
+            } else {
+                CheckStatus::Pass
+            };
+            let fix_safety = if safe_fix_count > 0 && manual_issue_count == 0 {
+                FixSafety::Safe
+            } else {
+                FixSafety::Manual
+            };
+            DoctorCheck {
+                id: "journals/outcome-registry".to_owned(),
+                category: CheckCategory::Journals,
+                depends_on: Vec::new(),
+                status,
+                summary: format!(
+                    "Outcome registry enabled (live_records={}, bytes={}, recoverable={}, executing={}, corrupt={})",
+                    insp.live_records,
+                    insp.total_bytes,
+                    insp.reserved_recoverable,
+                    insp.unresolved,
+                    insp.corrupt
+                ),
+                fix_safety,
+                issue_count: safe_fix_count + manual_issue_count,
+                safe_fix_count,
+                unsafe_fix_count: 0,
+                manual_issue_count,
+                skip_reason: None,
+                findings,
+            }
+        }
+        Err(err) => make_error_check(
+            "journals/outcome-registry",
+            CheckCategory::Journals,
+            "outcome-registry-error",
+            format!("outcome registry read-only inspection failed: {err}"),
+        ),
+    }
+}
+
+fn check_audit_log(canonical: &Path, explicit_path: Option<&Path>) -> DoctorCheck {
+    let default_path = canonical.join(".2brain").join("engine").join("audit.jsonl");
+    let target = match explicit_path {
+        Some(p) => p.to_path_buf(),
+        None if fs::symlink_metadata(&default_path).is_ok() => default_path,
+        None => {
+            return DoctorCheck {
+                id: "journals/audit-log".to_owned(),
+                category: CheckCategory::Journals,
+                depends_on: Vec::new(),
+                status: CheckStatus::Pass,
+                summary: "No audit.jsonl configured".to_owned(),
+                fix_safety: FixSafety::Manual,
+                issue_count: 0,
+                safe_fix_count: 0,
+                unsafe_fix_count: 0,
+                manual_issue_count: 0,
+                skip_reason: None,
+                findings: Vec::new(),
+            };
+        }
+    };
+
+    match tb_journal::verify_audit_chain(&target) {
+        Ok(events) => DoctorCheck {
+            id: "journals/audit-log".to_owned(),
+            category: CheckCategory::Journals,
+            depends_on: Vec::new(),
+            status: CheckStatus::Pass,
+            summary: format!(
+                "Audit hash chain valid ({events} verified event(s) in {})",
+                target.display()
+            ),
+            fix_safety: FixSafety::Manual,
+            issue_count: 0,
+            safe_fix_count: 0,
+            unsafe_fix_count: 0,
+            manual_issue_count: 0,
+            skip_reason: None,
+            findings: Vec::new(),
+        },
+        Err(err) => make_error_check(
+            "journals/audit-log",
+            CheckCategory::Journals,
+            "corrupt-audit-chain",
+            format!("{}: {err}", target.display()),
+        ),
+    }
+}
+
+fn render_human_report(
+    canonical: &Path,
+    report: &DoctorReport,
+    elapsed_ms: f64,
+    host_fixes_applied: &[String],
+    fix_plan: Option<&DoctorFixPlan>,
+    apply_result: Option<&DoctorApplyResult>,
+) {
+    let status_banner = if report.healthy {
+        "HEALTHY"
+    } else {
+        "ACTION REQUIRED"
+    };
+    println!(
+        "2brain doctor [{}] '{}' ({:.1} ms)",
+        status_banner,
+        canonical.display(),
+        elapsed_ms
+    );
+    println!(
+        "  summary      checks={} pass={} warn={} error={} skip={} (safe_fixes={} unsafe_fixes={} manual={})",
+        report.summary.total_checks,
+        report.summary.passed,
+        report.summary.warned,
+        report.summary.errored,
+        report.summary.skipped,
+        report.summary.safe_fixes_available,
+        report.summary.unsafe_fixes_available,
+        report.summary.manual_issues,
+    );
+
+    for check in &report.checks {
+        let badge = match check.status {
+            CheckStatus::Pass => "PASS ",
+            CheckStatus::Warn => "WARN ",
+            CheckStatus::Error => "ERROR",
+            CheckStatus::Skip => "SKIP ",
+        };
+        println!("  [{badge}] {:<34} {}", check.id, check.summary);
+        for f in &check.findings {
+            let loc = match (&f.locator, f.line) {
+                (Some(l), Some(line)) => format!(" {}:{line}", l.path),
+                (Some(l), None) => format!(" {}", l.path),
+                (None, _) => String::new(),
+            };
+            println!(
+                "           - [{}|{}]{loc} {}",
+                f.cause,
+                f.fix_safety.as_str(),
+                f.message
+            );
+            if !f.suggestions.is_empty() {
+                println!("             suggestions: {}", f.suggestions.join(" | "));
+            }
+        }
+    }
+
+    if !report.broken_link_breakdown.is_empty() {
+        let parts: Vec<String> = report
+            .broken_link_breakdown
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        println!("  links_causes {}", parts.join(", "));
+    }
+    if !report.placeholder_directories.is_empty() {
+        println!(
+            "  ignore_hints add to .2brain/ignore: {}",
+            report.placeholder_directories.join(", ")
+        );
+    }
+    if !report.high_demand_stubs.is_empty() {
+        let stubs: Vec<String> = report
+            .high_demand_stubs
+            .iter()
+            .take(10)
+            .map(|(t, c)| format!("[[{t}]] ({c}x)"))
+            .collect();
+        println!("  stub_demand  {}", stubs.join(", "));
+    }
+    if !host_fixes_applied.is_empty() {
+        println!("  host_fixes   {}", host_fixes_applied.join("; "));
+    }
+    if let Some(plan) = fix_plan {
+        println!(
+            "  fix_plan     edits={} files={} monotonic={} overlay_resolved={} overlay_newly_broken={} schema_delta={:+}",
+            plan.edits.len(),
+            plan.files_touched,
+            plan.monotonic,
+            plan.overlay.resolved_broken_links_total,
+            plan.overlay.newly_broken_links_total,
+            plan.overlay.net_schema_errors_delta,
+        );
+        if let Some(ref reason) = plan.blocked_reason {
+            println!("  fix_blocked  {reason}");
+        }
+        for e in plan.edits.iter().take(25) {
+            println!(
+                "    [{}] {} :: {} -> {} ({})",
+                e.fix_safety.as_str(),
+                e.locator.path,
+                e.old_snippet,
+                e.new_snippet,
+                e.reason
+            );
+        }
+    }
+    if let Some(res) = apply_result {
+        println!(
+            "  fix_applied  applied={} dry_run={} files={} edits={} commits={}",
+            res.applied,
+            res.dry_run,
+            res.files_modified,
+            res.edits_applied,
+            if res.commits.is_empty() {
+                "none".to_owned()
+            } else {
+                res.commits.join(",")
+            }
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let st = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .status()
+            .expect("spawn git");
+        assert!(st.success(), "git {args:?} failed");
+    }
+
+    #[test]
+    fn cli_doctor_detects_git_mv_applies_verified_safe_fix_and_exits_zero_post_fix() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        git(root, &["init", "-q"]);
+        git(root, &["config", "user.email", "test@example.com"]);
+        git(root, &["config", "user.name", "Test User"]);
+
+        fs::create_dir_all(root.join("notes")).unwrap();
+        fs::write(
+            root.join("notes/alpha-old.md"),
+            "---\ndescription: Alpha note\n---\n# Heading One\nContent here.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("notes/ref.md"),
+            "---\ndescription: Referencing note\n---\nPoints to [[alpha-old#Heading One]].\n",
+        )
+        .unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-q", "-m", "initial"]);
+
+        git(root, &["mv", "notes/alpha-old.md", "notes/alpha-new.md"]);
+        git(root, &["commit", "-q", "-m", "rename alpha"]);
+
+        // 1. Validation guard: --unsafe-fixes without --fix returns exit code 2.
+        let bad = run_doctor(&DoctorCliArgs {
+            path: root.to_path_buf(),
+            repo: None,
+            only: Vec::new(),
+            fix: false,
+            unsafe_fixes: true,
+            dry_run: false,
+            strict: false,
+            limit: 50,
+            audit_log: None,
+            json: true,
+        });
+        assert_eq!(bad, 2);
+
+        // 2. Read-only doctor reports actionable broken link (exit code 1).
+        let before = run_doctor(&DoctorCliArgs {
+            path: root.to_path_buf(),
+            repo: None,
+            only: vec!["links/broken".to_owned()],
+            fix: false,
+            unsafe_fixes: false,
+            dry_run: false,
+            strict: false,
+            limit: 50,
+            audit_log: None,
+            json: true,
+        });
+        assert_eq!(before, 1);
+
+        // 3. Apply Tier 1 Safe fix (--fix) rewrites [[alpha-old#Heading One]] -> [[alpha-new#Heading One]]
+        //    and rescans to return honest post-fix exit code 0 (NB4).
+        let fix_exit = run_doctor(&DoctorCliArgs {
+            path: root.to_path_buf(),
+            repo: None,
+            only: vec!["links/broken".to_owned()],
+            fix: true,
+            unsafe_fixes: false,
+            dry_run: false,
+            strict: false,
+            limit: 50,
+            audit_log: None,
+            json: true,
+        });
+        assert_eq!(fix_exit, 0);
+        let updated = fs::read_to_string(root.join("notes/ref.md")).unwrap();
+        assert!(updated.contains("[[alpha-new#Heading One]]"));
+    }
+
+    #[test]
+    fn b7_outcome_registry_readonly_check_catches_corrupt_journal_without_writing_usage_index() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let state_root = tb_journal::outcome_registry_root(root);
+        tb_journal::enable(&state_root).expect("enable");
+        let shard = state_root.join("outcomes").join("01");
+        fs::create_dir_all(&shard).unwrap();
+        let bad_journal = shard.join("0123456789abcdef0123456789abcdef.journal");
+        fs::write(&bad_journal, b"corrupt-non-framed-bytes").unwrap();
+
+        let mut host_fixes = Vec::new();
+        let check = check_outcome_registry(root, false, false, &mut host_fixes);
+        assert_eq!(check.status, CheckStatus::Error);
+        assert!(check.summary.contains("corrupt=1"));
+        // Zero writes on read-only inspection: usage.json must NOT be created.
+        assert!(!state_root.join("outcomes").join("usage.json").exists());
+    }
+}

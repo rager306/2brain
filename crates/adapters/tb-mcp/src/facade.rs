@@ -86,6 +86,7 @@ pub const ANALYZE_ACTIONS: &[&str] = &[
     "fragility_report",
     "blast_radius",
     "health_grade",
+    "doctor",
     "diff_graphs",
     "record_decision",
     "list_decisions",

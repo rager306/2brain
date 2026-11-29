@@ -23,7 +23,8 @@ use tb_app::{AppError, OutcomeBegin, OutcomeObservation, OutcomePort, OutcomeSes
 
 pub use outcome_journal::{OutcomeJournal, Record, RecordKind, RequestId};
 pub use outcome_registry::{
-    JournalState, OutcomeRecovery, Quota, Registry, RegistryError, RegistryLock, Reservation,
+    JournalState, OutcomeInspection, OutcomeRecovery, Quota, Registry, RegistryError, RegistryLock,
+    Reservation,
 };
 
 /// Default engine state root inside a workspace: `<workspace>/.2brain/engine`.

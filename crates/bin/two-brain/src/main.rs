@@ -2,6 +2,7 @@
 
 mod backup;
 mod bench;
+mod doctor;
 mod enrich;
 mod eval_common;
 mod guide;
@@ -70,6 +71,38 @@ enum Command {
         #[arg(long = "limit", default_value_t = 25)]
         limit: usize,
         /// Emit machine-readable JSON output.
+        #[arg(long = "json")]
+        json: bool,
+    },
+    /// Run structured DAG diagnostics across host, journals, config, schema, 6-class broken links, anchors, content, and graph health, with optional SpeculativeOverlay-verified fixes.
+    Doctor {
+        /// Path to the workspace directory.
+        path: PathBuf,
+        /// Optional repository slug to scope diagnostics and fixes.
+        #[arg(long = "repo")]
+        repo: Option<String>,
+        /// Filter checks by category (`env`, `journals`, `config`, `schema`, `links`, `content`, `graph`) or exact check ID (repeatable).
+        #[arg(long = "only")]
+        only: Vec<String>,
+        /// Apply Tier 1 Safe fixes automatically (stale socket cleanup, permissions, pre-effect outcome recovery, deterministic git-rename/case-drift links).
+        #[arg(long = "fix")]
+        fix: bool,
+        /// Also include Tier 2 Unsafe semantic fixes (high-confidence fuzzy MOC link rewrites); requires `--fix`.
+        #[arg(long = "unsafe-fixes")]
+        unsafe_fixes: bool,
+        /// Preview planned fixes and SpeculativeOverlay monotonicity check without writing to disk.
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+        /// Treat warnings as errors (exit code 1).
+        #[arg(long = "strict")]
+        strict: bool,
+        /// Maximum detailed findings listed per check (default: 50).
+        #[arg(long = "limit", default_value_t = 50)]
+        limit: usize,
+        /// Optional audit.jsonl path to verify cryptographic hash-chain integrity.
+        #[arg(long = "audit-log")]
+        audit_log: Option<PathBuf>,
+        /// Emit machine-readable JSON (`2brain.doctor/v1`) strictly to stdout.
         #[arg(long = "json")]
         json: bool,
     },
@@ -651,6 +684,34 @@ fn main() {
             limit,
             json,
         } => run_check(&path, audit_descriptions, limit, json),
+        Command::Doctor {
+            path,
+            repo,
+            only,
+            fix,
+            unsafe_fixes,
+            dry_run,
+            strict,
+            limit,
+            audit_log,
+            json,
+        } => {
+            let code = doctor::run_doctor(&doctor::DoctorCliArgs {
+                path,
+                repo,
+                only,
+                fix,
+                unsafe_fixes,
+                dry_run,
+                strict,
+                limit,
+                audit_log,
+                json,
+            });
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
         Command::Analyze {
             path,
             peel_top_k,
