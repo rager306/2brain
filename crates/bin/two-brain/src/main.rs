@@ -147,6 +147,20 @@ enum Command {
         #[arg(long = "json")]
         json: bool,
     },
+    /// Surface unexpected rare cross-community bridges and low-degree 2-hop mediators (`2brain.surprising/v1`).
+    Surprising {
+        /// Path to the workspace directory.
+        path: PathBuf,
+        /// Optional repository slug to scope community detection and bridge scoring.
+        #[arg(long = "repo")]
+        repo: Option<String>,
+        /// Maximum surprising connections to print (default: 15).
+        #[arg(long = "limit", default_value_t = 15)]
+        limit: usize,
+        /// Emit machine-readable JSON output.
+        #[arg(long = "json")]
+        json: bool,
+    },
     /// Compute reverse-reachability Epistemic Blast Radius for mutating/renaming/deleting a note.
     BlastRadius {
         /// Path to the workspace directory.
@@ -722,6 +736,12 @@ fn main() {
         }
         Command::Fragility { path, limit } => run_fragility(&path, limit),
         Command::Health { path, repo, json } => run_health(&path, repo.as_deref(), json),
+        Command::Surprising {
+            path,
+            repo,
+            limit,
+            json,
+        } => run_surprising(&path, repo.as_deref(), limit, json),
         Command::BlastRadius {
             path,
             target_path,
@@ -1270,6 +1290,69 @@ fn run_health(path: &std::path::Path, repo: Option<&str>, json_out: bool) {
                 a.in_degree,
                 a.out_degree
             );
+        }
+    }
+}
+
+fn run_surprising(path: &std::path::Path, repo: Option<&str>, limit: usize, json_out: bool) {
+    let started = Instant::now();
+    let (_, snap) = match tb_fs_git::load_snapshot(path) {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!("error loading workspace: {err}");
+            std::process::exit(1);
+        }
+    };
+    let comms = tb_cognition::fast_community_map_scoped(&snap.graph, repo);
+    let report = tb_cognition::find_surprising_connections_scoped(
+        &snap.graph,
+        &comms,
+        repo,
+        limit.clamp(1, 200),
+    );
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "surprising_connections": report,
+                "elapsed_ms": elapsed_ms,
+            }))
+            .expect("json serialization")
+        );
+        return;
+    }
+    println!(
+        "2brain surprising: {} connection(s) across {} communities ({} cross-community edges, {:.1} ms)",
+        report.connections.len(),
+        report.community_count,
+        report.cross_community_edge_count,
+        elapsed_ms
+    );
+    for (idx, conn) in report.connections.iter().enumerate() {
+        match &conn.bridge {
+            Some(bridge) => println!(
+                "  {:>2}. [{:.3}] {}::{} --({}::{})--> {}::{}  ({})",
+                idx + 1,
+                conn.surprise_score,
+                conn.from.repo,
+                conn.from.path,
+                bridge.repo,
+                bridge.path,
+                conn.to.repo,
+                conn.to.path,
+                conn.explanation,
+            ),
+            None => println!(
+                "  {:>2}. [{:.3}] {}::{} <--> {}::{}  ({})",
+                idx + 1,
+                conn.surprise_score,
+                conn.from.repo,
+                conn.from.path,
+                conn.to.repo,
+                conn.to.path,
+                conn.explanation,
+            ),
         }
     }
 }

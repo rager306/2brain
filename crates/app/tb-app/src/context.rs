@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use tb_cognition::{
     ClaimRecord, CochangeConfig, CochangeEdge, OrthogonalSlotCandidate, PprConfig,
     SolverStopReason, audit_contradictions as run_contradictions, compute_cochange_edges,
-    fast_community_map_scoped, run_kernel_seeded_ppr_with_cochange, select_orthogonal_slots,
+    run_kernel_seeded_ppr_with_cochange, select_orthogonal_slots,
 };
 use tb_contracts::{Assessment, Generation, Locator, RevisionDigest};
 use tb_graph::Direction;
@@ -121,25 +121,42 @@ impl<W: WorkspaceStore> App<W> {
         }
     }
 
-    fn community_map_cached(
+    pub(crate) fn community_map_cached(
         &self,
         snap: &VaultSnapshot,
         repo: Option<&str>,
     ) -> Arc<BTreeMap<Locator, usize>> {
         let gen_before = snap.generation;
         let repo_key = repo.map(str::to_owned);
-        if let Ok(guard) = self.community_cache.lock()
-            && let Some((cached_gen, cached_repo, map)) = guard.as_ref()
-            && *cached_gen == gen_before
-            && *cached_repo == repo_key
+        let prev_state = if let Ok(guard) = self.community_cache.lock() {
+            if let Some((cached_gen, cached_repo, state, map)) = guard.as_ref() {
+                if *cached_gen == gen_before && *cached_repo == repo_key {
+                    return Arc::clone(map);
+                }
+                if *cached_repo == repo_key {
+                    Some(state.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Wave 14B: Incremental Leiden (folder SHA-256 fingerprints + compacted frozen anchors).
+        let update =
+            tb_cognition::update_communities_incremental(&snap.graph, prev_state.as_ref(), repo);
+        let computed = Arc::new(update.state.labels.clone());
+        // B6 / Rule #9: acquire mutex FIRST and check Generation + monotonicity INSIDE the lock.
+        if let Ok(mut guard) = self.community_cache.lock()
+            && self.snapshot.load().generation == gen_before
+            && !guard
+                .as_ref()
+                .is_some_and(|(cached_gen, _, _, _)| *cached_gen > gen_before)
         {
-            return Arc::clone(map);
-        }
-        let computed = Arc::new(fast_community_map_scoped(&snap.graph, repo));
-        if self.snapshot.load().generation == gen_before
-            && let Ok(mut guard) = self.community_cache.lock()
-        {
-            *guard = Some((gen_before, repo_key, Arc::clone(&computed)));
+            *guard = Some((gen_before, repo_key, update.state, Arc::clone(&computed)));
         }
         computed
     }
@@ -995,7 +1012,8 @@ impl<W: WorkspaceStore> App<W> {
                 Some(edges) => (edges.as_slice(), CochangeConfig::default().provenance_scale),
                 None => (&[][..], 0.0),
             };
-            let (report, tau) = run_kernel_seeded_ppr_with_cochange(
+            // Wave 14B: Merkle-keyed PPR Walk Cache with LazyCull across unrelated Generations.
+            let merkle_key = tb_cognition::compute_ppr_merkle_key(
                 &snap.graph,
                 &scored_seeds,
                 cochange_slice,
@@ -1003,6 +1021,31 @@ impl<W: WorkspaceStore> App<W> {
                 repo,
                 &ppr_cfg,
             );
+            let cached = self
+                .ppr_cache
+                .lock()
+                .ok()
+                .and_then(|mut c| c.get(&merkle_key, snap.generation));
+            let (report, tau) = match cached {
+                Some(hit) => hit,
+                None => {
+                    let computed = run_kernel_seeded_ppr_with_cochange(
+                        &snap.graph,
+                        &scored_seeds,
+                        cochange_slice,
+                        cochange_scale,
+                        repo,
+                        &ppr_cfg,
+                    );
+                    // B6 / Rule #9: acquire mutex FIRST and verify Generation INSIDE the lock.
+                    if let Ok(mut c) = self.ppr_cache.lock()
+                        && self.snapshot.load().generation == snap.generation
+                    {
+                        c.insert(merkle_key, computed.0.clone(), computed.1, snap.generation);
+                    }
+                    computed
+                }
+            };
             if matches!(
                 report.stop_reason,
                 SolverStopReason::Converged | SolverStopReason::IterationCapReached
@@ -1630,7 +1673,8 @@ mod tests {
             ),
         ]);
         let iso_snap = iso_store.build_snapshot(Generation(1));
-        let scoped_comms = fast_community_map_scoped(&iso_snap.graph, Some("allowed"));
+        let scoped_comms =
+            tb_cognition::fast_community_map_scoped(&iso_snap.graph, Some("allowed"));
         assert!(!scoped_comms.contains_key(&iso_rev));
         assert_ne!(
             scoped_comms.get(&iso_a),

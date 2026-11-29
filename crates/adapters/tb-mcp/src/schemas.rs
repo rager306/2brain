@@ -475,6 +475,14 @@ pub fn full_schema_for(name: &str) -> Arc<Map<String, Value>> {
                 "async_task": { "type": "boolean" }
             }
         }),
+        "tb_surprising_connections" => json!({
+            "type": "object",
+            "properties": {
+                "repo": { "type": "string", "description": "Optional repository slug (required under repo restrictions)" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 20 },
+                "async_task": { "type": "boolean" }
+            }
+        }),
         "tb_diff_graphs" => json!({
             "type": "object",
             "required": ["from_ref"],

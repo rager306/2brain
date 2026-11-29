@@ -21,6 +21,7 @@ use tb_graph::TypedLinkGraph;
 use tb_search::SearchIndex;
 use tb_syntax::tokenize;
 
+pub mod cache;
 pub mod claims;
 pub mod cochange;
 pub mod dedup;
@@ -30,7 +31,14 @@ pub mod experience;
 pub mod experiment;
 pub mod health;
 pub mod investigation;
+pub mod surprising;
 
+pub use cache::{
+    CommunityUpdateMode, DEFAULT_PPR_CACHE_CAPACITY, DEFAULT_PPR_LAZY_CULL_MAX_AGE,
+    IncrementalCommunityState, IncrementalCommunityUpdate, PprCacheStats, PprWalkCache,
+    compute_ppr_merkle_key, folder_merkle_fingerprints, node_local_fingerprint,
+    update_communities_incremental,
+};
 pub use cochange::{CochangeConfig, CochangeEdge, compute_cochange_edges};
 pub use dedup::{MINHASH_SLOTS, MinHashDedupIndex, MinHashSignature, NearDupMatch};
 pub use doctor::{
@@ -46,6 +54,10 @@ pub use health::{
     BlastRadiusEntry, BlastRadiusReport, HealthAxis, HealthGrade, HitsRow, KCoreNode, KCoreReport,
     RISK_ACK_FAN_IN_THRESHOLD, RiskLevel, VaultHealthInput, VaultHealthReport,
     compute_blast_radius, compute_health_grade, compute_hits, compute_k_core, gini_coefficient,
+};
+pub use surprising::{
+    SURPRISING_SCHEMA_VERSION, SurprisingConnection, SurprisingConnectionKind,
+    SurprisingConnectionsReport, find_surprising_connections_scoped,
 };
 
 pub use claims::{
@@ -352,9 +364,9 @@ pub fn fast_community_map(graph: &TypedLinkGraph) -> BTreeMap<Locator, usize> {
 }
 
 /// Repo-scoped variant of [`fast_community_map`] enforcing Rule #18 isolation:
-/// when `repo_filter` is `Some(allowed_repo)`, all nodes outside `allowed_repo` are masked out
-/// before community detection so edges through revoked repositories can neither influence
-/// community assignments nor leak into outputs.
+/// when `repo_filter` is `Some(allowed_repo)`, all nodes outside `allowed_repo` are stripped
+/// into a compacted unmasked subgraph before community detection so revoked repositories can
+/// neither influence RNG shuffle order, partitions, nor emitted community IDs `0..C-1`.
 #[must_use]
 pub fn fast_community_map_scoped(
     graph: &TypedLinkGraph,
@@ -364,23 +376,15 @@ pub fn fast_community_map_scoped(
     if n == 0 {
         return BTreeMap::new();
     }
-    let mask_buf: Option<Vec<bool>> = repo_filter.map(|allowed| {
-        (0..n)
-            .map(|u| {
-                !graph
-                    .locator(NodeId(u as u32))
-                    .is_some_and(|loc| loc.repo == allowed)
-            })
-            .collect()
-    });
-    let adj = build_masked_adj(graph, mask_buf.as_deref());
+    let (adj, orig_nodes) = build_compacted_adj(graph, repo_filter);
+    if orig_nodes.is_empty() {
+        return BTreeMap::new();
+    }
     let (labels, _) = detect_connected_communities(&adj, 0x51a7_c0de);
     let mut out = BTreeMap::new();
-    for (u, &cid) in labels.iter().enumerate() {
-        if mask_buf.as_ref().is_some_and(|m| m[u]) {
-            continue;
-        }
-        if let Some(loc) = graph.locator(NodeId(u as u32)) {
+    for (compact_u, &cid) in labels.iter().enumerate() {
+        let orig_u = orig_nodes[compact_u];
+        if let Some(loc) = graph.locator(NodeId(orig_u as u32)) {
             out.insert(loc.clone(), cid);
         }
     }
@@ -1017,6 +1021,55 @@ struct SimpleAdj {
     total_edges: usize,
 }
 
+/// Build a compacted adjacency list containing ONLY unmasked nodes (matching `repo_filter`
+/// when `Some(...)`), returning `(compacted_adj, orig_node_indices)` so out-of-scope nodes
+/// cannot influence node count, Fisher-Yates shuffle order, or emitted community IDs (Rule #18).
+pub(crate) fn build_compacted_adj(
+    graph: &TypedLinkGraph,
+    repo_filter: Option<&str>,
+) -> (SimpleAdj, Vec<usize>) {
+    let n = graph.node_count();
+    let mut orig_to_compact = vec![usize::MAX; n];
+    let mut orig_nodes = Vec::new();
+    for (u, slot) in orig_to_compact.iter_mut().enumerate() {
+        #[expect(clippy::cast_possible_truncation, reason = "node index fits u32")]
+        let nid = NodeId(u as u32);
+        let keep = match repo_filter {
+            Some(allowed) => graph.locator(nid).is_some_and(|loc| loc.repo == allowed),
+            None => graph.locator(nid).is_some(),
+        };
+        if keep {
+            *slot = orig_nodes.len();
+            orig_nodes.push(u);
+        }
+    }
+    let m = orig_nodes.len();
+    let mut neighbors = vec![Vec::new(); m];
+    let mut doubled_edges = 0usize;
+    for (cu, &orig_u) in orig_nodes.iter().enumerate() {
+        #[expect(clippy::cast_possible_truncation, reason = "node index fits u32")]
+        let nid = NodeId(orig_u as u32);
+        let slot = &mut neighbors[cu];
+        for &v_id in graph.undirected_neighbors(nid) {
+            let orig_v = v_id.0 as usize;
+            if orig_v < n && orig_v != orig_u {
+                let cv = orig_to_compact[orig_v];
+                if cv != usize::MAX {
+                    slot.push(cv);
+                    doubled_edges += 1;
+                }
+            }
+        }
+    }
+    (
+        SimpleAdj {
+            neighbors,
+            total_edges: doubled_edges / 2,
+        },
+        orig_nodes,
+    )
+}
+
 fn build_masked_adj(graph: &TypedLinkGraph, masked: Option<&[bool]>) -> SimpleAdj {
     let n = graph.node_count();
     let is_masked = |u: usize| masked.is_some_and(|m| m.get(u).copied().unwrap_or(false));
@@ -1083,7 +1136,8 @@ fn detect_connected_communities(adj: &SimpleAdj, seed: u64) -> (Vec<usize>, f64)
     let mut comm_vol: Vec<usize> = deg.clone();
     let mut order: Vec<usize> = (0..n).collect();
     let mut rng = XorShift64::new(seed);
-    let mut neighbor_comm_edges: HashMap<usize, usize> = HashMap::new();
+    // B4 / Rule #25: BTreeMap ensures deterministic ascending community evaluation order.
+    let mut neighbor_comm_edges: BTreeMap<usize, usize> = BTreeMap::new();
 
     for _pass in 0..12 {
         rng.shuffle(&mut order);

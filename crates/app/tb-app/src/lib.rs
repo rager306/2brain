@@ -512,7 +512,14 @@ pub struct ContentResult {
     pub payload: Value,
 }
 
-type CommunityCache = Mutex<Option<(Generation, Option<String>, Arc<BTreeMap<Locator, usize>>)>>;
+type CommunityCache = Mutex<
+    Option<(
+        Generation,
+        Option<String>,
+        tb_cognition::IncrementalCommunityState,
+        Arc<BTreeMap<Locator, usize>>,
+    )>,
+>;
 type CochangeCache = Mutex<
     Option<(
         Generation,
@@ -529,6 +536,7 @@ pub struct App<W: WorkspaceStore> {
     orient_cache: Mutex<Option<(Generation, OrientHint)>>,
     topology_cache: Mutex<Option<(Generation, usize, usize, TopologyReport)>>,
     community_cache: CommunityCache,
+    ppr_cache: Mutex<tb_cognition::PprWalkCache>,
     cochange_cache: CochangeCache,
     feedback: Mutex<FeedbackLedger>,
     watch_notify: (Mutex<u64>, Condvar),
@@ -545,6 +553,7 @@ impl<W: WorkspaceStore> App<W> {
             orient_cache: Mutex::new(None),
             topology_cache: Mutex::new(None),
             community_cache: Mutex::new(None),
+            ppr_cache: Mutex::new(tb_cognition::PprWalkCache::default()),
             cochange_cache: Mutex::new(None),
             feedback: Mutex::new(FeedbackLedger::new()),
             watch_notify: (Mutex::new(gen0), Condvar::new()),
@@ -561,6 +570,7 @@ impl<W: WorkspaceStore> App<W> {
             orient_cache: Mutex::new(None),
             topology_cache: Mutex::new(None),
             community_cache: Mutex::new(None),
+            ppr_cache: Mutex::new(tb_cognition::PprWalkCache::default()),
             cochange_cache: Mutex::new(None),
             feedback: Mutex::new(FeedbackLedger::new()),
             watch_notify: (Mutex::new(gen0), Condvar::new()),
@@ -1883,6 +1893,32 @@ impl<W: WorkspaceStore> App<W> {
         }))
     }
 
+    /// `tb_surprising_connections`: surface unexpected rare cross-community bridges and
+    /// low-degree 2-hop mediators (`2brain.surprising/v1`), strictly repo-scoped (Rule #18)
+    /// and protected by the Generation release fence (Rule #9).
+    pub fn surprising_connections(
+        &self,
+        repo_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Value, AppError> {
+        let snap = self.snapshot();
+        let gen_before = snap.generation;
+        let comms = self.community_map_cached(&snap, repo_filter);
+        let report = tb_cognition::find_surprising_connections_scoped(
+            &snap.graph,
+            &comms,
+            repo_filter,
+            limit.clamp(1, 200),
+        );
+        if self.snapshot.load().generation != gen_before {
+            return Err(AppError::SnapshotStale);
+        }
+        Ok(json!({
+            "surprising_connections": report,
+            "generation": gen_before.0,
+        }))
+    }
+
     /// `tb_diff_graphs`: structural & topological Difference Graph (`G(T1) -> G(T2)`)
     /// plus Change-Driven Decay candidates (never decays durable types by age alone).
     pub fn diff_graphs(
@@ -2517,6 +2553,9 @@ impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
                 self.blast_radius(&loc, max_hops, scope_repo, limit)
             }
             "health_grade" => self.health_grade(opt_str("repo")),
+            "surprising_connections" => {
+                self.surprising_connections(opt_str("repo"), opt_usize("limit", 20).clamp(1, 200))
+            }
             "doctor" => {
                 let only = match args.get("only") {
                     None | Some(Value::Null) => Vec::new(),

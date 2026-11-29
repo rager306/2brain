@@ -2,6 +2,18 @@
 
 All notable changes to `2brain` (clean-room MIT single-binary typed knowledge graph and MCP 2.0 server) are documented in this file.
 
+## [v0.5.8] - 2026-11-29
+
+### Highlights
+- **Wave 14B — Incremental Leiden, Merkle PPR Walk Cache (`LazyCull`) & Surprising Connections (`tb-cognition`, `tb-app`, `tb-mcp`, `two-brain`):**
+  - Added pure-domain `tb-cognition::cache` (`0` I/O, Miri-clean):
+    - **Merkle PPR Walk Cache (`PprWalkCache` + `compute_ppr_merkle_key`)**: 256-bit length-prefixed SHA-256 walk keys covering exact reachable unmasked components and co-change edges (with full scoped SHA-256 fallback when `overflowed`, `visited.len() < top_k`, or extreme `cochange_scale`), monotonic `last_seen_gen`, separate `lazy_evictions` vs `capacity_evictions`, and STITCH++-style `LazyCull` staleness pruning across unrelated `Generation` increments.
+    - **Incremental Leiden (`update_communities_incremental` + `folder_merkle_fingerprints`)**: per-`(repo, dir)` SHA-256 digests with `CacheHit`, frozen-boundary `Incremental` warm-start (`<= 25%` node churn + isolated-node pruning), and compacted unmasked `build_compacted_adj` (closing Rule #18 community-ID note-count oracles and RNG shuffle drift from revoked repos) plus deterministic `BTreeMap` modularity tie-breaking.
+  - Added pure-domain `tb-cognition::surprising` (`0` I/O, Miri-clean, `2brain.surprising/v1`):
+    - Surfaces rare direct `CrossCommunityBridge` edges and best-mediator `UnexpectedTwoHopBridge` pairs (`degree <= 12`, low Jaccard neighborhood overlap, highest-scoring mediator per pair) strictly isolated by `repo_filter`.
+  - Wired `PprWalkCache` and `IncrementalCommunityState` into `App::context_with_options` and `App::community_map_cached` with lock-inside Generation fences (Rule #9); exposed read-only `tb_surprising_connections` under `--allow-cognitive` and on the `--tools facade` `tb_analyze` router (preserving the default 38-tool read-only baseline) and CLI `2brain surprising [workspace] [--repo] [--limit] [--json]`.
+  - Documented Wave 14B defect classes as Rule #31 in `CODING_STANDARDS.md`.
+
 ## [v0.5.7] - 2026-11-29
 
 ### Highlights

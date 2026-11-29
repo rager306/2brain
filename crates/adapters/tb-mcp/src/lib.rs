@@ -187,6 +187,7 @@ fn is_cognitive_tool(name: &str) -> bool {
             | "tb_blast_radius"
             | "tb_health_grade"
             | "tb_doctor"
+            | "tb_surprising_connections"
             | "tb_diff_graphs"
             | "tb_record_decision"
             | "tb_list_decisions"
@@ -1393,6 +1394,7 @@ impl TwoBrainMcp {
             | "tb_fragility_report"
             | "tb_health_grade"
             | "tb_doctor"
+            | "tb_surprising_connections"
             | "tb_diff_graphs"
             | "tb_list_decisions"
             | "tb_record_feedback" => {
@@ -3211,6 +3213,10 @@ fn build_tool_catalog(policy: &LaunchPolicy) -> Vec<Tool> {
                 "Run read-only DAG workspace diagnostics (config, schema, 6-class broken-link root causes, anchor drift, descriptions, graph health) with 2brain.doctor/v1 schema.",
             ),
             make_tool(
+                "tb_surprising_connections",
+                "Surface unexpected rare cross-community bridges and low-degree 2-hop connectors (2brain.surprising/v1, Rule #18 repo-isolated).",
+            ),
+            make_tool(
                 "tb_diff_graphs",
                 "Compare two Git snapshots (G(T1) -> G(T2)) for topological drift and Change-Driven Decay.",
             ),
@@ -3303,9 +3309,14 @@ mod tests {
             allow_cognitive: true,
             ..LaunchPolicy::default()
         });
-        assert_eq!(cognitive.len(), 49);
+        assert_eq!(cognitive.len(), 50);
         assert!(cognitive.iter().any(|t| t.name.as_ref() == "tb_wakeup"));
         assert!(cognitive.iter().any(|t| t.name.as_ref() == "tb_doctor"));
+        assert!(
+            cognitive
+                .iter()
+                .any(|t| t.name.as_ref() == "tb_surprising_connections")
+        );
 
         let full_schema_cat = build_tool_catalog(&LaunchPolicy {
             full_schemas: true,
@@ -4466,5 +4477,29 @@ mod tests {
         assert_eq!(doc["schema_version"], json!("2brain.doctor/v1"));
         assert_eq!(doc["scope_repo"], json!("public"));
         assert_eq!(doc["summary"]["errored"], json!(0));
+
+        // Wave 14B: tb_surprising_connections under facade + repo revocation enforces Rule #18.
+        let mut sc_missing = Map::new();
+        sc_missing.insert("action".into(), json!("surprising_connections"));
+        sc_missing.insert("args".into(), json!({}));
+        assert_eq!(
+            mcp.dispatch_entrypoint("tb_analyze", &sc_missing).is_error,
+            Some(true)
+        );
+        let mut sc_revoked = Map::new();
+        sc_revoked.insert("action".into(), json!("surprising_connections"));
+        sc_revoked.insert("args".into(), json!({ "repo": "secret" }));
+        assert_eq!(
+            mcp.dispatch_entrypoint("tb_analyze", &sc_revoked).is_error,
+            Some(true)
+        );
+        let mut sc_ok = Map::new();
+        sc_ok.insert("action".into(), json!("surprising_connections"));
+        sc_ok.insert("args".into(), json!({ "repo": "public", "limit": 5 }));
+        let sc_res = mcp.dispatch_entrypoint("tb_analyze", &sc_ok);
+        assert_ne!(sc_res.is_error, Some(true));
+        let sc = &sc_res.structured_content.as_ref().unwrap()["surprising_connections"];
+        assert_eq!(sc["schema_version"], json!("2brain.surprising/v1"));
+        assert_eq!(sc["scope_repo"], json!("public"));
     }
 }
