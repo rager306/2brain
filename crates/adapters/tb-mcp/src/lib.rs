@@ -14,6 +14,7 @@ pub mod budget;
 pub mod facade;
 pub mod http;
 pub mod ring;
+pub mod savings;
 pub mod schemas;
 
 pub use http::{BoundHttpServer, HttpServerConfig};
@@ -58,6 +59,7 @@ const SUPPORTED_PROTOCOL_VERSIONS: &[ProtocolVersion] = &[
 const SERVER_INSTRUCTIONS: &str = "Read-only access to a 2brain v2 workspace (MIT), plus gated mutations and SEP-2640 skills. Start with tb_overview, tb_members, tb_types, or skills/list. Partial tb_content reads never arm writes (SEM-02); complete reads arm both stateful ReadLedger and stateless HMAC read_receipt. tb_search is BM25+proximity and tb_grep is literal substring search (SEM-09).";
 
 const READ_RECEIPT_TTL_SECS: u64 = 900;
+const RISK_ACK_TTL_SECS: u64 = 4 * 3600;
 const MAX_CONCURRENT_TASKS: usize = 8;
 const MAX_RESOURCE_SUBSCRIPTIONS: usize = 1024;
 const RESOURCE_EVENT_BUFFER: usize = 256;
@@ -290,6 +292,7 @@ pub struct LaunchPolicy {
     pub allow_workflows: bool,
     pub outcome_registry: bool,
     pub allow_cognitive: bool,
+    pub require_risk_ack: bool,
     pub full_schemas: bool,
     pub facade_mode: bool,
     pub payload_mode: PayloadMode,
@@ -395,6 +398,146 @@ impl ReceiptSigner {
         }
         Ok(())
     }
+
+    fn risk_ack_mac_input(
+        exp: u64,
+        op: &str,
+        repo: &str,
+        target: &str,
+        new_target: Option<&str>,
+        binding_a: &str,
+        binding_b: &str,
+    ) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(160);
+        let push_lp = |out: &mut Vec<u8>, s: &str| {
+            let bytes = s.as_bytes();
+            out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            out.extend_from_slice(bytes);
+        };
+        push_lp(&mut buf, "ra2");
+        buf.extend_from_slice(&exp.to_le_bytes());
+        push_lp(&mut buf, op);
+        push_lp(&mut buf, repo);
+        push_lp(&mut buf, target);
+        match new_target {
+            Some(nt) => {
+                buf.push(1);
+                push_lp(&mut buf, nt);
+            }
+            None => buf.push(0),
+        }
+        push_lp(&mut buf, binding_a);
+        push_lp(&mut buf, binding_b);
+        buf
+    }
+
+    /// Issue a short-lived HMAC-SHA256 `risk_ack_token` bound to
+    /// `(op, repo, target, new_target, binding_a, binding_b)`.
+    /// Length-prefixed MAC input prevents delimiter-injection forgery (Rule #9).
+    fn sign_risk_ack(
+        &self,
+        op: &str,
+        repo: &str,
+        target: &str,
+        new_target: Option<&str>,
+        binding_a: &str,
+        binding_b: &str,
+    ) -> String {
+        let exp = now_unix_secs().saturating_add(RISK_ACK_TTL_SECS);
+        let mac_in =
+            Self::risk_ack_mac_input(exp, op, repo, target, new_target, binding_a, binding_b);
+        let tag = hmac_sha256_hex(&self.key, &mac_in);
+        format!("ra2|{exp}|{binding_a}|{binding_b}|{tag}")
+    }
+
+    fn verify_risk_ack_file(
+        &self,
+        token: &str,
+        op: &str,
+        repo: &str,
+        path: &str,
+        new_path: Option<&str>,
+        expected_hash: &str,
+    ) -> Result<(), String> {
+        let parts: Vec<&str> = token.split('|').collect();
+        if parts.len() != 5 || parts[0] != "ra2" {
+            return Err("policy/risk_ack: malformed risk_ack_token".to_owned());
+        }
+        let exp: u64 = parts[1]
+            .parse()
+            .map_err(|_| "policy/risk_ack: invalid risk_ack_token expiry".to_owned())?;
+        let short_hash = parts[2];
+        let sha256 = parts[3];
+        let tag = parts[4];
+        let mac_in = Self::risk_ack_mac_input(exp, op, repo, path, new_path, short_hash, sha256);
+        let expected_tag = hmac_sha256_hex(&self.key, &mac_in);
+        if !ct_eq(tag.as_bytes(), expected_tag.as_bytes()) {
+            return Err(
+                "policy/risk_ack: invalid risk_ack_token signature or mismatched (op, repo, path, new_path)"
+                    .to_owned(),
+            );
+        }
+        if now_unix_secs() > exp {
+            return Err(
+                "policy/risk_ack: risk_ack_token expired; re-run tb_preview_mutation".to_owned(),
+            );
+        }
+        if expected_hash != short_hash && !expected_hash.eq_ignore_ascii_case(sha256) {
+            return Err(
+                "policy/risk_ack: risk_ack_token does not match target expected_hash; re-run tb_preview_mutation"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+
+    fn verify_risk_ack_rename_type(
+        &self,
+        token: &str,
+        repo: &str,
+        old_name: &str,
+        new_name: &str,
+    ) -> Result<(), String> {
+        let parts: Vec<&str> = token.split('|').collect();
+        if parts.len() != 5 || parts[0] != "ra2" {
+            return Err("policy/risk_ack: malformed risk_ack_token".to_owned());
+        }
+        let exp: u64 = parts[1]
+            .parse()
+            .map_err(|_| "policy/risk_ack: invalid risk_ack_token expiry".to_owned())?;
+        let binding_a = parts[2];
+        let binding_b = parts[3];
+        let tag = parts[4];
+        // Case-sensitive binding on BOTH old_name and new_name via MAC input + exact check.
+        let mac_in = Self::risk_ack_mac_input(
+            exp,
+            "rename_type",
+            repo,
+            old_name,
+            Some(new_name),
+            binding_a,
+            binding_b,
+        );
+        let expected_tag = hmac_sha256_hex(&self.key, &mac_in);
+        if !ct_eq(tag.as_bytes(), expected_tag.as_bytes()) {
+            return Err(
+                "policy/risk_ack: invalid risk_ack_token signature or mismatched (repo, old_name, new_name)"
+                    .to_owned(),
+            );
+        }
+        if now_unix_secs() > exp {
+            return Err(
+                "policy/risk_ack: risk_ack_token expired; re-run tb_preview_mutation".to_owned(),
+            );
+        }
+        if binding_a != new_name {
+            return Err(
+                "policy/risk_ack: risk_ack_token does not match exact case-sensitive new_name"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
 }
 
 fn now_unix_secs() -> u64 {
@@ -446,6 +589,7 @@ pub struct TwoBrainMcp {
     policy: LaunchPolicy,
     ledger: Arc<Mutex<ReadLedger>>,
     ring: Arc<Mutex<ring::ResponseRing>>,
+    savings: Arc<Mutex<savings::SavingsLedger>>,
     signer: ReceiptSigner,
     tools: Arc<Vec<Tool>>,
     underlying_tools: Arc<Vec<Tool>>,
@@ -488,6 +632,7 @@ impl TwoBrainMcp {
             policy,
             ledger: Arc::new(Mutex::new(ReadLedger::default())),
             ring: Arc::new(Mutex::new(ring::ResponseRing::default())),
+            savings: Arc::new(Mutex::new(savings::SavingsLedger::default())),
             signer,
             tools,
             underlying_tools,
@@ -537,6 +682,7 @@ impl TwoBrainMcp {
         let session_guard = Arc::new(session_cancel.clone().drop_guard());
         let mut cloned = self.clone();
         cloned.ring = Arc::new(Mutex::new(ring::ResponseRing::default()));
+        cloned.savings = Arc::new(Mutex::new(savings::SavingsLedger::default()));
         cloned.legacy_subscriptions = Arc::new(Mutex::new(LegacySubscriptionStore::default()));
         cloned.legacy_fanout_started = Arc::new(AtomicBool::new(false));
         cloned.session_cancel = session_cancel;
@@ -752,7 +898,6 @@ impl TwoBrainMcp {
                     | "tb_watch"
                     | "tb_reconcile"
                     | "tb_rollback_preview"
-                    | "tb_preview_mutation"
                     | "tb_add_workspace_member"
                     | "tb_remove_workspace_member"
                     | "tb_set_workspace_member_role"
@@ -962,6 +1107,23 @@ impl TwoBrainMcp {
         let res = match action {
             "capabilities" => {
                 let routers: Vec<&str> = self.tools.iter().map(|t| t.name.as_ref()).collect();
+                let restricted = self
+                    .policy
+                    .egress
+                    .as_ref()
+                    .is_some_and(EgressPolicy::has_repo_restrictions);
+                let session_savings = self
+                    .savings
+                    .lock()
+                    .map(|s| {
+                        s.report(restricted, |repo| {
+                            self.policy
+                                .egress
+                                .as_ref()
+                                .is_none_or(|p| !p.is_repo_revoked(repo))
+                        })
+                    })
+                    .unwrap_or(Value::Null);
                 ok_json(json!({
                     "capabilities": {
                         "mode": "facade",
@@ -975,7 +1137,9 @@ impl TwoBrainMcp {
                             "cognitive": self.policy.allow_cognitive,
                             "workflows": self.policy.allow_workflows,
                             "outcome_registry": self.policy.outcome_registry,
-                        }
+                            "require_risk_ack": self.policy.require_risk_ack,
+                        },
+                        "session_savings": session_savings,
                     }
                 }))
             }
@@ -1122,6 +1286,8 @@ impl TwoBrainMcp {
                 Err(e) => err_text(e),
             },
             "tb_response_ring" => self.handle_response_ring(args),
+            "tb_preview_mutation" => self.handle_preview_mutation(args),
+            "tb_context" => self.handle_context(args),
             "tb_content" => self.handle_content(args),
             "tb_create_file" => self.handle_create_file(args),
             "tb_write_file" => self.handle_guarded_mutation("write_file", args),
@@ -1135,6 +1301,11 @@ impl TwoBrainMcp {
             "tb_rename_type" => {
                 if !self.policy.allow_mutations {
                     return err_text("policy/launch_grant: mutations are disabled");
+                }
+                if self.policy.require_risk_ack
+                    && let Err(reason) = self.check_risk_ack_for_rename_type(args)
+                {
+                    return err_text(reason);
                 }
                 let res = self.dispatcher.call_mutation("rename_type", args);
                 if res.is_ok() {
@@ -1247,19 +1418,309 @@ impl TwoBrainMcp {
         }
     }
 
+    fn handle_preview_mutation(&self, args: &Map<String, Value>) -> CallToolResult {
+        let mut scoped = args.clone();
+        if self
+            .policy
+            .egress
+            .as_ref()
+            .is_some_and(EgressPolicy::has_repo_restrictions)
+            && let Some(repo) = opt_str(args, "repo")
+        {
+            // Rule #18: confine blast radius, inbound refs, and speculative overlay to validated repo.
+            scoped.insert("scope_repo".into(), Value::String(repo.to_owned()));
+        }
+        match self.dispatcher.call_read("preview_mutation", &scoped) {
+            Ok(mut payload) => {
+                if let Some(pm) = payload
+                    .get_mut("preview_mutation")
+                    .and_then(Value::as_object_mut)
+                {
+                    let would_succeed = pm
+                        .get("would_succeed")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let requires_ack = pm
+                        .get("blast_radius")
+                        .and_then(|b| b.get("requires_risk_ack"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let op = pm
+                        .get("op")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let repo = pm
+                        .get("repo")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    if would_succeed && requires_ack && !repo.is_empty() {
+                        let token_opt = match op.as_str() {
+                            "delete_file" => {
+                                let path = pm.get("path").and_then(Value::as_str);
+                                let short_h = pm.get("target_hash").and_then(Value::as_str);
+                                let sha_h = pm.get("target_sha256").and_then(Value::as_str);
+                                match (path, short_h, sha_h) {
+                                    (Some(p), Some(sh), Some(s256)) => {
+                                        Some(self.signer.sign_risk_ack(
+                                            "delete_file",
+                                            &repo,
+                                            p,
+                                            None,
+                                            sh,
+                                            s256,
+                                        ))
+                                    }
+                                    _ => None,
+                                }
+                            }
+                            "rename" => {
+                                let path = pm.get("path").and_then(Value::as_str);
+                                let new_p =
+                                    pm.get("new_path").and_then(Value::as_str).or_else(|| {
+                                        opt_str(args, "new_path").or_else(|| opt_str(args, "to"))
+                                    });
+                                let short_h = pm.get("target_hash").and_then(Value::as_str);
+                                let sha_h = pm.get("target_sha256").and_then(Value::as_str);
+                                match (path, new_p, short_h, sha_h) {
+                                    (Some(p), Some(np), Some(sh), Some(s256)) => {
+                                        Some(self.signer.sign_risk_ack(
+                                            "rename",
+                                            &repo,
+                                            p,
+                                            Some(np),
+                                            sh,
+                                            s256,
+                                        ))
+                                    }
+                                    _ => None,
+                                }
+                            }
+                            "rename_type" => {
+                                let old_n = pm.get("old_name").and_then(Value::as_str);
+                                let new_n = pm.get("new_name").and_then(Value::as_str);
+                                match (old_n, new_n) {
+                                    (Some(o), Some(n)) => Some(self.signer.sign_risk_ack(
+                                        "rename_type",
+                                        &repo,
+                                        o,
+                                        Some(n),
+                                        n,
+                                        "exact",
+                                    )),
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some(tok) = token_opt {
+                            pm.insert("risk_ack_token".into(), json!(tok));
+                            pm.insert("risk_ack_ttl_secs".into(), json!(RISK_ACK_TTL_SECS));
+                        }
+                    }
+                }
+                ok_json(payload)
+            }
+            Err(err) => err_text(err.to_string()),
+        }
+    }
+
+    fn handle_context(&self, args: &Map<String, Value>) -> CallToolResult {
+        match self.dispatcher.call_read("context", args) {
+            Ok(payload) => {
+                if payload["context"]["not_modified"].as_bool() == Some(true) {
+                    let saved_tokens = payload["context"]["budget"]["saved_tokens"]
+                        .as_u64()
+                        .unwrap_or(0) as usize;
+                    let saved_locators: Vec<(String, String)> =
+                        payload["context"]["budget"]["saved_locators"]
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|item| {
+                                        let r = item.get("repo")?.as_str()?;
+                                        let p = item.get("path")?.as_str()?;
+                                        Some((r.to_owned(), p.to_owned()))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                    if let Ok(mut savings) = self.savings.lock() {
+                        savings.record_context_etag(
+                            opt_str(args, "repo"),
+                            saved_tokens,
+                            &saved_locators,
+                        );
+                    }
+                }
+                ok_json(payload)
+            }
+            Err(err) => err_text(err.to_string()),
+        }
+    }
+
+    fn check_risk_ack_for_file_op(
+        &self,
+        verb: &str,
+        repo: &str,
+        path: &str,
+        new_path: Option<&str>,
+        expected_hash: &str,
+        risk_ack_token: Option<&str>,
+    ) -> Result<(), String> {
+        if !matches!(verb, "delete_file" | "rename") {
+            return Ok(());
+        }
+        // Validate canonical locator before querying snapshot graph (defense-in-depth for B2).
+        let canonical = Locator::new(repo, path)
+            .map_err(|e| format!("policy/arguments: invalid target locator: {e}"))?;
+        let canonical_new = if verb == "rename" {
+            let np = new_path.ok_or_else(|| {
+                "policy/arguments: 'new_path' (or 'to') is required for rename".to_owned()
+            })?;
+            Some(
+                Locator::new(repo, np)
+                    .map_err(|e| format!("policy/arguments: invalid rename target: {e}"))?
+                    .path,
+            )
+        } else {
+            None
+        };
+        let mut br_args = Map::new();
+        br_args.insert("repo".into(), json!(canonical.repo));
+        br_args.insert("path".into(), json!(canonical.path));
+        br_args.insert("max_hops".into(), json!(3));
+        br_args.insert("limit".into(), json!(1));
+        if self
+            .policy
+            .egress
+            .as_ref()
+            .is_some_and(EgressPolicy::has_repo_restrictions)
+        {
+            br_args.insert("scope_repo".into(), json!(canonical.repo));
+        }
+        let br = self
+            .dispatcher
+            .call_read("blast_radius", &br_args)
+            .map_err(|e| {
+                format!(
+                    "policy/risk_ack: failed to evaluate blast radius for {verb} '{}/{}': {e}",
+                    canonical.repo, canonical.path
+                )
+            })?;
+        // Defense-in-depth (B2): if target is absent from snapshot graph, fail closed instead of
+        // treating missing snapshot entry as zero blast radius.
+        if br["blast_radius"]["target_present"].as_bool() == Some(false) {
+            return Err(format!(
+                "policy/risk_ack: target '{}/{}' is not indexed in the current snapshot; refresh or inspect with tb_preview_mutation",
+                canonical.repo, canonical.path
+            ));
+        }
+        let requires_ack = br["blast_radius"]["requires_risk_ack"]
+            .as_bool()
+            .unwrap_or(true);
+        if !requires_ack {
+            return Ok(());
+        }
+        let Some(tok) = risk_ack_token else {
+            let risk = br["blast_radius"]["risk_level"].as_str().unwrap_or("high");
+            let fan_in = br["blast_radius"]["fan_in"].as_u64().unwrap_or(0);
+            return Err(format!(
+                "policy/risk_ack: destructive {verb} on high blast-radius target '{}/{}' (risk={risk}, fan_in={fan_in}) requires 'risk_ack_token' from tb_preview_mutation",
+                canonical.repo, canonical.path
+            ));
+        };
+        self.signer.verify_risk_ack_file(
+            tok,
+            verb,
+            &canonical.repo,
+            &canonical.path,
+            canonical_new.as_deref(),
+            expected_hash,
+        )
+    }
+
+    fn check_risk_ack_for_rename_type(&self, args: &Map<String, Value>) -> Result<(), String> {
+        let old_name = req_str(args, "old_name")?;
+        let new_name = req_str(args, "new_name")?;
+        let mut pm_args = Map::new();
+        pm_args.insert("op".into(), json!("rename_type"));
+        if let Some(repo) = opt_str(args, "repo") {
+            pm_args.insert("repo".into(), json!(repo));
+            if self
+                .policy
+                .egress
+                .as_ref()
+                .is_some_and(EgressPolicy::has_repo_restrictions)
+            {
+                pm_args.insert("scope_repo".into(), json!(repo));
+            }
+        }
+        pm_args.insert("old_name".into(), json!(old_name));
+        pm_args.insert("new_name".into(), json!(new_name));
+        let pm = self
+            .dispatcher
+            .call_read("preview_mutation", &pm_args)
+            .map_err(|e| {
+                format!("policy/risk_ack: failed to preview blast radius for rename_type '{old_name}': {e}")
+            })?;
+        let requires_ack = pm["preview_mutation"]["blast_radius"]["requires_risk_ack"]
+            .as_bool()
+            .unwrap_or(true);
+        if !requires_ack {
+            return Ok(());
+        }
+        let resolved_repo = pm["preview_mutation"]["repo"].as_str().unwrap_or("");
+        let resolved_old = pm["preview_mutation"]["old_name"]
+            .as_str()
+            .unwrap_or(old_name);
+        let resolved_new = pm["preview_mutation"]["new_name"]
+            .as_str()
+            .unwrap_or(new_name);
+        let Some(tok) = opt_str(args, "risk_ack_token") else {
+            let risk = pm["preview_mutation"]["blast_radius"]["risk_level"]
+                .as_str()
+                .unwrap_or("high");
+            let fan_in = pm["preview_mutation"]["blast_radius"]["fan_in"]
+                .as_u64()
+                .unwrap_or(0);
+            return Err(format!(
+                "policy/risk_ack: destructive rename_type '{resolved_repo}::{resolved_old}' -> '{resolved_new}' (risk={risk}, affected_instances={fan_in}) requires 'risk_ack_token' from tb_preview_mutation"
+            ));
+        };
+        self.signer
+            .verify_risk_ack_rename_type(tok, resolved_repo, resolved_old, resolved_new)
+    }
+
     fn handle_response_ring(&self, args: &Map<String, Value>) -> CallToolResult {
         let op = opt_str(args, "op").unwrap_or("peek");
-        let ring_id = args.get("ring_id").and_then(Value::as_u64);
-        let offset_chars = opt_usize(args, "offset_chars", 0);
-        let max_chars = opt_usize(args, "max_chars", 4000);
-        let pattern = opt_str(args, "pattern");
-
         let repo_allowed = |repo: &str| {
             self.policy
                 .egress
                 .as_ref()
                 .is_none_or(|p| !p.is_repo_revoked(repo))
         };
+        if op == "savings" {
+            let restricted = self
+                .policy
+                .egress
+                .as_ref()
+                .is_some_and(EgressPolicy::has_repo_restrictions);
+            let Ok(savings) = self.savings.lock() else {
+                return err_text("internal: savings ledger lock poisoned");
+            };
+            return ok_json(json!({
+                "response_ring": {
+                    "op": "savings",
+                    "savings": savings.report(restricted, repo_allowed),
+                }
+            }));
+        }
+        let ring_id = args.get("ring_id").and_then(Value::as_u64);
+        let offset_chars = opt_usize(args, "offset_chars", 0);
+        let max_chars = opt_usize(args, "max_chars", 4000);
+        let pattern = opt_str(args, "pattern");
 
         // Rule #2: before returning cached text for `slice` or `grep`, verify live disk SHA-256
         // so external edits or concurrent sessions can never silently serve stale content.
@@ -1347,6 +1808,9 @@ impl TwoBrainMcp {
                         if dedup && let Some(existing) = ring.find_exact(&repo, &path, &sha256) {
                             let ring_id = existing.id;
                             let saved_bytes = existing.content.len();
+                            if let Ok(mut savings) = self.savings.lock() {
+                                savings.record_content_dedup(&repo, &path, saved_bytes);
+                            }
                             content_obj.insert("text".into(), json!(""));
                             content_obj.insert("deduplicated".into(), json!(true));
                             content_obj.insert("ring_id".into(), json!(ring_id));
@@ -1639,6 +2103,18 @@ impl TwoBrainMcp {
                 } else {
                     return err_text("internal: read ledger lock poisoned");
                 }
+                if self.policy.require_risk_ack
+                    && let Err(reason) = self.check_risk_ack_for_file_op(
+                        verb,
+                        repo,
+                        path,
+                        opt_str(obj, "new_path").or_else(|| opt_str(obj, "to")),
+                        expected_hash,
+                        opt_str(obj, "risk_ack_token"),
+                    )
+                {
+                    return err_text(format!("operation[{idx}]: {reason}"));
+                }
                 to_invalidate.push((repo.to_owned(), path.to_owned()));
                 if verb == "rename"
                     && let Some(new_p) = opt_str(obj, "new_path").or_else(|| opt_str(obj, "to"))
@@ -1832,6 +2308,21 @@ impl TwoBrainMcp {
             }
         } else if let Ok(ledger) = self.ledger.lock()
             && let Err(reason) = ledger.verify_write(repo, path, expected_hash)
+        {
+            return err_text(reason);
+        }
+
+        // Fail-closed Risk-Ack gate (when `--require-risk-ack` is enabled): require a signed
+        // `risk_ack_token` from `tb_preview_mutation` before destructive high blast-radius ops.
+        if self.policy.require_risk_ack
+            && let Err(reason) = self.check_risk_ack_for_file_op(
+                verb,
+                repo,
+                path,
+                opt_str(args, "new_path").or_else(|| opt_str(args, "to")),
+                expected_hash,
+                opt_str(args, "risk_ack_token"),
+            )
         {
             return err_text(reason);
         }
@@ -3619,5 +4110,281 @@ mod tests {
         assert_eq!(calls[0].1["scope_repo"], json!("own"));
         assert_eq!(calls[1].0, "health_grade");
         assert_eq!(calls[1].1["repo"], json!("own"));
+    }
+
+    #[test]
+    fn risk_ack_gate_enforces_token_binding_for_delete_rename_batch_and_rename_type() {
+        struct RiskDispatcher;
+        impl AppDispatcher for RiskDispatcher {
+            fn call_read(
+                &self,
+                verb: &str,
+                args: &serde_json::Map<String, Value>,
+            ) -> Result<Value, tb_app::AppError> {
+                match verb {
+                    "content" => Ok(json!({
+                        "content": {
+                            "repo": args["repo"],
+                            "path": args["path"],
+                            "hash": "deadbeef",
+                            "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                            "truncated": false,
+                            "text": "# High Impact Hub\n"
+                        }
+                    })),
+                    "blast_radius" => {
+                        let high = args["path"].as_str() == Some("hub.md");
+                        Ok(json!({
+                            "blast_radius": {
+                                "target_present": true,
+                                "fan_in": if high { 12 } else { 1 },
+                                "risk_level": if high { "high" } else { "low" },
+                                "requires_risk_ack": high
+                            }
+                        }))
+                    }
+                    "preview_mutation" => {
+                        let op = args["op"].as_str().unwrap_or("");
+                        if op == "rename_type" {
+                            Ok(json!({
+                                "preview_mutation": {
+                                    "op": "rename_type",
+                                    "repo": args.get("repo").and_then(Value::as_str).unwrap_or("vault"),
+                                    "old_name": args["old_name"],
+                                    "new_name": args["new_name"],
+                                    "would_succeed": true,
+                                    "blast_radius": {
+                                        "fan_in": 10,
+                                        "risk_level": "high",
+                                        "requires_risk_ack": true
+                                    }
+                                }
+                            }))
+                        } else {
+                            Ok(json!({
+                                "preview_mutation": {
+                                    "op": op,
+                                    "repo": args["repo"],
+                                    "path": args["path"],
+                                    "new_path": args.get("new_path").cloned().unwrap_or(Value::Null),
+                                    "would_succeed": true,
+                                    "target_hash": "deadbeef",
+                                    "target_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                                    "blast_radius": {
+                                        "fan_in": 12,
+                                        "risk_level": "high",
+                                        "requires_risk_ack": true
+                                    }
+                                }
+                            }))
+                        }
+                    }
+                    "context" => Ok(json!({
+                        "context": {
+                            "etag": "\"g1-abcd\"",
+                            "not_modified": args.get("if_none_match").and_then(Value::as_str) == Some("\"g1-abcd\""),
+                            "budget": {
+                                "saved_tokens": 500,
+                                "saved_notes": 1,
+                                "saved_locators": [{ "repo": "vault", "path": "hub.md" }]
+                            },
+                            "fragments": []
+                        }
+                    })),
+                    _ => Ok(json!({ verb: { "ok": true } })),
+                }
+            }
+
+            fn call_mutation(
+                &self,
+                verb: &str,
+                _args: &serde_json::Map<String, Value>,
+            ) -> Result<tb_app::IdempotentOutcome, tb_app::AppError> {
+                Ok(tb_app::IdempotentOutcome {
+                    payload: json!({ verb: { "ok": true } }),
+                    outcome_state: Some("committed"),
+                    replayed: false,
+                })
+            }
+        }
+
+        let mcp = TwoBrainMcp::new(
+            Arc::new(RiskDispatcher),
+            LaunchPolicy {
+                allow_mutations: true,
+                require_risk_ack: true,
+                ..LaunchPolicy::default()
+            },
+        );
+
+        // Arm SEM-02 whole read for hub.md and leaf.md.
+        let mut r_hub = Map::new();
+        r_hub.insert("repo".into(), json!("vault"));
+        r_hub.insert("path".into(), json!("hub.md"));
+        let hub_read = mcp.dispatch_entrypoint("tb_content", &r_hub);
+        let hub_receipt = hub_read.structured_content.as_ref().unwrap()["content"]["read_receipt"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Low blast-radius leaf delete succeeds without risk_ack_token.
+        let mut r_leaf = Map::new();
+        r_leaf.insert("repo".into(), json!("vault"));
+        r_leaf.insert("path".into(), json!("leaf.md"));
+        let leaf_read = mcp.dispatch_entrypoint("tb_content", &r_leaf);
+        let leaf_receipt =
+            leaf_read.structured_content.as_ref().unwrap()["content"]["read_receipt"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        let mut del_leaf = Map::new();
+        del_leaf.insert("repo".into(), json!("vault"));
+        del_leaf.insert("path".into(), json!("leaf.md"));
+        del_leaf.insert("expected_hash".into(), json!("deadbeef"));
+        del_leaf.insert("read_receipt".into(), json!(leaf_receipt));
+        assert_ne!(
+            mcp.dispatch_entrypoint("tb_delete_file", &del_leaf)
+                .is_error,
+            Some(true)
+        );
+
+        // High blast-radius hub delete FAILS CLOSED without risk_ack_token.
+        let mut del_hub = Map::new();
+        del_hub.insert("repo".into(), json!("vault"));
+        del_hub.insert("path".into(), json!("hub.md"));
+        del_hub.insert("expected_hash".into(), json!("deadbeef"));
+        del_hub.insert("read_receipt".into(), json!(hub_receipt.clone()));
+        let denied = mcp.dispatch_entrypoint("tb_delete_file", &del_hub);
+        assert_eq!(denied.is_error, Some(true));
+        let denied_msg = serde_json::to_string(&denied).unwrap();
+        assert!(denied_msg.contains("policy/risk_ack"));
+
+        // Preview issues signed risk_ack_token bound to ("delete_file", "vault", "hub.md", hash).
+        let mut pm_del = Map::new();
+        pm_del.insert("op".into(), json!("delete_file"));
+        pm_del.insert("repo".into(), json!("vault"));
+        pm_del.insert("path".into(), json!("hub.md"));
+        let pm_res = mcp.dispatch_entrypoint("tb_preview_mutation", &pm_del);
+        let del_tok =
+            pm_res.structured_content.as_ref().unwrap()["preview_mutation"]["risk_ack_token"]
+                .as_str()
+                .expect("risk_ack_token issued by preview")
+                .to_owned();
+
+        // Cross-operation replay (using delete_file token on rename) MUST be rejected.
+        let mut ren_hub = del_hub.clone();
+        ren_hub.insert("new_path".into(), json!("hub-renamed.md"));
+        ren_hub.insert("risk_ack_token".into(), json!(del_tok.clone()));
+        assert_eq!(
+            mcp.dispatch_entrypoint("tb_rename", &ren_hub).is_error,
+            Some(true)
+        );
+
+        // Batch containing high-blast delete without token MUST fail closed.
+        let mut batch_bad = Map::new();
+        batch_bad.insert(
+            "operations".into(),
+            json!([{
+                "op": "delete_file",
+                "repo": "vault",
+                "path": "hub.md",
+                "expected_hash": "deadbeef",
+                "read_receipt": hub_receipt
+            }]),
+        );
+        assert_eq!(
+            mcp.dispatch_entrypoint("tb_batch", &batch_bad).is_error,
+            Some(true)
+        );
+
+        // B1: rename token binds exact `new_path` — token for archive/hub.md MUST fail on unrelated.md!
+        let mut pm_ren = Map::new();
+        pm_ren.insert("op".into(), json!("rename"));
+        pm_ren.insert("repo".into(), json!("vault"));
+        pm_ren.insert("path".into(), json!("hub.md"));
+        pm_ren.insert("new_path".into(), json!("archive/hub.md"));
+        let pm_ren_res = mcp.dispatch_entrypoint("tb_preview_mutation", &pm_ren);
+        let ren_tok =
+            pm_ren_res.structured_content.as_ref().unwrap()["preview_mutation"]["risk_ack_token"]
+                .as_str()
+                .expect("rename risk_ack_token")
+                .to_owned();
+        let mut ren_sub = del_hub.clone();
+        ren_sub.insert("new_path".into(), json!("unrelated.md"));
+        ren_sub.insert("risk_ack_token".into(), json!(ren_tok.clone()));
+        assert_eq!(
+            mcp.dispatch_entrypoint("tb_rename", &ren_sub).is_error,
+            Some(true),
+            "B1: rename risk_ack_token must reject substituted new_path"
+        );
+        ren_sub.insert("new_path".into(), json!("archive/hub.md"));
+        assert_ne!(
+            mcp.dispatch_entrypoint("tb_rename", &ren_sub).is_error,
+            Some(true),
+            "B1: rename risk_ack_token must accept matching new_path"
+        );
+
+        // B2: non-canonical path with empty segment (`notes//hub.md`) must be rejected.
+        assert!(Locator::new("vault", "notes//hub.md").is_err());
+
+        // Valid risk_ack_token unlocks tb_delete_file.
+        del_hub.insert("risk_ack_token".into(), json!(del_tok));
+        assert_ne!(
+            mcp.dispatch_entrypoint("tb_delete_file", &del_hub).is_error,
+            Some(true)
+        );
+
+        // B3: rename_type token is strictly case-sensitive on new_name (`Memo` != `memo`).
+        let mut rt_args = Map::new();
+        rt_args.insert("repo".into(), json!("vault"));
+        rt_args.insert("old_name".into(), json!("note"));
+        rt_args.insert("new_name".into(), json!("Memo"));
+        assert_eq!(
+            mcp.dispatch_entrypoint("tb_rename_type", &rt_args).is_error,
+            Some(true)
+        );
+        let mut pm_rt = rt_args.clone();
+        pm_rt.insert("op".into(), json!("rename_type"));
+        let pm_rt_res = mcp.dispatch_entrypoint("tb_preview_mutation", &pm_rt);
+        let rt_tok =
+            pm_rt_res.structured_content.as_ref().unwrap()["preview_mutation"]["risk_ack_token"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        let mut rt_case_swap = rt_args.clone();
+        rt_case_swap.insert("new_name".into(), json!("memo"));
+        rt_case_swap.insert("risk_ack_token".into(), json!(rt_tok.clone()));
+        assert_eq!(
+            mcp.dispatch_entrypoint("tb_rename_type", &rt_case_swap)
+                .is_error,
+            Some(true),
+            "B3: rename_type risk_ack_token must reject case-swapped new_name"
+        );
+        rt_args.insert("risk_ack_token".into(), json!(rt_tok));
+        assert_ne!(
+            mcp.dispatch_entrypoint("tb_rename_type", &rt_args).is_error,
+            Some(true)
+        );
+
+        // Conservative session savings ledger credits dedup + context ETag once per note/etag.
+        let mut dedup_read = r_hub.clone();
+        dedup_read.insert("dedup".into(), json!(true));
+        let _ = mcp.dispatch_entrypoint("tb_content", &r_hub);
+        let _ = mcp.dispatch_entrypoint("tb_content", &dedup_read);
+        let _ = mcp.dispatch_entrypoint("tb_content", &dedup_read); // repeat hit -> uncapped only
+        let mut ctx_args = Map::new();
+        ctx_args.insert("query".into(), json!("hub"));
+        ctx_args.insert("if_none_match".into(), json!("\"g1-abcd\""));
+        let _ = mcp.dispatch_entrypoint("tb_context", &ctx_args);
+        let _ = mcp.dispatch_entrypoint("tb_context", &ctx_args); // repeat hit -> uncapped only
+
+        let mut sav_args = Map::new();
+        sav_args.insert("op".into(), json!("savings"));
+        let sav = mcp.dispatch_entrypoint("tb_response_ring", &sav_args);
+        let s = &sav.structured_content.as_ref().unwrap()["response_ring"]["savings"];
+        assert_eq!(s["content_dedup_credits"], json!(1));
+        assert_eq!(s["context_etag_credits"], json!(1));
+        assert_eq!(s["repeat_hits_uncapped"], json!(2));
+        assert!(s["credited_saved_tokens"].as_u64().unwrap() > 500);
     }
 }

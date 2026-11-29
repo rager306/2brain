@@ -130,7 +130,7 @@ pub fn full_schema_for(name: &str) -> Arc<Map<String, Value>> {
                 "max_chars_per_note": { "type": "integer", "minimum": 100, "maximum": 4000 },
                 "max_tokens": { "type": "integer", "minimum": 128, "maximum": 32000, "description": "Optional overall token budget driving L0/L1/L2 graded-fidelity packing" },
                 "if_none_match": { "type": "string", "description": "Optional ETag from a prior tb_context call; returns compact not_modified delta when unchanged" },
-                "strategy": { "type": "string", "enum": ["v2", "baseline"], "default": "v2", "description": "v2 (kernel-seeded PPR + orthogonal slots + graded fidelity) or baseline (lexical only)" }
+                "strategy": { "type": "string", "enum": ["v2", "v2_cochange", "baseline"], "default": "v2", "description": "v2 (kernel-seeded PPR + orthogonal slots + graded fidelity), v2_cochange (adds offline Git co-change edges), or baseline (lexical only)" }
             }
         }),
         "tb_hubs" => json!({
@@ -173,16 +173,19 @@ pub fn full_schema_for(name: &str) -> Arc<Map<String, Value>> {
         }),
         "tb_preview_mutation" => json!({
             "type": "object",
-            "required": ["op", "path"],
+            "required": ["op"],
             "properties": {
-                "op": { "type": "string", "enum": ["create_file", "write_file", "edit_file", "delete_file", "rename"] },
+                "op": { "type": "string", "enum": ["create_file", "write_file", "edit_file", "delete_file", "rename", "rename_type"] },
                 "repo": { "type": "string" },
                 "path": { "type": "string" },
                 "expected_hash": { "type": "string" },
                 "content": { "type": "string" },
                 "old_str": { "type": "string" },
                 "new_str": { "type": "string" },
-                "new_path": { "type": "string" }
+                "new_path": { "type": "string" },
+                "old_name": { "type": "string", "description": "Source type name when op='rename_type'" },
+                "new_name": { "type": "string", "description": "Target type name when op='rename_type'" },
+                "scope_repo": { "type": "string", "description": "Optional repository slug confining blast radius and speculative overlay" }
             }
         }),
         "tb_reconcile" => json!({
@@ -253,6 +256,7 @@ pub fn full_schema_for(name: &str) -> Arc<Map<String, Value>> {
                 "path": { "type": "string" },
                 "expected_hash": { "type": "string" },
                 "read_receipt": { "type": "string" },
+                "risk_ack_token": { "type": "string", "description": "HMAC token from tb_preview_mutation required for high blast-radius targets under --require-risk-ack" },
                 "request_id": { "type": "string" }
             }
         }),
@@ -264,6 +268,7 @@ pub fn full_schema_for(name: &str) -> Arc<Map<String, Value>> {
                 "path": { "type": "string" },
                 "expected_hash": { "type": "string" },
                 "read_receipt": { "type": "string" },
+                "risk_ack_token": { "type": "string", "description": "HMAC token from tb_preview_mutation required for high blast-radius targets under --require-risk-ack" },
                 "new_path": { "type": "string" },
                 "request_id": { "type": "string" }
             }
@@ -303,6 +308,7 @@ pub fn full_schema_for(name: &str) -> Arc<Map<String, Value>> {
                 "repo": { "type": "string" },
                 "old_name": { "type": "string" },
                 "new_name": { "type": "string" },
+                "risk_ack_token": { "type": "string", "description": "HMAC token from tb_preview_mutation(op='rename_type') required for high blast-radius renames under --require-risk-ack" },
                 "request_id": { "type": "string" }
             }
         }),
@@ -502,7 +508,7 @@ pub fn full_schema_for(name: &str) -> Arc<Map<String, Value>> {
         "tb_response_ring" => json!({
             "type": "object",
             "properties": {
-                "op": { "type": "string", "enum": ["peek", "slice", "grep"], "default": "peek" },
+                "op": { "type": "string", "enum": ["peek", "slice", "grep", "savings"], "default": "peek" },
                 "ring_id": { "type": "integer", "minimum": 1, "description": "Required for slice and grep" },
                 "offset_chars": { "type": "integer", "minimum": 0 },
                 "max_chars": { "type": "integer", "minimum": 1, "maximum": 32000 },
@@ -585,6 +591,11 @@ pub fn classify_error_with_hint(msg: &str) -> (&'static str, &'static str) {
         (
             "egress_denied",
             "External egress is blocked by the active --policy file (AE24/R24); switch to a local destination or update egress_policy.",
+        )
+    } else if msg.contains("policy/risk_ack") {
+        (
+            "risk_ack_required",
+            "Call tb_preview_mutation on the target operation to inspect its blast radius and obtain a short-lived risk_ack_token, then retry with risk_ack_token.",
         )
     } else if msg.contains("policy/prior_read") {
         (

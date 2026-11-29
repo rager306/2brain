@@ -99,8 +99,9 @@ pub fn validate_member_role(raw: &str) -> Result<String, AppError> {
 }
 
 impl<W: WorkspaceStore + 'static> App<W> {
-    /// `tb_preview_mutation`: dry-run a planned mutation purely in memory and return
-    /// precondition status, post-edit diagnostics, and inbound-reference impact.
+    /// `tb_preview_mutation`: dry-run a planned mutation purely in memory using a zero-clone
+    /// speculative overlay over `VaultSnapshot`, returning precondition status, exact link/schema
+    /// deltas, blast radius, and inbound-reference impact.
     pub fn preview_mutation(&self, args: &Map<String, Value>) -> Result<Value, AppError> {
         let snap = self.snapshot();
         let op = args
@@ -108,12 +109,138 @@ impl<W: WorkspaceStore + 'static> App<W> {
             .or_else(|| args.get("operation"))
             .and_then(Value::as_str)
             .unwrap_or("write_file");
+        let scope_repo = args
+            .get("scope_repo")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+
+        if op == "rename_type" {
+            let repo = args
+                .get("repo")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| self.default_repo_name())
+                .ok_or_else(|| AppError::InvalidArguments("'repo' is required".into()))?;
+            if let Some(sr) = scope_repo
+                && sr != repo
+            {
+                return Err(AppError::InvalidArguments(format!(
+                    "target repo '{repo}' is outside scope_repo '{sr}'"
+                )));
+            }
+            let old_raw = args.get("old_name").and_then(Value::as_str).unwrap_or("");
+            let new_raw = args.get("new_name").and_then(Value::as_str).unwrap_or("");
+            let mut issues = Vec::new();
+            let old_name = match validate_slug("old_name", old_raw) {
+                Ok(v) => v,
+                Err(e) => {
+                    issues.push(e.to_string());
+                    old_raw.to_owned()
+                }
+            };
+            let new_name = match validate_slug("new_name", new_raw) {
+                Ok(v) => v,
+                Err(e) => {
+                    issues.push(e.to_string());
+                    new_raw.to_owned()
+                }
+            };
+            if old_name == new_name && !old_name.is_empty() {
+                issues.push("old_name and new_name must differ".to_owned());
+            }
+            let old_exists = snap
+                .registry
+                .iter()
+                .any(|t| t.repo == repo && t.name == old_name);
+            if !old_exists {
+                issues.push(format!("not_found: type '{old_name}' in '{repo}'"));
+            }
+            if snap
+                .registry
+                .iter()
+                .any(|t| t.repo == repo && t.name == new_name)
+            {
+                issues.push(format!("already_exists: type '{new_name}' in '{repo}'"));
+            }
+            let affected_instances: Vec<Value> = snap
+                .files
+                .values()
+                .filter(|f| {
+                    f.locator.repo == repo && f.declared_type.as_deref() == Some(old_name.as_str())
+                })
+                .map(|f| json!({ "repo": f.locator.repo, "path": f.locator.path }))
+                .collect();
+            let count = affected_instances.len();
+            let (broken_refs, ambiguous_stems, _) =
+                crate::snapshot_link_health_counts(&snap, scope_repo.or(Some(repo.as_str())));
+            let lower_bound = broken_refs > 0 || ambiguous_stems > 0;
+            let risk_level = if count >= 20 {
+                tb_cognition::RiskLevel::Critical
+            } else if count >= tb_cognition::RISK_ACK_FAN_IN_THRESHOLD {
+                tb_cognition::RiskLevel::High
+            } else if count >= 1 || lower_bound {
+                tb_cognition::RiskLevel::Medium
+            } else {
+                tb_cognition::RiskLevel::Low
+            };
+            let requires_risk_ack = count >= tb_cognition::RISK_ACK_FAN_IN_THRESHOLD
+                || matches!(
+                    risk_level,
+                    tb_cognition::RiskLevel::High | tb_cognition::RiskLevel::Critical
+                );
+            let type_path = format!("type/{old_name}.type.yaml");
+            return Ok(json!({
+                "preview_mutation": {
+                    "op": op,
+                    "repo": repo,
+                    "path": type_path,
+                    "old_name": old_name,
+                    "new_name": new_name,
+                    "would_succeed": issues.is_empty(),
+                    "precondition_issues": issues,
+                    "bytes_before": 0,
+                    "bytes_after": 0,
+                    "target_hash": Value::Null,
+                    "target_sha256": Value::Null,
+                    "next_hash": Value::Null,
+                    "after_diagnostics": [],
+                    "inbound_references_affected": affected_instances,
+                    "blast_radius": {
+                        "target": { "repo": repo, "path": type_path },
+                        "target_found": old_exists,
+                        "max_hops": 1,
+                        "fan_in": count,
+                        "total_affected": count,
+                        "risk_level": risk_level,
+                        "requires_risk_ack": requires_risk_ack,
+                        "lower_bound": lower_bound,
+                        "broken_refs_in_scope": broken_refs,
+                        "ambiguous_stems_in_scope": ambiguous_stems,
+                        "affected": [],
+                        "truncated": false,
+                    },
+                    "speculative_overlay": Value::Null,
+                    "generation": snap.generation.0,
+                }
+            }));
+        }
+
         let loc = self.parse_locator_arg(args)?;
+        if let Some(sr) = scope_repo
+            && sr != loc.repo
+        {
+            return Err(AppError::InvalidArguments(format!(
+                "target repo '{}' is outside scope_repo '{sr}'",
+                loc.repo
+            )));
+        }
         let existing = snap.files.get(&loc);
 
         let mut issues: Vec<String> = Vec::new();
         let bytes_before = existing.map_or(0, |f| f.size_bytes);
         let mut candidate_content: Option<String> = None;
+        let mut rename_dst: Option<Locator> = None;
 
         match op {
             "create_file" => {
@@ -215,6 +342,8 @@ impl<W: WorkspaceStore + 'static> App<W> {
                                             "already_exists: {}/{}",
                                             dst.repo, dst.path
                                         ));
+                                    } else {
+                                        rename_dst = Some(dst);
                                     }
                                 }
                                 Err(e) => issues.push(format!("invalid target path: {e}")),
@@ -241,48 +370,85 @@ impl<W: WorkspaceStore + 'static> App<W> {
                     .0
                     .iter()
                     .filter_map(|&src| snap.graph.locator(src))
+                    .filter(|l| scope_repo.is_none_or(|sr| l.repo == sr))
                     .map(|l| json!({ "repo": l.repo, "path": l.path }))
                     .collect()
             })
             .unwrap_or_default();
 
-        let (broken_refs, ambiguous_stems, _) = crate::snapshot_link_health_counts(&snap, None);
+        let (broken_refs, ambiguous_stems, _) =
+            crate::snapshot_link_health_counts(&snap, scope_repo);
         let blast_radius = tb_cognition::compute_blast_radius(
             &snap.graph,
             &loc,
             3,
             broken_refs,
             ambiguous_stems,
-            None,
+            scope_repo,
             50,
         );
 
+        let mut overlay = crate::overlay::OverlaySpec::default();
+        let rename_dst_path = rename_dst.as_ref().map(|d| d.path.clone());
         let (bytes_after, after_diagnostics, next_hash) =
             if let Some(ref content) = candidate_content {
                 let bytes = content.as_bytes();
                 let diags = match parse_document(bytes) {
-                    Ok(doc) => snap.registry.validate_document(&loc.repo, &loc.path, &doc),
+                    Ok(doc) => {
+                        let d = snap.registry.validate_document(&loc.repo, &loc.path, &doc);
+                        if loc.path.ends_with(".md") {
+                            overlay.replaced.insert(loc.clone(), doc);
+                        }
+                        d
+                    }
                     Err(_) => vec![],
                 };
                 let h = WriteGuardHash::of_bytes(bytes).to_hex();
                 (bytes.len(), diags, Some(h))
+            } else if op == "delete_file" && existing.is_some() {
+                overlay.deleted.insert(loc.clone());
+                (0, vec![], None)
+            } else if op == "rename"
+                && let (Some(file), Some(dst)) = (existing, rename_dst)
+            {
+                let diags = snap
+                    .registry
+                    .validate_document(&dst.repo, &dst.path, &file.doc);
+                overlay.deleted.insert(loc.clone());
+                if dst.path.ends_with(".md") {
+                    overlay.renamed_from.insert(dst.clone(), loc.clone());
+                    overlay.replaced.insert(dst, file.doc.clone());
+                }
+                (file.size_bytes, diags, Some(file.short_hash.clone()))
             } else {
                 (0, vec![], None)
             };
+
+        let speculative_overlay = if overlay.deleted.is_empty() && overlay.replaced.is_empty() {
+            Value::Null
+        } else {
+            json!(crate::overlay::evaluate_overlay(
+                &snap, &overlay, scope_repo, 50
+            ))
+        };
 
         Ok(json!({
             "preview_mutation": {
                 "op": op,
                 "repo": loc.repo,
                 "path": loc.path,
+                "new_path": rename_dst_path,
                 "would_succeed": issues.is_empty(),
                 "precondition_issues": issues,
                 "bytes_before": bytes_before,
                 "bytes_after": bytes_after,
+                "target_hash": existing.map(|f| f.short_hash.as_str()),
+                "target_sha256": existing.map(|f| f.sha256.to_hex()),
                 "next_hash": next_hash,
                 "after_diagnostics": after_diagnostics,
                 "inbound_references_affected": inbound_affected,
                 "blast_radius": blast_radius,
+                "speculative_overlay": speculative_overlay,
                 "generation": snap.generation.0,
             }
         }))

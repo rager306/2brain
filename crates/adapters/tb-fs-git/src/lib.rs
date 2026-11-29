@@ -940,6 +940,78 @@ impl WorkspaceStore for FsWorkspaceStore {
         atomic_write_in_dirfd(&parent_fd, &file_name, &existing)?;
         Ok(decision)
     }
+
+    fn load_cochange_commits(
+        &self,
+        repo_filter: Option<&str>,
+        max_commits: usize,
+    ) -> Result<Vec<Vec<Locator>>, StoreError> {
+        let cap = max_commits.clamp(1, 2000);
+        let limit_arg = cap.to_string();
+        let mut all_commits: Vec<Vec<Locator>> = Vec::new();
+        let repo_names: Vec<String> = self
+            .members
+            .read()
+            .map(|guard| {
+                guard
+                    .keys()
+                    .filter(|r| repo_filter.is_none_or(|allowed| r.as_str() == allowed))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        for repo in &repo_names {
+            let Ok(canonical_root) = self.root_for(repo) else {
+                continue;
+            };
+            // `--relative` + `-- .` confines paths and commit history strictly to this member
+            // directory even when the member lives inside a larger parent Git repository (Rule #18).
+            let Ok(out) = Command::new("git")
+                .arg("-C")
+                .arg(&canonical_root)
+                .args([
+                    "-c",
+                    "core.quotepath=false",
+                    "log",
+                    "--no-merges",
+                    "--name-only",
+                    "--relative",
+                    "--pretty=format:__2BRAIN_COMMIT__",
+                    "-n",
+                    &limit_arg,
+                    "--",
+                    ".",
+                ])
+                .output()
+            else {
+                continue;
+            };
+            if !out.status.success() {
+                continue;
+            }
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let mut current: Vec<Locator> = Vec::new();
+            for raw_line in stdout.lines() {
+                let line = raw_line.trim_end_matches('\r');
+                if line == "__2BRAIN_COMMIT__" {
+                    if !current.is_empty() {
+                        all_commits.push(std::mem::take(&mut current));
+                    }
+                    continue;
+                }
+                if line.is_empty() || !line.ends_with(".md") {
+                    continue;
+                }
+                if let Ok(loc) = Locator::new(repo, line) {
+                    current.push(loc);
+                }
+            }
+            if !current.is_empty() {
+                all_commits.push(current);
+            }
+        }
+        Ok(all_commits)
+    }
 }
 
 fn parse_review_decisions_strict(

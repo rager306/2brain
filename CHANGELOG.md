@@ -2,6 +2,25 @@
 
 All notable changes to `2brain` (clean-room MIT single-binary typed knowledge graph and MCP 2.0 server) are documented in this file.
 
+## [v0.5.6] - 2026-11-29
+
+### Highlights
+- **Wave 13A — Fail-Closed Risk-Ack Gate (`tb-contracts`, `tb-app`, `tb-mcp`, `two-brain`):**
+  - Added opt-in `--require-risk-ack` launch flag on `2brain mcp` (`LaunchPolicy::require_risk_ack`), enforcing short-lived (4h TTL) length-prefixed HMAC-SHA256 `risk_ack_token` tokens minted by `tb_preview_mutation` before destructive high blast-radius mutations (`tb_delete_file`, `tb_rename`, `tb_batch`, and `tb_rename_type`).
+  - Bound exact case-sensitive destinations (`new_path` for `tb_rename`, `new_name` for `tb_rename_type`) into the MAC input so tokens cannot be replayed across operations, targets, destinations, or case-swapped type names.
+  - Hardened `Locator::new` to reject empty path segments (`a//b.md`) and backslashes, closing non-canonical path normalization bypasses against graph-indexed policy gates.
+  - Added `op: "rename_type"` support and Rule #18 `scope_repo` enforcement to `tb_preview_mutation`, enabling repo-restricted sessions to preview and obtain scoped `risk_ack_token`s without cross-repo leakage.
+- **Wave 13B — Zero-Clone Speculative Overlay Preview (`tb-app/src/overlay.rs`, `mutations.rs`):**
+  - Added `SpeculativeOverlay` (`evaluate_overlay`) over `&VaultSnapshot` (zero snapshot/index/graph cloning) reporting exact `newly_broken_links`, `resolved_broken_links`, `net_broken_links_delta`, `newly_ambiguous_stems`, and `schema_errors_before`/`after` inside `tb_preview_mutation`.
+  - Preserved rename lineage (`renamed_from`) and per-target link multiplicities (`.md`-only resolution) so renamed notes diff accurately against their pre-rename source and duplicate wikilinks match net delta counts.
+- **Wave 13C — Offline Git Co-Change PPR Channel & Rationale Projection (`tb-cognition`, `tb-fs-git`, `tb-app`, `two-brain`):**
+  - Added pure-domain `tb-cognition::cochange` (`0` I/O, Miri-clean) computing cosine-normalized co-change edges (`count / sqrt(freq_a * freq_b)`, skipping bulk commits `> 25` notes, top-16 neighbors/node) and `run_kernel_seeded_ppr_with_cochange` (`provenance_scale = 0.4`, `NonFiniteDetected` guard on `out_weight_sum` overflow, strict Rule #18 repo isolation).
+  - Wired member-scoped offline `git log --no-merges --name-only --relative -- .` extraction in `tb-fs-git`, live-snapshot filtering in `App::cochange_edges_cached`, `ContextStrategy::V2Cochange` (`strategy: "v2_cochange"`), and `--baseline-strategy` / `--candidate-strategy` flags on `2brain experiment context-eval`.
+  - Added live-disk SHA-256 verified **Rationale Projection** (`rationale_hints` from same-repo linked `error-fix`/`decision`/`adr` notes + unrestricted `review-decisions.jsonl` rationales, hashed into `tb_context` ETag and summarized in `tb_wakeup`).
+- **Wave 13D — Conservative Session `savings` Ledger (`tb-mcp/src/savings.rs`):**
+  - Added session-isolated `SavingsLedger` tracking `ResponseRing` dedup and `tb_context` ETag `not_modified` token savings strictly once per underlying `(repo, path)` per session (`MAX_FILES_CREDITED_PER_CALL = 8`, saturating `u128`, Rule #18 repo-filtered reporting), surfaced via `tb_response_ring(op: "savings")` and `tb_help(action: "capabilities")`.
+  - Documented Wave 13 defect classes as Rule #29 in `CODING_STANDARDS.md`.
+
 ## [v0.5.5] - 2026-11-29
 
 ### Highlights

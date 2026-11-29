@@ -22,6 +22,7 @@ use tb_search::SearchIndex;
 use tb_syntax::tokenize;
 
 pub mod claims;
+pub mod cochange;
 pub mod dedup;
 pub mod evolution;
 pub mod experience;
@@ -29,6 +30,7 @@ pub mod experiment;
 pub mod health;
 pub mod investigation;
 
+pub use cochange::{CochangeConfig, CochangeEdge, compute_cochange_edges};
 pub use dedup::{MINHASH_SLOTS, MinHashDedupIndex, MinHashSignature, NearDupMatch};
 pub use health::{
     BlastRadiusEntry, BlastRadiusReport, HealthAxis, HealthGrade, HitsRow, KCoreNode, KCoreReport,
@@ -55,7 +57,7 @@ pub use experiment::{
     OrthogonalSlotCandidate, PairedTaskOutcome, PprConfig, PprRankEntry, PprSolverReport,
     SelectedSlot, SolverStopReason, edge_provenance_weight, evaluate_paired_experiment,
     kernel_weights_iqr, run_bounded_ppr_solver, run_kernel_seeded_ppr,
-    run_kernel_seeded_ppr_scoped, select_orthogonal_slots,
+    run_kernel_seeded_ppr_scoped, run_kernel_seeded_ppr_with_cochange, select_orthogonal_slots,
 };
 pub use investigation::{
     CandidateRoute, ControllerDecision, InvestigationAttempt, InvestigationBudget,

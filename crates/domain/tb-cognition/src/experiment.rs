@@ -701,6 +701,24 @@ pub fn run_kernel_seeded_ppr_scoped(
     repo_filter: Option<&str>,
     cfg: &PprConfig,
 ) -> (PprSolverReport, f64) {
+    run_kernel_seeded_ppr_with_cochange(graph, scored_seeds, &[], 0.0, repo_filter, cfg)
+}
+
+/// Provenance-weighted kernel-seeded PPR combining typed graph edges (`structural=1.0`,
+/// `wikilink=0.7`) with optional offline Git temporal co-change edges (scaled by
+/// `cochange_scale`, default `0.4`).
+///
+/// Strictly enforces Rule #18 isolation: co-change edges touching any node outside
+/// `repo_filter` (or missing from `graph`) are ignored and can never leak across repos.
+#[must_use]
+pub fn run_kernel_seeded_ppr_with_cochange(
+    graph: &TypedLinkGraph,
+    scored_seeds: &[(Locator, f64)],
+    cochange_edges: &[crate::cochange::CochangeEdge],
+    cochange_scale: f64,
+    repo_filter: Option<&str>,
+    cfg: &PprConfig,
+) -> (PprSolverReport, f64) {
     let make_err = |stop_reason: SolverStopReason| {
         (
             PprSolverReport {
@@ -726,9 +744,11 @@ pub fn run_kernel_seeded_ppr_scoped(
         || !cfg.tolerance.is_finite()
         || cfg.tolerance < 0.0
         || cfg.max_iterations == 0
+        || !cochange_scale.is_finite()
+        || cochange_scale < 0.0
     {
         return make_err(SolverStopReason::InvalidConfig {
-            detail: "require 0 < damping < 1, finite tolerance >= 0, and max_iterations >= 1"
+            detail: "require 0 < damping < 1, finite tolerance >= 0, finite cochange_scale >= 0, and max_iterations >= 1"
                 .to_owned(),
         });
     }
@@ -790,14 +810,13 @@ pub fn run_kernel_seeded_ppr_scoped(
 
     // Build provenance-weighted undirected adjacency (`max` weight when parallel edges exist),
     // strictly bounded to `node_allowed` when `repo_filter` is set.
-    let mut adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
-    let mut out_weight_sum = vec![0.0f64; n];
+    let mut wmaps: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); n];
     for u in 0..n {
         if !node_allowed[u] {
             continue;
         }
         let nid = NodeId(u as u32);
-        let mut wmap: BTreeMap<usize, f64> = BTreeMap::new();
+        let wmap = &mut wmaps[u];
         let (outs, out_kinds) = graph.out_neighbors(nid);
         for (&v, &k) in outs.iter().zip(out_kinds.iter()) {
             let vi = v.0 as usize;
@@ -818,7 +837,41 @@ pub fn run_kernel_seeded_ppr_scoped(
                     .or_insert(w);
             }
         }
+    }
+
+    if cochange_scale > 0.0 {
+        for edge in cochange_edges {
+            if !edge.weight.is_finite() || edge.weight <= 0.0 {
+                continue;
+            }
+            let (Some(a_id), Some(b_id)) = (graph.node_id(&edge.a), graph.node_id(&edge.b)) else {
+                continue;
+            };
+            let (u, v) = (a_id.0 as usize, b_id.0 as usize);
+            if u == v || u >= n || v >= n || !node_allowed[u] || !node_allowed[v] {
+                continue;
+            }
+            let w = edge.weight.clamp(0.0, 1.0) * cochange_scale;
+            if w > 0.0 && w.is_finite() {
+                wmaps[u]
+                    .entry(v)
+                    .and_modify(|prev| *prev = prev.max(w))
+                    .or_insert(w);
+                wmaps[v]
+                    .entry(u)
+                    .and_modify(|prev| *prev = prev.max(w))
+                    .or_insert(w);
+            }
+        }
+    }
+
+    let mut adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+    let mut out_weight_sum = vec![0.0f64; n];
+    for (u, wmap) in wmaps.into_iter().enumerate() {
         let total_w: f64 = wmap.values().sum();
+        if !total_w.is_finite() {
+            return make_err(SolverStopReason::NonFiniteDetected);
+        }
         out_weight_sum[u] = total_w;
         adj[u] = wmap.into_iter().collect();
     }
@@ -1350,5 +1403,77 @@ mod tests {
             .find(|r| r.locator == allow_b)
             .map_or(0.0, |r| r.score);
         assert_eq!(b_score, 0.0);
+    }
+
+    #[test]
+    fn kernel_seeded_ppr_with_cochange_bridges_unlinked_notes_and_respects_repo_scope() {
+        let a = Locator::new("allowed", "a.md").unwrap();
+        let b = Locator::new("allowed", "b.md").unwrap();
+        let revoked = Locator::new("revoked", "secret.md").unwrap();
+        // No explicit wikilinks between a and b; only temporal co-change connects them.
+        let graph = TypedLinkGraph::build(vec![a.clone(), b.clone(), revoked.clone()], &[]);
+        let edges = vec![
+            crate::cochange::CochangeEdge {
+                a: a.clone(),
+                b: b.clone(),
+                cochange_count: 4,
+                weight: 0.8,
+            },
+            crate::cochange::CochangeEdge {
+                a: a.clone(),
+                b: revoked.clone(),
+                cochange_count: 5,
+                weight: 1.0,
+            },
+        ];
+        let (rep, _) = run_kernel_seeded_ppr_with_cochange(
+            &graph,
+            &[(a.clone(), 5.0)],
+            &edges,
+            0.4,
+            Some("allowed"),
+            &PprConfig::default(),
+        );
+        assert_eq!(rep.stop_reason, SolverStopReason::Converged);
+        let b_score = rep
+            .ranked
+            .iter()
+            .find(|r| r.locator == b)
+            .map_or(0.0, |r| r.score);
+        assert!(
+            b_score > 0.05,
+            "cochange edge should propagate PPR mass to b"
+        );
+        assert!(
+            rep.ranked.iter().all(|r| r.locator.repo == "allowed"),
+            "Rule #18: cochange edge into revoked repo must never leak"
+        );
+
+        // NB1: extreme cochange_scale overflowing total_w to +Inf must fail closed with NonFiniteDetected.
+        let c = Locator::new("allowed", "c.md").unwrap();
+        let g3 = TypedLinkGraph::build(vec![a.clone(), b.clone(), c.clone()], &[]);
+        let big_edges = vec![
+            crate::cochange::CochangeEdge {
+                a: a.clone(),
+                b: b.clone(),
+                cochange_count: 2,
+                weight: 1.0,
+            },
+            crate::cochange::CochangeEdge {
+                a: a.clone(),
+                b: c.clone(),
+                cochange_count: 2,
+                weight: 1.0,
+            },
+        ];
+        let (ov_rep, _) = run_kernel_seeded_ppr_with_cochange(
+            &g3,
+            &[(a, 5.0)],
+            &big_edges,
+            1e308,
+            Some("allowed"),
+            &PprConfig::default(),
+        );
+        assert_eq!(ov_rep.stop_reason, SolverStopReason::NonFiniteDetected);
     }
 }

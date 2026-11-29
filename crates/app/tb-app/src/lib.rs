@@ -11,6 +11,7 @@ pub mod context;
 pub mod enrich;
 pub mod ingest;
 pub mod mutations;
+pub mod overlay;
 pub mod procedures;
 pub mod search_doc;
 pub use context::{ContextOptions, ContextStrategy};
@@ -18,6 +19,7 @@ pub use mutations::{
     BlockTarget, PromoteSource, WorkspaceMemberAction, validate_block_id, validate_member_role,
     validate_slug,
 };
+pub use overlay::{OverlayLinkChange, OverlaySpec, SpeculativeOverlayReport, evaluate_overlay};
 pub use procedures::{
     OperationStepResult, PROCEDURE_SCHEMA_VERSION, Postcondition, PostconditionResult,
     ProcedureSpec, ProcedureStep, RUN_RECEIPT_SCHEMA_VERSION, RunReceipt, TaskScopeGuard,
@@ -288,6 +290,18 @@ pub trait WorkspaceStore: Send + Sync {
             "record_review_decision unsupported".into(),
         ))
     }
+
+    /// Extract bounded offline Git co-change commit file lists (each entry is the list of
+    /// `.md` note locators modified together in one non-merge commit). When `repo_filter` is
+    /// `Some(repo)`, ONLY that repository is inspected (Rule #18). Non-Git workspaces return
+    /// `Ok(Vec::new())`.
+    fn load_cochange_commits(
+        &self,
+        _repo_filter: Option<&str>,
+        _max_commits: usize,
+    ) -> Result<Vec<Vec<Locator>>, StoreError> {
+        Ok(Vec::new())
+    }
 }
 
 /// Durable outcome observation returned by [`OutcomePort::observe`].
@@ -482,6 +496,13 @@ pub struct ContentResult {
 }
 
 type CommunityCache = Mutex<Option<(Generation, Option<String>, Arc<BTreeMap<Locator, usize>>)>>;
+type CochangeCache = Mutex<
+    Option<(
+        Generation,
+        Option<String>,
+        Arc<Vec<tb_cognition::CochangeEdge>>,
+    )>,
+>;
 
 /// Application composition shell parameterized over static-dispatch driven ports.
 pub struct App<W: WorkspaceStore> {
@@ -491,6 +512,7 @@ pub struct App<W: WorkspaceStore> {
     orient_cache: Mutex<Option<(Generation, OrientHint)>>,
     topology_cache: Mutex<Option<(Generation, usize, usize, TopologyReport)>>,
     community_cache: CommunityCache,
+    cochange_cache: CochangeCache,
     feedback: Mutex<FeedbackLedger>,
     watch_notify: (Mutex<u64>, Condvar),
 }
@@ -506,6 +528,7 @@ impl<W: WorkspaceStore> App<W> {
             orient_cache: Mutex::new(None),
             topology_cache: Mutex::new(None),
             community_cache: Mutex::new(None),
+            cochange_cache: Mutex::new(None),
             feedback: Mutex::new(FeedbackLedger::new()),
             watch_notify: (Mutex::new(gen0), Condvar::new()),
         }
@@ -521,6 +544,7 @@ impl<W: WorkspaceStore> App<W> {
             orient_cache: Mutex::new(None),
             topology_cache: Mutex::new(None),
             community_cache: Mutex::new(None),
+            cochange_cache: Mutex::new(None),
             feedback: Mutex::new(FeedbackLedger::new()),
             watch_notify: (Mutex::new(gen0), Condvar::new()),
         }
@@ -1617,6 +1641,29 @@ impl<W: WorkspaceStore> App<W> {
                 let _ = std::fmt::Write::write_fmt(
                     &mut md,
                     format_args!("- [{}] `{}`: {}\n", d.code, d.path, d.message),
+                );
+            }
+        }
+
+        if let Ok(decisions) = self.store.load_review_decisions()
+            && !decisions.is_empty()
+        {
+            let mut latest: BTreeMap<(String, String), ReviewDecision> = BTreeMap::new();
+            for d in decisions {
+                latest.insert((d.target_kind.clone(), d.id.clone()), d);
+            }
+            let _ = std::fmt::Write::write_fmt(
+                &mut md,
+                format_args!("\n## Review Decisions ({} active)\n", latest.len()),
+            );
+            for d in latest.values().take(3) {
+                let brief: String = d.rationale.chars().take(80).collect();
+                let _ = std::fmt::Write::write_fmt(
+                    &mut md,
+                    format_args!(
+                        "- [{}] `{}` -> {}: {}\n",
+                        d.target_kind, d.id, d.decision, brief
+                    ),
                 );
             }
         }
@@ -3532,6 +3579,375 @@ mod wave12_tests {
         assert_eq!(
             prev_missing["preview_mutation"]["blast_radius"]["target_present"],
             json!(false)
+        );
+    }
+
+    #[test]
+    fn wave13_speculative_overlay_rationale_projection_and_cochange_context() {
+        struct Wave13Store {
+            files: BTreeMap<Locator, Vec<u8>>,
+            decisions: Vec<ReviewDecision>,
+            commits: Vec<Vec<Locator>>,
+        }
+        impl WorkspaceStore for Wave13Store {
+            fn read_exact(
+                &self,
+                locator: &Locator,
+            ) -> Result<(Vec<u8>, EvidenceReceipt), StoreError> {
+                let bytes = self
+                    .files
+                    .get(locator)
+                    .cloned()
+                    .ok_or_else(|| StoreError::NotFound(locator.path.clone()))?;
+                let sha256 = RevisionDigest::of_bytes(&bytes);
+                let write_guard = tb_contracts::WriteGuardHash::of_bytes(&bytes);
+                let len = bytes.len();
+                Ok((
+                    bytes,
+                    EvidenceReceipt {
+                        locator: locator.clone(),
+                        sha256,
+                        write_guard,
+                        total_bytes: len,
+                        byte_start: 0,
+                        byte_end: len,
+                        truncated: false,
+                        generation: Generation(1),
+                    },
+                ))
+            }
+            fn commit_verified(
+                &self,
+                _intent: WriteIntent<CasVerified>,
+            ) -> Result<String, StoreError> {
+                Err(StoreError::Unsupported("noop".into()))
+            }
+            fn load_review_decisions(&self) -> Result<Vec<ReviewDecision>, StoreError> {
+                Ok(self.decisions.clone())
+            }
+            fn load_cochange_commits(
+                &self,
+                _repo_filter: Option<&str>,
+                _max_commits: usize,
+            ) -> Result<Vec<Vec<Locator>>, StoreError> {
+                Ok(self.commits.clone())
+            }
+        }
+
+        let mut snap = VaultSnapshot::empty();
+        snap.generation = Generation(1);
+        snap.members.insert(
+            "own".into(),
+            MemberMeta {
+                repo: "own".into(),
+                root: "/tmp/own".into(),
+                role: "primary".into(),
+                deps: vec![],
+            },
+        );
+        snap.members.insert(
+            "secret".into(),
+            MemberMeta {
+                repo: "secret".into(),
+                root: "/tmp/secret".into(),
+                role: "dependency".into(),
+                deps: vec![],
+            },
+        );
+
+        let loc_core = Locator::new("own", "core.md").unwrap();
+        let loc_dep = Locator::new("own", "dep.md").unwrap();
+        let loc_fix = Locator::new("own", "error-fix-lock.md").unwrap();
+        let loc_co = Locator::new("own", "cochanged.md").unwrap();
+        let loc_sec = Locator::new("secret", "secret-ref.md").unwrap();
+
+        let entries = [
+            (
+                loc_core.clone(),
+                "---\ndescription: Core locking protocol\n---\nCore locking specification and invariants.\n",
+                None,
+            ),
+            (
+                loc_dep.clone(),
+                "---\ndescription: Consumer referencing core\n---\nLinks [[core]] and [[missing-target]].\n",
+                None,
+            ),
+            (
+                loc_fix.clone(),
+                "---\ntype: error-fix\ndescription: Deadlock fix for core locking\n---\nSee [[core]]. Always acquire write.lock first.\n",
+                Some("error-fix"),
+            ),
+            (
+                loc_co.clone(),
+                "---\ndescription: Companion runtime note\n---\nUnlinked companion edited in the same commits.\n",
+                None,
+            ),
+            (
+                loc_sec.clone(),
+                "---\ndescription: Secret consumer\n---\nLinks [[core::own]].\n",
+                None,
+            ),
+        ];
+
+        let mut raw_map = BTreeMap::new();
+        for (loc, raw, dtype) in &entries {
+            let doc = tb_syntax::parse_document(raw.as_bytes()).unwrap();
+            let stem = file_stem(&loc.path).to_owned();
+            snap.path_index
+                .insert((loc.repo.clone(), loc.path.clone()), loc.clone());
+            if let Some(no_ext) = loc.path.strip_suffix(".md") {
+                snap.path_index
+                    .insert((loc.repo.clone(), no_ext.to_owned()), loc.clone());
+            }
+            snap.stem_index
+                .entry((loc.repo.clone(), stem))
+                .or_default()
+                .push(loc.clone());
+            let description = doc
+                .frontmatter
+                .as_ref()
+                .and_then(|fm| match fm.get("description") {
+                    Some(FrontmatterValue::String(s)) => Some(s.clone()),
+                    _ => None,
+                });
+            raw_map.insert(loc.clone(), raw.as_bytes().to_vec());
+            snap.files.insert(
+                loc.clone(),
+                IndexedFile {
+                    locator: loc.clone(),
+                    sha256: RevisionDigest::of_bytes(raw.as_bytes()),
+                    short_hash: tb_contracts::WriteGuardHash::of_bytes(raw.as_bytes()).to_hex(),
+                    size_bytes: raw.len(),
+                    raw_text: (*raw).to_owned(),
+                    doc,
+                    description,
+                    declared_type: dtype.map(str::to_owned),
+                },
+            );
+        }
+
+        snap.graph = TypedLinkGraph::build(
+            vec![
+                loc_core.clone(),
+                loc_dep.clone(),
+                loc_fix.clone(),
+                loc_co.clone(),
+                loc_sec.clone(),
+            ],
+            &[
+                (
+                    loc_dep.clone(),
+                    loc_core.clone(),
+                    tb_syntax::EdgeKind::Navigational,
+                ),
+                (
+                    loc_fix.clone(),
+                    loc_core.clone(),
+                    tb_syntax::EdgeKind::Navigational,
+                ),
+                (
+                    loc_sec.clone(),
+                    loc_core.clone(),
+                    tb_syntax::EdgeKind::Navigational,
+                ),
+            ],
+        );
+        snap.search = SearchIndex::build(
+            snap.files
+                .iter()
+                .map(|(l, f)| (l.clone(), f.body(), f.description.as_deref().unwrap_or(""))),
+        );
+
+        let store = Wave13Store {
+            files: raw_map,
+            decisions: vec![ReviewDecision {
+                id: "c_core_lock".into(),
+                target_kind: "conflict".into(),
+                decision: "accept".into(),
+                rationale: "Keep core.md write.lock ordering as canonical.".into(),
+                decided_at: "unix:1700000000".into(),
+                principal: Some("architect".into()),
+            }],
+            commits: vec![
+                vec![loc_core.clone(), loc_co.clone()],
+                vec![loc_core.clone(), loc_co.clone()],
+                vec![loc_core.clone(), loc_co.clone()],
+            ],
+        };
+        let app = App::new(store, snap);
+
+        // 1. Speculative overlay on `delete_file(own/core.md)` scoped to `own`:
+        //    breaks own/dep.md + own/error-fix-lock.md (2 newly broken), never leaks secret/secret-ref.md!
+        let mut del_args = serde_json::Map::new();
+        del_args.insert("op".into(), json!("delete_file"));
+        del_args.insert("repo".into(), json!("own"));
+        del_args.insert("path".into(), json!("core.md"));
+        del_args.insert("scope_repo".into(), json!("own"));
+        let prev_del = app
+            .preview_mutation(&del_args)
+            .expect("scoped delete preview");
+        let ov = &prev_del["preview_mutation"]["speculative_overlay"];
+        assert_eq!(ov["zero_clone"], json!(true));
+        assert_eq!(ov["newly_broken_links_total"], json!(2));
+        assert_eq!(ov["net_broken_links_delta"], json!(2));
+        assert!(
+            ov["newly_broken_links"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|e| e["source_repo"] == "own")
+        );
+
+        // 2. Speculative overlay on `create_file(own/sub/core.md)` detects newly ambiguous stem `own::core`
+        //    and `create_file(own/missing-target.md)` resolves previously broken link!
+        let mut amb_args = serde_json::Map::new();
+        amb_args.insert("op".into(), json!("create_file"));
+        amb_args.insert("repo".into(), json!("own"));
+        amb_args.insert("path".into(), json!("sub/core.md"));
+        amb_args.insert("content".into(), json!("# Duplicate stem\n"));
+        let prev_amb = app
+            .preview_mutation(&amb_args)
+            .expect("ambiguous stem preview");
+        assert!(
+            prev_amb["preview_mutation"]["speculative_overlay"]["newly_ambiguous_stems"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("own::core"))
+        );
+
+        let mut fix_args = serde_json::Map::new();
+        fix_args.insert("op".into(), json!("create_file"));
+        fix_args.insert("repo".into(), json!("own"));
+        fix_args.insert("path".into(), json!("missing-target.md"));
+        fix_args.insert("content".into(), json!("# Now exists\n"));
+        let prev_fix = app
+            .preview_mutation(&fix_args)
+            .expect("resolve broken preview");
+        assert_eq!(
+            prev_fix["preview_mutation"]["speculative_overlay"]["resolved_broken_links_total"],
+            json!(1)
+        );
+        assert_eq!(
+            prev_fix["preview_mutation"]["speculative_overlay"]["net_broken_links_delta"],
+            json!(-1)
+        );
+
+        // B6 + NB3: renaming `dep.md` (which already contains `[[missing-target]]`) to `archive/dep.md`
+        // must NOT flag pre-existing `[[missing-target]]` as newly broken, and must report new_path & bytes_after.
+        let mut ren_args = serde_json::Map::new();
+        ren_args.insert("op".into(), json!("rename"));
+        ren_args.insert("repo".into(), json!("own"));
+        ren_args.insert("path".into(), json!("dep.md"));
+        ren_args.insert("new_path".into(), json!("archive/dep.md"));
+        let prev_ren = app.preview_mutation(&ren_args).expect("rename preview");
+        assert_eq!(
+            prev_ren["preview_mutation"]["new_path"],
+            json!("archive/dep.md")
+        );
+        assert!(
+            prev_ren["preview_mutation"]["bytes_after"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        assert!(prev_ren["preview_mutation"]["next_hash"].is_string());
+        assert_eq!(
+            prev_ren["preview_mutation"]["speculative_overlay"]["newly_broken_links_total"],
+            json!(0)
+        );
+        assert_eq!(
+            prev_ren["preview_mutation"]["speculative_overlay"]["net_broken_links_delta"],
+            json!(0)
+        );
+
+        // B6: adding a second duplicate `[[missing-target]]` must agree between newly_broken_links_total (+1)
+        // and net_broken_links_delta (+1).
+        let mut dup_args = serde_json::Map::new();
+        dup_args.insert("op".into(), json!("write_file"));
+        dup_args.insert("repo".into(), json!("own"));
+        dup_args.insert("path".into(), json!("dep.md"));
+        dup_args.insert(
+            "content".into(),
+            json!("Links [[core]], [[missing-target]], and [[missing-target]].\n"),
+        );
+        let prev_dup = app
+            .preview_mutation(&dup_args)
+            .expect("dup broken link preview");
+        assert_eq!(
+            prev_dup["preview_mutation"]["speculative_overlay"]["newly_broken_links_total"],
+            json!(1)
+        );
+        assert_eq!(
+            prev_dup["preview_mutation"]["speculative_overlay"]["net_broken_links_delta"],
+            json!(1)
+        );
+
+        // 3. Rationale projection + v2_cochange vs v2 ablation in `tb_context`
+        //    (unrestricted sees BOTH error-fix note AND review-decision; repo-scoped sees ONLY
+        //    same-repo error-fix note per Rule #18; v2_cochange pulls in unlinked cochanged.md
+        //    while v2 without cochange does not).
+        let ctx_v2_only = app
+            .context_with_options(ContextOptions {
+                query: "core locking protocol",
+                repo: None,
+                max_notes: 5,
+                max_chars_per_note: 1200,
+                max_tokens: None,
+                if_none_match: None,
+                strategy: ContextStrategy::V2,
+            })
+            .expect("v2 context");
+        assert!(
+            !ctx_v2_only["context"]["fragments"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["path"] == "cochanged.md"),
+            "plain v2 without cochange should not reach unlinked cochanged.md"
+        );
+
+        let ctx_all = app
+            .context_with_options(ContextOptions {
+                query: "core locking protocol",
+                repo: None,
+                max_notes: 5,
+                max_chars_per_note: 1200,
+                max_tokens: None,
+                if_none_match: None,
+                strategy: ContextStrategy::V2Cochange,
+            })
+            .expect("v2_cochange context");
+        assert_eq!(ctx_all["context"]["ppr"]["cochange_edges_used"], json!(1));
+        let hints_all = ctx_all["context"]["rationale_hints"].as_array().unwrap();
+        assert!(
+            hints_all
+                .iter()
+                .any(|h| h["source"] == "review_decision" && h["id"] == "c_core_lock"),
+            "expected review decision rationale hint in unrestricted context"
+        );
+        let frags = ctx_all["context"]["fragments"].as_array().unwrap();
+        assert!(
+            frags.iter().any(|f| f["path"] == "cochanged.md"),
+            "v2_cochange PPR should pull in unlinked cochanged.md companion"
+        );
+
+        let ctx_scoped = app
+            .context_with_options(ContextOptions {
+                query: "core locking protocol",
+                repo: Some("own"),
+                max_notes: 2,
+                max_chars_per_note: 1200,
+                max_tokens: None,
+                if_none_match: None,
+                strategy: ContextStrategy::V2,
+            })
+            .expect("scoped v2 context");
+        let hints_scoped = ctx_scoped["context"]["rationale_hints"].as_array().unwrap();
+        assert!(
+            hints_scoped
+                .iter()
+                .all(|h| h["source"] != "review_decision"),
+            "Rule #18: repo-scoped context must not project unscoped workspace review decisions"
         );
     }
 }

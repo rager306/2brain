@@ -8,9 +8,9 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use tb_cognition::{
-    ClaimRecord, OrthogonalSlotCandidate, PprConfig, SolverStopReason,
-    audit_contradictions as run_contradictions, fast_community_map_scoped,
-    run_kernel_seeded_ppr_scoped, select_orthogonal_slots,
+    ClaimRecord, CochangeConfig, CochangeEdge, OrthogonalSlotCandidate, PprConfig,
+    SolverStopReason, audit_contradictions as run_contradictions, compute_cochange_edges,
+    fast_community_map_scoped, run_kernel_seeded_ppr_with_cochange, select_orthogonal_slots,
 };
 use tb_contracts::{Assessment, Generation, Locator, RevisionDigest};
 use tb_graph::Direction;
@@ -21,11 +21,13 @@ use tb_syntax::{Anchor, tokenize};
 
 use crate::{App, AppError, IndexedFile, VaultSnapshot, WorkspaceStore, extract_claims, file_stem};
 
-/// Context assembly strategy (`v2` default, `baseline` for legacy lexical-only paired G5 A/B).
+/// Context assembly strategy (`v2` default, `v2_cochange` adding offline Git co-change PPR
+/// edges, and `baseline` for legacy lexical-only paired G5 A/B).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
 pub enum ContextStrategy {
     #[default]
     V2,
+    V2Cochange,
     Baseline,
 }
 
@@ -33,9 +35,10 @@ impl ContextStrategy {
     pub fn parse(raw: &str) -> Result<Self, AppError> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "v2" | "" => Ok(Self::V2),
+            "v2_cochange" | "cochange" => Ok(Self::V2Cochange),
             "baseline" | "v1" => Ok(Self::Baseline),
             other => Err(AppError::InvalidArguments(format!(
-                "invalid context strategy '{other}' (expected 'v2' or 'baseline')"
+                "invalid context strategy '{other}' (expected 'v2', 'v2_cochange', or 'baseline')"
             ))),
         }
     }
@@ -44,6 +47,7 @@ impl ContextStrategy {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::V2 => "v2",
+            Self::V2Cochange => "v2_cochange",
             Self::Baseline => "baseline",
         }
     }
@@ -76,6 +80,7 @@ struct PprTelemetry {
     tau_iqr: Option<f64>,
     iterations: usize,
     bridges_added: usize,
+    cochange_edges_used: usize,
 }
 
 impl<W: WorkspaceStore> App<W> {
@@ -139,6 +144,48 @@ impl<W: WorkspaceStore> App<W> {
         computed
     }
 
+    fn cochange_edges_cached(
+        &self,
+        snap: &VaultSnapshot,
+        repo: Option<&str>,
+    ) -> Arc<Vec<CochangeEdge>> {
+        let gen_before = snap.generation;
+        let repo_key = repo.map(str::to_owned);
+        if let Ok(guard) = self.cochange_cache.lock()
+            && let Some((cached_gen, cached_repo, edges)) = guard.as_ref()
+            && *cached_gen == gen_before
+            && *cached_repo == repo_key
+        {
+            return Arc::clone(edges);
+        }
+        let raw_commits = self
+            .store
+            .load_cochange_commits(repo, 400)
+            .unwrap_or_default();
+        // Filter historical commits strictly to live indexed snapshot notes BEFORE computing
+        // co-change pairs so deleted/renamed/ignored files cannot consume top-K neighbor slots
+        // or push commits over `max_files_per_commit`.
+        let live_commits: Vec<Vec<Locator>> = raw_commits
+            .into_iter()
+            .map(|c| {
+                c.into_iter()
+                    .filter(|loc| {
+                        repo.is_none_or(|r| loc.repo == r) && snap.files.contains_key(loc)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .filter(|c| c.len() >= 2)
+            .collect();
+        let cfg = CochangeConfig::default();
+        let computed = Arc::new(compute_cochange_edges(&live_commits, &cfg));
+        if self.snapshot.load().generation == gen_before
+            && let Ok(mut guard) = self.cochange_cache.lock()
+        {
+            *guard = Some((gen_before, repo_key, Arc::clone(&computed)));
+        }
+        computed
+    }
+
     fn assemble_context_once(&self, opts: &ContextOptions<'_>) -> Result<Value, AppError> {
         let snap = self.snapshot();
         let gen_before = snap.generation;
@@ -188,12 +235,16 @@ impl<W: WorkspaceStore> App<W> {
                             tau_iqr: None,
                             iterations: 0,
                             bridges_added: 0,
+                            cochange_edges_used: 0,
                         },
                         0u64,
                     )
                 }
                 ContextStrategy::V2 => {
-                    self.select_context_v2(&snap, query, repo, max_notes, profile)
+                    self.select_context_v2(&snap, query, repo, max_notes, profile, false)
+                }
+                ContextStrategy::V2Cochange => {
+                    self.select_context_v2(&snap, query, repo, max_notes, profile, true)
                 }
             };
 
@@ -241,7 +292,7 @@ impl<W: WorkspaceStore> App<W> {
                             ("L0", ex, true)
                         }
                     }
-                    ContextStrategy::V2 => {
+                    ContextStrategy::V2 | ContextStrategy::V2Cochange => {
                         pack_fragment_graded(file, &terms, slot_idx, max_chars, l0_cap, remaining)
                     }
                 };
@@ -465,6 +516,12 @@ impl<W: WorkspaceStore> App<W> {
             })
             .collect();
 
+        // Rationale Projection: surface concise same-repo linked `error-fix`/`decision`/`adr`
+        // notes (live-disk SHA-256 verified, Rule #2) plus (when unrestricted) persisted
+        // `review-decisions.jsonl` rationales (fail-closed on corrupt JSONL, Rule #13).
+        let (rationale_hints, rationale_etag_keys) =
+            self.project_rationale_hints(&snap, &selected_locators, repo)?;
+
         let estimated_tokens = used_chars.div_ceil(4);
         let etag = compute_context_etag(
             gen_before,
@@ -478,6 +535,7 @@ impl<W: WorkspaceStore> App<W> {
             &etag_frags,
             &conflict_summaries,
             &supersession_summaries,
+            &rationale_etag_keys,
         );
 
         // KTD5 / U5 / Rule #18 Release Admission Gate: final generation check immediately before
@@ -490,6 +548,10 @@ impl<W: WorkspaceStore> App<W> {
             .if_none_match
             .is_some_and(|want| want.trim() == etag.as_str())
         {
+            let saved_locators: Vec<Value> = etag_frags
+                .iter()
+                .map(|(r, p, _, _, _)| json!({ "repo": r, "path": p }))
+                .collect();
             return Ok(json!({
                 "context": {
                     "query": query,
@@ -509,6 +571,8 @@ impl<W: WorkspaceStore> App<W> {
                         "used_chars": 0,
                         "estimated_tokens": 0,
                         "saved_tokens": estimated_tokens,
+                        "saved_notes": etag_frags.len(),
+                        "saved_locators": saved_locators,
                     },
                     "fragments": [],
                 }
@@ -625,6 +689,7 @@ impl<W: WorkspaceStore> App<W> {
                     "tau_iqr": ppr_info.tau_iqr,
                     "iterations": ppr_info.iterations,
                     "bridges_added": ppr_info.bridges_added,
+                    "cochange_edges_used": ppr_info.cochange_edges_used,
                 },
                 "projection_manifest": {
                     "generation": gen_before.0,
@@ -648,6 +713,7 @@ impl<W: WorkspaceStore> App<W> {
                 },
                 "fragments": fragments,
                 "related_neighbors": neighbor_set.into_iter().take(10).collect::<Vec<_>>(),
+                "rationale_hints": rationale_hints,
                 "why": {
                     "support": support_assessment,
                     "missingness": missingness_assessment,
@@ -659,6 +725,159 @@ impl<W: WorkspaceStore> App<W> {
         }))
     }
 
+    fn project_rationale_hints(
+        &self,
+        snap: &VaultSnapshot,
+        selected: &BTreeSet<Locator>,
+        repo: Option<&str>,
+    ) -> Result<(Vec<Value>, Vec<String>), AppError> {
+        if selected.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let mut hints: Vec<Value> = Vec::new();
+        let mut etag_keys: Vec<String> = Vec::new();
+        let mut seen_notes: BTreeSet<Locator> = BTreeSet::new();
+
+        // 1. Project same-repo 1-hop linked `error-fix`, `decision`, or `adr` rationale notes.
+        //    Filter direct neighbors by `repo` BEFORE capping (Rule #18/#26) and verify live
+        //    disk SHA-256 via `read_exact` before emitting note text (Rule #2).
+        for sel in selected {
+            let Some(nid) = snap.graph.node_id(sel) else {
+                continue;
+            };
+            let mut scoped_neighbors: BTreeSet<Locator> = BTreeSet::new();
+            for &v in snap
+                .graph
+                .out_neighbors(nid)
+                .0
+                .iter()
+                .chain(snap.graph.in_neighbors(nid).0.iter())
+            {
+                if let Some(loc) = snap.graph.locator(v)
+                    && loc != sel
+                    && !selected.contains(loc)
+                    && repo.is_none_or(|r| loc.repo == r)
+                {
+                    scoped_neighbors.insert(loc.clone());
+                }
+            }
+            for neighbor in scoped_neighbors {
+                if seen_notes.contains(&neighbor) {
+                    continue;
+                }
+                let Some(file) = snap.files.get(&neighbor) else {
+                    continue;
+                };
+                let dtype_lower = file
+                    .declared_type
+                    .as_deref()
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_default();
+                let path_lower = neighbor.path.to_ascii_lowercase();
+                let is_rationale_note = matches!(
+                    dtype_lower.as_str(),
+                    "error-fix" | "error_fix" | "decision" | "adr" | "postmortem"
+                ) || path_lower.contains("error-fix")
+                    || path_lower.contains("decisions/")
+                    || path_lower.contains("adr/");
+                if !is_rationale_note {
+                    continue;
+                }
+                // Rule #2: verify live disk revision before releasing rationale note text.
+                let (_, live_receipt) = self
+                    .store
+                    .read_exact(&file.locator)
+                    .map_err(|_| AppError::SnapshotStale)?;
+                if live_receipt.sha256 != file.sha256 {
+                    return Err(AppError::SnapshotStale);
+                }
+                seen_notes.insert(neighbor.clone());
+                let summary: String = file
+                    .description
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| file.body().trim())
+                    .chars()
+                    .take(160)
+                    .collect();
+                let kind = if !dtype_lower.is_empty() {
+                    dtype_lower
+                } else {
+                    "rationale_note".to_owned()
+                };
+                etag_keys.push(format!(
+                    "note:{}/{}:{}",
+                    neighbor.repo,
+                    neighbor.path,
+                    file.sha256.to_hex()
+                ));
+                hints.push(json!({
+                    "source": "note",
+                    "kind": kind,
+                    "repo": neighbor.repo,
+                    "path": neighbor.path,
+                    "summary": summary,
+                }));
+                if hints.len() >= 4 {
+                    break;
+                }
+            }
+            if hints.len() >= 4 {
+                break;
+            }
+        }
+
+        // 2. When unrestricted (Rule #18), also project persisted `review-decisions.jsonl`
+        //    rationales mentioning any selected note path or stem (fail closed on corrupt JSONL, Rule #13).
+        if repo.is_none() && hints.len() < 5 {
+            let all_decisions = self.store.load_review_decisions()?;
+            if !all_decisions.is_empty() {
+                let mut latest: BTreeMap<(String, String), crate::ReviewDecision> = BTreeMap::new();
+                for d in all_decisions {
+                    latest.insert((d.target_kind.clone(), d.id.clone()), d);
+                }
+                let needles: Vec<String> = selected
+                    .iter()
+                    .flat_map(|loc| {
+                        let mut out = vec![loc.path.to_ascii_lowercase()];
+                        let stem = file_stem(&loc.path).to_ascii_lowercase();
+                        if stem.chars().count() >= 4 {
+                            out.push(stem);
+                        }
+                        out
+                    })
+                    .collect();
+                for d in latest.into_values() {
+                    if hints.len() >= 5 {
+                        break;
+                    }
+                    if d.rationale.trim().is_empty() {
+                        continue;
+                    }
+                    let hay = format!("{} {}", d.id, d.rationale).to_ascii_lowercase();
+                    if needles.iter().any(|n| hay.contains(n.as_str())) {
+                        let summary: String = d.rationale.chars().take(160).collect();
+                        let rationale_digest =
+                            RevisionDigest::of_bytes(d.rationale.as_bytes()).to_hex();
+                        etag_keys.push(format!(
+                            "decision:{}:{}:{}:{}:{}",
+                            d.target_kind, d.id, d.decision, d.decided_at, rationale_digest
+                        ));
+                        hints.push(json!({
+                            "source": "review_decision",
+                            "kind": d.target_kind,
+                            "id": d.id,
+                            "decision": d.decision,
+                            "summary": summary,
+                        }));
+                    }
+                }
+            }
+        }
+
+        Ok((hints, etag_keys))
+    }
+
     fn select_context_v2(
         &self,
         snap: &VaultSnapshot,
@@ -666,6 +885,7 @@ impl<W: WorkspaceStore> App<W> {
         repo: Option<&str>,
         max_notes: usize,
         profile: tb_search::QueryChannelProfile,
+        use_cochange: bool,
     ) -> (
         Vec<SelectedCandidate>,
         bool,
@@ -710,6 +930,7 @@ impl<W: WorkspaceStore> App<W> {
                     tau_iqr: None,
                     iterations: 0,
                     bridges_added: 0,
+                    cochange_edges_used: 0,
                 },
                 feedback_rev,
             );
@@ -746,6 +967,7 @@ impl<W: WorkspaceStore> App<W> {
         let mut ppr_used = false;
         let mut ppr_tau = None;
         let mut ppr_iters = 0usize;
+        let mut cochange_edges_used = 0usize;
 
         if !scored_seeds.is_empty() && snap.graph.node_count() > 1 {
             let ppr_cfg = PprConfig {
@@ -755,8 +977,32 @@ impl<W: WorkspaceStore> App<W> {
                 deduplicate_origins: true,
                 top_k: pool_limit,
             };
-            let (report, tau) =
-                run_kernel_seeded_ppr_scoped(&snap.graph, &scored_seeds, repo, &ppr_cfg);
+            let cochange_arc = if use_cochange {
+                let edges = self.cochange_edges_cached(snap, repo);
+                cochange_edges_used = edges
+                    .iter()
+                    .filter(|e| {
+                        repo.is_none_or(|r| e.a.repo == r && e.b.repo == r)
+                            && snap.graph.node_id(&e.a).is_some()
+                            && snap.graph.node_id(&e.b).is_some()
+                    })
+                    .count();
+                Some(edges)
+            } else {
+                None
+            };
+            let (cochange_slice, cochange_scale) = match cochange_arc.as_deref() {
+                Some(edges) => (edges.as_slice(), CochangeConfig::default().provenance_scale),
+                None => (&[][..], 0.0),
+            };
+            let (report, tau) = run_kernel_seeded_ppr_with_cochange(
+                &snap.graph,
+                &scored_seeds,
+                cochange_slice,
+                cochange_scale,
+                repo,
+                &ppr_cfg,
+            );
             if matches!(
                 report.stop_reason,
                 SolverStopReason::Converged | SolverStopReason::IterationCapReached
@@ -876,6 +1122,7 @@ impl<W: WorkspaceStore> App<W> {
                 tau_iqr: ppr_tau,
                 iterations: ppr_iters,
                 bridges_added,
+                cochange_edges_used,
             },
             feedback_rev,
         )
@@ -1028,6 +1275,7 @@ fn compute_context_etag(
     frags: &[(String, String, String, &str, &str)],
     conflicts: &[String],
     supersessions: &[String],
+    rationale_keys: &[String],
 ) -> String {
     let mut buf = Vec::with_capacity(512);
     let push_lp = |out: &mut Vec<u8>, s: &str| {
@@ -1070,6 +1318,10 @@ fn compute_context_etag(
     buf.extend_from_slice(&(supersessions.len() as u64).to_le_bytes());
     for s in supersessions {
         push_lp(&mut buf, s);
+    }
+    buf.extend_from_slice(&(rationale_keys.len() as u64).to_le_bytes());
+    for rk in rationale_keys {
+        push_lp(&mut buf, rk);
     }
     let hex = RevisionDigest::of_bytes(&buf).to_hex();
     format!("\"g{}-{}\"", generation.0, &hex[..16])

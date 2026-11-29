@@ -294,6 +294,9 @@ enum Command {
         /// Enable v2 cognitive & epistemic tools (tb_orient, tb_wakeup, tb_analyze_topology, tb_detect_gaps, tb_audit_bias, tb_audit_contradictions, tb_fragility_report, tb_blast_radius, tb_health_grade, tb_diff_graphs, tb_record_decision, tb_list_decisions, tb_record_feedback).
         #[arg(long = "allow-cognitive")]
         allow_cognitive: bool,
+        /// Require a short-lived HMAC risk_ack_token from tb_preview_mutation before destructive high blast-radius mutations (delete_file, rename, rename_type).
+        #[arg(long = "require-risk-ack")]
+        require_risk_ack: bool,
         /// Optional audit principal label (accepted for client compatibility; not authentication).
         #[arg(long = "principal")]
         principal: Option<String>,
@@ -565,6 +568,12 @@ enum ExperimentCommand {
         /// Optional overall token budget for v2 graded-fidelity packing.
         #[arg(long = "max-tokens")]
         max_tokens: Option<usize>,
+        /// Baseline context strategy (`baseline` or `v2`, default: `baseline`).
+        #[arg(long = "baseline-strategy", default_value = "baseline")]
+        baseline_strategy: String,
+        /// Candidate context strategy (`v2` or `v2_cochange`, default: `v2`).
+        #[arg(long = "candidate-strategy", default_value = "v2")]
+        candidate_strategy: String,
         /// Skip null-graph Z-score computation (faster iteration; omits `null_z_score`).
         #[arg(long = "skip-null-z")]
         skip_null_z: bool,
@@ -847,6 +856,7 @@ fn main() {
             allow_workflows,
             outcome_registry,
             allow_cognitive,
+            require_risk_ack,
             principal,
             tools,
             payload,
@@ -899,6 +909,7 @@ fn main() {
                 allow_workflows,
                 outcome_registry,
                 allow_cognitive,
+                require_risk_ack,
                 full_schemas: tools_mode == "full",
                 facade_mode: tools_mode == "facade",
                 payload_mode,
@@ -2154,6 +2165,8 @@ fn run_experiment_command(command: ExperimentCommand) {
             max_notes,
             max_chars_per_note,
             max_tokens,
+            baseline_strategy,
+            candidate_strategy,
             skip_null_z,
             json,
         } => run_context_eval(
@@ -2162,22 +2175,42 @@ fn run_experiment_command(command: ExperimentCommand) {
             max_notes,
             max_chars_per_note,
             max_tokens,
+            &baseline_strategy,
+            &candidate_strategy,
             skip_null_z,
             json,
         ),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_context_eval(
     workspace: &std::path::Path,
     suite: &std::path::Path,
     max_notes: usize,
     max_chars_per_note: usize,
     max_tokens: Option<usize>,
+    baseline_strategy_raw: &str,
+    candidate_strategy_raw: &str,
     skip_null_z: bool,
     as_json: bool,
 ) {
     use crate::eval_common::{EvalSuite, matches_locator_spec};
+
+    let base_strat = match tb_app::ContextStrategy::parse(baseline_strategy_raw) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("error parsing --baseline-strategy: {err}");
+            std::process::exit(2);
+        }
+    };
+    let cand_strat = match tb_app::ContextStrategy::parse(candidate_strategy_raw) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("error parsing --candidate-strategy: {err}");
+            std::process::exit(2);
+        }
+    };
 
     let (store, snap) = match tb_fs_git::load_snapshot(workspace) {
         Ok(pair) => pair,
@@ -2258,7 +2291,7 @@ fn run_context_eval(
 
     for task in &parsed_suite.tasks {
         let t0 = Instant::now();
-        // Rule #20: match `max_tokens` symmetrically across Baseline and V2.
+        // Rule #20: match `max_tokens` symmetrically across baseline and candidate arms.
         let base_val = match app.context_with_options(tb_app::ContextOptions {
             query: &task.query,
             repo: None,
@@ -2266,7 +2299,7 @@ fn run_context_eval(
             max_chars_per_note,
             max_tokens,
             if_none_match: None,
-            strategy: tb_app::ContextStrategy::Baseline,
+            strategy: base_strat,
         }) {
             Ok(v) => v,
             Err(err) => {
@@ -2284,11 +2317,11 @@ fn run_context_eval(
             max_chars_per_note,
             max_tokens,
             if_none_match: None,
-            strategy: tb_app::ContextStrategy::V2,
+            strategy: cand_strat,
         }) {
             Ok(v) => v,
             Err(err) => {
-                eprintln!("v2 context error on '{}': {err}", task.task_id);
+                eprintln!("candidate context error on '{}': {err}", task.task_id);
                 std::process::exit(1);
             }
         };
@@ -2317,7 +2350,9 @@ fn run_context_eval(
     let policy = tb_cognition::ExperimentPolicy {
         experiment_id: parsed_suite.experiment_id,
         arm_name: format!(
-            "tb_context_v2(max_notes={max_notes},max_tokens={:?})",
+            "tb_context_{}_vs_{}(max_notes={max_notes},max_tokens={:?})",
+            cand_strat.as_str(),
+            base_strat.as_str(),
             max_tokens
         ),
         rollback_ref: parsed_suite.rollback_ref,

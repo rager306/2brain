@@ -66,7 +66,12 @@ impl Locator {
                 "repo must be a single clean slug without path separators: {repo}"
             )));
         }
-        if path.starts_with('/') || path.split('/').any(|seg| seg == ".." || seg == ".") {
+        if path.starts_with('/')
+            || path.contains('\\')
+            || path
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == ".." || seg == ".")
+        {
             return Err(ContractError::InvalidLocator(format!(
                 "path must be clean relative POSIX: {path}"
             )));
