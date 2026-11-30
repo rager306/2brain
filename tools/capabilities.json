@@ -146,11 +146,23 @@
       ],
       "paths": [
         "crates/domain/tb-search/src/lib.rs",
+        "crates/domain/tb-search/src/negation.rs",
+        "crates/domain/tb-search/src/stem.rs",
+        "crates/domain/tb-search/src/synonyms.rs",
         "crates/app/tb-app/src/lib.rs",
         "crates/adapters/tb-fs-git/src/lib.rs"
       ],
       "tests": [
         "sparse_optional_enrichment_field_is_not_penalized_by_empty_corpus_docs",
+        "t1_ru_and_en_inflections_collapse_and_identifiers_stay_untouched",
+        "t2_sem48_negation_tokens_never_stem_and_affirmatives_never_become_negation",
+        "t3_exact_beats_stem_beats_synonym_and_slot_dedups_inflections",
+        "t4_sem09_exact_locator_symbol_and_stemming_false_bypass_expansion",
+        "t5_synonym_validation_bounds_negation_and_bilingual_phrase_expansion",
+        "t5_multiword_synonym_requires_all_peer_tokens_and_credits_covered_slots",
+        "t6_incremental_upsert_remove_compaction_parity_and_docmask_isolation",
+        "t7_search_config_stemming_synonyms_precedence_diagnostics_git_ref_compaction_and_deps_splice",
+        "t8_simulated_enriched_index_preserves_stemming_and_synonyms_config",
         "commit_ingest_batch_handles_1200_notes_with_o1_fds_and_nul_pathspecs_and_rolls_back",
         "AE24"
       ]
@@ -344,6 +356,7 @@
         "grant_expansion_and_held_out_exception_regression_are_rejected",
         "duplicate_gaming_zero_minimums_and_zero_baseline_tokens_cannot_promote",
         "family_separated_holdout_gain_promotes_and_insufficient_sample_is_inconclusive",
+        "t10_experience_promotion_rejects_empty_lesson_id_and_extreme_bounds",
         "AE18"
       ]
     },
@@ -398,6 +411,10 @@
         "apply_enrichment_preserves_description_and_guards_yaml_edge_cases",
         "enrich_cli_exclude_templates_and_keywords_only_e2e",
         "cli_json_and_cache_loaders_reject_symlinks_and_oversized_files",
+        "t9_replay_evaluates_synonyms_and_stemming_without_identity_false_positive",
+        "t9_replay_ranker_cli_synonyms_and_stemming_g5_eval_and_fail_closed_validation",
+        "t10_experiment_evaluation_counts_candidate_only_critical_regressions",
+        "t12_enrich_unknown_repo_and_zero_top_k_fail_closed_exit_2",
         "AE19-20"
       ]
     }

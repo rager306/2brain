@@ -1529,7 +1529,7 @@ pub fn build_simulated_enriched_index_with_options(
         ));
     }
 
-    let mut index = SearchIndex::build_rich_with_weights(
+    let index = SearchIndex::build_rich_with_config(
         docs_owned
             .iter()
             .map(|(loc, body, desc, kw, sq, fresh)| SearchDocInput {
@@ -1541,9 +1541,8 @@ pub fn build_simulated_enriched_index_with_options(
                 freshness: *fresh,
             }),
         snapshot.search.default_reference_days(),
-        snapshot.search.weights(),
+        snapshot.search.config(),
     );
-    index.set_freshness_policy(snapshot.search.freshness_policy());
     SimulatedEnrichedIndex {
         index,
         enriched_notes,
@@ -2155,5 +2154,71 @@ mod tests {
             "0-letter H2 on RU note should fall back to RU: {}",
             ru_num_qs[2]
         );
+    }
+
+    #[test]
+    fn t8_simulated_enriched_index_preserves_stemming_and_synonyms_config() {
+        let raw = "---\ntype: note\ndescription: \"Agent isolation\"\n---\n\n# Sandbox\n\nAgent sandboxing guide.\n";
+        let file = make_indexed_file("vault", "ops/sandbox.md", raw);
+        let loc = file.locator.clone();
+        let mut files = BTreeMap::new();
+        files.insert(loc.clone(), file);
+        let mut members = BTreeMap::new();
+        members.insert(
+            "vault".to_owned(),
+            crate::MemberMeta {
+                repo: "vault".to_owned(),
+                root: "/virtual".to_owned(),
+                role: "primary".to_owned(),
+                deps: vec![],
+            },
+        );
+        let synonyms = tb_search::SynonymTable::from_groups(
+            vec![vec!["песочница".into(), "sandbox".into()]],
+            0.5,
+        )
+        .unwrap();
+        let cfg = tb_search::SearchConfig {
+            stemming: false,
+            synonym_weight: 0.5,
+            synonyms: synonyms.clone(),
+            ..tb_search::SearchConfig::default()
+        };
+        let search = SearchIndex::build_rich_with_config(
+            [SearchDocInput {
+                locator: loc.clone(),
+                body: "# Sandbox\n\nAgent sandboxing guide.\n",
+                description: "Agent isolation",
+                keywords: "",
+                search_questions: "",
+                freshness: tb_search::FreshnessMeta::default(),
+            }],
+            None,
+            cfg,
+        );
+        let snap = VaultSnapshot {
+            generation: tb_contracts::Generation(1),
+            members,
+            files,
+            registry: tb_schema::SchemaRegistry::default(),
+            graph: tb_graph::TypedLinkGraph::build(vec![loc], &[]),
+            search,
+            diagnostics: vec![],
+            path_index: BTreeMap::new(),
+            stem_index: BTreeMap::new(),
+            indexed_symlinks: std::collections::BTreeSet::new(),
+        };
+
+        let sim = build_simulated_enriched_index_with_options(
+            &snap,
+            &EnrichmentCache::default(),
+            "heuristic",
+            "v1",
+            false,
+            EnrichmentOptions::default(),
+        );
+        assert!(!sim.index.stemming());
+        assert_eq!(sim.index.synonyms(), &synonyms);
+        assert!((sim.index.synonyms().weight() - 0.5).abs() < 1e-12);
     }
 }

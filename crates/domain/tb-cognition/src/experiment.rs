@@ -382,6 +382,8 @@ pub struct ExperimentEvaluation {
     pub verdict: ExperimentVerdict,
     pub task_count: usize,
     pub families: Vec<String>,
+    #[serde(default)]
+    pub critical_regressions: usize,
     pub baseline_fulfillment_rate: Option<f64>,
     pub candidate_fulfillment_rate: Option<f64>,
     pub utility_gain: Option<f64>,
@@ -440,6 +442,7 @@ pub fn evaluate_paired_experiment(
     let mut seen_tasks: BTreeSet<&str> = BTreeSet::new();
     let mut valid_outcomes: Vec<&PairedTaskOutcome> = Vec::with_capacity(outcomes.len());
     let mut families: BTreeSet<String> = BTreeSet::new();
+    let mut critical_regressions = 0usize;
     for o in outcomes {
         if o.task_id.trim().is_empty() || o.family.trim().is_empty() {
             reject_notes.push("paired outcome has empty task_id or family".to_owned());
@@ -470,6 +473,7 @@ pub fn evaluate_paired_experiment(
             }
         }
         if o.candidate_critical_violation && !o.baseline_critical_violation {
+            critical_regressions += 1;
             reject_notes.push(format!(
                 "critical violation introduced by candidate arm on task '{}'",
                 o.task_id
@@ -717,6 +721,7 @@ pub fn evaluate_paired_experiment(
         verdict,
         task_count: n,
         families: families.into_iter().collect(),
+        critical_regressions,
         baseline_fulfillment_rate: base_rate,
         candidate_fulfillment_rate: cand_rate,
         utility_gain,
@@ -1766,5 +1771,74 @@ mod tests {
             &PprConfig::default(),
         );
         assert_eq!(ov_rep.stop_reason, SolverStopReason::NonFiniteDetected);
+    }
+
+    #[test]
+    fn t10_experiment_evaluation_counts_candidate_only_critical_regressions() {
+        let policy = ExperimentPolicy {
+            experiment_id: "crit-count".to_owned(),
+            arm_name: "cand".to_owned(),
+            rollback_ref: "git:HEAD".to_owned(),
+            min_tasks: 2,
+            min_families: 2,
+            min_utility_gain: 0.0,
+            max_token_overhead_ratio: 1.5,
+            min_null_z_score: None,
+            reject_rank_regression: true,
+            require_positive_lift: false,
+        };
+        let outcomes = vec![
+            // Candidate introduces critical violation (counts = +1)
+            PairedTaskOutcome {
+                task_id: "t1".into(),
+                family: "f1".into(),
+                budget_cap_tokens: 1000,
+                baseline_fulfilled: true,
+                candidate_fulfilled: true,
+                baseline_critical_violation: false,
+                candidate_critical_violation: true,
+                baseline_rank_score: 0.5,
+                candidate_rank_score: 1.0,
+                baseline_ndcg: Some(0.5),
+                candidate_ndcg: Some(1.0),
+                baseline_tokens: 100,
+                candidate_tokens: 100,
+            },
+            // Both arms violate (NOT a candidate-only regression -> +0)
+            PairedTaskOutcome {
+                task_id: "t2".into(),
+                family: "f2".into(),
+                budget_cap_tokens: 1000,
+                baseline_fulfilled: false,
+                candidate_fulfilled: false,
+                baseline_critical_violation: true,
+                candidate_critical_violation: true,
+                baseline_rank_score: 0.5,
+                candidate_rank_score: 0.5,
+                baseline_ndcg: Some(0.5),
+                candidate_ndcg: Some(0.5),
+                baseline_tokens: 100,
+                candidate_tokens: 100,
+            },
+            // Candidate introduces a second critical violation (counts = +1 -> total 2)
+            PairedTaskOutcome {
+                task_id: "t3".into(),
+                family: "f2".into(),
+                budget_cap_tokens: 1000,
+                baseline_fulfilled: true,
+                candidate_fulfilled: true,
+                baseline_critical_violation: false,
+                candidate_critical_violation: true,
+                baseline_rank_score: 0.5,
+                candidate_rank_score: 1.0,
+                baseline_ndcg: Some(0.5),
+                candidate_ndcg: Some(1.0),
+                baseline_tokens: 100,
+                candidate_tokens: 100,
+            },
+        ];
+        let eval = evaluate_paired_experiment(&policy, &outcomes, None);
+        assert_eq!(eval.verdict, ExperimentVerdict::RetainBaseline);
+        assert_eq!(eval.critical_regressions, 2);
     }
 }

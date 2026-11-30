@@ -39,6 +39,19 @@ fn resolve_path<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
     Some(cur)
 }
 
+fn value_matches_kind(val: &Value, kind: &str) -> bool {
+    kind.split('|').any(|part| match part.trim() {
+        "null" => val.is_null(),
+        "boolean" => val.is_boolean(),
+        "integer" => val.is_i64() || val.is_u64(),
+        "number" => val.is_number(),
+        "string" => val.is_string(),
+        "array" => val.is_array(),
+        "object" => val.is_object(),
+        _ => false,
+    })
+}
+
 fn assert_matches_schema(schema: &Value, live: &Value) {
     let cmd = schema["command"].as_str().unwrap();
     let root_kind = schema["root_kind"].as_str().unwrap();
@@ -93,14 +106,37 @@ fn assert_matches_schema(schema: &Value, live: &Value) {
 
     for field in schema["key_paths"].as_array().unwrap() {
         let optional = field["optional"].as_bool().unwrap();
-        if optional {
+        let path = field["path"].as_str().unwrap();
+        let kind = field["kind"].as_str().unwrap();
+        if let Some(rest) = path.strip_prefix("[].") {
+            if let Some(arr) = live.as_array() {
+                for item in arr {
+                    if let Some(v) = resolve_path(item, rest) {
+                        assert!(
+                            value_matches_kind(v, kind),
+                            "command '{cmd}' array item key_path '{path}' expected kind '{kind}', got {v}"
+                        );
+                    } else if !optional {
+                        panic!("command '{cmd}' array item missing required key_path '{path}'");
+                    }
+                }
+            }
             continue;
         }
-        let path = field["path"].as_str().unwrap();
-        assert!(
-            resolve_path(live, path).is_some(),
-            "command '{cmd}' missing declared non-optional key_path '{path}' in live JSON:\n{live}"
-        );
+        match resolve_path(live, path) {
+            Some(v) => {
+                assert!(
+                    value_matches_kind(v, kind),
+                    "command '{cmd}' key_path '{path}' expected kind '{kind}', got {v}"
+                );
+            }
+            None => {
+                assert!(
+                    optional,
+                    "command '{cmd}' missing declared non-optional key_path '{path}' in live JSON:\n{live}"
+                );
+            }
+        }
     }
 }
 
@@ -661,4 +697,67 @@ fn schema_bijection_and_guide_parity() {
     assert!(enrich_guide.contains("--keywords-only"));
     assert!(enrich_guide.contains("--exclude-prefix"));
     assert!(enrich_guide.contains("--include-templates"));
+
+    // T11: `2brain schema <cmd> --fields`, `2brain schema --fields`, and `--fields --json` conflict (exit 2).
+    let rr_fields_out = bin()
+        .args(["schema", "experiment", "replay-ranker", "--fields"])
+        .output()
+        .unwrap();
+    assert!(
+        rr_fields_out.status.success(),
+        "replay-ranker --fields failed: {}",
+        String::from_utf8_lossy(&rr_fields_out.stderr)
+    );
+    let rr_fields = String::from_utf8_lossy(&rr_fields_out.stdout);
+    for expected_line in [
+        "summary.baseline_mean_mrr (number)",
+        "summary.baseline_mean_ndcg (number)",
+        "g5_evaluation.critical_regressions (integer)",
+        "g5_evaluation.baseline_fulfillment_rate (number|null)",
+        "recommendation.proposed_yaml_snippet (string)",
+    ] {
+        assert!(
+            rr_fields.lines().any(|l| l == expected_line),
+            "replay-ranker --fields missing '{expected_line}'; got:\n{rr_fields}"
+        );
+    }
+
+    let he_fields_out = bin()
+        .args(["schema", "experiment", "hybrid-eval", "--fields"])
+        .output()
+        .unwrap();
+    assert!(he_fields_out.status.success());
+    let he_fields = String::from_utf8_lossy(&he_fields_out.stdout);
+    for expected_line in [
+        "evaluation.baseline_fulfillment_rate (number|null)",
+        "evaluation.critical_regressions (integer)",
+        "evaluation.ndcg_delta (number, optional)",
+    ] {
+        assert!(
+            he_fields.lines().any(|l| l == expected_line),
+            "hybrid-eval --fields missing '{expected_line}'; got:\n{he_fields}"
+        );
+    }
+
+    let all_fields_out = bin().args(["schema", "--fields"]).output().unwrap();
+    assert!(all_fields_out.status.success());
+    let all_fields = String::from_utf8_lossy(&all_fields_out.stdout);
+    assert!(
+        all_fields.contains("experiment replay-ranker\tsummary.baseline_mean_mrr (number)"),
+        "all --fields missing replay-ranker entry"
+    );
+    assert!(
+        all_fields.contains("doctor\tsummary.passed (integer)"),
+        "all --fields missing doctor entry"
+    );
+
+    let conflict_out = bin()
+        .args(["schema", "doctor", "--fields", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        conflict_out.status.code(),
+        Some(2),
+        "--fields + --json must conflict with exit 2"
+    );
 }

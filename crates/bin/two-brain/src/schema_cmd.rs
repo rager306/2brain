@@ -89,10 +89,52 @@ pub static CLI_SCHEMAS: &[CliCommandSchema] = &[
                 description: "2brain semver release string",
             },
             CliFieldSpec {
+                path: "license",
+                kind: "string",
+                optional: false,
+                description: "SPDX license identifier",
+            },
+            CliFieldSpec {
+                path: "architecture",
+                kind: "string",
+                optional: false,
+                description: "Crate & binary architecture summary",
+            },
+            CliFieldSpec {
+                path: "protocol",
+                kind: "string",
+                optional: false,
+                description: "Supported MCP protocol and SEP extensions",
+            },
+            CliFieldSpec {
+                path: "features",
+                kind: "array",
+                optional: false,
+                description: "Enabled optional compile-time feature flags",
+            },
+            CliFieldSpec {
                 path: "mcp_catalog.readonly",
                 kind: "integer",
                 optional: false,
                 description: "Read-only MCP tool count",
+            },
+            CliFieldSpec {
+                path: "mcp_catalog.mutations",
+                kind: "integer",
+                optional: false,
+                description: "Core mutation MCP tool count",
+            },
+            CliFieldSpec {
+                path: "mcp_catalog.composition",
+                kind: "integer",
+                optional: false,
+                description: "Repository dependency mutation MCP tool count",
+            },
+            CliFieldSpec {
+                path: "mcp_catalog.workspace_shape",
+                kind: "integer",
+                optional: false,
+                description: "Workspace member mutation MCP tool count",
             },
             CliFieldSpec {
                 path: "mcp_catalog.core_total",
@@ -101,10 +143,40 @@ pub static CLI_SCHEMAS: &[CliCommandSchema] = &[
                 description: "Core MCP tool count",
             },
             CliFieldSpec {
+                path: "mcp_catalog.ingest",
+                kind: "integer",
+                optional: false,
+                description: "Ingest MCP tool count",
+            },
+            CliFieldSpec {
+                path: "mcp_catalog.cognitive",
+                kind: "integer",
+                optional: false,
+                description: "Cognitive analytics MCP tool count",
+            },
+            CliFieldSpec {
+                path: "mcp_catalog.workflows",
+                kind: "integer",
+                optional: false,
+                description: "Durable workflow MCP tool count",
+            },
+            CliFieldSpec {
+                path: "mcp_catalog.session_internal",
+                kind: "integer",
+                optional: false,
+                description: "Session-internal utility tool count",
+            },
+            CliFieldSpec {
                 path: "mcp_catalog.advertised_max",
                 kind: "integer",
                 optional: false,
                 description: "Maximum advertised MCP tool count across all tiers",
+            },
+            CliFieldSpec {
+                path: "mcp_catalog.total_specs",
+                kind: "integer",
+                optional: false,
+                description: "Total declarative entries in TOOL_CATALOG",
             },
         ],
         example_jq: "2brain info --json | jq '{version, tools: .mcp_catalog}'",
@@ -158,6 +230,12 @@ pub static CLI_SCHEMAS: &[CliCommandSchema] = &[
                 optional: true,
                 description: "Count of open tb-govern finding.open notes (present only when governance items exist)",
             },
+            CliFieldSpec {
+                path: "wakeup.governance.top_corrections",
+                kind: "array",
+                optional: true,
+                description: "Top open tb-govern correction.open summaries (present only when governance items exist)",
+            },
         ],
         example_jq: "2brain wakeup /path/to/vault --json | jq -r '.wakeup.digest'",
     },
@@ -177,10 +255,34 @@ pub static CLI_SCHEMAS: &[CliCommandSchema] = &[
         optional_top_level_keys: &[],
         key_paths: &[
             CliFieldSpec {
+                path: "repo",
+                kind: "string",
+                optional: false,
+                description: "Primary workspace or repository name",
+            },
+            CliFieldSpec {
+                path: "elapsed_ms",
+                kind: "number",
+                optional: false,
+                description: "Wall-clock duration in milliseconds",
+            },
+            CliFieldSpec {
                 path: "corpus.markdown_files",
                 kind: "integer",
                 optional: false,
                 description: "Total indexed markdown files",
+            },
+            CliFieldSpec {
+                path: "corpus.types_loaded",
+                kind: "integer",
+                optional: false,
+                description: "Total schema type definitions loaded",
+            },
+            CliFieldSpec {
+                path: "diagnostics.schema",
+                kind: "integer",
+                optional: false,
+                description: "Schema/frontmatter diagnostic count",
             },
             CliFieldSpec {
                 path: "diagnostics.broken_links",
@@ -189,16 +291,154 @@ pub static CLI_SCHEMAS: &[CliCommandSchema] = &[
                 description: "Count of unresolved local links",
             },
             CliFieldSpec {
+                path: "diagnostics.ambiguous_links",
+                kind: "integer",
+                optional: false,
+                description: "Count of ambiguous duplicate-stem links",
+            },
+            CliFieldSpec {
+                path: "diagnostics.unresolved_qualified_links",
+                kind: "integer",
+                optional: false,
+                description: "Count of unresolved repo-qualified links",
+            },
+            CliFieldSpec {
+                path: "diagnostics.utf8_errors",
+                kind: "integer",
+                optional: false,
+                description: "Count of invalid UTF-8 file errors",
+            },
+            CliFieldSpec {
+                path: "diagnostics.symlink_refusals",
+                kind: "integer",
+                optional: false,
+                description: "Count of refused escaping symlinks",
+            },
+            CliFieldSpec {
                 path: "graph_shape.node_count",
                 kind: "integer",
                 optional: false,
                 description: "Graph node count",
             },
             CliFieldSpec {
+                path: "graph_shape.edge_count",
+                kind: "integer",
+                optional: false,
+                description: "Total directed edge count",
+            },
+            CliFieldSpec {
+                path: "graph_shape.edges_structural",
+                kind: "integer",
+                optional: false,
+                description: "Structural link edge count",
+            },
+            CliFieldSpec {
+                path: "graph_shape.edges_navigational",
+                kind: "integer",
+                optional: false,
+                description: "Navigational link edge count",
+            },
+            CliFieldSpec {
+                path: "graph_shape.components",
+                kind: "integer",
+                optional: false,
+                description: "Weakly connected component count",
+            },
+            CliFieldSpec {
+                path: "graph_shape.largest_component",
+                kind: "integer",
+                optional: false,
+                description: "Node count of largest weakly connected component",
+            },
+            CliFieldSpec {
+                path: "graph_shape.isolated",
+                kind: "integer",
+                optional: false,
+                description: "Zero-degree isolated node count",
+            },
+            CliFieldSpec {
+                path: "graph_shape.no_inbound",
+                kind: "integer",
+                optional: false,
+                description: "Nodes with zero inbound links",
+            },
+            CliFieldSpec {
+                path: "graph_shape.density",
+                kind: "number",
+                optional: false,
+                description: "Directed graph density",
+            },
+            CliFieldSpec {
                 path: "graph_health.directed_cycles",
                 kind: "integer",
                 optional: false,
                 description: "Number of non-trivial directed SCC cycles",
+            },
+            CliFieldSpec {
+                path: "graph_health.dead_ends",
+                kind: "integer",
+                optional: false,
+                description: "Nodes with zero outbound links",
+            },
+            CliFieldSpec {
+                path: "graph_health.sources",
+                kind: "integer",
+                optional: false,
+                description: "Nodes with zero inbound and >= 1 outbound links",
+            },
+            CliFieldSpec {
+                path: "graph_health.bridges",
+                kind: "array",
+                optional: false,
+                description: "Undirected bridge edges",
+            },
+            CliFieldSpec {
+                path: "graph_health.articulation_points",
+                kind: "array",
+                optional: false,
+                description: "Undirected articulation point locators",
+            },
+            CliFieldSpec {
+                path: "graph_health.triangles",
+                kind: "integer",
+                optional: false,
+                description: "Undirected triangle count",
+            },
+            CliFieldSpec {
+                path: "graph_health.transitivity",
+                kind: "number",
+                optional: false,
+                description: "Global graph transitivity coefficient",
+            },
+            CliFieldSpec {
+                path: "descriptions.summary.total",
+                kind: "integer",
+                optional: true,
+                description: "Total audited note descriptions (when snapshot loaded)",
+            },
+            CliFieldSpec {
+                path: "descriptions.summary.ok",
+                kind: "integer",
+                optional: true,
+                description: "Healthy note descriptions count",
+            },
+            CliFieldSpec {
+                path: "descriptions.summary.missing",
+                kind: "integer",
+                optional: true,
+                description: "Missing description count",
+            },
+            CliFieldSpec {
+                path: "descriptions.summary.weak",
+                kind: "integer",
+                optional: true,
+                description: "Weak/short description count",
+            },
+            CliFieldSpec {
+                path: "descriptions.summary.stale",
+                kind: "integer",
+                optional: true,
+                description: "Lexically disconnected/stale description count",
             },
         ],
         example_jq: "2brain check /path/to/vault --json | jq '{corpus, diagnostics}'",
@@ -228,10 +468,28 @@ pub static CLI_SCHEMAS: &[CliCommandSchema] = &[
                 description: "Doctor report schema ('2brain.doctor/v1')",
             },
             CliFieldSpec {
+                path: "scope_repo",
+                kind: "string|null",
+                optional: false,
+                description: "Optional repository filter applied to doctor checks",
+            },
+            CliFieldSpec {
+                path: "strict",
+                kind: "boolean",
+                optional: false,
+                description: "Whether warnings promote to non-zero exit status",
+            },
+            CliFieldSpec {
                 path: "healthy",
                 kind: "boolean",
                 optional: false,
                 description: "True when no blocking issues were found",
+            },
+            CliFieldSpec {
+                path: "summary.total_checks",
+                kind: "integer",
+                optional: false,
+                description: "Total DAG checks evaluated",
             },
             CliFieldSpec {
                 path: "summary.passed",
@@ -252,10 +510,64 @@ pub static CLI_SCHEMAS: &[CliCommandSchema] = &[
                 description: "Count of error checks",
             },
             CliFieldSpec {
+                path: "summary.skipped",
+                kind: "integer",
+                optional: false,
+                description: "Count of skipped or cascade-skipped checks",
+            },
+            CliFieldSpec {
+                path: "summary.safe_fixes_available",
+                kind: "integer",
+                optional: false,
+                description: "Total Tier 1 Safe fixable items across checks",
+            },
+            CliFieldSpec {
+                path: "summary.unsafe_fixes_available",
+                kind: "integer",
+                optional: false,
+                description: "Total Tier 2 Unsafe fixable items across checks",
+            },
+            CliFieldSpec {
+                path: "summary.manual_issues",
+                kind: "integer",
+                optional: false,
+                description: "Total Manual/DisplayOnly issues across checks",
+            },
+            CliFieldSpec {
+                path: "summary.exit_code",
+                kind: "integer",
+                optional: false,
+                description: "Doctor exit status code (0=ok, 1=issues)",
+            },
+            CliFieldSpec {
                 path: "checks",
                 kind: "array",
                 optional: false,
                 description: "Per-check findings array",
+            },
+            CliFieldSpec {
+                path: "broken_link_breakdown",
+                kind: "object",
+                optional: false,
+                description: "Broken link counts grouped by root cause",
+            },
+            CliFieldSpec {
+                path: "placeholder_directories",
+                kind: "array",
+                optional: false,
+                description: "Directories flagged as template/placeholder sources",
+            },
+            CliFieldSpec {
+                path: "high_demand_stubs",
+                kind: "array",
+                optional: false,
+                description: "Missing targets referenced >= 3 times",
+            },
+            CliFieldSpec {
+                path: "elapsed_ms",
+                kind: "number",
+                optional: false,
+                description: "Wall-clock duration in milliseconds",
             },
         ],
         example_jq: "2brain doctor /path/to/vault --json | jq '{healthy, summary}'",
@@ -280,6 +592,42 @@ pub static CLI_SCHEMAS: &[CliCommandSchema] = &[
                 description: "Composite score 0..=100",
             },
             CliFieldSpec {
+                path: "health_grade.node_count",
+                kind: "integer",
+                optional: false,
+                description: "Scoped graph node count",
+            },
+            CliFieldSpec {
+                path: "health_grade.edge_count",
+                kind: "integer",
+                optional: false,
+                description: "Scoped graph edge count",
+            },
+            CliFieldSpec {
+                path: "health_grade.isolated_count",
+                kind: "integer",
+                optional: false,
+                description: "Zero-degree isolated node count",
+            },
+            CliFieldSpec {
+                path: "health_grade.broken_links",
+                kind: "integer",
+                optional: false,
+                description: "Unresolved link count",
+            },
+            CliFieldSpec {
+                path: "health_grade.ambiguous_links",
+                kind: "integer",
+                optional: false,
+                description: "Ambiguous duplicate-stem link count",
+            },
+            CliFieldSpec {
+                path: "health_grade.schema_errors",
+                kind: "integer",
+                optional: false,
+                description: "Schema/frontmatter error count",
+            },
+            CliFieldSpec {
                 path: "health_grade.gini_degree",
                 kind: "number",
                 optional: false,
@@ -296,6 +644,24 @@ pub static CLI_SCHEMAS: &[CliCommandSchema] = &[
                 kind: "array",
                 optional: false,
                 description: "Transparent per-axis scores and weights",
+            },
+            CliFieldSpec {
+                path: "health_grade.omitted_axes",
+                kind: "array",
+                optional: false,
+                description: "Inapplicable axes omitted during re-normalization",
+            },
+            CliFieldSpec {
+                path: "health_grade.top_authorities",
+                kind: "array",
+                optional: false,
+                description: "Top HITS authority/(1+hub) notes",
+            },
+            CliFieldSpec {
+                path: "elapsed_ms",
+                kind: "number",
+                optional: false,
+                description: "Wall-clock duration in milliseconds",
             },
         ],
         example_jq: "2brain health /path/to/vault --json | jq '.health_grade | {grade, score, gini_degree, max_core}'",
@@ -848,10 +1214,88 @@ pub static CLI_SCHEMAS: &[CliCommandSchema] = &[
                 description: "Promotion evaluation schema ('2brain.experience-promotion/v1')",
             },
             CliFieldSpec {
+                path: "lesson_id",
+                kind: "string",
+                optional: false,
+                description: "Evaluated lesson identifier",
+            },
+            CliFieldSpec {
+                path: "scope_label",
+                kind: "string",
+                optional: false,
+                description: "Declared scope label of the lesson",
+            },
+            CliFieldSpec {
                 path: "verdict",
                 kind: "string",
                 optional: false,
                 description: "'promote', 'reject', or 'inconclusive'",
+            },
+            CliFieldSpec {
+                path: "rollback_ref",
+                kind: "string",
+                optional: false,
+                description: "Declared rollback reference",
+            },
+            CliFieldSpec {
+                path: "excluded_training_observations",
+                kind: "integer",
+                optional: false,
+                description: "Observations excluded due to source-episode/family contamination",
+            },
+            CliFieldSpec {
+                path: "paired_holdout_tasks",
+                kind: "integer",
+                optional: false,
+                description: "Valid paired holdout tasks evaluated",
+            },
+            CliFieldSpec {
+                path: "holdout_families",
+                kind: "array",
+                optional: false,
+                description: "Independent holdout task families evaluated",
+            },
+            CliFieldSpec {
+                path: "no_memory_rate",
+                kind: "number|null",
+                optional: false,
+                description: "Baseline no-memory fulfillment rate",
+            },
+            CliFieldSpec {
+                path: "raw_episode_rate",
+                kind: "number|null",
+                optional: false,
+                description: "Raw-episode baseline fulfillment rate",
+            },
+            CliFieldSpec {
+                path: "candidate_rate",
+                kind: "number|null",
+                optional: false,
+                description: "Candidate lesson fulfillment rate",
+            },
+            CliFieldSpec {
+                path: "gain_vs_no_memory",
+                kind: "number|null",
+                optional: false,
+                description: "Fulfillment gain vs no-memory baseline",
+            },
+            CliFieldSpec {
+                path: "gain_vs_raw_episode",
+                kind: "number|null",
+                optional: false,
+                description: "Fulfillment gain vs raw-episode baseline",
+            },
+            CliFieldSpec {
+                path: "token_overhead_ratio",
+                kind: "number|null",
+                optional: false,
+                description: "Candidate-to-baseline token ratio",
+            },
+            CliFieldSpec {
+                path: "reasons",
+                kind: "array",
+                optional: false,
+                description: "Structured promotion/rejection reasons",
             },
         ],
         example_jq: "2brain experiment evaluate-lesson lesson.json --json | jq '{lesson_id, verdict, reasons}'",
@@ -868,6 +1312,7 @@ pub static CLI_SCHEMAS: &[CliCommandSchema] = &[
             "verdict",
             "task_count",
             "families",
+            "critical_regressions",
             "baseline_fulfillment_rate",
             "candidate_fulfillment_rate",
             "utility_gain",
@@ -891,10 +1336,76 @@ pub static CLI_SCHEMAS: &[CliCommandSchema] = &[
                 description: "Experiment evaluation schema ('2brain.experiment-eval/v1')",
             },
             CliFieldSpec {
+                path: "experiment_id",
+                kind: "string",
+                optional: false,
+                description: "Preregistered experiment identifier",
+            },
+            CliFieldSpec {
+                path: "arm_name",
+                kind: "string",
+                optional: false,
+                description: "Candidate arm identifier",
+            },
+            CliFieldSpec {
+                path: "rollback_ref",
+                kind: "string",
+                optional: false,
+                description: "Declared rollback reference",
+            },
+            CliFieldSpec {
                 path: "verdict",
                 kind: "string",
                 optional: false,
                 description: "'promote_candidate', 'retain_baseline', or 'inconclusive'",
+            },
+            CliFieldSpec {
+                path: "task_count",
+                kind: "integer",
+                optional: false,
+                description: "Number of valid unique paired tasks",
+            },
+            CliFieldSpec {
+                path: "families",
+                kind: "array",
+                optional: false,
+                description: "Independent task families covered",
+            },
+            CliFieldSpec {
+                path: "critical_regressions",
+                kind: "integer",
+                optional: false,
+                description: "Count of candidate-only critical violations",
+            },
+            CliFieldSpec {
+                path: "baseline_fulfillment_rate",
+                kind: "number|null",
+                optional: false,
+                description: "Baseline arm fulfillment rate",
+            },
+            CliFieldSpec {
+                path: "candidate_fulfillment_rate",
+                kind: "number|null",
+                optional: false,
+                description: "Candidate arm fulfillment rate",
+            },
+            CliFieldSpec {
+                path: "utility_gain",
+                kind: "number|null",
+                optional: false,
+                description: "Candidate minus baseline fulfillment rate",
+            },
+            CliFieldSpec {
+                path: "baseline_mean_rank",
+                kind: "number|null",
+                optional: false,
+                description: "Baseline mean rank score (MRR)",
+            },
+            CliFieldSpec {
+                path: "candidate_mean_rank",
+                kind: "number|null",
+                optional: false,
+                description: "Candidate mean rank score (MRR)",
             },
             CliFieldSpec {
                 path: "rank_delta",
@@ -903,13 +1414,43 @@ pub static CLI_SCHEMAS: &[CliCommandSchema] = &[
                 description: "Candidate minus baseline mean rank score",
             },
             CliFieldSpec {
+                path: "baseline_mean_ndcg",
+                kind: "number",
+                optional: true,
+                description: "Baseline mean NDCG@K (when paired NDCG provided)",
+            },
+            CliFieldSpec {
+                path: "candidate_mean_ndcg",
+                kind: "number",
+                optional: true,
+                description: "Candidate mean NDCG@K (when paired NDCG provided)",
+            },
+            CliFieldSpec {
                 path: "ndcg_delta",
                 kind: "number",
                 optional: true,
                 description: "Candidate minus baseline mean NDCG (when paired NDCG provided)",
             },
+            CliFieldSpec {
+                path: "token_overhead_ratio",
+                kind: "number|null",
+                optional: false,
+                description: "Candidate-to-baseline token ratio",
+            },
+            CliFieldSpec {
+                path: "null_z_score",
+                kind: "number|null",
+                optional: false,
+                description: "Observed null-graph Z-score if supplied",
+            },
+            CliFieldSpec {
+                path: "notes",
+                kind: "array",
+                optional: false,
+                description: "Diagnostic notes explaining G5 decision",
+            },
         ],
-        example_jq: "2brain experiment evaluate-arm arm.json --json | jq '{verdict, utility_gain, rank_delta, ndcg_delta}'",
+        example_jq: "2brain experiment evaluate-arm arm.json --json | jq '{verdict, critical_regressions, utility_gain, rank_delta, ndcg_delta}'",
     },
     CliCommandSchema {
         command: "experiment ppr",
@@ -978,10 +1519,46 @@ pub static CLI_SCHEMAS: &[CliCommandSchema] = &[
         optional_top_level_keys: &[],
         key_paths: &[
             CliFieldSpec {
+                path: "feature",
+                kind: "string",
+                optional: false,
+                description: "Evaluated hybrid feature label",
+            },
+            CliFieldSpec {
+                path: "dim",
+                kind: "integer",
+                optional: false,
+                description: "Static embedding vector dimension",
+            },
+            CliFieldSpec {
+                path: "auto_alpha",
+                kind: "boolean",
+                optional: false,
+                description: "Whether query-conditioned continuous alpha routing was enabled",
+            },
+            CliFieldSpec {
                 path: "semantic_recall",
                 kind: "boolean",
                 optional: false,
                 description: "Whether first-stage semantic recall + RRF fusion was enabled",
+            },
+            CliFieldSpec {
+                path: "recall_top_k",
+                kind: "integer",
+                optional: false,
+                description: "First-stage semantic recall candidate limit",
+            },
+            CliFieldSpec {
+                path: "recall_min_cos",
+                kind: "number",
+                optional: false,
+                description: "Minimum cosine threshold for semantic recall admission",
+            },
+            CliFieldSpec {
+                path: "rrf_k",
+                kind: "number",
+                optional: false,
+                description: "Reciprocal Rank Fusion smoothing constant",
             },
             CliFieldSpec {
                 path: "semantic_only_recalls",
@@ -990,10 +1567,112 @@ pub static CLI_SCHEMAS: &[CliCommandSchema] = &[
                 description: "Count of top-K candidate hits rescued with zero lexical BM25 term overlap",
             },
             CliFieldSpec {
+                path: "vocab_len",
+                kind: "integer",
+                optional: false,
+                description: "Token count in loaded static embedding model",
+            },
+            CliFieldSpec {
+                path: "docs_indexed",
+                kind: "integer",
+                optional: false,
+                description: "Document vectors indexed for evaluation",
+            },
+            CliFieldSpec {
+                path: "vector_build_ms",
+                kind: "number",
+                optional: false,
+                description: "Document vector build time in milliseconds",
+            },
+            CliFieldSpec {
+                path: "estimated_ram_bytes",
+                kind: "integer",
+                optional: false,
+                description: "Combined static model + document vector RAM estimate",
+            },
+            CliFieldSpec {
+                path: "max_ram_bytes",
+                kind: "integer",
+                optional: false,
+                description: "Configured RAM ceiling in bytes",
+            },
+            CliFieldSpec {
+                path: "baseline_mean_query_us",
+                kind: "number",
+                optional: false,
+                description: "Mean baseline BM25 latency in microseconds",
+            },
+            CliFieldSpec {
+                path: "candidate_mean_query_us",
+                kind: "number",
+                optional: false,
+                description: "Mean candidate hybrid latency in microseconds",
+            },
+            CliFieldSpec {
+                path: "outcomes",
+                kind: "array",
+                optional: false,
+                description: "Per-task paired outcomes",
+            },
+            CliFieldSpec {
+                path: "evaluation.schema_version",
+                kind: "string",
+                optional: false,
+                description: "G5 evaluation schema ('2brain.experiment-eval/v1')",
+            },
+            CliFieldSpec {
                 path: "evaluation.verdict",
                 kind: "string",
                 optional: false,
                 description: "Strict G5 verdict ('promote_candidate', 'retain_baseline', 'inconclusive')",
+            },
+            CliFieldSpec {
+                path: "evaluation.task_count",
+                kind: "integer",
+                optional: false,
+                description: "Evaluated paired task count",
+            },
+            CliFieldSpec {
+                path: "evaluation.families",
+                kind: "array",
+                optional: false,
+                description: "Independent task families covered",
+            },
+            CliFieldSpec {
+                path: "evaluation.critical_regressions",
+                kind: "integer",
+                optional: false,
+                description: "Count of candidate-only critical violations",
+            },
+            CliFieldSpec {
+                path: "evaluation.baseline_fulfillment_rate",
+                kind: "number|null",
+                optional: false,
+                description: "Baseline arm fulfillment rate",
+            },
+            CliFieldSpec {
+                path: "evaluation.candidate_fulfillment_rate",
+                kind: "number|null",
+                optional: false,
+                description: "Candidate arm fulfillment rate",
+            },
+            CliFieldSpec {
+                path: "evaluation.utility_gain",
+                kind: "number|null",
+                optional: false,
+                description: "Candidate minus baseline fulfillment rate",
+            },
+            CliFieldSpec {
+                path: "evaluation.baseline_mean_rank",
+                kind: "number|null",
+                optional: false,
+                description: "Baseline mean MRR@K",
+            },
+            CliFieldSpec {
+                path: "evaluation.candidate_mean_rank",
+                kind: "number|null",
+                optional: false,
+                description: "Candidate mean MRR@K",
             },
             CliFieldSpec {
                 path: "evaluation.rank_delta",
@@ -1002,19 +1681,43 @@ pub static CLI_SCHEMAS: &[CliCommandSchema] = &[
                 description: "Candidate minus baseline MRR@K delta (present when task_count >= 1)",
             },
             CliFieldSpec {
+                path: "evaluation.baseline_mean_ndcg",
+                kind: "number",
+                optional: true,
+                description: "Baseline mean NDCG@K (present when paired NDCG provided)",
+            },
+            CliFieldSpec {
+                path: "evaluation.candidate_mean_ndcg",
+                kind: "number",
+                optional: true,
+                description: "Candidate mean NDCG@K (present when paired NDCG provided)",
+            },
+            CliFieldSpec {
                 path: "evaluation.ndcg_delta",
                 kind: "number",
                 optional: true,
                 description: "Candidate minus baseline NDCG@K delta (present when task_count >= 1)",
             },
             CliFieldSpec {
-                path: "estimated_ram_bytes",
-                kind: "integer",
+                path: "evaluation.token_overhead_ratio",
+                kind: "number|null",
                 optional: false,
-                description: "Combined static model + document vector RAM estimate",
+                description: "Candidate-to-baseline token ratio",
+            },
+            CliFieldSpec {
+                path: "evaluation.null_z_score",
+                kind: "number|null",
+                optional: false,
+                description: "Observed null-graph Z-score if measured",
+            },
+            CliFieldSpec {
+                path: "evaluation.notes",
+                kind: "array",
+                optional: false,
+                description: "Diagnostic notes explaining G5 decision",
             },
         ],
-        example_jq: "2brain experiment hybrid-eval /path/to/vault --suite s.json --json | jq '{semantic_recall, semantic_only_recalls, eval: .evaluation | {verdict, rank_delta, ndcg_delta}}'",
+        example_jq: "2brain experiment hybrid-eval /path/to/vault --suite s.json --json | jq '{semantic_recall, semantic_only_recalls, eval: .evaluation | {verdict, critical_regressions, rank_delta, ndcg_delta}}'",
     },
     CliCommandSchema {
         command: "experiment context-eval",
@@ -1036,10 +1739,28 @@ pub static CLI_SCHEMAS: &[CliCommandSchema] = &[
         optional_top_level_keys: &[],
         key_paths: &[
             CliFieldSpec {
-                path: "evaluation.verdict",
+                path: "feature",
                 kind: "string",
                 optional: false,
-                description: "G5 verdict for context packing comparison",
+                description: "Evaluated context feature label",
+            },
+            CliFieldSpec {
+                path: "max_notes",
+                kind: "integer",
+                optional: false,
+                description: "Maximum notes per context pack",
+            },
+            CliFieldSpec {
+                path: "max_chars_per_note",
+                kind: "integer",
+                optional: false,
+                description: "Maximum characters per packed note",
+            },
+            CliFieldSpec {
+                path: "max_tokens",
+                kind: "integer|null",
+                optional: false,
+                description: "Optional symmetric token budget cap",
             },
             CliFieldSpec {
                 path: "bridges_added_total",
@@ -1047,8 +1768,116 @@ pub static CLI_SCHEMAS: &[CliCommandSchema] = &[
                 optional: false,
                 description: "Total PPR bridges injected across tasks",
             },
+            CliFieldSpec {
+                path: "baseline_mean_ms",
+                kind: "number",
+                optional: false,
+                description: "Mean baseline context assembly latency (ms)",
+            },
+            CliFieldSpec {
+                path: "candidate_mean_ms",
+                kind: "number",
+                optional: false,
+                description: "Mean candidate context assembly latency (ms)",
+            },
+            CliFieldSpec {
+                path: "null_z_score",
+                kind: "number|null",
+                optional: false,
+                description: "Measured null-graph modularity Z-score (null when skipped)",
+            },
+            CliFieldSpec {
+                path: "outcomes",
+                kind: "array",
+                optional: false,
+                description: "Per-task paired outcomes",
+            },
+            CliFieldSpec {
+                path: "evaluation.schema_version",
+                kind: "string",
+                optional: false,
+                description: "G5 evaluation schema ('2brain.experiment-eval/v1')",
+            },
+            CliFieldSpec {
+                path: "evaluation.verdict",
+                kind: "string",
+                optional: false,
+                description: "G5 verdict for context packing comparison",
+            },
+            CliFieldSpec {
+                path: "evaluation.task_count",
+                kind: "integer",
+                optional: false,
+                description: "Evaluated paired task count",
+            },
+            CliFieldSpec {
+                path: "evaluation.families",
+                kind: "array",
+                optional: false,
+                description: "Independent task families covered",
+            },
+            CliFieldSpec {
+                path: "evaluation.critical_regressions",
+                kind: "integer",
+                optional: false,
+                description: "Count of candidate-only critical violations",
+            },
+            CliFieldSpec {
+                path: "evaluation.baseline_fulfillment_rate",
+                kind: "number|null",
+                optional: false,
+                description: "Baseline arm fulfillment rate",
+            },
+            CliFieldSpec {
+                path: "evaluation.candidate_fulfillment_rate",
+                kind: "number|null",
+                optional: false,
+                description: "Candidate arm fulfillment rate",
+            },
+            CliFieldSpec {
+                path: "evaluation.utility_gain",
+                kind: "number|null",
+                optional: false,
+                description: "Candidate minus baseline fulfillment rate",
+            },
+            CliFieldSpec {
+                path: "evaluation.baseline_mean_rank",
+                kind: "number|null",
+                optional: false,
+                description: "Baseline mean rank score",
+            },
+            CliFieldSpec {
+                path: "evaluation.candidate_mean_rank",
+                kind: "number|null",
+                optional: false,
+                description: "Candidate mean rank score",
+            },
+            CliFieldSpec {
+                path: "evaluation.rank_delta",
+                kind: "number",
+                optional: true,
+                description: "Candidate minus baseline mean rank score",
+            },
+            CliFieldSpec {
+                path: "evaluation.token_overhead_ratio",
+                kind: "number|null",
+                optional: false,
+                description: "Candidate-to-baseline token ratio",
+            },
+            CliFieldSpec {
+                path: "evaluation.null_z_score",
+                kind: "number|null",
+                optional: false,
+                description: "Observed null-graph Z-score",
+            },
+            CliFieldSpec {
+                path: "evaluation.notes",
+                kind: "array",
+                optional: false,
+                description: "Diagnostic notes explaining G5 decision",
+            },
         ],
-        example_jq: "2brain experiment context-eval /path/to/vault --suite s.json --json | jq '.evaluation | {verdict, utility_gain, null_z_score}'",
+        example_jq: "2brain experiment context-eval /path/to/vault --suite s.json --json | jq '.evaluation | {verdict, critical_regressions, utility_gain, null_z_score}'",
     },
     CliCommandSchema {
         command: "experiment replay-ranker",
@@ -1072,16 +1901,58 @@ pub static CLI_SCHEMAS: &[CliCommandSchema] = &[
                 description: "Replay report schema ('2brain.ranker-replay/v1')",
             },
             CliFieldSpec {
-                path: "g5_evaluation.verdict",
-                kind: "string",
+                path: "advisory_only",
+                kind: "boolean",
                 optional: false,
-                description: "Synchronized G5 verdict",
+                description: "Always true (replay never mutates workspace config)",
             },
             CliFieldSpec {
-                path: "recommendation.action",
-                kind: "string",
+                path: "auto_applied",
+                kind: "boolean",
                 optional: false,
-                description: "Advisory action ('recommend_manual_update', 'retain_baseline', 'collect_more_evidence')",
+                description: "Always false (manual operator review required)",
+            },
+            CliFieldSpec {
+                path: "summary.task_count",
+                kind: "integer",
+                optional: false,
+                description: "Evaluated unique task count",
+            },
+            CliFieldSpec {
+                path: "summary.k",
+                kind: "integer",
+                optional: false,
+                description: "Top-K cutoff used for Kendall tau_b, NDCG@K, and MRR@K",
+            },
+            CliFieldSpec {
+                path: "summary.ratio12_threshold",
+                kind: "number",
+                optional: false,
+                description: "Low-confidence score_1/score_2 threshold",
+            },
+            CliFieldSpec {
+                path: "summary.mean_kendall_tau_b",
+                kind: "number",
+                optional: false,
+                description: "Mean tie-aware Kendall tau_b rank correlation",
+            },
+            CliFieldSpec {
+                path: "summary.min_kendall_tau_b",
+                kind: "number",
+                optional: false,
+                description: "Minimum per-task Kendall tau_b rank correlation",
+            },
+            CliFieldSpec {
+                path: "summary.baseline_mean_ndcg",
+                kind: "number",
+                optional: false,
+                description: "Baseline mean NDCG@K",
+            },
+            CliFieldSpec {
+                path: "summary.candidate_mean_ndcg",
+                kind: "number",
+                optional: false,
+                description: "Candidate mean NDCG@K",
             },
             CliFieldSpec {
                 path: "summary.ndcg_delta",
@@ -1090,10 +1961,178 @@ pub static CLI_SCHEMAS: &[CliCommandSchema] = &[
                 description: "Mean NDCG@K delta",
             },
             CliFieldSpec {
+                path: "summary.baseline_mean_mrr",
+                kind: "number",
+                optional: false,
+                description: "Baseline mean MRR@K",
+            },
+            CliFieldSpec {
+                path: "summary.candidate_mean_mrr",
+                kind: "number",
+                optional: false,
+                description: "Candidate mean MRR@K",
+            },
+            CliFieldSpec {
                 path: "summary.mrr_delta",
                 kind: "number",
                 optional: false,
                 description: "Mean MRR@K delta",
+            },
+            CliFieldSpec {
+                path: "summary.baseline_low_confidence_rate",
+                kind: "number",
+                optional: false,
+                description: "Fraction of baseline tasks below Ratio12 threshold",
+            },
+            CliFieldSpec {
+                path: "summary.candidate_low_confidence_rate",
+                kind: "number",
+                optional: false,
+                description: "Fraction of candidate tasks below Ratio12 threshold",
+            },
+            CliFieldSpec {
+                path: "summary.baseline_mean_ratio12",
+                kind: "number|null",
+                optional: false,
+                description: "Mean baseline top-1/top-2 score ratio",
+            },
+            CliFieldSpec {
+                path: "summary.candidate_mean_ratio12",
+                kind: "number|null",
+                optional: false,
+                description: "Mean candidate top-1/top-2 score ratio",
+            },
+            CliFieldSpec {
+                path: "g5_evaluation.schema_version",
+                kind: "string",
+                optional: false,
+                description: "G5 evaluation schema ('2brain.experiment-eval/v1')",
+            },
+            CliFieldSpec {
+                path: "g5_evaluation.verdict",
+                kind: "string",
+                optional: false,
+                description: "Synchronized G5 verdict",
+            },
+            CliFieldSpec {
+                path: "g5_evaluation.task_count",
+                kind: "integer",
+                optional: false,
+                description: "Evaluated paired task count",
+            },
+            CliFieldSpec {
+                path: "g5_evaluation.families",
+                kind: "array",
+                optional: false,
+                description: "Independent task families covered",
+            },
+            CliFieldSpec {
+                path: "g5_evaluation.critical_regressions",
+                kind: "integer",
+                optional: false,
+                description: "Count of candidate-only critical violations",
+            },
+            CliFieldSpec {
+                path: "g5_evaluation.baseline_fulfillment_rate",
+                kind: "number|null",
+                optional: false,
+                description: "Baseline arm fulfillment rate",
+            },
+            CliFieldSpec {
+                path: "g5_evaluation.candidate_fulfillment_rate",
+                kind: "number|null",
+                optional: false,
+                description: "Candidate arm fulfillment rate",
+            },
+            CliFieldSpec {
+                path: "g5_evaluation.utility_gain",
+                kind: "number|null",
+                optional: false,
+                description: "Candidate minus baseline fulfillment rate",
+            },
+            CliFieldSpec {
+                path: "g5_evaluation.baseline_mean_rank",
+                kind: "number|null",
+                optional: false,
+                description: "Baseline mean rank score (MRR@K)",
+            },
+            CliFieldSpec {
+                path: "g5_evaluation.candidate_mean_rank",
+                kind: "number|null",
+                optional: false,
+                description: "Candidate mean rank score (MRR@K)",
+            },
+            CliFieldSpec {
+                path: "g5_evaluation.rank_delta",
+                kind: "number",
+                optional: true,
+                description: "Candidate minus baseline MRR@K delta",
+            },
+            CliFieldSpec {
+                path: "g5_evaluation.baseline_mean_ndcg",
+                kind: "number",
+                optional: true,
+                description: "Baseline mean NDCG@K",
+            },
+            CliFieldSpec {
+                path: "g5_evaluation.candidate_mean_ndcg",
+                kind: "number",
+                optional: true,
+                description: "Candidate mean NDCG@K",
+            },
+            CliFieldSpec {
+                path: "g5_evaluation.ndcg_delta",
+                kind: "number",
+                optional: true,
+                description: "Candidate minus baseline NDCG@K delta",
+            },
+            CliFieldSpec {
+                path: "g5_evaluation.token_overhead_ratio",
+                kind: "number|null",
+                optional: false,
+                description: "Candidate-to-baseline token ratio",
+            },
+            CliFieldSpec {
+                path: "g5_evaluation.notes",
+                kind: "array",
+                optional: false,
+                description: "Diagnostic notes explaining G5 decision",
+            },
+            CliFieldSpec {
+                path: "recommendation.advisory_only",
+                kind: "boolean",
+                optional: false,
+                description: "Always true",
+            },
+            CliFieldSpec {
+                path: "recommendation.auto_applied",
+                kind: "boolean",
+                optional: false,
+                description: "Always false",
+            },
+            CliFieldSpec {
+                path: "recommendation.action",
+                kind: "string",
+                optional: false,
+                description: "Advisory action ('recommend_manual_update', 'retain_baseline', 'collect_more_evidence')",
+            },
+            CliFieldSpec {
+                path: "recommendation.proposed_yaml_snippet",
+                kind: "string",
+                optional: false,
+                description: "Reviewable YAML snippet for workspace.yaml / .2brain/repo.yaml",
+            },
+            CliFieldSpec {
+                path: "recommendation.rationale",
+                kind: "array",
+                optional: false,
+                description: "Human-readable rationale lines",
+            },
+            CliFieldSpec {
+                path: "tasks",
+                kind: "array",
+                optional: false,
+                description: "Per-task replay diagnostics",
             },
         ],
         example_jq: "2brain experiment replay-ranker /path/to/vault --suite s.json --json | jq '{verdict: .g5_evaluation.verdict, action: .recommendation.action, summary}'",
@@ -1185,10 +2224,28 @@ pub static CLI_SCHEMAS: &[CliCommandSchema] = &[
         optional_top_level_keys: &[],
         key_paths: &[
             CliFieldSpec {
+                path: "model",
+                kind: "string",
+                optional: false,
+                description: "Enrichment model identifier",
+            },
+            CliFieldSpec {
+                path: "prompt_version",
+                kind: "string",
+                optional: false,
+                description: "Enrichment prompt version tag",
+            },
+            CliFieldSpec {
                 path: "total_notes",
                 kind: "integer",
                 optional: false,
                 description: "Total notes evaluated in plan",
+            },
+            CliFieldSpec {
+                path: "cached_hits",
+                kind: "integer",
+                optional: false,
+                description: "Notes matching a valid cache entry",
             },
             CliFieldSpec {
                 path: "pending_misses",
@@ -1197,10 +2254,28 @@ pub static CLI_SCHEMAS: &[CliCommandSchema] = &[
                 description: "Notes missing cached enrichment",
             },
             CliFieldSpec {
+                path: "already_enriched",
+                kind: "integer",
+                optional: false,
+                description: "Notes already carrying enrichment fields",
+            },
+            CliFieldSpec {
+                path: "empty_body",
+                kind: "integer",
+                optional: false,
+                description: "Notes skipped due to empty body",
+            },
+            CliFieldSpec {
                 path: "skipped_excluded",
                 kind: "integer",
                 optional: false,
                 description: "Notes skipped by excluded path prefixes",
+            },
+            CliFieldSpec {
+                path: "items",
+                kind: "array",
+                optional: false,
+                description: "Per-note enrichment plan items",
             },
         ],
         example_jq: "2brain enrich plan /path/to/vault --cache c.jsonl --json | jq '{total_notes, cached_hits, pending_misses, skipped_excluded}'",
@@ -1221,10 +2296,34 @@ pub static CLI_SCHEMAS: &[CliCommandSchema] = &[
         optional_top_level_keys: &[],
         key_paths: &[
             CliFieldSpec {
+                path: "cache",
+                kind: "string",
+                optional: false,
+                description: "Cache JSONL file path",
+            },
+            CliFieldSpec {
+                path: "model",
+                kind: "string",
+                optional: false,
+                description: "Heuristic model identifier",
+            },
+            CliFieldSpec {
+                path: "prompt_version",
+                kind: "string",
+                optional: false,
+                description: "Prompt version tag",
+            },
+            CliFieldSpec {
                 path: "generated",
                 kind: "integer",
                 optional: false,
                 description: "Newly generated heuristic cache entries",
+            },
+            CliFieldSpec {
+                path: "cache_hits",
+                kind: "integer",
+                optional: false,
+                description: "Existing cache entries reused",
             },
             CliFieldSpec {
                 path: "skipped_excluded",
@@ -1267,16 +2366,64 @@ pub static CLI_SCHEMAS: &[CliCommandSchema] = &[
                 description: "True when apply/preview completed with zero errors",
             },
             CliFieldSpec {
+                path: "dry_run",
+                kind: "boolean",
+                optional: false,
+                description: "True when executed in non-mutating preview mode",
+            },
+            CliFieldSpec {
+                path: "model",
+                kind: "string",
+                optional: false,
+                description: "Enrichment model identifier",
+            },
+            CliFieldSpec {
+                path: "prompt_version",
+                kind: "string",
+                optional: false,
+                description: "Prompt version tag",
+            },
+            CliFieldSpec {
                 path: "planned_writes",
                 kind: "integer",
                 optional: false,
                 description: "Notes scheduled for frontmatter splicing",
             },
             CliFieldSpec {
+                path: "written",
+                kind: "integer",
+                optional: false,
+                description: "Notes committed to disk",
+            },
+            CliFieldSpec {
+                path: "skipped_unchanged",
+                kind: "integer",
+                optional: false,
+                description: "Notes skipped because frontmatter was already identical",
+            },
+            CliFieldSpec {
+                path: "skipped_already_enriched",
+                kind: "integer",
+                optional: false,
+                description: "Notes skipped because enrichment already exists (without --overwrite)",
+            },
+            CliFieldSpec {
+                path: "skipped_missing_cache",
+                kind: "integer",
+                optional: false,
+                description: "Notes skipped due to missing cache record",
+            },
+            CliFieldSpec {
                 path: "skipped_excluded",
                 kind: "integer",
                 optional: false,
                 description: "Notes skipped by excluded path prefixes",
+            },
+            CliFieldSpec {
+                path: "errors",
+                kind: "array",
+                optional: false,
+                description: "Apply/validation error messages",
             },
         ],
         example_jq: "2brain enrich apply /path/to/vault --cache c.jsonl --dry-run --json | jq '{ok, planned_writes, written, skipped_excluded}'",
@@ -1307,13 +2454,109 @@ pub static CLI_SCHEMAS: &[CliCommandSchema] = &[
                 description: "Notes skipped by excluded path prefixes",
             },
             CliFieldSpec {
+                path: "outcomes",
+                kind: "array",
+                optional: false,
+                description: "Per-task paired outcomes",
+            },
+            CliFieldSpec {
+                path: "evaluation.schema_version",
+                kind: "string",
+                optional: false,
+                description: "G5 evaluation schema ('2brain.experiment-eval/v1')",
+            },
+            CliFieldSpec {
                 path: "evaluation.verdict",
                 kind: "string",
                 optional: false,
                 description: "Strict G5 verdict",
             },
+            CliFieldSpec {
+                path: "evaluation.task_count",
+                kind: "integer",
+                optional: false,
+                description: "Evaluated paired task count",
+            },
+            CliFieldSpec {
+                path: "evaluation.families",
+                kind: "array",
+                optional: false,
+                description: "Independent task families covered",
+            },
+            CliFieldSpec {
+                path: "evaluation.critical_regressions",
+                kind: "integer",
+                optional: false,
+                description: "Count of candidate-only critical violations",
+            },
+            CliFieldSpec {
+                path: "evaluation.baseline_fulfillment_rate",
+                kind: "number|null",
+                optional: false,
+                description: "Baseline arm fulfillment rate",
+            },
+            CliFieldSpec {
+                path: "evaluation.candidate_fulfillment_rate",
+                kind: "number|null",
+                optional: false,
+                description: "Candidate arm fulfillment rate",
+            },
+            CliFieldSpec {
+                path: "evaluation.utility_gain",
+                kind: "number|null",
+                optional: false,
+                description: "Candidate minus baseline fulfillment rate",
+            },
+            CliFieldSpec {
+                path: "evaluation.baseline_mean_rank",
+                kind: "number|null",
+                optional: false,
+                description: "Baseline mean MRR@K",
+            },
+            CliFieldSpec {
+                path: "evaluation.candidate_mean_rank",
+                kind: "number|null",
+                optional: false,
+                description: "Candidate mean MRR@K",
+            },
+            CliFieldSpec {
+                path: "evaluation.rank_delta",
+                kind: "number",
+                optional: true,
+                description: "Candidate minus baseline MRR@K delta",
+            },
+            CliFieldSpec {
+                path: "evaluation.baseline_mean_ndcg",
+                kind: "number",
+                optional: true,
+                description: "Baseline mean NDCG@K",
+            },
+            CliFieldSpec {
+                path: "evaluation.candidate_mean_ndcg",
+                kind: "number",
+                optional: true,
+                description: "Candidate mean NDCG@K",
+            },
+            CliFieldSpec {
+                path: "evaluation.ndcg_delta",
+                kind: "number",
+                optional: true,
+                description: "Candidate minus baseline NDCG@K delta",
+            },
+            CliFieldSpec {
+                path: "evaluation.token_overhead_ratio",
+                kind: "number|null",
+                optional: false,
+                description: "Candidate-to-baseline token ratio",
+            },
+            CliFieldSpec {
+                path: "evaluation.notes",
+                kind: "array",
+                optional: false,
+                description: "Diagnostic notes explaining G5 decision",
+            },
         ],
-        example_jq: "2brain enrich evaluate /path/to/vault --cache c.jsonl --suite s.json --json | jq '.evaluation | {verdict, utility_gain, rank_delta}'",
+        example_jq: "2brain enrich evaluate /path/to/vault --cache c.jsonl --suite s.json --json | jq '.evaluation | {verdict, critical_regressions, utility_gain, rank_delta, ndcg_delta}'",
     },
     CliCommandSchema {
         command: "schema",
@@ -1452,12 +2695,33 @@ pub fn build_schema_view(
     }
 }
 
-pub fn run_schema_command(root_cmd: &clap::Command, command: &[String], as_json: bool) {
+fn format_field_line(field: &CliFieldSpec) -> String {
+    if field.optional {
+        format!("{} ({}, optional)", field.path, field.kind)
+    } else {
+        format!("{} ({})", field.path, field.kind)
+    }
+}
+
+pub fn run_schema_command(
+    root_cmd: &clap::Command,
+    command: &[String],
+    as_json: bool,
+    as_fields: bool,
+) {
     // Ensure clap propagates any global flags/subcommand metadata before introspection (NB4).
     let mut built_root = root_cmd.clone();
     built_root.build();
 
     if command.is_empty() {
+        if as_fields {
+            for s in CLI_SCHEMAS {
+                for f in s.key_paths {
+                    println!("{}\t{}", s.command, format_field_line(f));
+                }
+            }
+            return;
+        }
         if as_json {
             let views: Vec<CliCommandSchemaView> = CLI_SCHEMAS
                 .iter()
@@ -1487,7 +2751,7 @@ pub fn run_schema_command(root_cmd: &clap::Command, command: &[String], as_json:
                 );
             }
             println!(
-                "\nTip: run `2brain schema <command>` (e.g. `2brain schema doctor`) for detailed JSON contract."
+                "\nTip: run `2brain schema <command>` (e.g. `2brain schema doctor`) or `2brain schema <command> --fields` for compact field contracts."
             );
         }
         return;
@@ -1502,6 +2766,13 @@ pub fn run_schema_command(root_cmd: &clap::Command, command: &[String], as_json:
         );
         std::process::exit(2);
     };
+
+    if as_fields {
+        for f in spec.key_paths {
+            println!("{}", format_field_line(f));
+        }
+        return;
+    }
 
     let view = build_schema_view(&built_root, spec);
     let payload = serde_json::json!({

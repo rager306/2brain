@@ -2,6 +2,26 @@
 
 All notable changes to `2brain` (clean-room MIT single-binary typed knowledge graph and MCP 2.0 server) are documented in this file.
 
+## [v0.6.7] - 2026-11-30
+
+### Highlights
+- **Waves 31A + 32A & Debt Fixes — Pure-Domain EN+RU Stemmer, Declarative `search.synonyms`, `SEM-09` Exact-Mode Fix, Governor CLI v3 (`2brain schema --fields` + Nested `key_paths`), and Tooling Hardening (`tb-search`, `tb-cognition`, `tb-fs-git`, `tb-app`, `two-brain`, `scripts/`):**
+  - **Pure-Domain Unconditional `SEM-48` Negation, Conservative EN+RU Stemmer & Declarative `SynonymTable` (`tb-search`):**
+    - Extracted `tb_search::negation` (`NEGATION_TOKENS` with expanded RU morphological forms, `is_negation_token`, `contains_negation_cue`) unconditionally out of `hybrid.rs` (0 I/O, Miri-clean) and re-exported from both `tb-search` and `tb-search::hybrid`.
+    - Added zero-dep pure-domain EN+RU conservative suffix stemmer (`tb_search::stem::{stem_token, stem_key}`, Miri-clean) with `ё -> е` normalization and hard safety guards (`SEM-48` negation tokens never stemmed or produced, digits/mixed-script/`< 4` chars untouched, `>= 3` chars + `>= 1` vowel retained).
+    - Added declarative `tb_search::synonyms::SynonymTable` (zero domain hardcoding, Miri-clean, `DEFAULT_SYNONYM_WEIGHT = 0.45`, hard caps `512` groups / `16` terms / `6` phrase tokens / `24` expanded synonyms per query, strict `SEM-48` rejection of any group containing a negation cue, stem-aware bidirectional RU/EN multi-word phrase expansion).
+    - Fixed `SEM-09` defect in `Bm25Index::exact` (no longer folds plurals via `word_forms`; exact mode strictly rejects plurals, stems, and synonyms).
+    - Added `SearchConfig` (`weights`, `freshness`, `stemming: true`, `synonym_weight`, `synonyms`) and dual-lookup per-slot max-scoring (`exact 1.0 > stem 0.85 > synonym 0.45`, no exact-shadowing, slot-deduped `matched_terms`, all-token conjunction for multi-word synonym phrases, strict bypass on `exact == true`, `QueryClass::Locator`, and `QueryClass::Symbol`, bit-identical incremental upsert/remove/compaction parity, and Rule #18 `DocMask` isolation).
+  - **Config Parsing, Compaction/Replay Parity & `--synonyms` G5 Evaluation (`tb-fs-git`, `tb-app`, `tb-cognition`, `two-brain`):**
+    - Parsed `search.{stemming, synonym_weight, synonyms}` from `workspace.yaml` (P1) > `.2brain/repo.yaml` (P2) with strict Rule #24 `invalid-repo-config` diagnostics (no silent drops), preserving `SearchConfig` across `load_snapshot_at_git_ref`, `refresh_snapshot_incremental` compaction, `update_repo_deps` splicing, and `tb-app::enrich::build_simulated_enriched_index_with_options` (Rule #23).
+    - Extended `RankerConfigSnapshot` and `2brain experiment replay-ranker` with `--candidate-synonyms` (alias `--synonyms`, YAML/JSON via single-FD `O_NOFOLLOW`), `--candidate-synonym-weight`, and `--candidate-stemming` so stemming and declarative synonyms can be paired G5-evaluated before editing manifests (emitted in advisory YAML snippet; never false-flagged as identity replay).
+  - **Governor CLI v3 (`2brain schema --fields` + Complete Nested `key_paths` + Runtime Type Assertions) & Debt Fixes (`tb-cognition`, `two-brain`, `scripts/`):**
+    - Added `critical_regressions: usize` to `ExperimentEvaluation` (`tb-cognition::experiment`) and rejected empty/whitespace `lesson_id` and extreme bounds in `evaluate_experience_promotion` (`tb-cognition::experience`).
+    - Added `--fields` to `2brain schema [cmd]` (conflicts with `--json` exit 2; emits compact `path (kind)` lines), populated complete nested `key_paths` across all 12 core JSON commands, and upgraded `tests/schema_cli.rs` to assert runtime JSON value kinds on every non-optional and present optional `key_path`.
+    - Fixed `2brain enrich plan|heuristic|apply` to fail closed (exit 2) on unknown `--repo` and `2brain enrich evaluate` to fail closed (exit 2) on `--top-k 0`.
+    - Hardened `scripts/enrich_llm.py` (`--selftest`, `O_NOFOLLOW` + `fstat` on `--system-prompt-file`, segment-boundary `--path-prefix`, `--top-k >= 1`, printing `ndcg_delta` + `critical_regressions`) and `scripts/extract_error_fixes.py` (`fd_owned` guard eliminating FD double-close in `_write_regular_nofollow`, expanded `--selftest`).
+    - Recorded Wave 31A+32A structural invariants as Rule #40 in `CODING_STANDARDS.md`.
+
 ## [v0.6.6] - 2026-11-30
 
 ### Highlights

@@ -231,7 +231,12 @@ impl<W: WorkspaceStore> App<W> {
         };
 
         let profile = query_channel_profile(query, true);
-        let terms = excerpt_terms_for_query(query, profile.class);
+        let mut terms = excerpt_terms_for_query(query, profile.class);
+        for tok in snap.search.excerpt_terms_for(query, false, profile.class) {
+            if !terms.contains(&tok) {
+                terms.push(tok);
+            }
+        }
 
         let (selected, truncated_by_limit, ratio12, low_confidence, ppr_info, feedback_rev) =
             match opts.strategy {

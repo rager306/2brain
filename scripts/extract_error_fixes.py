@@ -102,20 +102,25 @@ def _write_regular_nofollow(path: Path, content: str) -> None:
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
     fd = os.open(str(path), flags, 0o600)
+    fd_owned = True
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise OSError(f"output path is not a regular file: {path}")
+        fd_owned = False
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(content)
             fh.flush()
             os.fsync(fh.fileno())
     except Exception:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         raise
 
 
@@ -275,7 +280,49 @@ def run_selftest() -> int:
     assert atoms[1]["component"] == "tb-journal"
     assert atoms[1]["occurrences"] == 2
     assert atoms[1]["fix"] == "Use rustix::fs::fstat vs statat"
-    print("extract_error_fixes selftest ok: 2 recurring atoms extracted, INFO & 1x filtered, service ERROR preserved")
+
+    # Verify O_NOFOLLOW symlink refusal on both read and write, FD safety, and malformed rules rejection.
+    with tempfile.TemporaryDirectory(prefix="2brain-errfix-selftest-") as td:
+        root = Path(td)
+        real_in = root / "in.log"
+        real_in.write_text("line\n", encoding="utf-8")
+        sym_in = root / "in-link.log"
+        sym_in.symlink_to(real_in)
+        try:
+            with _open_regular_read_nofollow(sym_in):
+                pass
+            raise AssertionError("expected symlink refusal on read")
+        except OSError:
+            pass
+
+        real_out = root / "out.jsonl"
+        _write_regular_nofollow(real_out, '{"ok": true}\n')
+        assert real_out.read_text(encoding="utf-8") == '{"ok": true}\n'
+        sym_out = root / "out-link.jsonl"
+        sym_out.symlink_to(real_out)
+        try:
+            _write_regular_nofollow(sym_out, "should fail")
+            raise AssertionError("expected symlink refusal on write")
+        except OSError:
+            pass
+
+        bad_rules = root / "bad-rules.json"
+        bad_rules.write_text('[{"pattern": "[unclosed"}]', encoding="utf-8")
+        try:
+            load_rules(bad_rules)
+            raise AssertionError("expected malformed regex rule rejection")
+        except re.error:
+            pass
+
+        empty_rules = root / "empty-rules.json"
+        empty_rules.write_text("[]", encoding="utf-8")
+        try:
+            load_rules(empty_rules)
+            raise AssertionError("expected empty rules array rejection")
+        except ValueError:
+            pass
+
+    print("extract_error_fixes selftest ok: recurring atoms, symlink refusal, FD safety, and malformed rules verified")
     return 0
 
 

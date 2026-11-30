@@ -1526,11 +1526,18 @@ impl<W: WorkspaceStore> App<W> {
             all_hits
         };
         let total = all_hits.len();
-        let terms = if !exact && min_should_match.is_none() {
+        let mut terms = if !exact && min_should_match.is_none() {
             context::excerpt_terms_for_query(query, profile.class)
         } else {
             distinct_terms(query)
         };
+        if !exact {
+            for tok in snap.search.excerpt_terms_for(query, false, profile.class) {
+                if !terms.contains(&tok) {
+                    terms.push(tok);
+                }
+            }
+        }
         let matches: Vec<Value> = all_hits
             .into_iter()
             .skip(offset)

@@ -31,7 +31,11 @@ use tb_contracts::{
 };
 use tb_graph::{GraphHealth, GraphShape, HubRow, TypedLinkGraph};
 use tb_schema::{Diagnostic, SchemaRegistry, Severity, parse_type_def};
-use tb_search::{FreshnessMeta, FreshnessPolicy, SearchDocInput, SearchIndex, SearchWeights};
+use tb_search::{
+    DEFAULT_SYNONYM_WEIGHT, FreshnessMeta, SearchConfig, SearchDocInput, SearchIndex, SynonymTable,
+};
+#[cfg(test)]
+use tb_search::{FreshnessPolicy, SearchWeights};
 use tb_syntax::{EdgeKind, FrontmatterValue, ParsedDocument, parse_document};
 use thiserror::Error;
 
@@ -1737,12 +1741,7 @@ pub fn refresh_snapshot_incremental(
 
     let today_days = current_utc_epoch_days();
     if search.needs_compaction() {
-        search = build_rich_search_index(
-            &files,
-            today_days,
-            prev.search.weights(),
-            prev.search.freshness_policy(),
-        );
+        search = build_rich_search_index(&files, today_days, prev.search.config());
     } else {
         search.set_default_reference_days(today_days);
     }
@@ -2249,18 +2248,13 @@ fn load_snapshot_inner(
     }
 
     let graph = TypedLinkGraph::build(locators, &edges);
-    let (search_weights, freshness_policy) = resolve_workspace_search_config(
+    let search_config = resolve_workspace_search_config(
         &canonical_root,
         ws_yaml_valid_text.as_deref(),
         &members,
         &mut all_diags,
     )?;
-    let search = build_rich_search_index(
-        &files,
-        current_utc_epoch_days(),
-        search_weights,
-        freshness_policy,
-    );
+    let search = build_rich_search_index(&files, current_utc_epoch_days(), search_config);
 
     let store = FsWorkspaceStore::multi(canonical_root, store_members);
     let snapshot = VaultSnapshot {
@@ -2660,13 +2654,8 @@ pub fn load_snapshot_at_git_ref(root: &Path, git_ref: &str) -> Result<VaultSnaps
         },
         None => None,
     };
-    let (search_weights, freshness_policy) = ws_search.or(repo_search).unwrap_or_default();
-    let search = build_rich_search_index(
-        &files,
-        current_utc_epoch_days(),
-        search_weights,
-        freshness_policy,
-    );
+    let search_config = ws_search.or(repo_search).unwrap_or_default();
+    let search = build_rich_search_index(&files, current_utc_epoch_days(), search_config);
 
     let mut members = BTreeMap::new();
     members.insert(
@@ -3701,9 +3690,11 @@ fn parse_search_config_from_yaml(
     manifest_rel: &str,
     raw: &str,
     diags: &mut Vec<Diagnostic>,
-) -> Option<(SearchWeights, FreshnessPolicy)> {
-    let mut weights = SearchWeights::default();
-    let mut policy = FreshnessPolicy::default();
+) -> Option<SearchConfig> {
+    let mut cfg = SearchConfig::default();
+    let mut syn_weight = DEFAULT_SYNONYM_WEIGHT;
+    let mut raw_synonym_groups: Option<Vec<Vec<String>>> = None;
+
     let docs = match Yaml::load_from_str(raw) {
         Ok(docs) => docs,
         Err(err) => {
@@ -3736,7 +3727,7 @@ fn parse_search_config_from_yaml(
             "invalid-repo-config",
             format!("search section in {manifest_rel} must be a YAML mapping"),
         ));
-        return Some((weights, policy));
+        return Some(cfg);
     };
 
     for (k, v) in search_map {
@@ -3782,10 +3773,10 @@ fn parse_search_config_from_yaml(
                         continue;
                     };
                     match field.as_ref() {
-                        "body" => weights.body = num,
-                        "description" => weights.description = num,
-                        "keywords" => weights.keywords = num,
-                        "search_questions" => weights.search_questions = num,
+                        "body" => cfg.weights.body = num,
+                        "description" => cfg.weights.description = num,
+                        "keywords" => cfg.weights.keywords = num,
+                        "search_questions" => cfg.weights.search_questions = num,
                         other => diags.push(manifest_config_warning(
                             repo,
                             manifest_rel,
@@ -3818,7 +3809,7 @@ fn parse_search_config_from_yaml(
                     match field.as_ref() {
                         "transient_half_life_days" => {
                             if let Some(num) = yaml_finite_f64(fv).filter(|n| *n > 0.0) {
-                                policy.transient_half_life_days = num;
+                                cfg.freshness.transient_half_life_days = num;
                             } else {
                                 diags.push(manifest_config_warning(
                                     repo,
@@ -3832,7 +3823,7 @@ fn parse_search_config_from_yaml(
                             if let Some(num) =
                                 yaml_finite_f64(fv).filter(|n| (0.01..=1.0).contains(n))
                             {
-                                policy.min_transient_time_factor = num;
+                                cfg.freshness.min_transient_time_factor = num;
                             } else {
                                 diags.push(manifest_config_warning(
                                     repo,
@@ -3851,6 +3842,77 @@ fn parse_search_config_from_yaml(
                     }
                 }
             }
+            "stemming" => {
+                if let Yaml::Value(Scalar::Boolean(b)) = v {
+                    cfg.stemming = *b;
+                } else {
+                    diags.push(manifest_config_warning(
+                        repo,
+                        manifest_rel,
+                        "invalid-repo-config",
+                        "search.stemming must be a boolean; keeping default true",
+                    ));
+                }
+            }
+            "synonym_weight" => {
+                if let Some(num) = yaml_finite_f64(v).filter(|n| *n > 0.0 && *n <= 1.0) {
+                    syn_weight = num;
+                } else {
+                    diags.push(manifest_config_warning(
+                        repo,
+                        manifest_rel,
+                        "invalid-repo-config",
+                        format!(
+                            "search.synonym_weight must be a finite number in (0.0, 1.0]; keeping default {DEFAULT_SYNONYM_WEIGHT}"
+                        ),
+                    ));
+                }
+            }
+            "synonyms" => {
+                let Yaml::Sequence(groups_seq) = v else {
+                    diags.push(manifest_config_warning(
+                        repo,
+                        manifest_rel,
+                        "invalid-repo-config",
+                        "search.synonyms must be a YAML sequence of string lists",
+                    ));
+                    continue;
+                };
+                let mut parsed_groups: Vec<Vec<String>> = Vec::with_capacity(groups_seq.len());
+                for (g_idx, g_val) in groups_seq.iter().enumerate() {
+                    let Yaml::Sequence(terms_seq) = g_val else {
+                        diags.push(manifest_config_warning(
+                            repo,
+                            manifest_rel,
+                            "invalid-repo-config",
+                            format!("search.synonyms group #{g_idx} must be a YAML sequence"),
+                        ));
+                        continue;
+                    };
+                    let mut group_terms: Vec<String> = Vec::with_capacity(terms_seq.len());
+                    let mut group_bad = false;
+                    for t_val in terms_seq {
+                        if let Yaml::Value(Scalar::String(s)) = t_val {
+                            group_terms.push(s.to_string());
+                        } else {
+                            diags.push(manifest_config_warning(
+                                repo,
+                                manifest_rel,
+                                "invalid-repo-config",
+                                format!(
+                                    "search.synonyms group #{g_idx} contains a non-string entry; skipping group"
+                                ),
+                            ));
+                            group_bad = true;
+                            break;
+                        }
+                    }
+                    if !group_bad {
+                        parsed_groups.push(group_terms);
+                    }
+                }
+                raw_synonym_groups = Some(parsed_groups);
+            }
             other => diags.push(manifest_config_warning(
                 repo,
                 manifest_rel,
@@ -3859,7 +3921,24 @@ fn parse_search_config_from_yaml(
             )),
         }
     }
-    Some((weights.sanitized(), policy.sanitized()))
+
+    cfg.synonym_weight = syn_weight;
+    if let Some(groups) = raw_synonym_groups {
+        let (table, syn_diags) = SynonymTable::from_groups_with_diagnostics(groups, syn_weight);
+        for msg in syn_diags {
+            diags.push(manifest_config_warning(
+                repo,
+                manifest_rel,
+                "invalid-repo-config",
+                msg,
+            ));
+        }
+        cfg.synonyms = table;
+    } else {
+        cfg.synonyms = SynonymTable::empty().with_sanitized_weight(syn_weight);
+    }
+
+    Some(cfg.sanitized())
 }
 
 fn read_manifest_search_config(
@@ -3867,7 +3946,7 @@ fn read_manifest_search_config(
     manifest_rel: &str,
     repo: &str,
     diags: &mut Vec<Diagnostic>,
-) -> Result<Option<(SearchWeights, FreshnessPolicy)>, FsError> {
+) -> Result<Option<SearchConfig>, FsError> {
     let manifest_path = canonical_root.join(manifest_rel);
     let Some(bytes) = confined_read_bytes(canonical_root, &manifest_path)? else {
         return Ok(None);
@@ -3896,7 +3975,7 @@ fn resolve_workspace_search_config(
     ws_yaml_valid_text: Option<&str>,
     members: &BTreeMap<String, MemberMeta>,
     diags: &mut Vec<Diagnostic>,
-) -> Result<(SearchWeights, FreshnessPolicy), FsError> {
+) -> Result<SearchConfig, FsError> {
     let root_repo = members
         .values()
         .find(|m| Path::new(&m.root) == canonical_root)
@@ -3912,7 +3991,7 @@ fn resolve_workspace_search_config(
     let root_cfg =
         read_manifest_search_config(canonical_root, ".2brain/repo.yaml", root_repo, diags)?;
 
-    let mut member_chosen: Option<(String, SearchWeights, FreshnessPolicy)> = None;
+    let mut member_chosen: Option<(String, SearchConfig)> = None;
     for member in members.values() {
         let member_root = Path::new(&member.root);
         if member_root == canonical_root {
@@ -3923,11 +4002,11 @@ fn resolve_workspace_search_config(
         if member.role == "dependency" {
             continue;
         }
-        if let Some((weights, policy)) = member_cfg
+        if let Some(cfg) = member_cfg
             && ws_cfg.is_none()
             && root_cfg.is_none()
         {
-            if let Some((ref first_repo, _, _)) = member_chosen {
+            if let Some((ref first_repo, _)) = member_chosen {
                 diags.push(manifest_config_warning(
                     &member.repo,
                     ".2brain/repo.yaml",
@@ -3938,22 +4017,21 @@ fn resolve_workspace_search_config(
                     ),
                 ));
             } else {
-                member_chosen = Some((member.repo.clone(), weights, policy));
+                member_chosen = Some((member.repo.clone(), cfg));
             }
         }
     }
 
     Ok(ws_cfg
         .or(root_cfg)
-        .or_else(|| member_chosen.map(|(_, w, p)| (w, p)))
-        .unwrap_or_else(|| (SearchWeights::default(), FreshnessPolicy::default())))
+        .or_else(|| member_chosen.map(|(_, cfg)| cfg))
+        .unwrap_or_default())
 }
 
 fn build_rich_search_index(
     files: &BTreeMap<Locator, IndexedFile>,
     reference_days: Option<i64>,
-    weights: SearchWeights,
-    freshness_policy: FreshnessPolicy,
+    config: SearchConfig,
 ) -> SearchIndex {
     let owned: Vec<(&IndexedFile, String, String, FreshnessMeta)> = files
         .values()
@@ -3962,7 +4040,7 @@ fn build_rich_search_index(
             (f, kw, sq, extract_freshness_meta(f))
         })
         .collect();
-    let mut idx = SearchIndex::build_rich_with_weights(
+    SearchIndex::build_rich_with_config(
         owned.iter().map(|(f, kw, sq, fresh)| SearchDocInput {
             locator: f.locator.clone(),
             body: f.body(),
@@ -3972,10 +4050,8 @@ fn build_rich_search_index(
             freshness: *fresh,
         }),
         reference_days,
-        weights,
-    );
-    idx.set_freshness_policy(freshness_policy);
-    idx
+        config,
+    )
 }
 
 #[cfg(test)]
@@ -5042,6 +5118,137 @@ mod tests {
         assert!(
             matches!(rb_err, StoreError::PostEffectFailure(_)),
             "expected PostEffectFailure on symlinked rollback leaf, got: {rb_err:?}"
+        );
+    }
+
+    #[test]
+    fn t7_search_config_stemming_synonyms_precedence_diagnostics_git_ref_compaction_and_deps_splice()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join(".2brain")).unwrap();
+        fs::write(
+            root.join(".2brain/repo.yaml"),
+            "name: vault\ndeps:\n  - core\nsearch:\n  stemming: false\n  synonym_weight: 0.40\n  synonyms:\n    - [\"песочница\", \"sandbox\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("sandbox.md"),
+            "---\ntype: note\ndescription: \"Agent sandbox\"\n---\n\n# Sandbox\n\nIsolated sandbox guide.\n",
+        )
+        .unwrap();
+
+        // 1. P2 (.2brain/repo.yaml) loads stemming=false, synonym_weight=0.40, and synonyms.
+        let (store, snap_repo) = load_snapshot(root).unwrap();
+        assert!(!snap_repo.search.stemming());
+        assert!((snap_repo.search.synonyms().weight() - 0.40).abs() < 1e-12);
+        assert_eq!(snap_repo.search.synonyms().len(), 1);
+        let syn_hits = snap_repo.search.query("песочница", false, None, None, 5);
+        assert_eq!(syn_hits.len(), 1);
+
+        // 2. Git commit + `update_repo_deps` preserves `search.stemming`, `search.synonym_weight`, and `search.synonyms`.
+        let git_ok = |args: &[&str]| {
+            let st = Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .status()
+                .expect("git");
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git_ok(&["init", "-q"]);
+        git_ok(&["config", "user.email", "test@example.com"]);
+        git_ok(&["config", "user.name", "Test"]);
+        git_ok(&["add", "."]);
+        git_ok(&["commit", "-q", "-m", "init"]);
+
+        store.update_repo_deps("vault", "extra", true).unwrap();
+        let updated_manifest = fs::read_to_string(root.join(".2brain/repo.yaml")).unwrap();
+        assert!(updated_manifest.contains("stemming: false"));
+        assert!(updated_manifest.contains("synonym_weight: 0.40"));
+        assert!(updated_manifest.contains("песочница"));
+
+        // 3. `load_snapshot_at_git_ref` preserves SearchConfig.
+        let git_snap = load_snapshot_at_git_ref(root, "HEAD").unwrap();
+        assert!(!git_snap.search.stemming());
+        assert!((git_snap.search.synonyms().weight() - 0.40).abs() < 1e-12);
+        assert_eq!(git_snap.search.synonyms().len(), 1);
+
+        // 4. Compaction rebuild in `refresh_snapshot_incremental` preserves SearchConfig.
+        // Delete in <= 16-file chunks so `refresh_snapshot_incremental` stays on the incremental
+        // path (instead of `changed_paths.len() > 16` full reload) and genuinely enters
+        // `search.needs_compaction()` (NB2).
+        let mut bulk_paths = Vec::new();
+        for i in 0..70 {
+            let p = root.join(format!("temp-{i:03}.md"));
+            fs::write(&p, format!("# Temp {i}\n\nfiller body {i}\n")).unwrap();
+            bulk_paths.push(p);
+        }
+        let (_, mut snap_cur) = load_snapshot(root).unwrap();
+        assert_eq!(snap_cur.search.synonyms().len(), 1);
+        for (chunk_idx, chunk) in bulk_paths.chunks(14).enumerate() {
+            for p in chunk {
+                fs::remove_file(p).unwrap();
+            }
+            snap_cur = refresh_snapshot_incremental(
+                root,
+                &snap_cur,
+                chunk,
+                Generation((chunk_idx as u64) + 2),
+            )
+            .unwrap();
+        }
+        assert!(
+            !snap_cur.search.needs_compaction(),
+            "compaction must have reclaimed deleted tombstones"
+        );
+        assert!(!snap_cur.search.stemming());
+        assert!((snap_cur.search.synonyms().weight() - 0.40).abs() < 1e-12);
+        assert_eq!(snap_cur.search.synonyms().len(), 1);
+
+        // 5. P1 (`workspace.yaml`) overrides P2 (`.2brain/repo.yaml`) and emits Rule #24 diagnostics
+        //    on invalid stemming, bad synonym_weight, SEM-48 negation group, and non-string items.
+        fs::write(
+            root.join("workspace.yaml"),
+            "members:\n  - name: vault\n    path: .\n    role: own\nsearch:\n  stemming: \"not-a-bool\"\n  synonym_weight: 2.5\n  synonyms:\n    - [\"allow\", \"not allow\"]\n    - [\"valid_a\", \"valid_b\"]\n    - [123, \"bad\"]\n",
+        )
+        .unwrap();
+        let (_, snap_ws) = load_snapshot(root).unwrap();
+        assert!(
+            snap_ws.search.stemming(),
+            "invalid bool falls back to default true"
+        );
+        assert!(
+            (snap_ws.search.synonyms().weight() - DEFAULT_SYNONYM_WEIGHT).abs() < 1e-12,
+            "invalid weight falls back to default"
+        );
+        assert_eq!(
+            snap_ws.search.synonyms().len(),
+            1,
+            "valid group kept while invalid groups emitted diagnostics"
+        );
+        let cfg_diags: Vec<&str> = snap_ws
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "invalid-repo-config")
+            .map(|d| d.message.as_str())
+            .collect();
+        assert!(
+            cfg_diags.iter().any(|m| m.contains("search.stemming")),
+            "missing stemming diag: {cfg_diags:?}"
+        );
+        assert!(
+            cfg_diags
+                .iter()
+                .any(|m| m.contains("search.synonym_weight")),
+            "missing synonym_weight diag: {cfg_diags:?}"
+        );
+        assert!(
+            cfg_diags.iter().any(|m| m.contains("SEM-48")),
+            "missing SEM-48 diag: {cfg_diags:?}"
+        );
+        assert!(
+            cfg_diags.iter().any(|m| m.contains("non-string")),
+            "missing non-string diag: {cfg_diags:?}"
         );
     }
 }

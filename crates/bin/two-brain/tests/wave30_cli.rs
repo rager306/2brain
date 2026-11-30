@@ -528,3 +528,75 @@ fn cli_json_and_cache_loaders_reject_symlinks_and_oversized_files() {
         );
     }
 }
+
+#[test]
+fn t12_enrich_unknown_repo_and_zero_top_k_fail_closed_exit_2() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    init_git_workspace(&ws);
+    let ws_s = ws.to_str().unwrap();
+    let cache = tmp.path().join("cache.jsonl");
+    let cache_s = cache.to_str().unwrap();
+    let suite = tmp.path().join("suite.json");
+    fs::write(
+        &suite,
+        r#"{"experiment_id":"e1","rollback_ref":"git:HEAD","min_tasks":1,"min_families":1,"min_utility_gain":0.0,"max_token_overhead_ratio":1.5,"tasks":[{"task_id":"t1","family":"f1","query":"alpha","expected_paths":["notes/alpha.md"]}]}"#,
+    )
+    .unwrap();
+    let suite_s = suite.to_str().unwrap();
+
+    for (label, args) in [
+        (
+            "enrich plan unknown repo",
+            vec!["enrich", "plan", ws_s, "--cache", cache_s, "--repo", "nope"],
+        ),
+        (
+            "enrich heuristic unknown repo",
+            vec![
+                "enrich",
+                "heuristic",
+                ws_s,
+                "--cache",
+                cache_s,
+                "--repo",
+                "nope",
+            ],
+        ),
+        (
+            "enrich apply unknown repo",
+            vec![
+                "enrich",
+                "apply",
+                ws_s,
+                "--cache",
+                cache_s,
+                "--dry-run",
+                "--repo",
+                "nope",
+            ],
+        ),
+        (
+            "enrich evaluate unknown repo",
+            vec![
+                "enrich", "evaluate", ws_s, "--cache", cache_s, "--suite", suite_s, "--repo",
+                "nope",
+            ],
+        ),
+        (
+            "enrich evaluate top-k 0",
+            vec![
+                "enrich", "evaluate", ws_s, "--cache", cache_s, "--suite", suite_s, "--top-k", "0",
+            ],
+        ),
+    ] {
+        let out = bin().args(&args).output().expect("spawn 2brain");
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{label} must fail closed with exit 2, got {:?}\nstderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

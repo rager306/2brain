@@ -22,15 +22,31 @@ use tb_syntax::tokenize;
 pub mod feedback;
 #[cfg(feature = "hybrid-rerank")]
 pub mod hybrid;
+pub mod negation;
 pub mod query_class;
+pub mod stem;
+pub mod synonyms;
 pub mod tbvec;
 
 pub use feedback::{
     FeedbackLedger, FeedbackStats, MAX_COMBO_BOOST, MAX_FORCE_INJECT, MAX_KEYWORD_BOOST,
 };
+pub use negation::{NEGATION_TOKENS, contains_negation_cue, is_negation_token};
 pub use query_class::{
     QueryChannelProfile, QueryClass, classify_query, query_channel_profile, split_keyword_soup,
 };
+pub use stem::{stem_key, stem_token};
+pub use synonyms::{
+    DEFAULT_SYNONYM_WEIGHT, ExpandedSynonym, MAX_EXPANDED_SYNONYMS_PER_QUERY,
+    MAX_SYNONYM_GROUP_TERMS, MAX_SYNONYM_GROUPS, MAX_SYNONYM_PHRASE_TOKENS, SynonymError,
+    SynonymTable,
+};
+
+/// Weight multiplier for conservative stem-sibling matches (strictly below exact `1.0`).
+pub const STEM_WEIGHT: f64 = 0.85;
+
+/// Cap on live stem-sibling vocabulary terms scanned per query slot.
+const MAX_STEM_SIBLINGS: usize = 32;
 
 /// BM25 term-frequency saturation.
 const K1: f64 = 1.2;
@@ -591,6 +607,9 @@ impl<'a> DocMask<'a> {
 pub struct Bm25Index<const N: usize> {
     weights: [f64; N],
     term_ids: HashMap<String, u32>,
+    /// Canonical-term-sorted `(term, term_id)` buckets per stem so sibling selection is
+    /// strictly independent of document/incremental arrival order (Rule #15 / Rule #40).
+    stem_to_terms: HashMap<String, Vec<(String, u32)>>,
     postings: Vec<PostingBlock<N>>,
     docs: Vec<DocSlot<N>>,
     doc_terms: Vec<Vec<u32>>,
@@ -612,6 +631,7 @@ impl<const N: usize> Bm25Index<N> {
         Self {
             weights: sanitized,
             term_ids: HashMap::new(),
+            stem_to_terms: HashMap::new(),
             postings: Vec::new(),
             docs: Vec::new(),
             doc_terms: Vec::new(),
@@ -718,48 +738,283 @@ impl<const N: usize> Bm25Index<N> {
         limit: usize,
         mask: DocMask<'_>,
     ) -> Vec<Hit> {
+        self.search_with_config(
+            query,
+            min_should_match,
+            limit,
+            mask,
+            true,
+            &SynonymTable::empty(),
+            true,
+        )
+    }
+
+    /// Dual-lookup BM25 search with exact (`1.0`) > stem (`0.85`) > declarative synonym
+    /// (`synonym_weight`, default `0.45`) per-slot max-scoring and strict `DocMask` isolation.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_with_config(
+        &self,
+        query: &str,
+        min_should_match: usize,
+        limit: usize,
+        mask: DocMask<'_>,
+        stemming: bool,
+        synonyms: &SynonymTable,
+        allow_expansion: bool,
+    ) -> Vec<Hit> {
         if limit == 0 {
             return Vec::new();
         }
-        let (distinct_terms, term_ids) = self.query_terms(query);
-        if term_ids.is_empty() {
+        let raw_tokens: Vec<String> = tokenize(query).into_iter().map(|t| t.term).collect();
+        if raw_tokens.is_empty() {
             return Vec::new();
         }
+        let mut distinct: Vec<String> = Vec::with_capacity(raw_tokens.len());
+        let mut raw_to_slot: Vec<usize> = Vec::with_capacity(raw_tokens.len());
+        for tok in &raw_tokens {
+            if let Some(pos) = distinct.iter().position(|existing| existing == tok) {
+                raw_to_slot.push(pos);
+            } else {
+                let idx = distinct.len();
+                distinct.push(tok.clone());
+                raw_to_slot.push(idx);
+            }
+        }
+        let distinct_terms = distinct.len();
         let required = min_should_match.min(distinct_terms);
         let average = self.average_lengths();
 
-        let bound: usize = term_ids
-            .iter()
-            .map(|&term_id| self.postings[term_id as usize].posting_count())
-            .sum();
-        let mut accumulator: FxHashMap<u32, Accumulator> = fx_hash_map_with_capacity(bound);
-        for &term_id in &term_ids {
-            let postings = &self.postings[term_id as usize];
-            let idf = self.idf(postings.posting_count());
-            let weight: [f64; N] = std::array::from_fn(|field| self.weights[field] * idf);
-            for posting in postings.postings() {
-                if !mask.admits(posting.doc) {
-                    continue;
+        let mut slot_best: Vec<FxHashMap<u32, (f64, f64)>> =
+            (0..distinct_terms).map(|_| fx_hash_map()).collect();
+        let mut primary_term_ids: Vec<u32> = Vec::with_capacity(distinct_terms);
+
+        let score_term_into =
+            |term_id: u32, match_weight: f64, target: &mut FxHashMap<u32, (f64, f64)>| {
+                let postings = &self.postings[term_id as usize];
+                let count = postings.posting_count();
+                if count == 0 {
+                    return;
                 }
-                let slot = &self.docs[posting.doc as usize];
-                let mut score = 0.0;
-                for (field, &tf) in posting.tf.iter().enumerate() {
-                    if tf == 0 || weight[field] == 0.0 {
+                let idf = self.idf(count);
+                let eff_idf = idf * match_weight;
+                let weight: [f64; N] =
+                    std::array::from_fn(|field| self.weights[field] * idf * match_weight);
+                for posting in postings.postings() {
+                    if !mask.admits(posting.doc) {
                         continue;
                     }
-                    score += weight[field]
-                        * tf_component(u32::from(tf), slot.lens[field], average[field]);
+                    let slot = &self.docs[posting.doc as usize];
+                    let mut score = 0.0;
+                    for (field, &tf) in posting.tf.iter().enumerate() {
+                        if tf == 0 || weight[field] == 0.0 {
+                            continue;
+                        }
+                        score += weight[field]
+                            * tf_component(u32::from(tf), slot.lens[field], average[field]);
+                    }
+                    target
+                        .entry(posting.doc)
+                        .and_modify(|(best_score, best_idf)| {
+                            if score > *best_score {
+                                *best_score = score;
+                            }
+                            if eff_idf > *best_idf {
+                                *best_idf = eff_idf;
+                            }
+                        })
+                        .or_insert((score, eff_idf));
                 }
-                let entry = accumulator.entry(posting.doc).or_default();
-                entry.score += score;
-                entry.matched += 1;
-                entry.best_idf = entry.best_idf.max(idf);
+            };
+
+        // Pass A: Exact (1.0) + stem siblings (0.85, no exact-shadowing) or legacy word_forms when
+        // stemming is disabled.
+        for (slot_idx, term) in distinct.iter().enumerate() {
+            let exact_id = self
+                .term_ids
+                .get(term)
+                .copied()
+                .filter(|&id| self.postings[id as usize].posting_count() > 0);
+            if let Some(id) = exact_id {
+                if !primary_term_ids.contains(&id) {
+                    primary_term_ids.push(id);
+                }
+                score_term_into(id, 1.0, &mut slot_best[slot_idx]);
+            }
+
+            if allow_expansion {
+                if stemming {
+                    if let Some(sk) = stem::stem_key(term)
+                        && let Some(siblings) = self.stem_to_terms.get(&sk)
+                    {
+                        let mut taken = 0usize;
+                        for &(_, sib_id) in siblings {
+                            if Some(sib_id) == exact_id
+                                || !self.posting_block_admits_any(sib_id, mask)
+                            {
+                                continue;
+                            }
+                            score_term_into(sib_id, STEM_WEIGHT, &mut slot_best[slot_idx]);
+                            taken += 1;
+                            if taken >= MAX_STEM_SIBLINGS {
+                                break;
+                            }
+                        }
+                    }
+                } else if exact_id.is_none()
+                    && !negation::is_negation_token(term)
+                    && let Some(fallback_id) = word_forms(term)
+                        .iter()
+                        .filter(|form| !negation::is_negation_token(form))
+                        .find_map(|form| {
+                            self.term_ids
+                                .get(form)
+                                .copied()
+                                .filter(|&id| self.postings[id as usize].posting_count() > 0)
+                        })
+                {
+                    if !primary_term_ids.contains(&fallback_id) {
+                        primary_term_ids.push(fallback_id);
+                    }
+                    score_term_into(fallback_id, 1.0, &mut slot_best[slot_idx]);
+                }
             }
         }
 
-        if PROXIMITY > 0.0 && term_ids.len() > 1 {
-            for (at, &left) in term_ids.iter().enumerate() {
-                for &right in &term_ids[at + 1..] {
+        // Pass B: Declarative synonym expansion (strictly bypassed when !allow_expansion).
+        if allow_expansion && !synonyms.is_empty() {
+            let syn_weight = synonyms.weight();
+            let expanded = synonyms.expand_query(&raw_tokens, stemming);
+            for exp in expanded {
+                let mut covered_slots: Vec<usize> = Vec::new();
+                for &slot_idx in &raw_to_slot[exp.slot_start..exp.slot_end] {
+                    if !covered_slots.contains(&slot_idx) {
+                        covered_slots.push(slot_idx);
+                    }
+                }
+                if covered_slots.is_empty() {
+                    continue;
+                }
+
+                // Deduplicate peer tokens while pairing exact + stemmed forms.
+                let mut peer_tokens: Vec<(&str, &str)> = Vec::with_capacity(exp.exact_tokens.len());
+                for (exact_t, stem_t) in exp.exact_tokens.iter().zip(exp.stemmed_tokens.iter()) {
+                    if !peer_tokens.iter().any(|(e, _)| *e == exact_t.as_str()) {
+                        peer_tokens.push((exact_t.as_str(), stem_t.as_str()));
+                    }
+                }
+                if peer_tokens.is_empty() {
+                    continue;
+                }
+
+                // Multi-word peer phrases require ALL distinct peer tokens to match in the doc.
+                let mut per_peer_maps: Vec<FxHashMap<u32, (f64, f64)>> =
+                    Vec::with_capacity(peer_tokens.len());
+                let mut phrase_possible = true;
+                for (peer_exact, peer_stem) in &peer_tokens {
+                    let mut map: FxHashMap<u32, (f64, f64)> = fx_hash_map();
+                    let exact_id = self
+                        .term_ids
+                        .get(*peer_exact)
+                        .copied()
+                        .filter(|&id| self.postings[id as usize].posting_count() > 0);
+                    if let Some(id) = exact_id {
+                        score_term_into(id, syn_weight, &mut map);
+                    }
+                    if stemming && let Some(siblings) = self.stem_to_terms.get(*peer_stem) {
+                        let stem_syn_weight = STEM_WEIGHT * syn_weight;
+                        let mut taken = 0usize;
+                        for &(_, sib_id) in siblings {
+                            if Some(sib_id) == exact_id
+                                || !self.posting_block_admits_any(sib_id, mask)
+                            {
+                                continue;
+                            }
+                            score_term_into(sib_id, stem_syn_weight, &mut map);
+                            taken += 1;
+                            if taken >= MAX_STEM_SIBLINGS {
+                                break;
+                            }
+                        }
+                    }
+                    if map.is_empty() {
+                        phrase_possible = false;
+                        break;
+                    }
+                    per_peer_maps.push(map);
+                }
+                if !phrase_possible {
+                    continue;
+                }
+
+                // Intersect starting from the smallest peer posting map.
+                let smallest_idx = per_peer_maps
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, m)| m.len())
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                let peer_count = per_peer_maps.len() as f64;
+                for (&doc, &(seed_score, seed_idf)) in &per_peer_maps[smallest_idx] {
+                    let mut total_score = seed_score;
+                    let mut max_idf = seed_idf;
+                    let mut all_present = true;
+                    for (idx, other_map) in per_peer_maps.iter().enumerate() {
+                        if idx == smallest_idx {
+                            continue;
+                        }
+                        if let Some(&(s, idf)) = other_map.get(&doc) {
+                            total_score += s;
+                            if idf > max_idf {
+                                max_idf = idf;
+                            }
+                        } else {
+                            all_present = false;
+                            break;
+                        }
+                    }
+                    if !all_present {
+                        continue;
+                    }
+                    // Normalize by peer token count so a multi-word synonym never inflates past
+                    // `syn_weight` per covered query slot.
+                    let per_slot_score = total_score / peer_count;
+                    for &slot_idx in &covered_slots {
+                        slot_best[slot_idx]
+                            .entry(doc)
+                            .and_modify(|(best_score, best_idf)| {
+                                if per_slot_score > *best_score {
+                                    *best_score = per_slot_score;
+                                }
+                                if max_idf > *best_idf {
+                                    *best_idf = max_idf;
+                                }
+                            })
+                            .or_insert((per_slot_score, max_idf));
+                    }
+                }
+            }
+        }
+
+        // Pass C: Fold per-slot maxima into document accumulators (`matched <= distinct_terms`).
+        let bound: usize = slot_best.iter().map(HashMap::len).max().unwrap_or(0);
+        let mut accumulator: FxHashMap<u32, Accumulator> = fx_hash_map_with_capacity(bound);
+        for slot_map in slot_best {
+            for (doc, (score, best_idf)) in slot_map {
+                let entry = accumulator.entry(doc).or_default();
+                entry.score += score;
+                entry.matched += 1;
+                entry.best_idf = entry.best_idf.max(best_idf);
+            }
+        }
+        if accumulator.is_empty() {
+            return Vec::new();
+        }
+
+        // Pass D: Body proximity strictly on primary exact query terms.
+        if PROXIMITY > 0.0 && primary_term_ids.len() > 1 {
+            for (at, &left) in primary_term_ids.iter().enumerate() {
+                for &right in &primary_term_ids[at + 1..] {
                     self.postings[left as usize].for_each_shared(
                         &self.postings[right as usize],
                         |doc, left_tf, left_positions, right_tf, right_positions| {
@@ -801,7 +1056,8 @@ impl<const N: usize> Bm25Index<N> {
         if limit == 0 {
             return Vec::new();
         }
-        let (distinct_terms, term_ids) = self.query_terms(needle);
+        // SEM-09 strictness: exact mode NEVER folds plurals (`word_forms`), stems, or synonyms.
+        let (distinct_terms, term_ids) = self.exact_query_terms(needle);
         if term_ids.is_empty() || term_ids.len() != distinct_terms {
             return Vec::new();
         }
@@ -877,6 +1133,23 @@ impl<const N: usize> Bm25Index<N> {
         Some(self.idf(self.postings[id as usize].posting_count()))
     }
 
+    #[must_use]
+    pub fn exact_term_idf(&self, term: &str) -> Option<f64> {
+        let id = self.resolve_exact_term(term)?;
+        Some(self.idf(self.postings[id as usize].posting_count()))
+    }
+
+    fn posting_block_admits_any(&self, term_id: u32, mask: DocMask<'_>) -> bool {
+        let block = &self.postings[term_id as usize];
+        if block.posting_count() == 0 {
+            return false;
+        }
+        match mask.admitted {
+            None => true,
+            Some(_) => block.postings().any(|p| mask.admits(p.doc)),
+        }
+    }
+
     fn intern(&mut self, term: &str) -> u32 {
         if let Some(&term_id) = self.term_ids.get(term) {
             return term_id;
@@ -884,14 +1157,20 @@ impl<const N: usize> Bm25Index<N> {
         let term_id = u32::try_from(self.postings.len()).expect("term id space exhausted");
         self.term_ids.insert(term.to_owned(), term_id);
         self.postings.push(PostingBlock::new());
+        if let Some(sk) = stem::stem_key(term) {
+            let bucket = self.stem_to_terms.entry(sk).or_default();
+            if let Err(pos) = bucket.binary_search_by(|(existing, _)| existing.as_str().cmp(term)) {
+                bucket.insert(pos, (term.to_owned(), term_id));
+            }
+        }
         term_id
     }
 
-    fn query_terms(&self, query: &str) -> (usize, Vec<u32>) {
+    fn exact_query_terms(&self, query: &str) -> (usize, Vec<u32>) {
         let distinct = distinct_terms(query);
         let mut ids: Vec<u32> = Vec::with_capacity(distinct.len());
         for term in &distinct {
-            let Some(id) = self.resolve_term(term) else {
+            let Some(id) = self.resolve_exact_term(term) else {
                 continue;
             };
             if !ids.contains(&id) {
@@ -901,6 +1180,13 @@ impl<const N: usize> Bm25Index<N> {
         (distinct.len(), ids)
     }
 
+    fn resolve_exact_term(&self, term: &str) -> Option<u32> {
+        self.term_ids
+            .get(term)
+            .copied()
+            .filter(|&id| self.postings[id as usize].posting_count() > 0)
+    }
+
     fn resolve_term(&self, term: &str) -> Option<u32> {
         let live = |id: u32| self.postings[id as usize].posting_count() > 0;
         if let Some(&id) = self.term_ids.get(term)
@@ -908,8 +1194,12 @@ impl<const N: usize> Bm25Index<N> {
         {
             return Some(id);
         }
+        if negation::is_negation_token(term) {
+            return None;
+        }
         word_forms(term)
             .iter()
+            .filter(|form| !negation::is_negation_token(form))
             .find_map(|form| self.term_ids.get(form).filter(|&id| live(*id)).copied())
     }
 
@@ -1149,13 +1439,61 @@ pub struct SearchDocInput<'a> {
     pub freshness: FreshnessMeta,
 }
 
+/// Unified search configuration carried by [`SearchIndex`] and workspace/repo manifests.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchConfig {
+    pub weights: SearchWeights,
+    pub freshness: FreshnessPolicy,
+    pub stemming: bool,
+    pub synonym_weight: f64,
+    pub synonyms: SynonymTable,
+}
+
+impl Default for SearchConfig {
+    fn default() -> Self {
+        Self {
+            weights: SearchWeights::default(),
+            freshness: FreshnessPolicy::default(),
+            stemming: true,
+            synonym_weight: DEFAULT_SYNONYM_WEIGHT,
+            synonyms: SynonymTable::empty(),
+        }
+    }
+}
+
+impl SearchConfig {
+    /// Return a sanitized copy with valid non-negative weights, bounded freshness policy,
+    /// and a valid finite `(0.0, 1.0]` `synonym_weight` synchronized with `synonyms`.
+    #[must_use]
+    pub fn sanitized(&self) -> Self {
+        let syn_weight = if self.synonym_weight.is_finite()
+            && self.synonym_weight > 0.0
+            && self.synonym_weight <= 1.0
+        {
+            self.synonym_weight
+        } else {
+            DEFAULT_SYNONYM_WEIGHT
+        };
+        Self {
+            weights: self.weights.sanitized(),
+            freshness: self.freshness.sanitized(),
+            stemming: self.stemming,
+            synonym_weight: syn_weight,
+            synonyms: self.synonyms.clone().with_sanitized_weight(syn_weight),
+        }
+    }
+}
+
 /// Servable four-field (`body`, `description`, `keywords`, `search_questions`) BM25 index with
-/// type-aware freshness bound to canonical [`Locator`]s.
+/// type-aware freshness, conservative EN+RU stemming, and declarative synonyms bound to canonical
+/// [`Locator`]s.
 #[derive(Debug, Clone)]
 pub struct SearchIndex {
     index: Bm25Index<4>,
     weights: SearchWeights,
     freshness_policy: FreshnessPolicy,
+    stemming: bool,
+    synonyms: SynonymTable,
     locators: Vec<Locator>,
     body_hashes: Vec<u64>,
     freshness: Vec<FreshnessMeta>,
@@ -1214,6 +1552,24 @@ impl SearchIndex {
         default_reference_days: Option<i64>,
         weights: SearchWeights,
     ) -> Self {
+        Self::build_rich_with_config(
+            docs,
+            default_reference_days,
+            SearchConfig {
+                weights,
+                ..SearchConfig::default()
+            },
+        )
+    }
+
+    /// Build from rich documents with a complete [`SearchConfig`] (`weights`, `freshness`,
+    /// `stemming`, `synonym_weight`, `synonyms`).
+    pub fn build_rich_with_config<'a>(
+        docs: impl IntoIterator<Item = SearchDocInput<'a>>,
+        default_reference_days: Option<i64>,
+        config: SearchConfig,
+    ) -> Self {
+        let clean = config.sanitized();
         let mut collected: Vec<SearchDocInput<'a>> = docs.into_iter().collect();
         collected.sort_by(|a, b| a.locator.cmp(&b.locator));
 
@@ -1221,8 +1577,7 @@ impl SearchIndex {
         let mut body_hashes = Vec::with_capacity(collected.len());
         let mut freshness = Vec::with_capacity(collected.len());
         let mut locator_to_doc = HashMap::with_capacity(collected.len());
-        let clean_weights = weights.sanitized();
-        let mut index = Bm25Index::new(clean_weights.as_array());
+        let mut index = Bm25Index::new(clean.weights.as_array());
         for doc in collected {
             if doc.body.is_empty()
                 && doc.description.is_empty()
@@ -1248,14 +1603,71 @@ impl SearchIndex {
         }
         Self {
             index,
-            weights: clean_weights,
-            freshness_policy: FreshnessPolicy::default(),
+            weights: clean.weights,
+            freshness_policy: clean.freshness,
+            stemming: clean.stemming,
+            synonyms: clean.synonyms,
             locators,
             body_hashes,
             freshness,
             locator_to_doc,
             default_reference_days,
         }
+    }
+
+    /// Return the complete active [`SearchConfig`].
+    #[must_use]
+    pub fn config(&self) -> SearchConfig {
+        SearchConfig {
+            weights: self.weights,
+            freshness: self.freshness_policy,
+            stemming: self.stemming,
+            synonym_weight: self.synonyms.weight(),
+            synonyms: self.synonyms.clone(),
+        }
+    }
+
+    /// Return whether conservative EN+RU stemming is enabled on non-exact conceptual queries.
+    #[must_use]
+    pub fn stemming(&self) -> bool {
+        self.stemming
+    }
+
+    /// Enable or disable conservative EN+RU stemming on non-exact conceptual queries.
+    pub fn set_stemming(&mut self, enabled: bool) {
+        self.stemming = enabled;
+    }
+
+    /// Return the active declarative [`SynonymTable`].
+    #[must_use]
+    pub fn synonyms(&self) -> &SynonymTable {
+        &self.synonyms
+    }
+
+    /// Replace the active declarative [`SynonymTable`].
+    pub fn set_synonyms(&mut self, table: SynonymTable) {
+        self.synonyms = table;
+    }
+
+    /// Compute excerpt-centering terms for `query`, appending expanded declarative synonym tokens
+    /// when `!exact` and `class` allows expansion.
+    #[must_use]
+    pub fn excerpt_terms_for(&self, query: &str, exact: bool, class: QueryClass) -> Vec<String> {
+        let mut terms = distinct_terms(query);
+        if exact || matches!(class, QueryClass::Locator | QueryClass::Symbol) {
+            return terms;
+        }
+        if !self.synonyms.is_empty() {
+            let raw_tokens: Vec<String> = tokenize(query).into_iter().map(|t| t.term).collect();
+            for exp in self.synonyms.expand_query(&raw_tokens, self.stemming) {
+                for tok in exp.exact_tokens {
+                    if !terms.contains(&tok) {
+                        terms.push(tok);
+                    }
+                }
+            }
+        }
+        terms
     }
 
     /// Return the default reference day configured for transient freshness decay.
@@ -1469,8 +1881,9 @@ impl SearchIndex {
         if limit == 0 {
             return Vec::new();
         }
+        let query_class = classify_query(query);
         if !exact && min_should_match.is_none() {
-            match classify_query(query) {
+            match query_class {
                 QueryClass::KeywordSoup => {
                     let branches: Vec<String> =
                         split_keyword_soup(query).into_iter().take(16).collect();
@@ -1496,6 +1909,8 @@ impl SearchIndex {
                 QueryClass::Symbol | QueryClass::Concept => {}
             }
         }
+        let allow_expansion =
+            !exact && !matches!(query_class, QueryClass::Locator | QueryClass::Symbol);
         self.query_single_with_options(
             query,
             exact,
@@ -1503,6 +1918,7 @@ impl SearchIndex {
             repo_filter,
             reference_days,
             apply_freshness,
+            allow_expansion,
             limit,
         )
     }
@@ -1518,6 +1934,10 @@ impl SearchIndex {
         // Track (best_score, matched_branches, max_matched_terms, any_strong, freshness_mult).
         let mut fused: HashMap<Locator, (f64, usize, usize, bool, f64)> = HashMap::new();
         for branch in branches {
+            let allow_expansion = !matches!(
+                classify_query(branch),
+                QueryClass::Locator | QueryClass::Symbol
+            );
             let hits = self.query_single_with_options(
                 branch,
                 false,
@@ -1525,6 +1945,7 @@ impl SearchIndex {
                 repo_filter,
                 reference_days,
                 apply_freshness,
+                allow_expansion,
                 usize::MAX,
             );
             for hit in hits {
@@ -1587,6 +2008,7 @@ impl SearchIndex {
             repo_filter,
             reference_days,
             apply_freshness,
+            false,
             usize::MAX,
         );
         let cleaned = query
@@ -1695,6 +2117,7 @@ impl SearchIndex {
         repo_filter: Option<&str>,
         reference_days: Option<i64>,
         apply_freshness: bool,
+        allow_expansion: bool,
         limit: usize,
     ) -> Vec<SearchHit> {
         let admitted_buf: Option<Vec<bool>> =
@@ -1708,12 +2131,27 @@ impl SearchIndex {
             self.index.exact(query, usize::MAX, mask)
         } else {
             let floor = min_should_match.unwrap_or_else(|| default_min_should_match(query));
-            self.index.search(query, floor, usize::MAX, mask)
+            self.index.search_with_config(
+                query,
+                floor,
+                usize::MAX,
+                mask,
+                self.stemming,
+                &self.synonyms,
+                allow_expansion,
+            )
         };
 
         let rare: Vec<String> = distinct_terms(query)
             .into_iter()
-            .filter(|term| self.index.term_idf(term).is_some_and(|idf| idf >= RARE_IDF))
+            .filter(|term| {
+                let idf = if exact || !allow_expansion {
+                    self.index.exact_term_idf(term)
+                } else {
+                    self.index.term_idf(term)
+                };
+                idf.is_some_and(|idf| idf >= RARE_IDF)
+            })
             .collect();
         let mut mults: Vec<f64> = Vec::with_capacity(hits.len());
         for hit in &mut hits {
@@ -1895,10 +2333,28 @@ fn first_term(body: &str, terms: &[String]) -> Option<usize> {
     if terms.is_empty() {
         return None;
     }
-    let forms: Vec<String> = terms.iter().flat_map(|term| word_forms(term)).collect();
+    let forms: Vec<String> = terms
+        .iter()
+        .filter(|term| !negation::is_negation_token(term))
+        .flat_map(|term| word_forms(term))
+        .filter(|form| !negation::is_negation_token(form))
+        .collect();
+    let term_stems: Vec<String> = terms
+        .iter()
+        .filter_map(|term| stem::stem_key(term))
+        .collect();
     let stated = |token: &str| {
-        terms.iter().any(|term| term_matches(token, term))
+        if terms.iter().any(|term| term_matches(token, term))
             || forms.iter().any(|form| term_matches(token, form))
+        {
+            return true;
+        }
+        if !term_stems.is_empty()
+            && let Some(tok_stem) = stem::stem_key(token)
+        {
+            return term_stems.iter().any(|st| st == &tok_stem);
+        }
+        false
     };
     let mut start: Option<usize> = None;
     for (at, ch) in body.char_indices() {
@@ -2455,5 +2911,492 @@ mod tests {
             res[0].locator, exact_path,
             "exact path must always outrank suffix match even when body missed BM25"
         );
+    }
+
+    #[test]
+    fn t3_exact_beats_stem_beats_synonym_and_slot_dedups_inflections() {
+        let l_exact = Locator::new("vault", "a-exact.md").unwrap();
+        let l_stem = Locator::new("vault", "b-stem.md").unwrap();
+        let l_syn = Locator::new("vault", "c-syn.md").unwrap();
+        let l_multi = Locator::new("vault", "d-multi-inflect.md").unwrap();
+
+        let synonyms = SynonymTable::from_groups(
+            vec![vec!["песочница".into(), "sandbox".into()]],
+            DEFAULT_SYNONYM_WEIGHT,
+        )
+        .unwrap();
+
+        let cfg = SearchConfig {
+            synonyms,
+            ..SearchConfig::default()
+        };
+        let idx = SearchIndex::build_rich_with_config(
+            [
+                SearchDocInput {
+                    locator: l_exact.clone(),
+                    body: "песочница обеспечивает безопасность выполнения задач",
+                    description: "",
+                    keywords: "",
+                    search_questions: "",
+                    freshness: FreshnessMeta::default(),
+                },
+                SearchDocInput {
+                    locator: l_stem.clone(),
+                    body: "песочницей обеспечивает безопасность выполнения задач",
+                    description: "",
+                    keywords: "",
+                    search_questions: "",
+                    freshness: FreshnessMeta::default(),
+                },
+                SearchDocInput {
+                    locator: l_syn.clone(),
+                    body: "sandbox обеспечивает безопасность выполнения задач",
+                    description: "",
+                    keywords: "",
+                    search_questions: "",
+                    freshness: FreshnessMeta::default(),
+                },
+                SearchDocInput {
+                    locator: l_multi.clone(),
+                    body: "песочнице песочницей песочницы песочницу песочницах",
+                    description: "",
+                    keywords: "",
+                    search_questions: "",
+                    freshness: FreshnessMeta::default(),
+                },
+            ],
+            None,
+            cfg,
+        );
+
+        let hits = idx.query("песочница", false, None, None, 10);
+        let by_loc: HashMap<&Locator, &SearchHit> = hits.iter().map(|h| (&h.locator, h)).collect();
+        assert_eq!(hits.len(), 4);
+        // Exact > Stem > Synonym strictly preserved (no exact-shadowing!).
+        assert!(
+            by_loc[&l_exact].score > by_loc[&l_stem].score,
+            "exact ({}) must beat stem ({})",
+            by_loc[&l_exact].score,
+            by_loc[&l_stem].score
+        );
+        assert!(
+            by_loc[&l_stem].score > by_loc[&l_syn].score,
+            "stem ({}) must beat synonym ({})",
+            by_loc[&l_stem].score,
+            by_loc[&l_syn].score
+        );
+        // 5 inflections in l_multi count as matched_terms == 1 (never inflates COVERAGE).
+        assert_eq!(by_loc[&l_multi].matched_terms, 1);
+        assert_eq!(by_loc[&l_exact].matched_terms, 1);
+    }
+
+    #[test]
+    fn t4_sem09_exact_locator_symbol_and_stemming_false_bypass_expansion() {
+        let l_plural = Locator::new("vault", "plural.md").unwrap();
+        let l_stem = Locator::new("vault", "stem.md").unwrap();
+        let l_syn = Locator::new("vault", "syn.md").unwrap();
+        let l_sym = Locator::new("vault", "sym.md").unwrap();
+        let l_sym_stem = Locator::new("vault", "sym-stem.md").unwrap();
+
+        let synonyms = SynonymTable::from_groups(
+            vec![
+                vec!["capsule".into(), "pod".into()],
+                vec!["SearchWeights".into(), "FieldBias".into()],
+            ],
+            DEFAULT_SYNONYM_WEIGHT,
+        )
+        .unwrap();
+
+        let mut idx = SearchIndex::build_rich_with_config(
+            [
+                SearchDocInput {
+                    locator: l_plural.clone(),
+                    body: "capsule design note",
+                    description: "",
+                    keywords: "",
+                    search_questions: "",
+                    freshness: FreshnessMeta::default(),
+                },
+                SearchDocInput {
+                    locator: l_stem.clone(),
+                    body: "encapsulating caching behavior",
+                    description: "",
+                    keywords: "",
+                    search_questions: "",
+                    freshness: FreshnessMeta::default(),
+                },
+                SearchDocInput {
+                    locator: l_syn.clone(),
+                    body: "pod isolation note",
+                    description: "",
+                    keywords: "",
+                    search_questions: "",
+                    freshness: FreshnessMeta::default(),
+                },
+                SearchDocInput {
+                    locator: l_sym.clone(),
+                    body: "struct SearchWeights fields",
+                    description: "",
+                    keywords: "",
+                    search_questions: "",
+                    freshness: FreshnessMeta::default(),
+                },
+                SearchDocInput {
+                    locator: l_sym_stem.clone(),
+                    body: "FieldBias weights configuration",
+                    description: "",
+                    keywords: "",
+                    search_questions: "",
+                    freshness: FreshnessMeta::default(),
+                },
+            ],
+            None,
+            SearchConfig {
+                synonyms,
+                ..SearchConfig::default()
+            },
+        );
+
+        // SEM-09: exact == true rejects plurals, stems, AND synonyms!
+        assert!(idx.query("capsules", true, None, None, 10).is_empty());
+        assert!(idx.query("cache", true, None, None, 10).is_empty());
+        assert!(idx.query("pod", true, None, None, 10).len() == 1);
+        assert_eq!(idx.query("pod", true, None, None, 10)[0].locator, l_syn);
+
+        // QueryClass::Symbol (`SearchWeights`) bypasses synonyms & stemming.
+        let sym_hits = idx.query("SearchWeights", false, None, None, 10);
+        assert_eq!(sym_hits.len(), 1);
+        assert_eq!(sym_hits[0].locator, l_sym);
+
+        // QueryClass::Locator bypasses synonyms & stemming.
+        let loc_hits = idx.query("ops/capsules.md", false, None, None, 10);
+        assert!(
+            !loc_hits.iter().any(|h| h.locator == l_syn),
+            "locator query must never expand synonyms"
+        );
+
+        // `stemming: false` matches v0.6.6 behavior (exact-miss word_forms only, no derivational stem).
+        idx.set_stemming(false);
+        assert!(idx.query("cache", false, None, None, 10).is_empty());
+        let plural_hits = idx.query("capsules", false, None, None, 10);
+        assert!(plural_hits.iter().any(|h| h.locator == l_plural));
+    }
+
+    #[test]
+    fn t5_multiword_synonym_requires_all_peer_tokens_and_credits_covered_slots() {
+        let l_en = Locator::new("vault", "quantum-walk.md").unwrap();
+        let l_partial = Locator::new("vault", "walk-only.md").unwrap();
+        let synonyms = SynonymTable::from_groups(
+            vec![vec!["quantum walk".into(), "квантовое блуждание".into()]],
+            DEFAULT_SYNONYM_WEIGHT,
+        )
+        .unwrap();
+
+        let idx = SearchIndex::build_rich_with_config(
+            [
+                SearchDocInput {
+                    locator: l_en.clone(),
+                    body: "Discrete quantum walk on graphs converges quadratically.",
+                    description: "",
+                    keywords: "",
+                    search_questions: "",
+                    freshness: FreshnessMeta::default(),
+                },
+                SearchDocInput {
+                    locator: l_partial.clone(),
+                    body: "A simple random walk on trees.",
+                    description: "",
+                    keywords: "",
+                    search_questions: "",
+                    freshness: FreshnessMeta::default(),
+                },
+            ],
+            None,
+            SearchConfig {
+                synonyms,
+                ..SearchConfig::default()
+            },
+        );
+
+        // Inflected RU query fires multi-word EN peer and credits both query slots (matched_terms == 2).
+        let hits = idx.query("квантового блуждания", false, None, None, 10);
+        assert_eq!(hits.len(), 1, "partial single-word doc must NOT match");
+        assert_eq!(hits[0].locator, l_en);
+        assert_eq!(hits[0].matched_terms, 2);
+    }
+
+    #[test]
+    fn t6_incremental_upsert_remove_compaction_parity_and_docmask_isolation() {
+        let pub_a = Locator::new("public", "a.md").unwrap();
+        let pub_b = Locator::new("public", "b.md").unwrap();
+        let pub_old = Locator::new("public", "old.md").unwrap();
+        let secret = Locator::new("secret", "hidden.md").unwrap();
+
+        let synonyms = SynonymTable::from_groups(
+            vec![vec!["песочница".into(), "sandbox".into()]],
+            DEFAULT_SYNONYM_WEIGHT,
+        )
+        .unwrap();
+        let cfg = SearchConfig {
+            synonyms,
+            ..SearchConfig::default()
+        };
+
+        let mut inc = SearchIndex::build_rich_with_config(
+            [
+                SearchDocInput {
+                    locator: pub_old.clone(),
+                    body: "старая песочницей заметка",
+                    description: "",
+                    keywords: "",
+                    search_questions: "",
+                    freshness: FreshnessMeta::default(),
+                },
+                SearchDocInput {
+                    locator: secret.clone(),
+                    body: "sandboxed песочницей secret note",
+                    description: "",
+                    keywords: "",
+                    search_questions: "",
+                    freshness: FreshnessMeta::default(),
+                },
+            ],
+            None,
+            cfg.clone(),
+        );
+        inc.upsert_rich_document(SearchDocInput {
+            locator: pub_a.clone(),
+            body: "изоляция в песочнице для агентов",
+            description: "",
+            keywords: "",
+            search_questions: "",
+            freshness: FreshnessMeta::default(),
+        });
+        inc.upsert_rich_document(SearchDocInput {
+            locator: pub_b.clone(),
+            body: "agent sandboxing isolation guide",
+            description: "",
+            keywords: "",
+            search_questions: "",
+            freshness: FreshnessMeta::default(),
+        });
+        inc.remove_document(&pub_old);
+
+        let rebuilt = SearchIndex::build_rich_with_config(
+            [
+                SearchDocInput {
+                    locator: pub_a.clone(),
+                    body: "изоляция в песочнице для агентов",
+                    description: "",
+                    keywords: "",
+                    search_questions: "",
+                    freshness: FreshnessMeta::default(),
+                },
+                SearchDocInput {
+                    locator: pub_b.clone(),
+                    body: "agent sandboxing isolation guide",
+                    description: "",
+                    keywords: "",
+                    search_questions: "",
+                    freshness: FreshnessMeta::default(),
+                },
+                SearchDocInput {
+                    locator: secret.clone(),
+                    body: "sandboxed песочницей secret note",
+                    description: "",
+                    keywords: "",
+                    search_questions: "",
+                    freshness: FreshnessMeta::default(),
+                },
+            ],
+            None,
+            cfg,
+        );
+
+        for q in ["песочница", "sandbox", "изоляция"] {
+            let lhs = inc.query(q, false, None, Some("public"), 10);
+            let rhs = rebuilt.query(q, false, None, Some("public"), 10);
+            assert_eq!(lhs.len(), rhs.len(), "query '{q}' len mismatch");
+            assert!(
+                lhs.iter().all(|h| h.locator.repo == "public"),
+                "Rule #18 DocMask must strictly isolate stemmed & synonym hits"
+            );
+            for (l, r) in lhs.iter().zip(rhs.iter()) {
+                assert_eq!(l.locator, r.locator);
+                assert_eq!(l.matched_terms, r.matched_terms);
+                assert!(
+                    (l.score - r.score).abs() < 1e-12,
+                    "query '{q}' incremental drift: {} vs {}",
+                    l.score,
+                    r.score
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn b1_max_stem_siblings_enforces_docmask_before_cap_and_canonical_term_order() {
+        // 40 distinct RU surface forms all collapsing to stem `квантов` inside revoked repo
+        // `"aaa_secret"` (which sorts alphabetically before `"public"`).
+        const REVOKED_FORMS: &[&str] = &[
+            "квантова",
+            "квантову",
+            "квантовы",
+            "квантови",
+            "квантово",
+            "квантове",
+            "квантовя",
+            "квантовю",
+            "квантовь",
+            "квантовой",
+            "квантовей",
+            "квантовую",
+            "квантовюю",
+            "квантовою",
+            "квантовею",
+            "квантовая",
+            "квантовяя",
+            "квантовее",
+            "квантовые",
+            "квантовие",
+            "квантовый",
+            "квантовий",
+            "квантовем",
+            "квантовим",
+            "квантовым",
+            "квантовом",
+            "квантових",
+            "квантовых",
+            "квантовему",
+            "квантовому",
+            "квантовего",
+            "квантовими",
+            "квантовыми",
+            "квантовами",
+            "квантовями",
+            "квантовиями",
+            "квантовах",
+            "квантовях",
+            "квантовам",
+            "квантовов",
+        ];
+        assert!(REVOKED_FORMS.len() > MAX_STEM_SIBLINGS);
+        for &f in REVOKED_FORMS {
+            assert_eq!(stem::stem_key(f).as_deref(), Some("квантов"), "form {f}");
+        }
+        let secret_body = REVOKED_FORMS.join(" ");
+        let secret_loc = Locator::new("aaa_secret", "flood.md").unwrap();
+        let pub_loc = Locator::new("public", "note.md").unwrap();
+        let synonyms = SynonymTable::from_groups(
+            vec![vec!["quantum".into(), "квантовое".into()]],
+            DEFAULT_SYNONYM_WEIGHT,
+        )
+        .unwrap();
+        let cfg = SearchConfig {
+            synonyms,
+            ..SearchConfig::default()
+        };
+
+        let with_secret = SearchIndex::build_rich_with_config(
+            [
+                SearchDocInput {
+                    locator: secret_loc.clone(),
+                    body: secret_body.as_str(),
+                    description: "",
+                    keywords: "",
+                    search_questions: "",
+                    freshness: FreshnessMeta::default(),
+                },
+                SearchDocInput {
+                    locator: pub_loc.clone(),
+                    body: "квантового ускорения алгоритмов",
+                    description: "",
+                    keywords: "",
+                    search_questions: "",
+                    freshness: FreshnessMeta::default(),
+                },
+            ],
+            None,
+            cfg.clone(),
+        );
+        // Incremental insertion in opposite order (public first, then secret) must produce
+        // identical results to sorted full rebuild.
+        let mut inc = SearchIndex::build_rich_with_config(
+            [SearchDocInput {
+                locator: pub_loc.clone(),
+                body: "квантового ускорения алгоритмов",
+                description: "",
+                keywords: "",
+                search_questions: "",
+                freshness: FreshnessMeta::default(),
+            }],
+            None,
+            cfg,
+        );
+        inc.upsert_rich_document(SearchDocInput {
+            locator: secret_loc,
+            body: secret_body.as_str(),
+            description: "",
+            keywords: "",
+            search_questions: "",
+            freshness: FreshnessMeta::default(),
+        });
+
+        // Both Pass A (stem query `квантовое`) and Pass B (synonym peer stem `quantum`) MUST
+        // deliver `"public"`'s hit without starvation from `"aaa_secret"`'s 40 masked siblings.
+        for q in ["квантовое", "quantum"] {
+            let h_full = with_secret.query(q, false, None, Some("public"), 5);
+            let h_inc = inc.query(q, false, None, Some("public"), 5);
+            assert_eq!(h_full.len(), 1, "Pass A/B starved under DocMask for '{q}'");
+            assert_eq!(h_full[0].locator, pub_loc);
+            assert_eq!(h_inc.len(), 1);
+            assert_eq!(h_inc[0].locator, pub_loc);
+            assert!(
+                (h_full[0].score - h_inc[0].score).abs() < 1e-12,
+                "arrival-order drift for '{q}': {} vs {}",
+                h_full[0].score,
+                h_inc[0].score
+            );
+        }
+    }
+
+    #[test]
+    fn nb1_legacy_word_forms_never_rewrites_affirmative_to_negation_when_stemming_false() {
+        let neg_doc = Locator::new("vault", "neg.md").unwrap();
+        let cap_doc = Locator::new("vault", "cap.md").unwrap();
+        let idx = SearchIndex::build_rich_with_config(
+            [
+                SearchDocInput {
+                    locator: neg_doc,
+                    body: "do not enable insecure mode",
+                    description: "",
+                    keywords: "",
+                    search_questions: "",
+                    freshness: FreshnessMeta::default(),
+                },
+                SearchDocInput {
+                    locator: cap_doc.clone(),
+                    body: "capsule isolation overview",
+                    description: "",
+                    keywords: "",
+                    search_questions: "",
+                    freshness: FreshnessMeta::default(),
+                },
+            ],
+            None,
+            SearchConfig {
+                stemming: false,
+                ..SearchConfig::default()
+            },
+        );
+        // `word_forms("notes")` must NEVER rewrite `"notes"` -> `"not"`.
+        assert!(
+            idx.query("notes", false, None, None, 5).is_empty(),
+            "legacy word_forms must never rewrite 'notes' to negation token 'not'"
+        );
+        // Legitimate plural folding still works when stemming is disabled.
+        let cap_hits = idx.query("capsules", false, None, None, 5);
+        assert_eq!(cap_hits.len(), 1);
+        assert_eq!(cap_hits[0].locator, cap_doc);
     }
 }

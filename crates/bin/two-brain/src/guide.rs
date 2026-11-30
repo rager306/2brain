@@ -8,12 +8,12 @@ const TOPIC_SEARCH: &str = r#"# 2brain Guide: Search & Retrieval (SEM-09)
 
 - Use `tb_search` for ranked multi-term and conceptual recall:
   4-field sparse-safe BM25 (`body 1.0`, `description 3.0`, `keywords 2.2`, `search_questions 1.4`)
-  with `QueryClass` channel lifting and type-aware freshness decay (durable types never decay; transient notes use half-life).
+  with `QueryClass` channel lifting, conservative EN+RU stemming (`exact 1.0 > stem 0.85 > declarative synonym 0.45`, `SEM-48` negation-safe, bypassed on `exact`/`Locator`/`Symbol`), declarative `search.synonyms`, and type-aware freshness decay (durable types never decay; transient notes use half-life).
 - Use `tb_grep` for exact literal substrings, identifiers, file names, or error codes (supports `case_sensitive`, `limit`, `offset`).
 - Use `tb_context` (v2 kernel-seeded PPR + orthogonal slots + graded fidelity) with optional `strategy` (`v2`, `v2_cochange`, `baseline`), `criterion` (`2brain.criterion/v1`), `max_tokens`, and `if_none_match` ETag caching.
 - Record adaptive retrieval selections via `tb_record_feedback` (`--allow-cognitive`), and inspect/slice/grep cached full reads via `tb_response_ring`.
 - Optional resident flat-slab F16 static-embedding reranker & first-stage semantic recall (`--features hybrid-rerank`): pass `--hybrid-model <path>` (streaming binary `.tbvec` `TBVEC\x00\x01` via `tools/eval/export_model2vec.py` or legacy JSON) and optional `--semantic-recall` (`--recall-top-k`, `--recall-min-cos`, `--rrf-k`) to `2brain daemon start` or `2brain mcp --in-process` (with strict Rule #18 repo scoping, `SEM-48` negation guard, and 30m idle-TTL eviction).
-- Override BM25 weights and freshness half-life in `workspace.yaml` (priority 1) or `.2brain/repo.yaml` under `search.weights` and `search.freshness`.
+- Override BM25 weights, freshness half-life, stemming (`search.stemming`), and declarative synonyms (`search.synonym_weight`, `search.synonyms`) in `workspace.yaml` (priority 1) or `.2brain/repo.yaml` under `search:`.
 - Pass `max_bytes` or `max_tokens` to MCP tools to cap response size with graceful degradation, or launch MCP with `--tools facade` for 2–4 compact routers.
 "#;
 
@@ -70,8 +70,8 @@ const TOPIC_WORKFLOWS: &str = r#"# 2brain Guide: Durable Workflows (D08/D09/D10/
 
 - Orient in ~500 tokens at session start (surfaces top 3 active `correction.open` notes + open `finding.open` count when present; supports `--repo` for Rule #18 isolation):
   `2brain wakeup <ws> [--repo <slug>] --max-tokens 500` (MCP: `tb_wakeup` under `--allow-cognitive`).
-- Inspect exact CLI `--json` output contracts before scripting:
-  `2brain schema [command] [--json]` (`2brain.cli-schema/v1`).
+- Inspect exact CLI `--json` output contracts (or compact `path (kind)` lines) before scripting:
+  `2brain schema [command] [--json | --fields]` (`2brain.cli-schema/v1`).
 - Persist cross-client task handoffs with CAS revisions and completion guards (cannot mark `completed` with unchecked steps or unresolved pending operations):
   `2brain task create|show|checkpoint|list` (MCP under `--allow-workflows`: `tb_task_checkpoint`, `tb_task_resume`, `tb_task_list`).
 - Evaluate the next bounded `InvestigationSession` step with content-bound `source_generation`:
@@ -88,8 +88,8 @@ const TOPIC_EVAL: &str = r#"# 2brain Guide: G5 Paired Evaluation & Semantic Suit
   `2brain experiment evaluate-arm <input.json> --json`
 - Verified experience lesson promotion (`U13`):
   `2brain experiment evaluate-lesson <input.json> --baseline-grant read --json`
-- Offline ranker weight/freshness replay (`2brain.ranker-replay/v1`, Kendall tau / NDCG / MRR / Ratio12, synchronized G5 verdict & advisory action):
-  `2brain experiment replay-ranker <ws> --suite <suite.json> --json`
+- Offline ranker replay (`2brain.ranker-replay/v1`, Kendall tau / NDCG / MRR / Ratio12, synchronized G5 verdict & advisory action; supports `--candidate-weights`, `--candidate-freshness`, `--synonyms <yaml|json>`, `--candidate-synonym-weight`, and `--candidate-stemming <bool>`):
+  `2brain experiment replay-ranker <ws> --suite <suite.json> [--synonyms <syn.yaml>] --json`
 - Paired `tb_context` v2 vs baseline evaluation with null-graph Z-score control:
   `2brain experiment context-eval <ws> --suite <suite.json> --json`
 - Optional flat-slab F16 hybrid reranker & first-stage semantic recall paired evaluation (`--features hybrid-rerank`, streaming `.tbvec` or legacy JSON, computes MRR & NDCG, supports `--repo`, `--auto-alpha`, and `--semantic-recall` / `--recall-top-k` / `--recall-min-cos` / `--rrf-k`):

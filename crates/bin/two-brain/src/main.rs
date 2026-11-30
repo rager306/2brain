@@ -59,8 +59,11 @@ enum Command {
         /// Optional command name (e.g. `doctor`, `health`, `experiment replay-ranker`).
         command: Vec<String>,
         /// Emit machine-readable JSON output (`2brain.cli-schema/v1`).
-        #[arg(long = "json")]
+        #[arg(long = "json", conflicts_with = "fields")]
         json: bool,
+        /// Emit compact `path (kind)` field lines with zero JSON boilerplate.
+        #[arg(long = "fields", conflicts_with = "json")]
+        fields: bool,
     },
     /// Emit a deterministic ~500-token Markdown digest of a workspace (scale, active governance, top communities, hubs, diagnostics).
     Wakeup {
@@ -770,6 +773,15 @@ enum ExperimentCommand {
         /// Optional JSON file overriding candidate freshness policy (`{transient_half_life_days, min_transient_time_factor}`).
         #[arg(long = "candidate-freshness")]
         candidate_freshness: Option<PathBuf>,
+        /// Optional YAML or JSON file overriding candidate declarative synonym groups (`[[term, ...]]`, `{synonyms: [...]}`, or `{search: {synonyms: [...]}}`).
+        #[arg(long = "candidate-synonyms", alias = "synonyms")]
+        candidate_synonyms: Option<PathBuf>,
+        /// Optional candidate synonym match weight in `(0.0, 1.0]` (default: workspace or `0.45`).
+        #[arg(long = "candidate-synonym-weight")]
+        candidate_synonym_weight: Option<f64>,
+        /// Optional candidate EN+RU conservative stemming toggle (`true` or `false`).
+        #[arg(long = "candidate-stemming")]
+        candidate_stemming: Option<bool>,
         /// Optional member repository filter (Rule #18 isolation).
         #[arg(long = "repo")]
         repo: Option<String>,
@@ -842,8 +854,12 @@ fn main() {
                 }
             }
         }
-        Command::Schema { command, json } => {
-            schema_cmd::run_schema_command(&Cli::command(), &command, json);
+        Command::Schema {
+            command,
+            json,
+            fields,
+        } => {
+            schema_cmd::run_schema_command(&Cli::command(), &command, json, fields);
         }
         Command::Wakeup {
             path,
@@ -3318,6 +3334,9 @@ fn run_experiment_command(command: ExperimentCommand) {
             tasks,
             candidate_weights,
             candidate_freshness,
+            candidate_synonyms,
+            candidate_synonym_weight,
+            candidate_stemming,
             repo,
             as_of,
             k,
@@ -3329,6 +3348,9 @@ fn run_experiment_command(command: ExperimentCommand) {
             tasks_path: &tasks,
             candidate_weights_path: candidate_weights.as_deref(),
             candidate_freshness_path: candidate_freshness.as_deref(),
+            candidate_synonyms_path: candidate_synonyms.as_deref(),
+            candidate_synonym_weight,
+            candidate_stemming,
             repo: repo.as_deref(),
             as_of: as_of.as_deref(),
             k,
@@ -3573,12 +3595,114 @@ struct ReplayRankerArgs<'a> {
     tasks_path: &'a std::path::Path,
     candidate_weights_path: Option<&'a std::path::Path>,
     candidate_freshness_path: Option<&'a std::path::Path>,
+    candidate_synonyms_path: Option<&'a std::path::Path>,
+    candidate_synonym_weight: Option<f64>,
+    candidate_stemming: Option<bool>,
     repo: Option<&'a str>,
     as_of: Option<&'a str>,
     k: usize,
     min_should_match: Option<usize>,
     ratio12_threshold: f64,
     as_json: bool,
+}
+
+fn parse_candidate_synonyms_yaml_or_json(
+    raw: &str,
+) -> Result<(Vec<Vec<String>>, Option<f64>), String> {
+    use saphyr::{LoadableYamlNode, Scalar, Yaml};
+
+    let docs = Yaml::load_from_str(raw)
+        .map_err(|err| format!("failed to parse --candidate-synonyms YAML/JSON: {err}"))?;
+    let first = docs
+        .into_iter()
+        .next()
+        .ok_or_else(|| "empty --candidate-synonyms file".to_owned())?;
+
+    let parse_f64 = |val: &Yaml<'_>| -> Result<f64, String> {
+        let num = match val {
+            Yaml::Value(Scalar::FloatingPoint(f)) => f.into_inner(),
+            Yaml::Value(Scalar::Integer(i)) => *i as f64,
+            Yaml::Value(Scalar::String(s)) => s
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| format!("invalid synonym_weight '{s}'"))?,
+            _ => return Err("synonym_weight must be a finite number in (0.0, 1.0]".to_owned()),
+        };
+        if !num.is_finite() || num <= 0.0 || num > 1.0 {
+            return Err(format!(
+                "invalid synonym_weight '{num}' (must be finite in (0.0, 1.0])"
+            ));
+        }
+        Ok(num)
+    };
+
+    let parse_groups = |val: &Yaml<'_>| -> Result<Vec<Vec<String>>, String> {
+        let Yaml::Sequence(groups_seq) = val else {
+            return Err("synonyms must be a list of string lists".to_owned());
+        };
+        let mut out = Vec::with_capacity(groups_seq.len());
+        for (g_idx, g_val) in groups_seq.iter().enumerate() {
+            let Yaml::Sequence(terms_seq) = g_val else {
+                return Err(format!("synonym group #{g_idx} must be a list of strings"));
+            };
+            let mut terms = Vec::with_capacity(terms_seq.len());
+            for t_val in terms_seq {
+                let Yaml::Value(Scalar::String(s)) = t_val else {
+                    return Err(format!(
+                        "synonym group #{g_idx} contains a non-string entry"
+                    ));
+                };
+                terms.push(s.to_string());
+            }
+            out.push(terms);
+        }
+        Ok(out)
+    };
+
+    match &first {
+        Yaml::Sequence(_) => Ok((parse_groups(&first)?, None)),
+        Yaml::Mapping(root) => {
+            // Support either `{synonyms: [...], synonym_weight?: ...}` OR `{search: {synonyms: [...], synonym_weight?: ...}}`.
+            let target_map = if let Some((_, search_node)) = root
+                .iter()
+                .find(|(k, _)| matches!(k, Yaml::Value(Scalar::String(s)) if s == "search"))
+            {
+                let Yaml::Mapping(sm) = search_node else {
+                    return Err("search section in --candidate-synonyms must be a mapping".to_owned());
+                };
+                sm
+            } else {
+                root
+            };
+
+            let mut groups: Option<Vec<Vec<String>>> = None;
+            let mut weight: Option<f64> = None;
+            for (k, v) in target_map {
+                let Yaml::Value(Scalar::String(key)) = k else {
+                    return Err("non-string key in --candidate-synonyms mapping".to_owned());
+                };
+                match key.as_ref() {
+                    "synonyms" => groups = Some(parse_groups(v)?),
+                    "synonym_weight" => weight = Some(parse_f64(v)?),
+                    "weights" | "freshness" | "stemming" => {
+                        // Allow passing a full `search:` YAML snippet while ignoring non-synonym sections.
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown key '{other}' in --candidate-synonyms file (expected 'synonyms' or 'synonym_weight')"
+                        ));
+                    }
+                }
+            }
+            let groups = groups
+                .ok_or_else(|| "--candidate-synonyms mapping missing 'synonyms' list".to_owned())?;
+            Ok((groups, weight))
+        }
+        _ => Err(
+            "--candidate-synonyms must be a YAML/JSON list of synonym groups or mapping containing 'synonyms'"
+                .to_owned(),
+        ),
+    }
 }
 
 fn run_replay_ranker(args: ReplayRankerArgs<'_>) {
@@ -3589,6 +3713,9 @@ fn run_replay_ranker(args: ReplayRankerArgs<'_>) {
         tasks_path,
         candidate_weights_path,
         candidate_freshness_path,
+        candidate_synonyms_path,
+        candidate_synonym_weight,
+        candidate_stemming,
         repo,
         as_of,
         k,
@@ -3619,6 +3746,12 @@ fn run_replay_ranker(args: ReplayRankerArgs<'_>) {
     }
     if !ratio12_threshold.is_finite() || ratio12_threshold <= 1.0 {
         eprintln!("error: --ratio12-threshold must be finite and > 1.0");
+        std::process::exit(2);
+    }
+    if let Some(w) = candidate_synonym_weight
+        && (!w.is_finite() || w <= 0.0 || w > 1.0)
+    {
+        eprintln!("error: --candidate-synonym-weight must be finite in (0.0, 1.0]");
         std::process::exit(2);
     }
     let ref_days = match as_of {
@@ -3717,6 +3850,37 @@ fn run_replay_ranker(args: ReplayRankerArgs<'_>) {
         patch
     });
 
+    // Load and strictly validate `--candidate-synonyms` BEFORE loading workspace (fail-closed exit 2).
+    let synonyms_patch: Option<(Vec<Vec<String>>, Option<f64>)> =
+        candidate_synonyms_path.map(|path| {
+            let raw = match read_regular_file_to_string_nofollow(
+                path,
+                MAX_CLI_JSON_BYTES,
+                "candidate synonyms",
+            ) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(2);
+                }
+            };
+            let (groups, file_weight) = match parse_candidate_synonyms_yaml_or_json(&raw) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(2);
+                }
+            };
+            let check_weight = candidate_synonym_weight
+                .or(file_weight)
+                .unwrap_or(tb_search::DEFAULT_SYNONYM_WEIGHT);
+            if let Err(err) = tb_search::SynonymTable::from_groups(groups.clone(), check_weight) {
+                eprintln!("error validating --candidate-synonyms: {err}");
+                std::process::exit(2);
+            }
+            (groups, file_weight)
+        });
+
     let (_, snap) = match tb_fs_git::load_snapshot(workspace) {
         Ok(pair) => pair,
         Err(err) => {
@@ -3731,8 +3895,12 @@ fn run_replay_ranker(args: ReplayRankerArgs<'_>) {
         std::process::exit(2);
     }
 
-    let base_weights = snap.search.weights();
-    let base_freshness = snap.search.freshness_policy();
+    let base_search_cfg = snap.search.config();
+    let base_weights = base_search_cfg.weights;
+    let base_freshness = base_search_cfg.freshness;
+    let base_stemming = base_search_cfg.stemming;
+    let base_synonym_weight = base_search_cfg.synonym_weight;
+    let base_synonyms_raw = base_search_cfg.synonyms.raw_groups().to_vec();
 
     let mut cand_weights = base_weights;
     if let Some(patch) = weights_patch {
@@ -3760,6 +3928,29 @@ fn run_replay_ranker(args: ReplayRankerArgs<'_>) {
         }
     }
 
+    let cand_stemming = candidate_stemming.unwrap_or(base_stemming);
+    let (cand_synonyms_raw, cand_synonym_weight) = match synonyms_patch {
+        Some((groups, file_weight)) => (
+            groups,
+            candidate_synonym_weight
+                .or(file_weight)
+                .unwrap_or(base_synonym_weight),
+        ),
+        None => (
+            base_synonyms_raw.clone(),
+            candidate_synonym_weight.unwrap_or(base_synonym_weight),
+        ),
+    };
+    let cand_synonym_table =
+        match tb_search::SynonymTable::from_groups(cand_synonyms_raw, cand_synonym_weight) {
+            Ok(tbl) => tbl,
+            Err(err) => {
+                eprintln!("error building candidate synonym table: {err}");
+                std::process::exit(2);
+            }
+        };
+    let cand_synonyms_normalized = cand_synonym_table.raw_groups().to_vec();
+
     let effective_ref_days = ref_days.or_else(|| snap.search.default_reference_days());
     let enrich_buf: Vec<(&tb_contracts::Locator, &tb_app::IndexedFile, String, String)> = snap
         .files
@@ -3769,7 +3960,14 @@ fn run_replay_ranker(args: ReplayRankerArgs<'_>) {
             (loc, file, kw, sq)
         })
         .collect();
-    let mut cand_index = tb_search::SearchIndex::build_rich_with_weights(
+    let cand_search_cfg = tb_search::SearchConfig {
+        weights: cand_weights,
+        freshness: cand_freshness,
+        stemming: cand_stemming,
+        synonym_weight: cand_synonym_weight,
+        synonyms: cand_synonym_table,
+    };
+    let cand_index = tb_search::SearchIndex::build_rich_with_config(
         enrich_buf
             .iter()
             .map(|(loc, file, kw, sq)| tb_search::SearchDocInput {
@@ -3781,9 +3979,8 @@ fn run_replay_ranker(args: ReplayRankerArgs<'_>) {
                 freshness: tb_app::search_doc::extract_freshness_meta(file),
             }),
         effective_ref_days,
-        cand_weights,
+        cand_search_cfg,
     );
-    cand_index.set_freshness_policy(cand_freshness);
 
     let fetch_limit = k.max(2);
     let mut replay_tasks = Vec::with_capacity(parsed_suite.tasks.len());
@@ -3857,10 +4054,16 @@ fn run_replay_ranker(args: ReplayRankerArgs<'_>) {
         baseline_config: tb_cognition::RankerConfigSnapshot {
             weights: base_weights,
             freshness: base_freshness,
+            stemming: base_stemming,
+            synonym_weight: base_synonym_weight,
+            synonyms: base_synonyms_raw,
         },
         candidate_config: tb_cognition::RankerConfigSnapshot {
             weights: cand_weights,
             freshness: cand_freshness,
+            stemming: cand_stemming,
+            synonym_weight: cand_synonym_weight,
+            synonyms: cand_synonyms_normalized,
         },
     };
     let report = tb_cognition::evaluate_ranker_replay(&cfg, &replay_tasks);

@@ -286,6 +286,15 @@ fn save_cache_atomic(path: &Path, cache: &EnrichmentCache) -> Result<(), String>
     write_file_atomic_nofollow(path, cache.to_jsonl().as_bytes())
 }
 
+fn validate_repo_or_exit(snap: &tb_app::VaultSnapshot, repo: Option<&str>) {
+    if let Some(r) = repo
+        && !snap.members.contains_key(r)
+    {
+        eprintln!("error: unknown --repo '{r}' in workspace");
+        std::process::exit(2);
+    }
+}
+
 pub fn run_enrich_command(command: EnrichCommand) {
     match command {
         EnrichCommand::Plan {
@@ -304,6 +313,7 @@ pub fn run_enrich_command(command: EnrichCommand) {
             let exclude_prefixes =
                 resolve_exclude_prefixes_or_exit(&exclude_prefix, include_templates);
             let (_, snap) = load_workspace_or_exit(&workspace);
+            validate_repo_or_exit(&snap, repo.as_deref());
             let loaded_cache = load_cache(&cache).unwrap_or_else(|e| {
                 eprintln!("error: {e}");
                 std::process::exit(1);
@@ -368,6 +378,7 @@ pub fn run_enrich_command(command: EnrichCommand) {
             let exclude_prefixes =
                 resolve_exclude_prefixes_or_exit(&exclude_prefix, include_templates);
             let (_, snap) = load_workspace_or_exit(&workspace);
+            validate_repo_or_exit(&snap, repo.as_deref());
             let mut loaded_cache = load_cache(&cache).unwrap_or_else(|e| {
                 eprintln!("error: {e}");
                 std::process::exit(1);
@@ -475,6 +486,7 @@ pub fn run_enrich_command(command: EnrichCommand) {
                 std::process::exit(1);
             });
             let (store, snap) = load_workspace_or_exit(&canonical);
+            validate_repo_or_exit(&snap, repo.as_deref());
             let loaded_cache = load_cache(&cache).unwrap_or_else(|e| {
                 eprintln!("error: {e}");
                 std::process::exit(1);
@@ -562,6 +574,10 @@ pub fn run_enrich_command(command: EnrichCommand) {
             min_should_match,
             json: as_json,
         } => {
+            if top_k == 0 {
+                eprintln!("error: --top-k must be >= 1");
+                std::process::exit(2);
+            }
             let exclude_prefixes =
                 resolve_exclude_prefixes_or_exit(&exclude_prefix, include_templates);
             let suite_raw = crate::read_regular_file_to_string_nofollow(
@@ -578,12 +594,7 @@ pub fn run_enrich_command(command: EnrichCommand) {
                 std::process::exit(2);
             });
             let (_, snap) = load_workspace_or_exit(&workspace);
-            if let Some(r) = repo.as_deref()
-                && !snap.members.contains_key(r)
-            {
-                eprintln!("error: unknown --repo '{r}' in workspace");
-                std::process::exit(2);
-            }
+            validate_repo_or_exit(&snap, repo.as_deref());
             let loaded_cache = load_cache(&cache).unwrap_or_else(|e| {
                 eprintln!("error: {e}");
                 std::process::exit(1);
@@ -600,7 +611,7 @@ pub fn run_enrich_command(command: EnrichCommand) {
                     keywords_only,
                 },
             );
-            let k = top_k.max(1);
+            let k = top_k;
             let mut outcomes = Vec::with_capacity(parsed_suite.tasks.len());
             for task in &parsed_suite.tasks {
                 let base_hits =

@@ -236,9 +236,127 @@ def _open_cache_append_nofollow(cache_path: Path):
     return os.fdopen(fd, "r+b")
 
 
+def _read_regular_text_nofollow(path: Path, max_bytes: int = 1024 * 1024) -> str:
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    fd = os.open(str(path), flags)
+    fd_owned = True
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"path is not a regular file: {path}")
+        if st.st_size > max_bytes:
+            raise OSError(f"file exceeds {max_bytes} bytes: {path}")
+        fd_owned = False
+        with os.fdopen(fd, "rb") as fh:
+            raw = fh.read(max_bytes + 1)
+    except Exception:
+        if fd_owned:
+            os.close(fd)
+        raise
+    if len(raw) > max_bytes:
+        raise OSError(f"file exceeds {max_bytes} bytes: {path}")
+    text = raw.decode("utf-8")
+    if not text.strip():
+        raise ValueError(f"prompt file is empty or whitespace-only: {path}")
+    return text
+
+
+def _normalize_segment_prefix(raw: str) -> str | None:
+    cleaned = raw.strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    cleaned = cleaned.strip("/")
+    if not cleaned or cleaned == ".":
+        return None
+    return cleaned
+
+
+def _matches_segment_prefix(note_path: str, prefixes: list[str]) -> bool:
+    norm = note_path.strip().replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    norm = norm.lstrip("/")
+    for raw in prefixes:
+        pref = _normalize_segment_prefix(raw)
+        if pref is None:
+            continue
+        if norm == pref or norm.startswith(pref + "/"):
+            return True
+    return False
+
+
+def run_selftest() -> int:
+    # 1. JSON extraction from raw, fenced, and prose-wrapped outputs.
+    raw_obj = _extract_json_object('{"keywords": ["a", "b"], "search_questions": ["Q1?"]}', "a.md")
+    kws, qs = _parse_enrichment_fields(raw_obj, "a.md")
+    assert kws == ["a", "b"] and qs == ["Q1?"], (kws, qs)
+
+    fenced = '```json\n{"keywords": ["k1"], "search_questions": ["q1?"]}\n```'
+    assert _parse_enrichment_fields(_extract_json_object(fenced, "b.md"), "b.md") == (["k1"], ["q1?"])
+
+    wrapped = 'Sure! Here is JSON: {"keywords": ["k2"], "search_questions": ["q2?"]} done.'
+    assert _parse_enrichment_fields(_extract_json_object(wrapped, "c.md"), "c.md") == (["k2"], ["q2?"])
+
+    # 2. Segment-boundary `--path-prefix` matching (never raw substring starts-with).
+    assert _matches_segment_prefix("ops/runbook.md", ["ops/"])
+    assert _matches_segment_prefix("./ops/sub/a.md", ["ops"])
+    assert not _matches_segment_prefix("ops-archive/a.md", ["ops"])
+    assert not _matches_segment_prefix("templates-extra/a.md", ["templates/"])
+
+    # 3. Single-FD O_NOFOLLOW symlink refusal on `--system-prompt-file` and cache append.
+    with tempfile.TemporaryDirectory(prefix="2brain-enrich-selftest-") as td:
+        root = Path(td)
+        real_prompt = root / "prompt.txt"
+        real_prompt.write_text("Custom prompt", encoding="utf-8")
+        assert _read_regular_text_nofollow(real_prompt) == "Custom prompt"
+
+        sym_prompt = root / "prompt-link.txt"
+        sym_prompt.symlink_to(real_prompt)
+        try:
+            _read_regular_text_nofollow(sym_prompt)
+            raise AssertionError("expected symlink refusal on system prompt file")
+        except OSError:
+            pass
+
+        empty_prompt = root / "empty.txt"
+        empty_prompt.write_text("   \n\t  ", encoding="utf-8")
+        try:
+            _read_regular_text_nofollow(empty_prompt)
+            raise AssertionError("expected empty prompt file rejection")
+        except ValueError:
+            pass
+
+        bad_utf8 = root / "bad-utf8.txt"
+        bad_utf8.write_bytes(b"\xff\xfeinvalid")
+        try:
+            _read_regular_text_nofollow(bad_utf8)
+            raise AssertionError("expected invalid UTF-8 prompt file rejection")
+        except UnicodeDecodeError:
+            pass
+
+        real_cache = root / "cache.jsonl"
+        real_cache.write_text("", encoding="utf-8")
+        sym_cache = root / "cache-link.jsonl"
+        sym_cache.symlink_to(real_cache)
+        try:
+            with _open_cache_append_nofollow(sym_cache):
+                pass
+            raise AssertionError("expected symlink refusal on cache append")
+        except OSError:
+            pass
+
+    print("enrich_llm selftest ok: JSON extraction, segment-prefix boundary, and O_NOFOLLOW symlink refusal verified")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Offline 2brain note enrichment driver")
-    parser.add_argument("workspace", type=Path, help="Path to 2brain workspace")
+    parser.add_argument("workspace", nargs="?", type=Path, help="Path to 2brain workspace")
+    parser.add_argument("--selftest", action="store_true", help="Run built-in offline self-test and exit")
     parser.add_argument("--bin", default="2brain", help="Path to 2brain binary")
     parser.add_argument(
         "--cache",
@@ -313,6 +431,14 @@ def main() -> int:
         help="Base seconds for exponential retry backoff on transient LLM failures",
     )
     args = parser.parse_args()
+    if args.selftest:
+        return run_selftest()
+    if args.workspace is None:
+        print("error: workspace path is required (or pass --selftest)", file=sys.stderr)
+        return 2
+    if args.top_k < 1:
+        print("error: --top-k must be >= 1", file=sys.stderr)
+        return 2
     if args.max_items < 0:
         print("error: --max-items must be >= 0", file=sys.stderr)
         return 2
@@ -331,11 +457,18 @@ def main() -> int:
     if not args.model.strip() or not args.prompt_version.strip():
         print("error: --model and --prompt-version must be non-empty", file=sys.stderr)
         return 2
-    system_prompt = (
-        args.system_prompt_file.read_text(encoding="utf-8").strip()
-        if args.system_prompt_file is not None
-        else DEFAULT_SYSTEM_PROMPT
-    )
+    for raw_prefix in args.path_prefix:
+        if _normalize_segment_prefix(raw_prefix) is None:
+            print(f"error: invalid empty --path-prefix '{raw_prefix}'", file=sys.stderr)
+            return 2
+    if args.system_prompt_file is not None:
+        try:
+            system_prompt = _read_regular_text_nofollow(args.system_prompt_file).strip()
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            print(f"error reading --system-prompt-file: {exc}", file=sys.stderr)
+            return 2
+    else:
+        system_prompt = DEFAULT_SYSTEM_PROMPT
 
     cache_path = args.cache or (args.workspace / ".2brain" / "cache" / "enrichment.jsonl")
     cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -433,7 +566,7 @@ def main() -> int:
             scoped_items = [
                 i
                 for i in scoped_items
-                if any(str(i.get("path", "")).startswith(p) for p in args.path_prefix)
+                if _matches_segment_prefix(str(i.get("path", "")), args.path_prefix)
             ]
         scoped_cached = sum(1 for i in scoped_items if i["status"] == "cached")
         scoped_already = sum(1 for i in scoped_items if i["status"] == "already_enriched")
@@ -584,9 +717,11 @@ def main() -> int:
         verdict = arm_out["verdict"]
         print(
             f"[enrich] G5 evaluate-arm verdict={verdict} tasks={arm_out['task_count']} "
+            f"critical_regressions={arm_out.get('critical_regressions', 0)} "
             f"base_rate={arm_out['baseline_fulfillment_rate']} "
             f"cand_rate={arm_out['candidate_fulfillment_rate']} "
-            f"base_mrr={arm_out['baseline_mean_rank']} cand_mrr={arm_out['candidate_mean_rank']}"
+            f"base_mrr={arm_out['baseline_mean_rank']} cand_mrr={arm_out['candidate_mean_rank']} "
+            f"ndcg_delta={arm_out.get('ndcg_delta')}"
         )
         if args.apply and verdict != "promote_candidate":
             print(

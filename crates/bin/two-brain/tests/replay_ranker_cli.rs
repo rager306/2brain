@@ -182,3 +182,226 @@ fn replay_ranker_cli_validates_inputs_computes_ratio12_at_k1_and_never_mutates_c
         .unwrap();
     assert_eq!(bad_f_out.status.code(), Some(2));
 }
+
+#[test]
+fn t9_replay_ranker_cli_synonyms_and_stemming_g5_eval_and_fail_closed_validation() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    fs::create_dir_all(ws.join(".2brain")).unwrap();
+    fs::write(
+        ws.join(".2brain/repo.yaml"),
+        "name: vault\nrole: primary\ndeps: []\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("sandbox.md"),
+        "---\ndescription: Agent sandbox isolation guide\n---\n\n# Sandbox\n\nAgent sandboxing guide for isolated execution.\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("quantum.md"),
+        "---\ndescription: Quantum walk overview\n---\n\n# Quantum Walk\n\nDiscrete quantum walk on graphs converges quadratically.\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("filler.md"),
+        "---\ndescription: General operations overview\n---\n\n# Filler\n\nGeneral operations notes.\n",
+    )
+    .unwrap();
+
+    let suite_path = dir.path().join("ru-en-suite.json");
+    fs::write(
+        &suite_path,
+        r#"{
+  "experiment_id": "cli-synonyms-g5",
+  "rollback_ref": "git:HEAD",
+  "min_tasks": 2,
+  "min_families": 2,
+  "min_utility_gain": 0.0,
+  "max_token_overhead_ratio": 10.0,
+  "tasks": [
+    {
+      "task_id": "t1",
+      "family": "sandbox-ru",
+      "query": "изоляция в песочнице",
+      "expected_paths": ["sandbox.md"],
+      "forbidden_top1_paths": [],
+      "budget_cap_tokens": 2000
+    },
+    {
+      "task_id": "t2",
+      "family": "quantum-ru",
+      "query": "квантового блуждания",
+      "expected_paths": ["quantum.md"],
+      "forbidden_top1_paths": [],
+      "budget_cap_tokens": 2000
+    }
+  ]
+}"#,
+    )
+    .unwrap();
+
+    // 1. YAML synonyms file (`--synonyms` alias) runs paired G5 eval (NOT identity replay!) and emits YAML snippet.
+    let syn_yaml = dir.path().join("synonyms.yaml");
+    fs::write(
+        &syn_yaml,
+        "synonym_weight: 0.45\nsynonyms:\n  - [\"песочница\", \"sandbox\"]\n  - [\"изоляция\", \"isolation\"]\n  - [\"квантовое блуждание\", \"quantum walk\"]\n",
+    )
+    .unwrap();
+
+    let out = bin()
+        .args([
+            "experiment",
+            "replay-ranker",
+            ws.to_str().unwrap(),
+            "--tasks",
+            suite_path.to_str().unwrap(),
+            "--synonyms",
+            syn_yaml.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "replay-ranker --synonyms failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rep["g5_evaluation"]["verdict"], "promote_candidate");
+    assert_eq!(rep["recommendation"]["action"], "recommend_manual_update");
+    assert!(rep["summary"]["ndcg_delta"].as_f64().unwrap() > 0.5);
+    assert!(rep["summary"]["mrr_delta"].as_f64().unwrap() > 0.5);
+    let snippet = rep["recommendation"]["proposed_yaml_snippet"]
+        .as_str()
+        .unwrap();
+    assert!(snippet.contains("stemming: true"));
+    assert!(snippet.contains("synonym_weight: 0.4500"));
+    assert!(snippet.contains("песочница"));
+
+    // 2. JSON bare list + `--candidate-stemming false` is NOT an identity replay.
+    let syn_json = dir.path().join("synonyms.json");
+    fs::write(&syn_json, r#"[["песочница", "sandbox"]]"#).unwrap();
+    let stem_off = bin()
+        .args([
+            "experiment",
+            "replay-ranker",
+            ws.to_str().unwrap(),
+            "--tasks",
+            suite_path.to_str().unwrap(),
+            "--candidate-stemming",
+            "false",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(stem_off.status.success());
+    let stem_rep: Value = serde_json::from_slice(&stem_off.stdout).unwrap();
+    assert!(
+        !stem_rep["recommendation"]["rationale"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str().unwrap_or("").contains("identity replay")),
+        "toggling --candidate-stemming must not trigger identity replay"
+    );
+    assert!(
+        stem_rep["recommendation"]["proposed_yaml_snippet"]
+            .as_str()
+            .unwrap()
+            .contains("stemming: false")
+    );
+
+    // 3. Fail-closed exit 2 on symlinked `--synonyms`, SEM-48 negation group, and invalid weight.
+    let syn_link = dir.path().join("synonyms-link.yaml");
+    symlink(&syn_yaml, &syn_link).unwrap();
+    let sym_out = bin()
+        .args([
+            "experiment",
+            "replay-ranker",
+            ws.to_str().unwrap(),
+            "--tasks",
+            suite_path.to_str().unwrap(),
+            "--synonyms",
+            syn_link.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(sym_out.status.code(), Some(2));
+
+    let neg_syn = dir.path().join("neg-synonyms.yaml");
+    fs::write(&neg_syn, "synonyms:\n  - [\"allow\", \"not allow\"]\n").unwrap();
+    let neg_out = bin()
+        .args([
+            "experiment",
+            "replay-ranker",
+            ws.to_str().unwrap(),
+            "--tasks",
+            suite_path.to_str().unwrap(),
+            "--synonyms",
+            neg_syn.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(neg_out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&neg_out.stderr).contains("SEM-48"));
+
+    let bad_w_out = bin()
+        .args([
+            "experiment",
+            "replay-ranker",
+            ws.to_str().unwrap(),
+            "--tasks",
+            suite_path.to_str().unwrap(),
+            "--synonyms",
+            syn_json.to_str().unwrap(),
+            "--candidate-synonym-weight",
+            "1.5",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_w_out.status.code(), Some(2));
+
+    // 4. NB3 regression: padded/duplicate entries in `--synonyms` normalize via
+    //    `SynonymTable::raw_groups()` so matching workspace synonyms cleanly detect identity replay.
+    fs::write(
+        ws.join(".2brain/repo.yaml"),
+        "name: vault\nrole: primary\ndeps: []\nsearch:\n  synonyms:\n    - [\"песочница\", \"sandbox\"]\n",
+    )
+    .unwrap();
+    let padded_syn = dir.path().join("padded-synonyms.yaml");
+    fs::write(
+        &padded_syn,
+        "synonyms:\n  - [\"  песочница  \", \"sandbox\", \"SANDBOX\"]\n",
+    )
+    .unwrap();
+    let padded_out = bin()
+        .args([
+            "experiment",
+            "replay-ranker",
+            ws.to_str().unwrap(),
+            "--tasks",
+            suite_path.to_str().unwrap(),
+            "--synonyms",
+            padded_syn.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(padded_out.status.success());
+    let padded_rep: Value = serde_json::from_slice(&padded_out.stdout).unwrap();
+    assert!(
+        padded_rep["recommendation"]["rationale"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str().unwrap_or("").contains("identity replay")),
+        "normalized duplicate/padded synonyms matching baseline must trigger identity replay: {padded_rep}"
+    );
+    assert_eq!(
+        padded_rep["recommendation"]["candidate"]["synonyms"],
+        serde_json::json!([["песочница", "sandbox"]])
+    );
+}

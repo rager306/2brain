@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use tb_contracts::Locator;
-use tb_search::{FreshnessPolicy, SearchWeights};
+use tb_search::{DEFAULT_SYNONYM_WEIGHT, FreshnessPolicy, SearchWeights, SynonymTable};
 
 use crate::experiment::{
     ExperimentEvaluation, ExperimentPolicy, ExperimentVerdict, PairedTaskOutcome,
@@ -34,24 +34,61 @@ pub struct ReplayRankedItem {
     pub score: f64,
 }
 
-/// Immutable snapshot of BM25 field weights and freshness decay policy.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, Default)]
+fn default_stemming() -> bool {
+    true
+}
+
+fn default_synonym_weight() -> f64 {
+    DEFAULT_SYNONYM_WEIGHT
+}
+
+/// Immutable snapshot of BM25 field weights, freshness policy, stemming, and declarative synonyms.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RankerConfigSnapshot {
     pub weights: SearchWeights,
     pub freshness: FreshnessPolicy,
+    #[serde(default = "default_stemming")]
+    pub stemming: bool,
+    #[serde(default = "default_synonym_weight")]
+    pub synonym_weight: f64,
+    #[serde(default)]
+    pub synonyms: Vec<Vec<String>>,
+}
+
+impl Default for RankerConfigSnapshot {
+    fn default() -> Self {
+        Self {
+            weights: SearchWeights::default(),
+            freshness: FreshnessPolicy::default(),
+            stemming: true,
+            synonym_weight: DEFAULT_SYNONYM_WEIGHT,
+            synonyms: Vec::new(),
+        }
+    }
 }
 
 impl RankerConfigSnapshot {
     #[must_use]
-    pub fn sanitized(self) -> Self {
+    pub fn sanitized(&self) -> Self {
+        let synonym_weight = if self.synonym_weight.is_finite()
+            && self.synonym_weight > 0.0
+            && self.synonym_weight <= 1.0
+        {
+            self.synonym_weight
+        } else {
+            DEFAULT_SYNONYM_WEIGHT
+        };
         Self {
             weights: self.weights.sanitized(),
             freshness: self.freshness.sanitized(),
+            stemming: self.stemming,
+            synonym_weight,
+            synonyms: self.synonyms.clone(),
         }
     }
 
     #[must_use]
-    pub fn approx_eq(self, other: Self) -> bool {
+    pub fn approx_eq(&self, other: &Self) -> bool {
         let a = self.sanitized();
         let b = other.sanitized();
         (a.weights.body - b.weights.body).abs() <= 1e-12
@@ -62,6 +99,9 @@ impl RankerConfigSnapshot {
                 <= 1e-12
             && (a.freshness.min_transient_time_factor - b.freshness.min_transient_time_factor).abs()
                 <= 1e-12
+            && a.stemming == b.stemming
+            && (a.synonym_weight - b.synonym_weight).abs() <= 1e-12
+            && a.synonyms == b.synonyms
     }
 }
 
@@ -366,7 +406,7 @@ pub fn compute_ratio12(hits: &[ReplayRankedItem], threshold: f64) -> (Option<f64
     (Some(ratio), ratio < threshold)
 }
 
-fn validate_ranker_config(label: &str, cfg: RankerConfigSnapshot, errors: &mut Vec<String>) {
+fn validate_ranker_config(label: &str, cfg: &RankerConfigSnapshot, errors: &mut Vec<String>) {
     for (name, w) in [
         ("body", cfg.weights.body),
         ("description", cfg.weights.description),
@@ -391,13 +431,45 @@ fn validate_ranker_config(label: &str, cfg: RankerConfigSnapshot, errors: &mut V
             "invalid {label}.freshness.min_transient_time_factor ({floor}): must be finite in [0.01, 1.0]"
         ));
     }
+    if !cfg.synonym_weight.is_finite() || cfg.synonym_weight <= 0.0 || cfg.synonym_weight > 1.0 {
+        errors.push(format!(
+            "invalid {label}.synonym_weight ({}): must be finite in (0.0, 1.0]",
+            cfg.synonym_weight
+        ));
+    } else if !cfg.synonyms.is_empty()
+        && let Err(err) = SynonymTable::from_groups(cfg.synonyms.clone(), cfg.synonym_weight)
+    {
+        errors.push(format!("invalid {label}.synonyms: {err}"));
+    }
 }
 
-fn format_proposed_yaml(cfg: RankerConfigSnapshot) -> String {
+fn quote_yaml_scalar(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c == '\x7f' => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn format_proposed_yaml(cfg: &RankerConfigSnapshot) -> String {
     let clean = cfg.sanitized();
-    format!(
+    let mut out = format!(
         "# Advisory only — review G5 replay report before committing to workspace.yaml\n\
          search:\n\
+         \x20\x20stemming: {}\n\
          \x20\x20weights:\n\
          \x20\x20\x20\x20body: {:.4}\n\
          \x20\x20\x20\x20description: {:.4}\n\
@@ -406,13 +478,25 @@ fn format_proposed_yaml(cfg: RankerConfigSnapshot) -> String {
          \x20\x20freshness:\n\
          \x20\x20\x20\x20transient_half_life_days: {:.2}\n\
          \x20\x20\x20\x20min_transient_time_factor: {:.4}",
+        clean.stemming,
         clean.weights.body,
         clean.weights.description,
         clean.weights.keywords,
         clean.weights.search_questions,
         clean.freshness.transient_half_life_days,
         clean.freshness.min_transient_time_factor,
-    )
+    );
+    if !clean.synonyms.is_empty() || (clean.synonym_weight - DEFAULT_SYNONYM_WEIGHT).abs() > 1e-9 {
+        out.push_str(&format!("\n  synonym_weight: {:.4}", clean.synonym_weight));
+    }
+    if !clean.synonyms.is_empty() {
+        out.push_str("\n  synonyms:");
+        for group in &clean.synonyms {
+            let items: Vec<String> = group.iter().map(|s| quote_yaml_scalar(s)).collect();
+            out.push_str(&format!("\n    - [{}]", items.join(", ")));
+        }
+    }
+    out
 }
 
 /// Evaluate an offline ranker replay batch under the G5 paired gate and emit an advisory-only
@@ -442,12 +526,12 @@ pub fn evaluate_ranker_replay(
 
     validate_ranker_config(
         "baseline_config",
-        cfg.baseline_config,
+        &cfg.baseline_config,
         &mut validation_errors,
     );
     validate_ranker_config(
         "candidate_config",
-        cfg.candidate_config,
+        &cfg.candidate_config,
         &mut validation_errors,
     );
 
@@ -627,11 +711,11 @@ pub fn evaluate_ranker_replay(
         }
     }
 
-    let configs_identical = base_cfg.approx_eq(cand_cfg);
+    let configs_identical = base_cfg.approx_eq(&cand_cfg);
     let action = if has_validation_errors {
         AdvisoryAction::RetainBaseline
     } else if configs_identical {
-        let msg = "candidate SearchWeights/FreshnessPolicy match baseline (identity replay)";
+        let msg = "candidate SearchConfig matches baseline (identity replay)";
         if g5_evaluation.verdict != ExperimentVerdict::RetainBaseline {
             g5_evaluation.verdict = ExperimentVerdict::RetainBaseline;
             g5_evaluation.notes.push(msg.to_owned());
@@ -691,13 +775,14 @@ pub fn evaluate_ranker_replay(
         }
     };
 
+    let proposed_yaml_snippet = format_proposed_yaml(&cand_cfg);
     let recommendation = WeightRecommendation {
         advisory_only: true,
         auto_applied: false,
         action,
         baseline: base_cfg,
         candidate: cand_cfg,
-        proposed_yaml_snippet: format_proposed_yaml(cand_cfg),
+        proposed_yaml_snippet,
         rationale,
     };
 
@@ -788,7 +873,7 @@ mod tests {
     #[test]
     fn replay_promotes_advisory_update_when_g5_passes_and_never_auto_applies() {
         let base = RankerConfigSnapshot::default();
-        let mut cand = base;
+        let mut cand = base.clone();
         cand.weights.keywords = 3.0;
         let cfg = RankerReplayConfig {
             k: 5,
@@ -850,7 +935,7 @@ mod tests {
     #[test]
     fn replay_fails_closed_on_critical_violation_and_invalid_threshold() {
         let base = RankerConfigSnapshot::default();
-        let mut cand = base;
+        let mut cand = base.clone();
         cand.weights.description = 4.0;
 
         let tasks = vec![
@@ -884,8 +969,8 @@ mod tests {
             k: 5,
             ratio12_low_confidence_threshold: 1.25,
             policy: base_policy(),
-            baseline_config: base,
-            candidate_config: cand,
+            baseline_config: base.clone(),
+            candidate_config: cand.clone(),
         };
         let report = evaluate_ranker_replay(&cfg, &tasks);
         assert_eq!(
@@ -899,8 +984,8 @@ mod tests {
             k: 5,
             ratio12_low_confidence_threshold: f64::NAN,
             policy: base_policy(),
-            baseline_config: base,
-            candidate_config: cand,
+            baseline_config: base.clone(),
+            candidate_config: cand.clone(),
         };
         let clean_tasks = vec![
             ReplayTaskInput {
@@ -956,7 +1041,7 @@ mod tests {
 
         // Regression (B3): invalid candidate weight (NaN / negative), k=0, and non-finite hit
         // scores must fail closed to RetainBaseline.
-        let mut bad_cand = base;
+        let mut bad_cand = base.clone();
         bad_cand.weights.keywords = -1.0;
         let bad_weight_cfg = RankerReplayConfig {
             k: 5,
@@ -1018,7 +1103,7 @@ mod tests {
     #[test]
     fn replay_g5_verdict_matches_advisory_action_on_zero_lift_and_mrr_drop() {
         let base = RankerConfigSnapshot::default();
-        let mut cand = base;
+        let mut cand = base.clone();
         cand.weights.keywords = 2.8;
 
         // Even with relaxed policy flags, replay must keep g5_evaluation.verdict and
@@ -1031,8 +1116,8 @@ mod tests {
                 k: 5,
                 ratio12_low_confidence_threshold: 1.25,
                 policy: pol,
-                baseline_config: base,
-                candidate_config: cand,
+                baseline_config: base.clone(),
+                candidate_config: cand.clone(),
             };
 
             // (a) Tied tasks -> both RetainBaseline
@@ -1119,7 +1204,7 @@ mod tests {
             k: 5,
             ratio12_low_confidence_threshold: 1.25,
             policy: relaxed_pol,
-            baseline_config: base,
+            baseline_config: base.clone(),
             candidate_config: base,
         };
         let empty_id = evaluate_ranker_replay(&id_cfg, &[]);
@@ -1159,6 +1244,103 @@ mod tests {
         assert_eq!(
             short_id.recommendation.action,
             AdvisoryAction::RetainBaseline
+        );
+    }
+
+    #[test]
+    fn t9_replay_evaluates_synonyms_and_stemming_without_identity_false_positive() {
+        let base = RankerConfigSnapshot::default();
+        let mut cand_syn = base.clone();
+        cand_syn.synonyms = vec![vec!["песочница".into(), "sandbox".into()]];
+        assert!(!base.approx_eq(&cand_syn));
+
+        let mut cand_stem = base.clone();
+        cand_stem.stemming = false;
+        assert!(!base.approx_eq(&cand_stem));
+
+        let tasks = vec![
+            ReplayTaskInput {
+                task_id: "t1".into(),
+                family: "ru".into(),
+                query: "песочница".into(),
+                expected_paths: vec!["sandbox.md".into()],
+                forbidden_top1_paths: vec![],
+                budget_cap_tokens: 1000,
+                baseline_hits: vec![hit("noise.md", 1.0)],
+                candidate_hits: vec![hit("sandbox.md", 2.0), hit("noise.md", 1.0)],
+                baseline_tokens: 100,
+                candidate_tokens: 100,
+            },
+            ReplayTaskInput {
+                task_id: "t2".into(),
+                family: "en".into(),
+                query: "sandbox".into(),
+                expected_paths: vec!["sandbox.md".into()],
+                forbidden_top1_paths: vec![],
+                budget_cap_tokens: 1000,
+                baseline_hits: vec![hit("sandbox.md", 2.0)],
+                candidate_hits: vec![hit("sandbox.md", 2.0)],
+                baseline_tokens: 100,
+                candidate_tokens: 100,
+            },
+        ];
+
+        let cfg = RankerReplayConfig {
+            k: 5,
+            ratio12_low_confidence_threshold: 1.25,
+            policy: base_policy(),
+            baseline_config: base.clone(),
+            candidate_config: cand_syn,
+        };
+        let rep = evaluate_ranker_replay(&cfg, &tasks);
+        assert_eq!(
+            rep.g5_evaluation.verdict,
+            ExperimentVerdict::PromoteCandidate
+        );
+        assert_eq!(
+            rep.recommendation.action,
+            AdvisoryAction::RecommendManualUpdate
+        );
+        assert!(
+            rep.recommendation
+                .proposed_yaml_snippet
+                .contains("stemming: true")
+        );
+        assert!(
+            rep.recommendation
+                .proposed_yaml_snippet
+                .contains("synonym_weight: 0.4500")
+        );
+        assert!(
+            rep.recommendation
+                .proposed_yaml_snippet
+                .contains("песочница")
+        );
+
+        // SEM-48 negation group inside candidate_config.synonyms must fail closed.
+        let mut bad_syn = base.clone();
+        bad_syn.synonyms = vec![vec!["allow".into(), "not allow".into()]];
+        let bad_cfg = RankerReplayConfig {
+            candidate_config: bad_syn,
+            ..cfg
+        };
+        let bad_rep = evaluate_ranker_replay(&bad_cfg, &tasks);
+        assert_eq!(
+            bad_rep.g5_evaluation.verdict,
+            ExperimentVerdict::RetainBaseline
+        );
+        assert!(
+            bad_rep
+                .g5_evaluation
+                .notes
+                .iter()
+                .any(|n| n.contains("SEM-48"))
+        );
+
+        // NB5: `quote_yaml_scalar` escapes all ASCII control characters (`\x00..\x1f`, `\x7f`).
+        assert_eq!(
+            quote_yaml_scalar("a\x00b\x1bc\x7fd"),
+            "\"a\\u0000b\\u001bc\\u007fd\""
         );
     }
 }

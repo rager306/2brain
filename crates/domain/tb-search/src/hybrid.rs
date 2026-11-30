@@ -19,6 +19,7 @@ use tb_contracts::Locator;
 use tb_syntax::tokenize;
 
 use crate::SearchHit;
+pub use crate::negation::{NEGATION_TOKENS, contains_negation_cue, is_negation_token};
 pub use crate::tbvec::{
     MAX_EMBEDDING_DIM, TBVEC_FLAG_HAS_TRIGRAM_TABLE, TBVEC_FLAG_USE_CHAR_NGRAM_FALLBACK,
     TBVEC_MAGIC_V1, f16_to_f32, f32_to_f16, validate_tbvec_header_and_stream,
@@ -99,40 +100,6 @@ impl SemanticRecallConfig {
         Ok(())
     }
 }
-
-const NEGATION_TOKENS: &[&str] = &[
-    "not",
-    "no",
-    "never",
-    "without",
-    "cannot",
-    "cant",
-    "dont",
-    "doesnt",
-    "didnt",
-    "wont",
-    "isnt",
-    "arent",
-    "disabled",
-    "deprecated",
-    "forbidden",
-    "forbid",
-    "refuse",
-    "refuses",
-    "reject",
-    "rejects",
-    "prohibit",
-    "prohibited",
-    "avoid",
-    "except",
-    "unless",
-    "не",
-    "нет",
-    "без",
-    "никогда",
-    "запрещено",
-    "отключено",
-];
 
 /// Configuration for the optional hybrid static-embedding reranker (U14).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1202,35 +1169,6 @@ where
     );
     out.truncate(limit);
     out
-}
-
-#[must_use]
-pub fn contains_negation_cue(text: &str) -> bool {
-    if tokenize(text)
-        .into_iter()
-        .any(|tok| NEGATION_TOKENS.contains(&tok.term.as_str()))
-    {
-        return true;
-    }
-    // Also detect English contractions (`don't`, `can't`, `doesn't`, `isn't`, `won't`, etc.)
-    // whose apostrophe (`'` or `’`) is split by `tb_syntax::tokenize`.
-    const CONTRACTION_STEMS: &[&str] = &[
-        "cant", "dont", "doesnt", "didnt", "wont", "isnt", "arent", "wasnt", "werent", "shouldnt",
-        "wouldnt", "couldnt", "mustnt", "havent", "hasnt", "hadnt",
-    ];
-    for raw in text.split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '\u{2019}') {
-        if raw.contains('\'') || raw.contains('\u{2019}') {
-            let collapsed: String = raw
-                .chars()
-                .filter(|&c| c != '\'' && c != '\u{2019}')
-                .flat_map(char::to_lowercase)
-                .collect();
-            if CONTRACTION_STEMS.contains(&collapsed.as_str()) {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 fn pack_f16_slice(v: &[f32]) -> Vec<u16> {

@@ -143,19 +143,26 @@ pub fn evaluate_experience_promotion(
     let mut reject_reasons: Vec<PromotionReason> = Vec::new();
     let mut inconclusive_reasons: Vec<PromotionReason> = Vec::new();
 
-    // 0. Policy sanity: zero minimums or non-finite thresholds are rejected fail-closed.
+    // 0. Policy & lesson identifier sanity: zero minimums, empty lesson_id, or non-finite/extreme
+    // thresholds are rejected fail-closed so `*_bps` conversions never saturate.
+    if lesson.lesson_id.trim().is_empty() {
+        reject_reasons.push(PromotionReason::InvalidPolicy {
+            detail: "lesson_id must be non-empty".to_owned(),
+        });
+    }
     if policy.min_holdout_tasks == 0 || policy.min_holdout_families == 0 {
         reject_reasons.push(PromotionReason::InvalidPolicy {
             detail: "min_holdout_tasks and min_holdout_families must each be >= 1".to_owned(),
         });
     }
     if !policy.min_gain_margin.is_finite()
-        || policy.min_gain_margin < 0.0
+        || !(0.0..=1.0).contains(&policy.min_gain_margin)
         || !policy.max_token_overhead_ratio.is_finite()
         || policy.max_token_overhead_ratio <= 0.0
+        || policy.max_token_overhead_ratio > 1_000_000.0
     {
         reject_reasons.push(PromotionReason::InvalidPolicy {
-            detail: "policy thresholds must be finite and valid".to_owned(),
+            detail: "policy thresholds must be finite and within valid bounds (min_gain_margin in [0.0, 1.0], max_token_overhead_ratio in (0.0, 1e6])".to_owned(),
         });
     }
 
@@ -761,5 +768,41 @@ mod tests {
         // With only 2 tasks (< min_holdout_tasks=4) and positive gain, verdict is Inconclusive.
         let small = evaluate_experience_promotion(&lesson, &data[..6], &base_policy());
         assert_eq!(small.verdict, PromotionVerdict::Inconclusive);
+    }
+
+    #[test]
+    fn t10_experience_promotion_rejects_empty_lesson_id_and_extreme_bounds() {
+        let mut empty_id = base_lesson();
+        empty_id.lesson_id = "   ".to_owned();
+        let eval_empty = evaluate_experience_promotion(&empty_id, &[], &base_policy());
+        assert_eq!(eval_empty.verdict, PromotionVerdict::Reject);
+        assert!(
+            eval_empty
+                .reasons
+                .iter()
+                .any(|r| matches!(r, PromotionReason::InvalidPolicy { detail } if detail.contains("lesson_id")))
+        );
+
+        let mut extreme_gain = base_policy();
+        extreme_gain.min_gain_margin = 1.5;
+        let eval_gain = evaluate_experience_promotion(&base_lesson(), &[], &extreme_gain);
+        assert_eq!(eval_gain.verdict, PromotionVerdict::Reject);
+        assert!(
+            eval_gain
+                .reasons
+                .iter()
+                .any(|r| matches!(r, PromotionReason::InvalidPolicy { .. }))
+        );
+
+        let mut extreme_ov = base_policy();
+        extreme_ov.max_token_overhead_ratio = 1e12;
+        let eval_ov = evaluate_experience_promotion(&base_lesson(), &[], &extreme_ov);
+        assert_eq!(eval_ov.verdict, PromotionVerdict::Reject);
+        assert!(
+            eval_ov
+                .reasons
+                .iter()
+                .any(|r| matches!(r, PromotionReason::InvalidPolicy { .. }))
+        );
     }
 }
