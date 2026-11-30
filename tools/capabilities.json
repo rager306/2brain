@@ -25,6 +25,7 @@
       ],
       "tests": [
         "schema_lists_all_commands_and_matches_live_json_outputs",
+        "schema_bijection_and_guide_parity",
         "t10_clap_json_leaves_and_cli_schemas_are_in_strict_bijection",
         "SEM-18"
       ]
@@ -391,6 +392,12 @@
         "t4_rrf_tail_promotion_deduplicates_and_maintains_monotonic_tail_scores",
         "t6_app_search_semantic_recall_zero_bm25_guards_repo_scoping_and_ram_fallback",
         "stale_worktrees_porcelain_parser_and_evaluator_enforce_main_exempt_and_limit",
+        "exclude_prefix_segment_boundary_and_normalization",
+        "keywords_only_plan_apply_and_sim_parity",
+        "heuristic_enrich_bilingual_ru_en_and_wikilink_hygiene",
+        "apply_enrichment_preserves_description_and_guards_yaml_edge_cases",
+        "enrich_cli_exclude_templates_and_keywords_only_e2e",
+        "cli_json_and_cache_loaders_reject_symlinks_and_oversized_files",
         "AE19-20"
       ]
     }

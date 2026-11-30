@@ -41,14 +41,19 @@ const TOPIC_DOCTOR: &str = r#"# 2brain Guide: Doctor Diagnostics, Health & Gover
 
 const TOPIC_ENRICH: &str = r#"# 2brain Guide: Offline Note Enrichment & G5 Gates
 
+- Path hygiene: `templates/` is excluded by default on `plan`, `heuristic`, `apply`, and `evaluate` (`skipped_excluded` reports how many notes were skipped). Add repeatable `--exclude-prefix <dir/>` for extra directories or `--include-templates` to opt templates back in.
+- Keywords-only workflow: pass `--keywords-only` to generate, simulate, or splice only `keywords` (preserving any existing `search_questions` untouched and never writing `search_questions: []`).
+- Bilingual RU/EN heuristic: `2brain enrich heuristic` strips `[[wikilinks]]` cleanly, truncates on word boundaries, skips EN/RU boilerplate headings, and generates Russian questions for Cyrillic notes/fragments and English questions for Latin notes/fragments.
+
 1. Plan missing cache entries:
-   `2brain enrich plan <ws> --cache <cache.jsonl> --model <m> --prompt-version v1 --only-missing --json`
-2. Populate cache outside the serving path (deterministic heuristic or LLM):
+   `2brain enrich plan <ws> --cache <cache.jsonl> --model <m> --prompt-version v1 --only-missing [--keywords-only] [--exclude-prefix ops/] --json`
+2. Populate cache outside the serving path (deterministic bilingual heuristic or external LLM):
+   `2brain enrich heuristic <ws> --cache <cache.jsonl> [--keywords-only] --json`
    `python3 scripts/enrich_llm.py <ws> --mode llm --concurrency 4 --suite <holdout.json> --cache <cache.jsonl>`
 3. Verify paired G5 gate (`promote_candidate` required, 0 SEM-48 critical violations):
-   `2brain enrich evaluate <ws> --cache <cache.jsonl> --model <m> --prompt-version v1 --suite <holdout.json> --json`
-4. Apply atomically (dry-run first, then real apply):
-   `2brain enrich apply <ws> --cache <cache.jsonl> --model <m> --prompt-version v1 --dry-run --json`
+   `2brain enrich evaluate <ws> --cache <cache.jsonl> --model <m> --prompt-version v1 --suite <holdout.json> [--keywords-only] --json`
+4. Apply atomically with round-trip frontmatter preservation (dry-run first, then real apply):
+   `2brain enrich apply <ws> --cache <cache.jsonl> --model <m> --prompt-version v1 [--keywords-only] --dry-run --json`
 "#;
 
 const TOPIC_INGEST: &str = r#"# 2brain Guide: Ingest & Recurring Error-Fix Atoms

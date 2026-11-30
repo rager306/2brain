@@ -262,6 +262,22 @@ def main() -> int:
         default=[],
         help="Optional path prefix filter for --mode llm (repeatable)",
     )
+    parser.add_argument(
+        "--exclude-prefix",
+        action="append",
+        default=[],
+        help="Exclude note paths matching this segment prefix (repeatable; forwarded to 2brain enrich)",
+    )
+    parser.add_argument(
+        "--include-templates",
+        action="store_true",
+        help="Include templates/ notes (disables default templates/ exclusion)",
+    )
+    parser.add_argument(
+        "--keywords-only",
+        action="store_true",
+        help="Generate, evaluate, and apply keywords only without search_questions",
+    )
     parser.add_argument("--only-missing", action="store_true")
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--suite", type=Path, default=None, help="Paired G5 evaluation suite JSON")
@@ -324,6 +340,14 @@ def main() -> int:
     cache_path = args.cache or (args.workspace / ".2brain" / "cache" / "enrichment.jsonl")
     cache_path.parent.mkdir(parents=True, exist_ok=True)
 
+    shared_enrich_flags: list[str] = []
+    for prefix in args.exclude_prefix:
+        shared_enrich_flags.extend(["--exclude-prefix", prefix])
+    if args.include_templates:
+        shared_enrich_flags.append("--include-templates")
+    if args.keywords_only:
+        shared_enrich_flags.append("--keywords-only")
+
     if args.mode == "heuristic":
         cmd = [
             args.bin,
@@ -337,6 +361,7 @@ def main() -> int:
             "--prompt-version",
             args.prompt_version,
             "--json",
+            *shared_enrich_flags,
         ]
         if args.repo:
             cmd.extend(["--repo", args.repo])
@@ -345,7 +370,8 @@ def main() -> int:
         heur_out = json.loads(run_cmd(cmd))
         print(
             f"[enrich] heuristic cache ready: generated={heur_out['generated']} "
-            f"hits={heur_out['cache_hits']} total={heur_out['total_cache_entries']}"
+            f"hits={heur_out['cache_hits']} skipped_excluded={heur_out.get('skipped_excluded', 0)} "
+            f"total={heur_out['total_cache_entries']}"
         )
     else:
         openai_key = os.environ.get("OPENAI_API_KEY", "").strip()
@@ -395,6 +421,7 @@ def main() -> int:
             "--prompt-version",
             args.prompt_version,
             "--json",
+            *shared_enrich_flags,
         ]
         if args.repo:
             plan_cmd.extend(["--repo", args.repo])
@@ -450,7 +477,7 @@ def main() -> int:
                             "model": args.model,
                             "prompt_version": args.prompt_version,
                             "keywords": kws,
-                            "search_questions": qs,
+                            "search_questions": [] if args.keywords_only else qs,
                         }
                     except NonRetryableError:
                         raise
@@ -527,7 +554,10 @@ def main() -> int:
             "--top-k",
             str(args.top_k),
             "--json",
+            *shared_enrich_flags,
         ]
+        if args.repo:
+            eval_cmd.extend(["--repo", args.repo])
         if args.overwrite:
             eval_cmd.append("--overwrite")
         if args.min_should_match is not None:
@@ -577,6 +607,7 @@ def main() -> int:
         "--prompt-version",
         args.prompt_version,
         "--json",
+        *shared_enrich_flags,
     ]
     if args.repo:
         apply_cmd.extend(["--repo", args.repo])

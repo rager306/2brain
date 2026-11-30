@@ -72,8 +72,8 @@ cargo build --release -p two-brain --bin 2brain
 2brain ingest /path/to/vault ./imports/article.html --dest inbox --date 2026-11-28
 2brain ingest /path/to/vault ./errors.log --format error-fix --dest errors --dry-run
 
-# Offline note enrichment (keywords + search_questions) with SHA-256 cache & G5 pre-apply gate
-2brain enrich plan /path/to/vault --cache /path/to/cache.jsonl --model heuristic-v1
+# Offline note enrichment (keywords + search_questions, bilingual RU/EN heuristic, default `templates/` exclusion, `--keywords-only`) with SHA-256 cache & G5 pre-apply gate
+2brain enrich plan /path/to/vault --cache /path/to/cache.jsonl --model heuristic-v1 --keywords-only
 python3 scripts/enrich_llm.py /path/to/vault --mode llm --suite ./holdout.json
 
 # Verified SHA-256 workspace backup and atomic staged restore

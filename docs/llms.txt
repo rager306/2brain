@@ -25,7 +25,7 @@
 - `2brain backup <ws> --out <dir>` / `2brain restore <backup> --to <dir>` provide SHA-256 verified, symlink-safe snapshots.
 
 ## Offline Enrichment & G5 Evaluation
-- `2brain enrich plan|heuristic|evaluate|apply` backed by deterministic `(note_hash, model, prompt_version)` JSONL cache.
+- `2brain enrich plan|heuristic|evaluate|apply` backed by deterministic `(note_hash, model, prompt_version)` JSONL cache, segment-safe `--exclude-prefix` (defaulting to `templates/`, override with `--include-templates`), `--keywords-only` mode, and bilingual RU/EN wikilink-safe heuristic extraction.
 - `scripts/enrich_llm.py` (`--concurrency`, `--retries`, `--suite`) drives external OpenAI/Anthropic-compatible models strictly outside the MCP serving path and refuses `--apply` unless `2brain experiment evaluate-arm` returns `promote_candidate`.
 - `2brain experiment evaluate-arm|evaluate-lesson|replay-ranker|context-eval|hybrid-eval|ppr` — fail-closed G5 paired evaluation suite.
 - `scripts/extract_error_fixes.py` extracts recurring error signatures from logs/JSONL into `2brain ingest --format error-fix` (MCP: `tb_ingest` behind `--allow-ingest`).

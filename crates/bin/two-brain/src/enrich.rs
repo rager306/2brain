@@ -1,13 +1,16 @@
 //! Offline CLI driver for `2brain enrich` (Backlog P1-6, strictly outside serving path).
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use clap::Subcommand;
 use serde_json::json;
 use tb_app::enrich::{
-    ENRICH_CACHE_SCHEMA_VERSION, EnrichmentCache, EnrichmentRecord, PlanStatus,
-    build_enrichment_apply_plan, build_simulated_enriched_index, heuristic_enrich, plan_enrichment,
+    DEFAULT_EXCLUDE_PREFIXES, ENRICH_CACHE_SCHEMA_VERSION, EnrichmentCache, EnrichmentOptions,
+    EnrichmentRecord, PlanStatus, build_enrichment_apply_plan_with_options,
+    build_simulated_enriched_index_with_options, heuristic_enrich, normalize_exclude_prefix,
+    plan_enrichment_with_options,
 };
 use tb_cognition::{ExperimentPolicy, PairedTaskOutcome, evaluate_paired_experiment};
 
@@ -31,7 +34,16 @@ pub enum EnrichCommand {
         /// Optional single repository filter.
         #[arg(long = "repo")]
         repo: Option<String>,
-        /// Skip notes that already declare both `keywords` and `search_questions`.
+        /// Exclude note paths matching this segment prefix (repeatable; defaults to `templates/` unless `--include-templates`).
+        #[arg(long = "exclude-prefix", value_name = "PREFIX")]
+        exclude_prefix: Vec<String>,
+        /// Include `templates/` notes (disables default `templates/` exclusion).
+        #[arg(long = "include-templates")]
+        include_templates: bool,
+        /// Treat notes with non-empty `keywords` as enriched without requiring `search_questions`.
+        #[arg(long = "keywords-only")]
+        keywords_only: bool,
+        /// Skip notes that already declare required enrichment fields.
         #[arg(long = "only-missing")]
         only_missing: bool,
         /// Optional output JSONL path containing only uncached `pending` work items.
@@ -57,7 +69,16 @@ pub enum EnrichCommand {
         /// Optional single repository filter.
         #[arg(long = "repo")]
         repo: Option<String>,
-        /// Skip notes that already declare both `keywords` and `search_questions`.
+        /// Exclude note paths matching this segment prefix (repeatable; defaults to `templates/` unless `--include-templates`).
+        #[arg(long = "exclude-prefix", value_name = "PREFIX")]
+        exclude_prefix: Vec<String>,
+        /// Include `templates/` notes (disables default `templates/` exclusion).
+        #[arg(long = "include-templates")]
+        include_templates: bool,
+        /// Generate only `keywords` (leave `search_questions` empty).
+        #[arg(long = "keywords-only")]
+        keywords_only: bool,
+        /// Skip notes that already declare required enrichment fields.
         #[arg(long = "only-missing")]
         only_missing: bool,
         /// Emit machine-readable JSON summary.
@@ -80,6 +101,15 @@ pub enum EnrichCommand {
         /// Optional single repository filter.
         #[arg(long = "repo")]
         repo: Option<String>,
+        /// Exclude note paths matching this segment prefix (repeatable; defaults to `templates/` unless `--include-templates`).
+        #[arg(long = "exclude-prefix", value_name = "PREFIX")]
+        exclude_prefix: Vec<String>,
+        /// Include `templates/` notes (disables default `templates/` exclusion).
+        #[arg(long = "include-templates")]
+        include_templates: bool,
+        /// Apply only `keywords` (never write or overwrite `search_questions`).
+        #[arg(long = "keywords-only")]
+        keywords_only: bool,
         /// Overwrite existing `keywords`/`search_questions` frontmatter fields.
         #[arg(long = "overwrite")]
         overwrite: bool,
@@ -103,6 +133,18 @@ pub enum EnrichCommand {
         /// Prompt version included in the cache key.
         #[arg(long = "prompt-version", default_value = "v1")]
         prompt_version: String,
+        /// Optional single repository filter.
+        #[arg(long = "repo")]
+        repo: Option<String>,
+        /// Exclude note paths matching this segment prefix (repeatable; defaults to `templates/` unless `--include-templates`).
+        #[arg(long = "exclude-prefix", value_name = "PREFIX")]
+        exclude_prefix: Vec<String>,
+        /// Include `templates/` notes (disables default `templates/` exclusion).
+        #[arg(long = "include-templates")]
+        include_templates: bool,
+        /// Simulate applying only `keywords` (preserve existing `search_questions`).
+        #[arg(long = "keywords-only")]
+        keywords_only: bool,
         /// Path to a paired query suite JSON (`{experiment_id, rollback_ref, min_tasks, min_families, min_utility_gain, max_token_overhead_ratio, tasks: [...]}`).
         #[arg(long = "suite")]
         suite: PathBuf,
@@ -121,55 +163,53 @@ pub enum EnrichCommand {
     },
 }
 
-fn load_cache(path: &Path) -> Result<EnrichmentCache, String> {
-    use rustix::fs::{Mode, OFlags, openat};
-    use std::io::Read;
-
-    let (parent, file_name) = split_parent_and_name(path)?;
-    let dir_fd = match openat(
-        rustix::fs::CWD,
-        parent,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
-        Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        Err(rustix::io::Errno::NOENT) => return Ok(EnrichmentCache::new()),
-        Err(e) => {
-            return Err(format!(
-                "cannot open cache dir '{}' without following symlinks: {e}",
-                parent.display()
-            ));
+fn effective_exclude_prefixes(
+    extra: &[String],
+    include_templates: bool,
+) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    if !include_templates {
+        for &def in DEFAULT_EXCLUDE_PREFIXES {
+            if let Some(norm) = normalize_exclude_prefix(def)
+                && seen.insert(norm.clone())
+            {
+                out.push(norm);
+            }
         }
-    };
-    let fd = match openat(
-        &dir_fd,
-        file_name,
-        OFlags::RDONLY | OFlags::NOFOLLOW,
-        Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        Err(rustix::io::Errno::NOENT) => return Ok(EnrichmentCache::new()),
-        Err(e) => {
-            return Err(format!(
-                "cannot open cache '{}' without following symlinks: {e}",
-                path.display()
-            ));
-        }
-    };
-    let mut file = fs::File::from(fd);
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("cannot fstat cache '{}': {e}", path.display()))?;
-    if !meta.is_file() {
-        return Err(format!(
-            "refusing non-regular cache file '{}'",
-            path.display()
-        ));
     }
-    let mut raw = String::new();
-    file.read_to_string(&mut raw)
-        .map_err(|e| format!("cannot read cache '{}': {e}", path.display()))?;
-    EnrichmentCache::from_jsonl(&raw)
+    for raw in extra {
+        let Some(norm) = normalize_exclude_prefix(raw) else {
+            return Err(format!(
+                "invalid --exclude-prefix '{raw}': must contain at least one path segment"
+            ));
+        };
+        if seen.insert(norm.clone()) {
+            out.push(norm);
+        }
+    }
+    Ok(out)
+}
+
+fn resolve_exclude_prefixes_or_exit(extra: &[String], include_templates: bool) -> Vec<String> {
+    match effective_exclude_prefixes(extra, include_templates) {
+        Ok(prefixes) => prefixes,
+        Err(err) => {
+            eprintln!("error: {err}");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn load_cache(path: &Path) -> Result<EnrichmentCache, String> {
+    match crate::read_regular_file_to_string_nofollow_optional(
+        path,
+        crate::MAX_ENRICH_CACHE_BYTES,
+        "enrichment cache",
+    )? {
+        None => Ok(EnrichmentCache::new()),
+        Some(raw) => EnrichmentCache::from_jsonl(&raw),
+    }
 }
 
 fn split_parent_and_name(path: &Path) -> Result<(&Path, &str), String> {
@@ -198,7 +238,7 @@ fn write_file_atomic_nofollow(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let dir_fd = openat(
         rustix::fs::CWD,
         parent,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
     .map_err(|e| {
@@ -216,7 +256,7 @@ fn write_file_atomic_nofollow(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let fd = openat(
         &dir_fd,
         &tmp_name,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::from_raw_mode(0o600),
     )
     .map_err(|e| format!("cannot create atomic temp file '{}': {e}", path.display()))?;
@@ -254,22 +294,31 @@ pub fn run_enrich_command(command: EnrichCommand) {
             model,
             prompt_version,
             repo,
+            exclude_prefix,
+            include_templates,
+            keywords_only,
             only_missing,
             out,
             json: as_json,
         } => {
+            let exclude_prefixes =
+                resolve_exclude_prefixes_or_exit(&exclude_prefix, include_templates);
             let (_, snap) = load_workspace_or_exit(&workspace);
             let loaded_cache = load_cache(&cache).unwrap_or_else(|e| {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             });
-            let report = plan_enrichment(
+            let report = plan_enrichment_with_options(
                 &snap,
                 &loaded_cache,
                 &model,
                 &prompt_version,
-                repo.as_deref(),
                 only_missing,
+                EnrichmentOptions {
+                    repo_filter: repo.as_deref(),
+                    exclude_prefixes: &exclude_prefixes,
+                    keywords_only,
+                },
             );
             if let Some(out_path) = out {
                 let mut buf = String::new();
@@ -293,13 +342,14 @@ pub fn run_enrich_command(command: EnrichCommand) {
                 );
             } else {
                 println!(
-                    "2brain enrich plan model={} prompt={} total={} cached={} pending={} already_enriched={}",
+                    "2brain enrich plan model={} prompt={} total={} cached={} pending={} already_enriched={} skipped_excluded={}",
                     report.model,
                     report.prompt_version,
                     report.total_notes,
                     report.cached_hits,
                     report.pending_misses,
-                    report.already_enriched
+                    report.already_enriched,
+                    report.skipped_excluded
                 );
             }
         }
@@ -309,21 +359,30 @@ pub fn run_enrich_command(command: EnrichCommand) {
             model,
             prompt_version,
             repo,
+            exclude_prefix,
+            include_templates,
+            keywords_only,
             only_missing,
             json: as_json,
         } => {
+            let exclude_prefixes =
+                resolve_exclude_prefixes_or_exit(&exclude_prefix, include_templates);
             let (_, snap) = load_workspace_or_exit(&workspace);
             let mut loaded_cache = load_cache(&cache).unwrap_or_else(|e| {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             });
-            let plan = plan_enrichment(
+            let plan = plan_enrichment_with_options(
                 &snap,
                 &loaded_cache,
                 &model,
                 &prompt_version,
-                repo.as_deref(),
                 only_missing,
+                EnrichmentOptions {
+                    repo_filter: repo.as_deref(),
+                    exclude_prefixes: &exclude_prefixes,
+                    keywords_only,
+                },
             );
             let mut generated = 0usize;
             for item in &plan.items {
@@ -336,8 +395,13 @@ pub fn run_enrich_command(command: EnrichCommand) {
                 let Some(file) = snap.files.get(&loc) else {
                     continue;
                 };
-                let (keywords, search_questions) =
+                let (keywords, raw_questions) =
                     heuristic_enrich(&item.title, item.description.as_deref(), file.body());
+                let search_questions = if keywords_only {
+                    Vec::new()
+                } else {
+                    raw_questions
+                };
                 let mut rec = EnrichmentRecord {
                     schema_version: ENRICH_CACHE_SCHEMA_VERSION.to_owned(),
                     repo: item.repo.clone(),
@@ -372,6 +436,7 @@ pub fn run_enrich_command(command: EnrichCommand) {
                     "prompt_version": prompt_version,
                     "generated": generated,
                     "cache_hits": plan.cached_hits,
+                    "skipped_excluded": plan.skipped_excluded,
                     "total_cache_entries": loaded_cache.len(),
                 });
                 println!(
@@ -380,11 +445,12 @@ pub fn run_enrich_command(command: EnrichCommand) {
                 );
             } else {
                 println!(
-                    "2brain enrich heuristic model={} prompt={} generated={} cached={} total_entries={}",
+                    "2brain enrich heuristic model={} prompt={} generated={} cached={} skipped_excluded={} total_entries={}",
                     model,
                     prompt_version,
                     generated,
                     plan.cached_hits,
+                    plan.skipped_excluded,
                     loaded_cache.len()
                 );
             }
@@ -395,10 +461,15 @@ pub fn run_enrich_command(command: EnrichCommand) {
             model,
             prompt_version,
             repo,
+            exclude_prefix,
+            include_templates,
+            keywords_only,
             overwrite,
             dry_run,
             json: as_json,
         } => {
+            let exclude_prefixes =
+                resolve_exclude_prefixes_or_exit(&exclude_prefix, include_templates);
             let canonical = fs::canonicalize(&workspace).unwrap_or_else(|e| {
                 eprintln!("error resolving workspace '{}': {e}", workspace.display());
                 std::process::exit(1);
@@ -408,13 +479,17 @@ pub fn run_enrich_command(command: EnrichCommand) {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             });
-            let plan = build_enrichment_apply_plan(
+            let plan = build_enrichment_apply_plan_with_options(
                 &snap,
                 &loaded_cache,
                 &model,
                 &prompt_version,
-                repo.as_deref(),
                 overwrite,
+                EnrichmentOptions {
+                    repo_filter: repo.as_deref(),
+                    exclude_prefixes: &exclude_prefixes,
+                    keywords_only,
+                },
             );
             let mut written = 0usize;
             let mut write_errors = plan.errors.clone();
@@ -445,6 +520,7 @@ pub fn run_enrich_command(command: EnrichCommand) {
                     "skipped_unchanged": plan.skipped_unchanged,
                     "skipped_already_enriched": plan.skipped_already_enriched,
                     "skipped_missing_cache": plan.skipped_missing_cache,
+                    "skipped_excluded": plan.skipped_excluded,
                     "errors": write_errors,
                 });
                 println!(
@@ -453,13 +529,14 @@ pub fn run_enrich_command(command: EnrichCommand) {
                 );
             } else {
                 println!(
-                    "2brain enrich apply ({}) model={} prompt={} planned={} written={} skipped_missing_cache={} errors={}",
+                    "2brain enrich apply ({}) model={} prompt={} planned={} written={} skipped_missing_cache={} skipped_excluded={} errors={}",
                     if dry_run { "dry-run" } else { "commit" },
                     model,
                     prompt_version,
                     plan.planned_writes,
                     written,
                     plan.skipped_missing_cache,
+                    plan.skipped_excluded,
                     write_errors.len()
                 );
                 for err in &write_errors {
@@ -475,39 +552,63 @@ pub fn run_enrich_command(command: EnrichCommand) {
             cache,
             model,
             prompt_version,
+            repo,
+            exclude_prefix,
+            include_templates,
+            keywords_only,
             suite,
             top_k,
             overwrite,
             min_should_match,
             json: as_json,
         } => {
-            let (_, snap) = load_workspace_or_exit(&workspace);
-            let loaded_cache = load_cache(&cache).unwrap_or_else(|e| {
+            let exclude_prefixes =
+                resolve_exclude_prefixes_or_exit(&exclude_prefix, include_templates);
+            let suite_raw = crate::read_regular_file_to_string_nofollow(
+                &suite,
+                crate::MAX_CLI_JSON_BYTES,
+                "enrichment suite",
+            )
+            .unwrap_or_else(|e| {
                 eprintln!("error: {e}");
-                std::process::exit(1);
-            });
-            let suite_raw = fs::read_to_string(&suite).unwrap_or_else(|e| {
-                eprintln!("error reading suite '{}': {e}", suite.display());
                 std::process::exit(2);
             });
             let parsed_suite: EvalSuite = serde_json::from_str(&suite_raw).unwrap_or_else(|e| {
                 eprintln!("error parsing suite JSON: {e}");
                 std::process::exit(2);
             });
-            let (enriched_index, enriched_notes) = build_simulated_enriched_index(
+            let (_, snap) = load_workspace_or_exit(&workspace);
+            if let Some(r) = repo.as_deref()
+                && !snap.members.contains_key(r)
+            {
+                eprintln!("error: unknown --repo '{r}' in workspace");
+                std::process::exit(2);
+            }
+            let loaded_cache = load_cache(&cache).unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            });
+            let sim = build_simulated_enriched_index_with_options(
                 &snap,
                 &loaded_cache,
                 &model,
                 &prompt_version,
                 overwrite,
+                EnrichmentOptions {
+                    repo_filter: repo.as_deref(),
+                    exclude_prefixes: &exclude_prefixes,
+                    keywords_only,
+                },
             );
             let k = top_k.max(1);
             let mut outcomes = Vec::with_capacity(parsed_suite.tasks.len());
             for task in &parsed_suite.tasks {
-                let base_hits = snap
-                    .search
-                    .query(&task.query, false, min_should_match, None, k);
-                let cand_hits = enriched_index.query(&task.query, false, min_should_match, None, k);
+                let base_hits =
+                    snap.search
+                        .query(&task.query, false, min_should_match, repo.as_deref(), k);
+                let cand_hits =
+                    sim.index
+                        .query(&task.query, false, min_should_match, repo.as_deref(), k);
 
                 let (b_ok, b_crit, b_rr, b_tok) = evaluate_search_hits(&snap, task, &base_hits);
                 let (c_ok, c_crit, c_rr, c_tok) = evaluate_search_hits(&snap, task, &cand_hits);
@@ -560,7 +661,8 @@ pub fn run_enrich_command(command: EnrichCommand) {
 
             if as_json {
                 let payload = json!({
-                    "enriched_notes_in_simulation": enriched_notes,
+                    "enriched_notes_in_simulation": sim.enriched_notes,
+                    "skipped_excluded": sim.skipped_excluded,
                     "policy": policy,
                     "outcomes": outcomes,
                     "evaluation": evaluation,
@@ -571,9 +673,10 @@ pub fn run_enrich_command(command: EnrichCommand) {
                 );
             } else {
                 println!(
-                    "2brain enrich evaluate arm='{}' enriched_notes={} verdict={:?} tasks={} base_rate={:?} cand_rate={:?} gain={:?} base_mrr={:?} cand_mrr={:?}",
+                    "2brain enrich evaluate arm='{}' enriched_notes={} skipped_excluded={} verdict={:?} tasks={} base_rate={:?} cand_rate={:?} gain={:?} base_mrr={:?} cand_mrr={:?}",
                     evaluation.arm_name,
-                    enriched_notes,
+                    sim.enriched_notes,
+                    sim.skipped_excluded,
                     evaluation.verdict,
                     evaluation.task_count,
                     evaluation.baseline_fulfillment_rate,

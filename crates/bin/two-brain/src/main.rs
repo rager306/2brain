@@ -57,7 +57,6 @@ enum Command {
     /// Inspect declarative `--json` output schemas (`2brain.cli-schema/v1`) for CLI commands.
     Schema {
         /// Optional command name (e.g. `doctor`, `health`, `experiment replay-ranker`).
-        #[arg(trailing_var_arg = true)]
         command: Vec<String>,
         /// Emit machine-readable JSON output (`2brain.cli-schema/v1`).
         #[arg(long = "json")]
@@ -2081,28 +2080,35 @@ fn validate_hybrid_eval_args(
     Ok((resolved_alpha, max_ram_bytes, recall))
 }
 
+pub(crate) const MAX_CLI_JSON_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_ENRICH_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Open a regular file strictly via single-FD `openat(O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)`
-/// and `fstat` regular-file/size checks (Rule #16 / #36: zero path-to-FD TOCTOU, no symlink traversal,
-/// and no FIFO blocking).
-fn open_regular_file_nofollow_bounded(
+/// and `fstat` regular-file/size checks (Rule #16 / #36 / #39: zero path-to-FD TOCTOU, no symlink
+/// traversal, and no FIFO blocking). Returns `Ok(None)` strictly on `ENOENT` (dangling symlinks
+/// still fail closed with `ELOOP`).
+fn open_regular_file_nofollow_bounded_optional(
     path: &std::path::Path,
     max_bytes: u64,
     label: &str,
-) -> Result<(std::fs::File, u64), String> {
+) -> Result<Option<(std::fs::File, u64)>, String> {
     use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
 
-    let fd = openat(
+    let fd = match openat(
         CWD,
         path,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
         Mode::empty(),
-    )
-    .map_err(|err| {
-        format!(
-            "error opening {label} '{}' (symlinks are forbidden): {err}",
-            path.display()
-        )
-    })?;
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(err) => {
+            return Err(format!(
+                "error opening {label} '{}' (symlinks are forbidden): {err}",
+                path.display()
+            ));
+        }
+    };
     let stat = fstat(&fd)
         .map_err(|err| format!("error inspecting {label} '{}': {err}", path.display()))?;
     if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
@@ -2119,7 +2125,25 @@ fn open_regular_file_nofollow_bounded(
             max_bytes
         ));
     }
-    Ok((std::fs::File::from(fd), stat.st_size as u64))
+    Ok(Some((std::fs::File::from(fd), stat.st_size as u64)))
+}
+
+/// Open a regular file strictly via single-FD `openat(O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)`
+/// and `fstat` regular-file/size checks (Rule #16 / #36: zero path-to-FD TOCTOU, no symlink traversal,
+/// and no FIFO blocking).
+fn open_regular_file_nofollow_bounded(
+    path: &std::path::Path,
+    max_bytes: u64,
+    label: &str,
+) -> Result<(std::fs::File, u64), String> {
+    match open_regular_file_nofollow_bounded_optional(path, max_bytes, label)? {
+        Some(pair) => Ok(pair),
+        None => Err(format!(
+            "error opening {label} '{}' (symlinks are forbidden): {}",
+            path.display(),
+            rustix::io::Errno::NOENT
+        )),
+    }
 }
 
 struct BoundedReader<R> {
@@ -2160,14 +2184,18 @@ impl<R: std::io::Read> std::io::Read for BoundedReader<R> {
     }
 }
 
-pub(crate) fn read_regular_file_to_string_nofollow(
+pub(crate) fn read_regular_file_to_string_nofollow_optional(
     path: &std::path::Path,
     max_bytes: u64,
     label: &str,
-) -> Result<String, String> {
+) -> Result<Option<String>, String> {
     use std::io::Read;
 
-    let (file, size_hint) = open_regular_file_nofollow_bounded(path, max_bytes, label)?;
+    let Some((file, size_hint)) =
+        open_regular_file_nofollow_bounded_optional(path, max_bytes, label)?
+    else {
+        return Ok(None);
+    };
     let mut reader = BoundedReader::new(
         file.take(max_bytes.saturating_add(1)),
         max_bytes,
@@ -2177,12 +2205,27 @@ pub(crate) fn read_regular_file_to_string_nofollow(
     reader
         .read_to_end(&mut buf)
         .map_err(|err| format!("error reading {label} '{}': {err}", path.display()))?;
-    String::from_utf8(buf).map_err(|err| {
+    String::from_utf8(buf).map(Some).map_err(|err| {
         format!(
             "error decoding {label} '{}' as UTF-8: {err}",
             path.display()
         )
     })
+}
+
+pub(crate) fn read_regular_file_to_string_nofollow(
+    path: &std::path::Path,
+    max_bytes: u64,
+    label: &str,
+) -> Result<String, String> {
+    match read_regular_file_to_string_nofollow_optional(path, max_bytes, label)? {
+        Some(raw) => Ok(raw),
+        None => Err(format!(
+            "error opening {label} '{}' (symlinks are forbidden): {}",
+            path.display(),
+            rustix::io::Errno::NOENT
+        )),
+    }
 }
 
 fn read_prefix_up_to<R: std::io::Read>(
@@ -2804,10 +2847,14 @@ fn run_task_command(command: TaskCommand) {
             allow_drop_critical,
             json,
         } => {
-            let raw = match std::fs::read_to_string(&packet_file) {
+            let raw = match read_regular_file_to_string_nofollow(
+                &packet_file,
+                MAX_CLI_JSON_BYTES,
+                "task packet",
+            ) {
                 Ok(s) => s,
                 Err(err) => {
-                    eprintln!("error reading '{}': {err}", packet_file.display());
+                    eprintln!("error: {err}");
                     std::process::exit(2);
                 }
             };
@@ -2932,13 +2979,14 @@ fn run_procedure_command(command: ProcedureCommand) {
             grants,
             json,
         } => {
-            let raw = match std::fs::read_to_string(&spec_path) {
+            let raw = match read_regular_file_to_string_nofollow(
+                &spec_path,
+                MAX_CLI_JSON_BYTES,
+                "procedure spec",
+            ) {
                 Ok(s) => s,
                 Err(err) => {
-                    eprintln!(
-                        "error reading procedure spec '{}': {err}",
-                        spec_path.display()
-                    );
+                    eprintln!("error: {err}");
                     std::process::exit(2);
                 }
             };
@@ -3016,10 +3064,14 @@ fn run_experiment_command(command: ExperimentCommand) {
                 #[serde(default)]
                 policy: tb_cognition::PromotionPolicy,
             }
-            let raw = match std::fs::read_to_string(&input) {
+            let raw = match read_regular_file_to_string_nofollow(
+                &input,
+                MAX_CLI_JSON_BYTES,
+                "lesson evaluation input",
+            ) {
                 Ok(s) => s,
                 Err(err) => {
-                    eprintln!("error reading '{}': {err}", input.display());
+                    eprintln!("error: {err}");
                     std::process::exit(2);
                 }
             };
@@ -3065,10 +3117,14 @@ fn run_experiment_command(command: ExperimentCommand) {
                 #[serde(default)]
                 null_z_score: Option<f64>,
             }
-            let raw = match std::fs::read_to_string(&input) {
+            let raw = match read_regular_file_to_string_nofollow(
+                &input,
+                MAX_CLI_JSON_BYTES,
+                "experiment evaluation input",
+            ) {
                 Ok(s) => s,
                 Err(err) => {
-                    eprintln!("error reading '{}': {err}", input.display());
+                    eprintln!("error: {err}");
                     std::process::exit(2);
                 }
             };
@@ -3312,25 +3368,27 @@ fn run_context_eval(
         }
     };
 
-    let (store, snap) = match tb_fs_git::load_snapshot(workspace) {
-        Ok(pair) => pair,
-        Err(err) => {
-            eprintln!("error loading workspace '{}': {err}", workspace.display());
-            std::process::exit(1);
-        }
-    };
-    let suite_raw = match std::fs::read_to_string(suite) {
-        Ok(s) => s,
-        Err(err) => {
-            eprintln!("error reading suite '{}': {err}", suite.display());
-            std::process::exit(2);
-        }
-    };
+    let suite_raw =
+        match read_regular_file_to_string_nofollow(suite, MAX_CLI_JSON_BYTES, "context suite") {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(2);
+            }
+        };
     let parsed_suite: EvalSuite = match serde_json::from_str(&suite_raw) {
         Ok(s) => s,
         Err(err) => {
             eprintln!("error parsing context suite JSON: {err}");
             std::process::exit(2);
+        }
+    };
+
+    let (store, snap) = match tb_fs_git::load_snapshot(workspace) {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!("error loading workspace '{}': {err}", workspace.display());
+            std::process::exit(1);
         }
     };
 
@@ -3574,30 +3632,14 @@ fn run_replay_ranker(args: ReplayRankerArgs<'_>) {
         None => None,
     };
 
-    let (_, snap) = match tb_fs_git::load_snapshot(workspace) {
-        Ok(pair) => pair,
-        Err(err) => {
-            eprintln!("error loading workspace '{}': {err}", workspace.display());
-            std::process::exit(1);
-        }
-    };
-    if let Some(r) = repo
-        && !snap.members.contains_key(r)
-    {
-        eprintln!("error: unknown --repo '{r}' in workspace");
-        std::process::exit(2);
-    }
-
-    let suite_raw = match std::fs::read_to_string(tasks_path) {
-        Ok(s) => s,
-        Err(err) => {
-            eprintln!(
-                "error reading tasks suite '{}': {err}",
-                tasks_path.display()
-            );
-            std::process::exit(2);
-        }
-    };
+    let suite_raw =
+        match read_regular_file_to_string_nofollow(tasks_path, MAX_CLI_JSON_BYTES, "tasks suite") {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(2);
+            }
+        };
     let parsed_suite: EvalSuite = match serde_json::from_str(&suite_raw) {
         Ok(s) => s,
         Err(err) => {
@@ -3606,18 +3648,15 @@ fn run_replay_ranker(args: ReplayRankerArgs<'_>) {
         }
     };
 
-    let base_weights = snap.search.weights();
-    let base_freshness = snap.search.freshness_policy();
-
-    let mut cand_weights = base_weights;
-    if let Some(path) = candidate_weights_path {
-        let raw = match std::fs::read_to_string(path) {
+    let weights_patch: Option<PartialSearchWeights> = candidate_weights_path.map(|path| {
+        let raw = match read_regular_file_to_string_nofollow(
+            path,
+            MAX_CLI_JSON_BYTES,
+            "candidate weights",
+        ) {
             Ok(s) => s,
             Err(err) => {
-                eprintln!(
-                    "error reading --candidate-weights '{}': {err}",
-                    path.display()
-                );
+                eprintln!("error: {err}");
                 std::process::exit(2);
             }
         };
@@ -3641,6 +3680,62 @@ fn run_replay_ranker(args: ReplayRankerArgs<'_>) {
                 std::process::exit(2);
             }
         }
+        patch
+    });
+
+    let freshness_patch: Option<PartialFreshnessPolicy> = candidate_freshness_path.map(|path| {
+        let raw = match read_regular_file_to_string_nofollow(
+            path,
+            MAX_CLI_JSON_BYTES,
+            "candidate freshness",
+        ) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(2);
+            }
+        };
+        let patch: PartialFreshnessPolicy = match serde_json::from_str(&raw) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("error parsing --candidate-freshness JSON: {err}");
+                std::process::exit(2);
+            }
+        };
+        if let Some(hl) = patch.transient_half_life_days
+            && (!hl.is_finite() || hl <= 0.0)
+        {
+            eprintln!("error: transient_half_life_days must be finite and > 0.0");
+            std::process::exit(2);
+        }
+        if let Some(floor) = patch.min_transient_time_factor
+            && (!floor.is_finite() || !(0.01..=1.0).contains(&floor))
+        {
+            eprintln!("error: min_transient_time_factor must be finite in [0.01, 1.0]");
+            std::process::exit(2);
+        }
+        patch
+    });
+
+    let (_, snap) = match tb_fs_git::load_snapshot(workspace) {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!("error loading workspace '{}': {err}", workspace.display());
+            std::process::exit(1);
+        }
+    };
+    if let Some(r) = repo
+        && !snap.members.contains_key(r)
+    {
+        eprintln!("error: unknown --repo '{r}' in workspace");
+        std::process::exit(2);
+    }
+
+    let base_weights = snap.search.weights();
+    let base_freshness = snap.search.freshness_policy();
+
+    let mut cand_weights = base_weights;
+    if let Some(patch) = weights_patch {
         if let Some(v) = patch.body {
             cand_weights.body = v;
         }
@@ -3656,36 +3751,11 @@ fn run_replay_ranker(args: ReplayRankerArgs<'_>) {
     }
 
     let mut cand_freshness = base_freshness;
-    if let Some(path) = candidate_freshness_path {
-        let raw = match std::fs::read_to_string(path) {
-            Ok(s) => s,
-            Err(err) => {
-                eprintln!(
-                    "error reading --candidate-freshness '{}': {err}",
-                    path.display()
-                );
-                std::process::exit(2);
-            }
-        };
-        let patch: PartialFreshnessPolicy = match serde_json::from_str(&raw) {
-            Ok(p) => p,
-            Err(err) => {
-                eprintln!("error parsing --candidate-freshness JSON: {err}");
-                std::process::exit(2);
-            }
-        };
+    if let Some(patch) = freshness_patch {
         if let Some(hl) = patch.transient_half_life_days {
-            if !hl.is_finite() || hl <= 0.0 {
-                eprintln!("error: transient_half_life_days must be finite and > 0.0");
-                std::process::exit(2);
-            }
             cand_freshness.transient_half_life_days = hl;
         }
         if let Some(floor) = patch.min_transient_time_factor {
-            if !floor.is_finite() || !(0.01..=1.0).contains(&floor) {
-                eprintln!("error: min_transient_time_factor must be finite in [0.01, 1.0]");
-                std::process::exit(2);
-            }
             cand_freshness.min_transient_time_factor = floor;
         }
     }
@@ -3952,25 +4022,27 @@ fn run_hybrid_eval(
         None => None,
     };
 
-    let (_, snap) = match tb_fs_git::load_snapshot(workspace) {
-        Ok(pair) => pair,
-        Err(err) => {
-            eprintln!("error loading workspace '{}': {err}", workspace.display());
-            std::process::exit(1);
-        }
-    };
-    let suite_raw = match std::fs::read_to_string(suite) {
-        Ok(s) => s,
-        Err(err) => {
-            eprintln!("error reading suite '{}': {err}", suite.display());
-            std::process::exit(2);
-        }
-    };
+    let suite_raw =
+        match read_regular_file_to_string_nofollow(suite, MAX_CLI_JSON_BYTES, "hybrid suite") {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(2);
+            }
+        };
     let parsed_suite: EvalSuite = match serde_json::from_str(&suite_raw) {
         Ok(s) => s,
         Err(err) => {
             eprintln!("error parsing hybrid suite JSON: {err}");
             std::process::exit(2);
+        }
+    };
+
+    let (_, snap) = match tb_fs_git::load_snapshot(workspace) {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!("error loading workspace '{}': {err}", workspace.display());
+            std::process::exit(1);
         }
     };
 
@@ -5014,5 +5086,62 @@ mod tests {
             assert_eq!(m_bin.encode("hello"), m_json.encode("hello"));
             assert!(load_hybrid_model_file_with_cap(&sym_tbvec, 4096, 64 * 1024).is_err());
         }
+    }
+
+    #[test]
+    fn read_regular_file_nofollow_optional_guards_missing_symlink_oversize_dir_and_fifo() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. Missing file returns Ok(None).
+        let missing = dir.path().join("does-not-exist.jsonl");
+        assert_eq!(
+            read_regular_file_to_string_nofollow_optional(&missing, 1024, "test file")
+                .expect("missing optional file must return Ok(None)"),
+            None
+        );
+
+        // 2. Regular file within cap returns Ok(Some(contents)).
+        let valid = dir.path().join("ok.jsonl");
+        std::fs::write(&valid, "{\"ok\":true}\n").expect("write regular");
+        assert_eq!(
+            read_regular_file_to_string_nofollow_optional(&valid, 1024, "test file")
+                .expect("regular file within cap"),
+            Some("{\"ok\":true}\n".to_owned())
+        );
+
+        // 3. Regular file > cap fails closed.
+        let oversize_err = read_regular_file_to_string_nofollow_optional(&valid, 4, "test file")
+            .expect_err("oversized file must fail closed");
+        assert!(oversize_err.contains("cap"), "err={oversize_err}");
+
+        // 4. Live symlink fails closed (ELOOP).
+        let sym = dir.path().join("sym.jsonl");
+        std::os::unix::fs::symlink(&valid, &sym).expect("symlink");
+        assert!(read_regular_file_to_string_nofollow_optional(&sym, 1024, "test file").is_err());
+
+        // 5. Dangling symlink MUST fail closed (ELOOP, NOT Ok(None)!).
+        let dangling = dir.path().join("dangling.jsonl");
+        std::os::unix::fs::symlink(dir.path().join("nonexistent-target.jsonl"), &dangling)
+            .expect("dangling symlink");
+        assert!(
+            read_regular_file_to_string_nofollow_optional(&dangling, 1024, "test file").is_err(),
+            "dangling symlink must fail closed rather than returning Ok(None)"
+        );
+
+        // 6. Directory fails closed (non-regular).
+        let dir_err = read_regular_file_to_string_nofollow_optional(dir.path(), 1024, "test file")
+            .expect_err("directory must fail closed");
+        assert!(dir_err.contains("regular file"), "err={dir_err}");
+
+        // 7. FIFO fails closed immediately without blocking (O_NONBLOCK + fstat regular check).
+        let fifo = dir.path().join("pipe.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        let fifo_err = read_regular_file_to_string_nofollow_optional(&fifo, 1024, "test file")
+            .expect_err("FIFO must fail closed immediately");
+        assert!(fifo_err.contains("regular file"), "err={fifo_err}");
     }
 }

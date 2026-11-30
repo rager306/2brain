@@ -2,6 +2,22 @@
 
 All notable changes to `2brain` (clean-room MIT single-binary typed knowledge graph and MCP 2.0 server) are documented in this file.
 
+## [v0.6.6] - 2026-11-30
+
+### Highlights
+- **Wave 30 — Clean Bilingual Enrichment, 3 Latent Splicing/Wikilink Fixes, Complete CLI Loader Hardening & Governor Doc Sync (`tb-app`, `two-brain`, `scripts/`):**
+  - **Clean Bilingual Offline Enrichment & Path Hygiene (`tb-app/src/enrich.rs`, `two-brain/src/enrich.rs`):**
+    - Added segment-boundary path prefix exclusion (`DEFAULT_EXCLUDE_PREFIXES = &["templates/"]`, `normalize_exclude_prefix`, `is_excluded_path`, repeatable `--exclude-prefix`, `--include-templates`) across all 4 `2brain enrich plan|heuristic|apply|evaluate` subcommands, rejecting empty/whitespace/slash-only user prefixes fail-closed with exit 2 before workspace load and reporting `skipped_excluded` in all 4 JSON payloads.
+    - Added `EnrichmentOptions`, `*_with_options` functions, `SimulatedEnrichedIndex`, and `--keywords-only` across `plan`, `heuristic`, `apply`, and `evaluate` (plus `--repo` on `evaluate`): fixed `has_enrichment_fields` to ignore empty/whitespace entries (`[""]`) and honor `keywords_only`, ensured `apply` never emits `search_questions: []` and preserves existing `search_questions` untouched, and kept `build_simulated_enriched_index_with_options` in 1:1 parity with `apply`.
+    - Upgraded `heuristic_enrich` with per-fragment Cyrillic/Latin script detection (`NoteLanguage::{English, Russian}`, `detect_script_language`, `detect_note_language`), clean `[[target|alias]]` / `[[target]]` / unclosed `[[` wikilink stripping (zero `[[` or `]]` in output), word-boundary truncation, double-`??` prevention, EN/RU boilerplate heading skipping (`References`, `Ссылки`, etc.), and deterministic hex-hash / expanded EN+RU stopword filtering.
+    - Hardened `apply_enrichment_to_note` and `strip_yaml_keys`: rejected flow-root (`{...}`) frontmatter fail-closed, spliced new fields BEFORE YAML trailing `...` document-end markers (rejecting non-comment content after `...`), fixed closed single-line flow collections (`keywords: ["a"]`) swallowing trailing blank lines, and added round-trip verification asserting every replaced key is present and every non-replaced frontmatter key (`description`, `type`, `status`, etc.) survived unchanged.
+  - **Complete CLI JSON & Cache Loader Hardening (`two-brain/src/main.rs`, `two-brain/src/enrich.rs`):**
+    - Added `MAX_CLI_JSON_BYTES` (`16 MiB`), `MAX_ENRICH_CACHE_BYTES` (`64 MiB`), and `read_regular_file_to_string_nofollow_optional` (`openat(O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)` + `fstat` regular-file check + `BoundedReader`, returning `Ok(None)` strictly on `ENOENT` and failing closed on live or dangling symlinks, directories, FIFOs, and oversized files).
+    - Routed ALL remaining user-supplied CLI JSON/cache reads (`task checkpoint`, `procedure run`, `experiment evaluate-lesson|evaluate-arm|context-eval|replay-ranker|hybrid-eval`, `enrich evaluate` suite, and `enrich` `load_cache`) through single-FD nofollow bounded reads (validating JSON inputs before workspace load) and added `O_CLOEXEC` to `write_file_atomic_nofollow`.
+  - **Governor Schema, Guide, Tooling & Standards Sync (`schema_cmd.rs`, `guide.rs`, `SKILL.md`, `llms.txt`, `scripts/enrich_llm.py`):**
+    - Added `skipped_excluded` to `2brain schema enrich plan|heuristic|apply|evaluate` (`2brain.cli-schema/v1`), updated `2brain guide overview` Step 1 (`SKILL.md`) to recommend `2brain schema <cmd>` before scripting, updated `2brain guide enrich`, `docs/llms.txt`, `README.md`, `tools/capabilities.json`, and `scripts/enrich_llm.py` flag forwarding (`--exclude-prefix`, `--include-templates`, `--keywords-only`).
+    - Recorded Wave 30 structural invariants as Rule #39 in `CODING_STANDARDS.md`.
+
 ## [v0.6.5] - 2026-11-30
 
 ### Highlights

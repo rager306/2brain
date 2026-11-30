@@ -622,3 +622,43 @@ fn schema_lists_all_commands_and_matches_live_json_outputs() {
         assert_eq!(recall_live["semantic_recall"], true);
     }
 }
+
+#[test]
+fn schema_bijection_and_guide_parity() {
+    for sub in ["plan", "heuristic", "apply", "evaluate"] {
+        let sch = run_json(&["schema", "enrich", sub, "--json"]);
+        assert_eq!(sch, run_json(&["schema", "--json", "enrich", sub]));
+        assert_eq!(sch, run_json(&["schema", "enrich", sub]));
+        let flags = sch["flags"].as_array().unwrap();
+        for expected in ["--exclude-prefix", "--include-templates", "--keywords-only"] {
+            assert!(
+                flags.iter().any(|f| f["long"].as_str() == Some(expected)),
+                "schema `enrich {sub}` missing clap-derived flag '{expected}'"
+            );
+        }
+        let keys = sch["top_level_keys"].as_array().unwrap();
+        assert!(
+            keys.iter().any(|k| k.as_str() == Some("skipped_excluded")),
+            "schema `enrich {sub}` missing top-level key 'skipped_excluded'"
+        );
+    }
+
+    let overview_out = bin().args(["guide", "overview"]).output().unwrap();
+    assert!(overview_out.status.success());
+    let overview = String::from_utf8_lossy(&overview_out.stdout);
+    let step1_line = overview
+        .lines()
+        .find(|l| l.contains("**1."))
+        .expect("guide overview must contain Step 1");
+    assert!(
+        step1_line.contains("2brain schema"),
+        "guide overview Step 1 must recommend `2brain schema`: {step1_line}"
+    );
+
+    let enrich_out = bin().args(["guide", "enrich"]).output().unwrap();
+    assert!(enrich_out.status.success());
+    let enrich_guide = String::from_utf8_lossy(&enrich_out.stdout);
+    assert!(enrich_guide.contains("--keywords-only"));
+    assert!(enrich_guide.contains("--exclude-prefix"));
+    assert!(enrich_guide.contains("--include-templates"));
+}
