@@ -7,7 +7,7 @@ description: Navigate, search, audit, enrich, ingest, and safely mutate a typed 
 
 `2brain` is a clean-room MIT single-binary typed knowledge graph and MCP 2.0 server for Markdown vaults with YAML frontmatter, `[[wiki-links]]`, `^block-ids`, DAG diagnostics, and fail-closed write safety.
 
-Offline, run `2brain guide` for this overview or `2brain guide <topic>` (`llms`, `search`, `mutate`, `doctor`, `enrich`, `ingest`, `workflows`, `eval`). Run `2brain schema [command]` (`2brain.cli-schema/v1`) before scripting against any CLI `--json` payload (including `info`, `doctor`, `health`, `analyze`, `audit-claims`, `fragility`, `diff`).
+Offline, run `2brain guide` for this overview or `2brain guide <topic>` (`llms`, `search`, `mutate`, `doctor`, `enrich`, `ingest`, `workflows`, `eval`). Run `2brain schema [command]` (`2brain.cli-schema/v1`, including clap-derived `flags` and `positionals`) before scripting against any CLI `--json` payload (including `info`, `doctor`, `health`, `analyze`, `audit-claims`, `fragility`, `diff`).
 
 ## Core Invariants (Never Violate)
 

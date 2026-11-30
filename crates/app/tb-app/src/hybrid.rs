@@ -11,7 +11,8 @@ use std::time::Instant;
 use tb_search::SearchHit;
 use tb_search::hybrid::{
     HybridCacheStats, HybridDocVectors, HybridRerankConfig, ResidentHybridVectors,
-    StaticEmbeddingModel, rerank_hits, rerank_hits_preserving_tail,
+    StaticEmbeddingModel, fuse_lexical_and_semantic_rrf,
+    fuse_lexical_and_semantic_rrf_preserving_tail, rerank_hits, rerank_hits_preserving_tail,
 };
 
 use crate::{App, AppError, WorkspaceStore, search_doc};
@@ -118,17 +119,29 @@ impl<W: WorkspaceStore> App<W> {
 
     /// Single-lock fast-exit helper for `App::search_with_options`: returns `None` immediately
     /// when no hybrid reranker is configured (preserving bit-exact BM25 wire parity), or
-    /// `Some(reranked)` using the exact same `snap`, preserving normalized monotonic tail scores
-    /// across `candidate_pool` boundaries, and falling back to O(pool) on-the-fly encoding if
-    /// runtime vault growth exceeds `max_ram_bytes` (eliminating Rule #18 cross-repo RAM oracles
-    /// and per-query O(N) rebuild storms).
+    /// `Some(hits)` using the exact same `snap`, preserving normalized monotonic tail scores
+    /// across `candidate_pool` boundaries, supporting optional first-stage semantic recall + RRF
+    /// fusion, and falling back to O(pool) on-the-fly rerank if runtime vault growth exceeds
+    /// `max_ram_bytes` (eliminating Rule #18 cross-repo RAM oracles and per-query O(N) rebuilds).
     pub(crate) fn try_hybrid_rerank_hits_on_snapshot(
         &self,
         snap: &crate::VaultSnapshot,
         query: &str,
         bm25_hits: &[SearchHit],
+        repo: Option<&str>,
+        reference_days: Option<i64>,
+        apply_freshness: bool,
     ) -> Option<Vec<SearchHit>> {
-        match self.hybrid_rerank_hits_on_snapshot_impl(snap, query, bm25_hits, None, None) {
+        match self.hybrid_rerank_hits_on_snapshot_impl(
+            snap,
+            query,
+            bm25_hits,
+            repo,
+            reference_days,
+            apply_freshness,
+            None,
+            None,
+        ) {
             Ok(reranked) => Some(reranked),
             Err(AppError::Unsupported(_)) => None,
             Err(_) => None,
@@ -144,7 +157,16 @@ impl<W: WorkspaceStore> App<W> {
         query: &str,
         bm25_hits: &[SearchHit],
     ) -> Result<Vec<SearchHit>, AppError> {
-        self.hybrid_rerank_hits_on_snapshot_impl(snap, query, bm25_hits, None, None)
+        self.hybrid_rerank_hits_on_snapshot_impl(
+            snap,
+            query,
+            bm25_hits,
+            None,
+            snap.search.default_reference_days(),
+            true,
+            None,
+            None,
+        )
     }
 
     /// Rerank BM25 [`SearchHit`]s using the configured hybrid model, lazily rebuilding resident
@@ -156,7 +178,16 @@ impl<W: WorkspaceStore> App<W> {
         limit: usize,
     ) -> Result<Vec<SearchHit>, AppError> {
         let snap = self.snapshot();
-        self.hybrid_rerank_hits_on_snapshot_impl(&snap, query, bm25_hits, Some(limit), None)
+        self.hybrid_rerank_hits_on_snapshot_impl(
+            &snap,
+            query,
+            bm25_hits,
+            None,
+            snap.search.default_reference_days(),
+            true,
+            Some(limit),
+            None,
+        )
     }
 
     /// Rerank BM25 [`SearchHit`]s using an explicit monotonic second tick for idle-TTL accounting.
@@ -172,16 +203,23 @@ impl<W: WorkspaceStore> App<W> {
             &snap,
             query,
             bm25_hits,
+            None,
+            snap.search.default_reference_days(),
+            true,
             Some(limit),
             Some(now_secs),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn hybrid_rerank_hits_on_snapshot_impl(
         &self,
         snap: &crate::VaultSnapshot,
         query: &str,
         bm25_hits: &[SearchHit],
+        repo: Option<&str>,
+        reference_days: Option<i64>,
+        apply_freshness: bool,
         limit: Option<usize>,
         explicit_now: Option<u64>,
     ) -> Result<Vec<SearchHit>, AppError> {
@@ -199,6 +237,10 @@ impl<W: WorkspaceStore> App<W> {
                     "hybrid reranker is not configured".into(),
                 ));
             };
+            // Zero-hit fast exit when first-stage semantic recall is disabled (zero cache touch/build).
+            if bm25_hits.is_empty() && !rt.config.semantic_recall.enabled {
+                return Ok(Vec::new());
+            }
             let now_secs = explicit_now.unwrap_or_else(|| rt.epoch.elapsed().as_secs());
             let cached = rt.cache.get_if_fresh(gen_before.0, now_secs);
             (
@@ -209,22 +251,54 @@ impl<W: WorkspaceStore> App<W> {
             )
         };
 
-        let apply_rerank = |dv: &HybridDocVectors| -> Vec<SearchHit> {
-            match limit {
-                Some(lim) => rerank_hits(query, bm25_hits, &model, dv, &config, lim),
-                None => rerank_hits_preserving_tail(query, bm25_hits, &model, dv, &config),
+        let apply_hybrid = |dv: &HybridDocVectors| -> Vec<SearchHit> {
+            if config.semantic_recall.enabled {
+                let freshness_lookup = |loc: &tb_contracts::Locator| {
+                    snap.search
+                        .freshness_multiplier_for(loc, reference_days, apply_freshness)
+                };
+                match limit {
+                    Some(lim) => fuse_lexical_and_semantic_rrf(
+                        query,
+                        bm25_hits,
+                        &model,
+                        dv,
+                        &config,
+                        repo,
+                        freshness_lookup,
+                        lim,
+                    ),
+                    None => fuse_lexical_and_semantic_rrf_preserving_tail(
+                        query,
+                        bm25_hits,
+                        &model,
+                        dv,
+                        &config,
+                        repo,
+                        freshness_lookup,
+                    ),
+                }
+            } else {
+                match limit {
+                    Some(lim) => rerank_hits(query, bm25_hits, &model, dv, &config, lim),
+                    None => rerank_hits_preserving_tail(query, bm25_hits, &model, dv, &config),
+                }
             }
         };
 
         if let Some(dv) = cached {
-            return Ok(apply_rerank(&dv));
+            return Ok(apply_hybrid(&dv));
         }
 
         // O(1) RAM budget pre-check BEFORE copying all snapshot texts: if runtime vault growth
-        // (including in any revoked repository, Rule #18) exceeds `max_ram_bytes`, encode ONLY the
-        // already-scoped top `candidate_pool` hits on the fly (bounded O(pool), zero cache install).
+        // (including in any revoked repository, Rule #18) exceeds `max_ram_bytes`, gracefully skip
+        // full-corpus semantic recall and encode ONLY the already-scoped top `candidate_pool` hits
+        // on the fly (bounded O(pool), zero OOM, zero cache install).
         if HybridDocVectors::estimated_total_bytes(&model, snap.files.len()) > config.max_ram_bytes
         {
+            if bm25_hits.is_empty() {
+                return Ok(Vec::new());
+            }
             let pool_len = match limit {
                 Some(lim) => config.candidate_pool.max(lim).min(bm25_hits.len()),
                 None => config.candidate_pool.max(1).min(bm25_hits.len()),
@@ -245,7 +319,11 @@ impl<W: WorkspaceStore> App<W> {
                 usize::MAX,
             )
             .map_err(AppError::InvalidArguments)?;
-            return Ok(apply_rerank(&on_the_fly));
+            let reranked = match limit {
+                Some(lim) => rerank_hits(query, bm25_hits, &model, &on_the_fly, &config, lim),
+                None => rerank_hits_preserving_tail(query, bm25_hits, &model, &on_the_fly, &config),
+            };
+            return Ok(reranked);
         }
 
         // Slow path: build full resident packed f16 vectors outside the mutex so readers never block.
@@ -265,7 +343,7 @@ impl<W: WorkspaceStore> App<W> {
             .map_err(AppError::InvalidArguments)?,
         );
 
-        let reranked = apply_rerank(&built);
+        let reranked = apply_hybrid(&built);
 
         // Lock-inside Generation & runtime_id fence (Rule #9 / Rule #31 / Rule #32): acquire mutex
         // BEFORE checking live generation, verify runtime_id matches, and sample timestamp from the same epoch.
@@ -606,6 +684,7 @@ mod tests {
                 auto_alpha: false,
                 max_ram_bytes: 512, // smaller than full 22-doc vault, larger than 0
                 idle_ttl_secs: DEFAULT_HYBRID_IDLE_TTL_SECS,
+                semantic_recall: tb_search::hybrid::SemanticRecallConfig::default(),
             },
         );
         let otf_res = app
@@ -618,5 +697,222 @@ mod tests {
             !app.hybrid_cache_stats().unwrap().resident,
             "on-the-fly fallback must not cache partial pool vectors as full-vault cache"
         );
+    }
+
+    #[test]
+    fn t6_app_search_semantic_recall_zero_bm25_guards_repo_scoping_and_ram_fallback() {
+        use tb_search::hybrid::SemanticRecallConfig;
+
+        // Multi-repo snapshot: `public` has an EN note + frontmatter-only note; `secret` has an exact synonym match.
+        let mut files = BTreeMap::new();
+        let mut search_inputs = Vec::new();
+        let mut path_index = BTreeMap::new();
+        let mut stem_index: BTreeMap<(String, String), Vec<Locator>> = BTreeMap::new();
+
+        let entries = [
+            (
+                "public",
+                "en-rollback.md",
+                "---\ndescription: Rollback compensation procedure\n---\n\nRollback recovery and compensation protocol.\n",
+                Some("Rollback compensation procedure"),
+                tb_search::FreshnessMeta {
+                    status_mult: 0.7,
+                    is_transient: false,
+                    doc_epoch_days: None,
+                },
+            ),
+            (
+                "public",
+                "desc-only.md",
+                "---\ndescription: Jitter backoff summary\n---\n",
+                Some("Jitter backoff summary"),
+                tb_search::FreshnessMeta::default(),
+            ),
+            (
+                "secret",
+                "secret-rollback.md",
+                "---\ndescription: Secret rollback\n---\n\nRollback recovery secret.\n",
+                Some("Secret rollback"),
+                tb_search::FreshnessMeta::default(),
+            ),
+        ];
+
+        for (repo, path, raw, desc, freshness) in entries {
+            let loc = Locator::new(repo, path).unwrap();
+            let parsed = parse_document(raw.as_bytes()).unwrap();
+            let sha = RevisionDigest::of_bytes(raw.as_bytes());
+            let short_hash = sha.to_hex()[..12].to_owned();
+            let indexed = IndexedFile {
+                locator: loc.clone(),
+                sha256: sha,
+                short_hash,
+                size_bytes: raw.len(),
+                raw_text: raw.to_owned(),
+                doc: parsed,
+                description: desc.map(str::to_owned),
+                declared_type: None,
+            };
+            let body_owned = indexed.body().to_owned();
+            files.insert(loc.clone(), indexed);
+            path_index.insert((repo.to_owned(), path.to_owned()), loc.clone());
+            stem_index
+                .entry((repo.to_owned(), path.trim_end_matches(".md").to_owned()))
+                .or_default()
+                .push(loc.clone());
+            search_inputs.push((loc, body_owned, desc.unwrap_or("").to_owned(), freshness));
+        }
+
+        let locators: Vec<Locator> = files.keys().cloned().collect();
+        let mut members = BTreeMap::new();
+        for r in ["public", "secret"] {
+            members.insert(
+                r.to_owned(),
+                MemberMeta {
+                    repo: r.to_owned(),
+                    root: r.to_owned(),
+                    role: "own".to_owned(),
+                    deps: Vec::new(),
+                },
+            );
+        }
+        let search = SearchIndex::build_rich(
+            search_inputs
+                .iter()
+                .map(|(loc, body, desc, freshness)| tb_search::SearchDocInput {
+                    locator: loc.clone(),
+                    body: body.as_str(),
+                    description: desc.as_str(),
+                    keywords: "",
+                    search_questions: "",
+                    freshness: *freshness,
+                }),
+            None,
+        );
+        let snap = VaultSnapshot {
+            generation: Generation(1),
+            members,
+            files,
+            registry: SchemaRegistry::new(),
+            graph: TypedLinkGraph::build(locators, &[]),
+            search,
+            diagnostics: Vec::new(),
+            path_index,
+            stem_index,
+            indexed_symlinks: BTreeSet::new(),
+        };
+        let app = App::new(DummyStore, snap);
+
+        let model = Arc::new(StaticEmbeddingModel::deterministic_subword(
+            64,
+            &[
+                &["откат", "rollback", "recovery", "compensation"],
+                &["повтор", "jitter", "backoff"],
+            ],
+        ));
+        app.configure_hybrid_reranker(
+            Arc::clone(&model),
+            HybridRerankConfig {
+                alpha: 0.4,
+                candidate_pool: 16,
+                negation_guard: true,
+                auto_alpha: false,
+                max_ram_bytes: 1024 * 1024,
+                idle_ttl_secs: DEFAULT_HYBRID_IDLE_TTL_SECS,
+                semantic_recall: SemanticRecallConfig {
+                    enabled: true,
+                    top_k: 10,
+                    min_cosine: 0.25,
+                    rrf_k: 60.0,
+                },
+            },
+        );
+
+        // (a) + (c): Zero-BM25 RU query scoped to `public` rescues EN doc with honest freshness (0.7)
+        // and hides `secret/secret-rollback.md`.
+        let res = app
+            .search_with_options("откат", Some("public"), false, None, None, false, 10, 0)
+            .unwrap();
+        let matches = res["search"]["matches"].as_array().unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0]["repo"].as_str(), Some("public"));
+        assert_eq!(matches[0]["path"].as_str(), Some("en-rollback.md"));
+        assert_eq!(matches[0]["matched_terms"].as_u64(), Some(0));
+        assert!(
+            (matches[0]["freshness_multiplier"].as_f64().unwrap() - 0.7).abs() < 1e-12,
+            "semantic-only hit must inherit exact SearchIndex freshness multiplier"
+        );
+        assert!(
+            !matches[0]["excerpt"].as_str().unwrap_or("").is_empty(),
+            "semantic-only hit must provide a leading excerpt"
+        );
+
+        // Frontmatter-only note falls back to description excerpt when body is empty.
+        let desc_res = app
+            .search_with_options("повтор", Some("public"), false, None, None, false, 10, 0)
+            .unwrap();
+        let desc_matches = desc_res["search"]["matches"].as_array().unwrap();
+        assert_eq!(desc_matches[0]["path"].as_str(), Some("desc-only.md"));
+        assert!(
+            desc_matches[0]["excerpt"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Jitter backoff summary")
+        );
+
+        // (b) exact=true (SEM-09) and QueryClass::Locator (Rule #33) bypass recall with 0 cache hits.
+        let hits_before_exact = app.hybrid_cache_stats().unwrap().hits;
+        let exact_res = app
+            .search_with_options("откат", Some("public"), true, None, None, false, 10, 0)
+            .unwrap();
+        assert_eq!(exact_res["total"].as_u64(), Some(0));
+        assert_eq!(app.hybrid_cache_stats().unwrap().hits, hits_before_exact);
+
+        let loc_res = app
+            .search_with_options(
+                "en-rollback.md",
+                Some("public"),
+                false,
+                None,
+                None,
+                false,
+                10,
+                0,
+            )
+            .unwrap();
+        assert_eq!(
+            loc_res["search"]["matches"][0]["path"].as_str(),
+            Some("en-rollback.md")
+        );
+        assert_eq!(app.hybrid_cache_stats().unwrap().hits, hits_before_exact);
+
+        // (d) max_ram_bytes overflow gracefully skips full-corpus recall without OOM or caching.
+        app.configure_hybrid_reranker(
+            model,
+            HybridRerankConfig {
+                alpha: 0.4,
+                candidate_pool: 16,
+                negation_guard: true,
+                auto_alpha: false,
+                max_ram_bytes: 64,
+                idle_ttl_secs: DEFAULT_HYBRID_IDLE_TTL_SECS,
+                semantic_recall: SemanticRecallConfig {
+                    enabled: true,
+                    top_k: 10,
+                    min_cosine: 0.25,
+                    rrf_k: 60.0,
+                },
+            },
+        );
+        let overflow_zero = app
+            .search_with_options("откат", Some("public"), false, None, None, false, 10, 0)
+            .unwrap();
+        assert_eq!(overflow_zero["total"].as_u64(), Some(0));
+        assert!(!app.hybrid_cache_stats().unwrap().resident);
+
+        let overflow_lex = app
+            .search_with_options("rollback", Some("public"), false, None, None, false, 10, 0)
+            .unwrap();
+        assert_eq!(overflow_lex["total"].as_u64(), Some(1));
+        assert!(!app.hybrid_cache_stats().unwrap().resident);
     }
 }

@@ -161,12 +161,72 @@ fn schema_lists_all_commands_and_matches_live_json_outputs() {
         by_cmd.insert(name, entry.clone());
     }
 
-    // Verify self-schema + separator normalization + unknown exit 2.
+    // Verify self-schema + separator normalization + clap-derived flags/positionals + unknown exit 2.
     assert_matches_schema(&by_cmd["schema"], &all_schemas);
+    for entry in cmds {
+        let name = entry["command"].as_str().unwrap();
+        let flags = entry["flags"]
+            .as_array()
+            .unwrap_or_else(|| panic!("command '{name}' missing clap-derived 'flags' array"));
+        assert!(
+            entry["positionals"].is_array(),
+            "command '{name}' missing clap-derived 'positionals' array"
+        );
+        assert!(
+            flags
+                .iter()
+                .any(|f| f["long"].as_str() == Some("--json") && f["takes_value"] == false),
+            "command '{name}' must expose boolean '--json' flag in schema"
+        );
+    }
+
     let spaced = run_json(&["schema", "experiment", "replay-ranker"]);
     let slashed = run_json(&["schema", "experiment/replay-ranker"]);
     assert_eq!(spaced, slashed);
     assert_eq!(spaced["command"], "experiment replay-ranker");
+    let rr_flags = spaced["flags"].as_array().unwrap();
+    let tasks_flag = rr_flags
+        .iter()
+        .find(|f| f["long"].as_str() == Some("--tasks"))
+        .expect("replay-ranker must expose --tasks flag");
+    assert_eq!(tasks_flag["takes_value"], true);
+    assert_eq!(tasks_flag["required"], true);
+    assert!(
+        tasks_flag["aliases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a.as_str() == Some("--suite")),
+        "replay-ranker --tasks must advertise --suite alias"
+    );
+    assert!(
+        rr_flags
+            .iter()
+            .any(|f| f["long"].as_str() == Some("--k") && f["takes_value"] == true)
+    );
+    assert!(
+        spaced["positionals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["name"].as_str() == Some("workspace") && p["required"] == true)
+    );
+
+    let he_schema = run_json(&["schema", "experiment", "hybrid-eval"]);
+    let he_flags = he_schema["flags"].as_array().unwrap();
+    for expected_flag in [
+        "--semantic-recall",
+        "--recall-top-k",
+        "--recall-min-cos",
+        "--rrf-k",
+    ] {
+        assert!(
+            he_flags
+                .iter()
+                .any(|f| f["long"].as_str() == Some(expected_flag)),
+            "experiment hybrid-eval schema must expose '{expected_flag}'"
+        );
+    }
 
     let nope = bin().args(["schema", "nope"]).output().unwrap();
     assert_eq!(nope.status.code(), Some(2));
@@ -537,15 +597,28 @@ fn schema_lists_all_commands_and_matches_live_json_outputs() {
     );
 
     #[cfg(feature = "hybrid-rerank")]
-    assert_matches_schema(
-        &by_cmd["experiment hybrid-eval"],
-        &run_json(&[
+    {
+        assert_matches_schema(
+            &by_cmd["experiment hybrid-eval"],
+            &run_json(&[
+                "experiment",
+                "hybrid-eval",
+                ws_s,
+                "--suite",
+                suite_path.to_str().unwrap(),
+                "--json",
+            ]),
+        );
+        let recall_live = run_json(&[
             "experiment",
             "hybrid-eval",
             ws_s,
             "--suite",
             suite_path.to_str().unwrap(),
+            "--semantic-recall",
             "--json",
-        ]),
-    );
+        ]);
+        assert_matches_schema(&by_cmd["experiment hybrid-eval"], &recall_live);
+        assert_eq!(recall_live["semantic_recall"], true);
+    }
 }

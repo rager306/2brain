@@ -1508,17 +1508,23 @@ impl<W: WorkspaceStore> App<W> {
             !ignore_freshness,
             usize::MAX,
         );
-        // Optional hybrid static-embedding reranker (U14): strictly bypassed for `exact = true`
-        // (SEM-09), `QueryClass::Locator` (Rule #26 exact-path priority), and when unconfigured
-        // (single-lock fast exit preserving bit-exact default BM25 wire parity).
+        // Optional hybrid static-embedding reranker & first-stage semantic recall (U14): strictly
+        // bypassed for `exact = true` (SEM-09), `QueryClass::Locator` (Rule #26/#33 exact-path
+        // priority), and when unconfigured (single-lock fast exit preserving bit-exact BM25 parity).
         #[cfg(feature = "hybrid-rerank")]
-        let all_hits =
-            if !exact && profile.class != tb_search::QueryClass::Locator && !all_hits.is_empty() {
-                self.try_hybrid_rerank_hits_on_snapshot(&snap, query, &all_hits)
-                    .unwrap_or(all_hits)
-            } else {
-                all_hits
-            };
+        let all_hits = if !exact && profile.class != tb_search::QueryClass::Locator {
+            self.try_hybrid_rerank_hits_on_snapshot(
+                &snap,
+                query,
+                &all_hits,
+                repo,
+                ref_days,
+                !ignore_freshness,
+            )
+            .unwrap_or(all_hits)
+        } else {
+            all_hits
+        };
         let total = all_hits.len();
         let terms = if !exact && min_should_match.is_none() {
             context::excerpt_terms_for_query(query, profile.class)
@@ -1532,7 +1538,17 @@ impl<W: WorkspaceStore> App<W> {
             .map(|hit| {
                 let file = snap.files.get(&hit.locator);
                 let snip = file
-                    .map(|f| excerpt(f.body(), &terms, EXCERPT_CHARS))
+                    .map(|f| {
+                        let body_snip = excerpt(f.body(), &terms, EXCERPT_CHARS);
+                        if body_snip.is_empty() {
+                            f.description
+                                .as_deref()
+                                .map(|d| excerpt(d, &terms, EXCERPT_CHARS))
+                                .unwrap_or_default()
+                        } else {
+                            body_snip
+                        }
+                    })
                     .unwrap_or_default();
                 json!({
                     "repo": hit.locator.repo,

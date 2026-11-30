@@ -4,9 +4,9 @@
 
 ## Quick Orientation & Diagnostics
 - `2brain info --json` / `2brain mcp --info` — live version, build features, and single-source MCP tool catalog counts (`38` RO / `54` core + `15` cognitive + `1` ingest + `5` workflows).
-- `2brain schema [command] [--json]` — declarative `2brain.cli-schema/v1` introspection of exact top-level keys, key paths, and `jq` selectors for all 33 JSON-capable CLI commands.
+- `2brain schema [command] [--json]` — declarative `2brain.cli-schema/v1` introspection of exact top-level keys, key paths, clap-derived `flags`/`positionals`, and `jq` selectors for all 33 JSON-capable CLI commands.
 - `2brain wakeup <workspace> [--repo <slug>] [--max-tokens 500] [--json]` — deterministic ~500-token digest (scale, active `tb-govern` `correction.open` / `finding.open` when non-empty, fast top communities, hubs, diagnostics; MCP: `tb_wakeup`, repo-isolated under `--policy`).
-- `2brain doctor <workspace> [--only <cat|id>] [--fix] [--dry-run] [--strict] [--json]` — DAG diagnostics across host, journals, config, schema, 6-class broken links, anchors, content, graph health, and `governance/open-work` (MCP: `tb_doctor`).
+- `2brain doctor <workspace> [--only <cat|id>] [--fix] [--dry-run] [--strict] [--json]` — DAG diagnostics across host (including `env/stale-worktrees`), journals, config, schema, 6-class broken links, anchors, content, graph health, and `governance/open-work` (MCP: `tb_doctor`).
 - `2brain health <workspace> [--json]` (`tb_health_grade`), `2brain blast-radius <workspace> <path> [--json]` (`tb_blast_radius`), `2brain surprising <workspace> [--json]` (`tb_surprising_connections`).
 - `2brain check <workspace> [--audit-descriptions] [--json]` — read-only parse, schema, graph, and description audit.
 - `2brain guide [topic]` — offline agent guides (`overview`, `llms`, `search`, `mutate`, `doctor`, `enrich`, `ingest`, `workflows`, `eval`).
@@ -16,7 +16,7 @@
 - `tb_grep`: exact literal substring match (use for identifiers, codes, URLs — SEM-09; supports `case_sensitive`, `limit`, `offset`).
 - `tb_context` / `tb_neighborhood`: bounded multi-hop graph expansion with v2 kernel-seeded PPR (`strategy: v2|v2_cochange|baseline`), `criterion` (`2brain.criterion/v1`), `max_tokens`, and `if_none_match` ETag delta caching.
 - `tb_response_ring` (`peek`/`slice`/`grep`/`savings`) + `tb_record_feedback` (`--allow-cognitive`) + `--tools concise|full|facade` (2–4 effect-partitioned routers).
-- Optional `--features hybrid-rerank`: pure-domain flat-slab F16 static embedding reranker (`--hybrid-model` auto-detecting streaming binary `.tbvec` `TBVEC\x00\x01` or legacy JSON) with `SEM-48` negation polarity guard, 30m idle-TTL sweeper, and hard RAM cap.
+- Optional `--features hybrid-rerank`: pure-domain flat-slab F16 static embedding reranker & opt-in first-stage semantic recall (`--hybrid-model` auto-detecting streaming binary `.tbvec` `TBVEC\x00\x01` or legacy JSON, plus `--semantic-recall` / `--recall-top-k` / `--recall-min-cos` / `--rrf-k` RRF fusion) with Rule #18 repo scoping, `SEM-48` negation polarity guard, 30m idle-TTL sweeper, and hard RAM cap.
 
 ## Safe Mutations (Fail-Closed)
 - Always call `tb_content` with no truncation (`truncated == false`) before calling mutating tools (`tb_edit_file`, `tb_write_file`, `tb_delete_file`, `tb_rename`, `tb_batch`).

@@ -8,6 +8,26 @@ use serde::Serialize;
 
 pub const CLI_SCHEMA_VERSION: &str = "2brain.cli-schema/v1";
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct CliFlagSpec {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub long: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub short: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    pub takes_value: bool,
+    pub required: bool,
+    pub help: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct CliPositionalSpec {
+    pub name: String,
+    pub required: bool,
+    pub help: String,
+}
+
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct CliFieldSpec {
     pub path: &'static str,
@@ -25,6 +45,19 @@ pub struct CliCommandSchema {
     pub optional_top_level_keys: &'static [&'static str],
     pub key_paths: &'static [CliFieldSpec],
     pub example_jq: &'static str,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CliCommandSchemaView {
+    pub command: &'static str,
+    pub payload_schema_version: Option<&'static str>,
+    pub root_kind: &'static str,
+    pub top_level_keys: &'static [&'static str],
+    pub optional_top_level_keys: &'static [&'static str],
+    pub key_paths: &'static [CliFieldSpec],
+    pub example_jq: &'static str,
+    pub flags: Vec<CliFlagSpec>,
+    pub positionals: Vec<CliPositionalSpec>,
 }
 
 pub static CLI_SCHEMAS: &[CliCommandSchema] = &[
@@ -926,6 +959,11 @@ pub static CLI_SCHEMAS: &[CliCommandSchema] = &[
             "feature",
             "dim",
             "auto_alpha",
+            "semantic_recall",
+            "recall_top_k",
+            "recall_min_cos",
+            "rrf_k",
+            "semantic_only_recalls",
             "vocab_len",
             "docs_indexed",
             "vector_build_ms",
@@ -939,6 +977,18 @@ pub static CLI_SCHEMAS: &[CliCommandSchema] = &[
         ],
         optional_top_level_keys: &[],
         key_paths: &[
+            CliFieldSpec {
+                path: "semantic_recall",
+                kind: "boolean",
+                optional: false,
+                description: "Whether first-stage semantic recall + RRF fusion was enabled",
+            },
+            CliFieldSpec {
+                path: "semantic_only_recalls",
+                kind: "integer",
+                optional: false,
+                description: "Count of top-K candidate hits rescued with zero lexical BM25 term overlap",
+            },
             CliFieldSpec {
                 path: "evaluation.verdict",
                 kind: "string",
@@ -964,7 +1014,7 @@ pub static CLI_SCHEMAS: &[CliCommandSchema] = &[
                 description: "Combined static model + document vector RAM estimate",
             },
         ],
-        example_jq: "2brain experiment hybrid-eval /path/to/vault --suite s.json --json | jq '.evaluation | {verdict, rank_delta, ndcg_delta}'",
+        example_jq: "2brain experiment hybrid-eval /path/to/vault --suite s.json --json | jq '{semantic_recall, semantic_only_recalls, eval: .evaluation | {verdict, rank_delta, ndcg_delta}}'",
     },
     CliCommandSchema {
         command: "experiment context-eval",
@@ -1281,12 +1331,113 @@ pub fn find_command_schema(selector: &str) -> Option<&'static CliCommandSchema> 
     CLI_SCHEMAS.iter().find(|s| s.command == selector)
 }
 
-pub fn run_schema_command(command: &[String], as_json: bool) {
+/// Walk `root` along space-separated command segments (e.g. `"experiment replay-ranker"`) to
+/// resolve the live `clap::Command` node for runtime flag/positional introspection.
+#[must_use]
+pub fn resolve_clap_subcommand<'a>(
+    root: &'a clap::Command,
+    selector: &str,
+) -> Option<&'a clap::Command> {
+    let mut cur = root;
+    for seg in selector.split_whitespace() {
+        cur = cur.find_subcommand(seg)?;
+    }
+    Some(cur)
+}
+
+/// Extract non-hidden flags and positional arguments directly from a live `clap::Command`
+/// (excluding synthetic `help` / `version` flags).
+#[must_use]
+pub fn extract_clap_args(cmd: &clap::Command) -> (Vec<CliFlagSpec>, Vec<CliPositionalSpec>) {
+    let mut flags = Vec::new();
+    let mut positionals = Vec::new();
+
+    for arg in cmd.get_arguments() {
+        let id = arg.get_id().as_str();
+        if arg.is_hide_set() || id == "help" || id == "version" {
+            continue;
+        }
+        let help = arg.get_help().map(ToString::to_string).unwrap_or_default();
+        let required = arg.is_required_set();
+
+        if arg.is_positional() {
+            positionals.push(CliPositionalSpec {
+                name: id.to_owned(),
+                required,
+                help,
+            });
+        } else {
+            let long = arg.get_long().map(|l| format!("--{l}"));
+            let short = arg.get_short().map(|s| format!("-{s}"));
+            let mut aliases: Vec<String> = Vec::new();
+            if let Some(long_aliases) = arg.get_all_aliases() {
+                for alias in long_aliases {
+                    let formatted = format!("--{alias}");
+                    if long.as_deref() != Some(formatted.as_str()) && !aliases.contains(&formatted)
+                    {
+                        aliases.push(formatted);
+                    }
+                }
+            }
+            if let Some(short_aliases) = arg.get_all_short_aliases() {
+                for alias in short_aliases {
+                    let formatted = format!("-{alias}");
+                    if short.as_deref() != Some(formatted.as_str()) && !aliases.contains(&formatted)
+                    {
+                        aliases.push(formatted);
+                    }
+                }
+            }
+            let takes_value = arg.get_action().takes_values();
+            flags.push(CliFlagSpec {
+                long,
+                short,
+                aliases,
+                takes_value,
+                required,
+                help,
+            });
+        }
+    }
+
+    (flags, positionals)
+}
+
+#[must_use]
+pub fn build_schema_view(
+    root_cmd: &clap::Command,
+    spec: &'static CliCommandSchema,
+) -> CliCommandSchemaView {
+    let (flags, positionals) = resolve_clap_subcommand(root_cmd, spec.command)
+        .map(extract_clap_args)
+        .unwrap_or_default();
+    CliCommandSchemaView {
+        command: spec.command,
+        payload_schema_version: spec.payload_schema_version,
+        root_kind: spec.root_kind,
+        top_level_keys: spec.top_level_keys,
+        optional_top_level_keys: spec.optional_top_level_keys,
+        key_paths: spec.key_paths,
+        example_jq: spec.example_jq,
+        flags,
+        positionals,
+    }
+}
+
+pub fn run_schema_command(root_cmd: &clap::Command, command: &[String], as_json: bool) {
+    // Ensure clap propagates any global flags/subcommand metadata before introspection (NB4).
+    let mut built_root = root_cmd.clone();
+    built_root.build();
+
     if command.is_empty() {
         if as_json {
+            let views: Vec<CliCommandSchemaView> = CLI_SCHEMAS
+                .iter()
+                .map(|s| build_schema_view(&built_root, s))
+                .collect();
             let payload = serde_json::json!({
                 "schema_version": CLI_SCHEMA_VERSION,
-                "commands": CLI_SCHEMAS,
+                "commands": views,
             });
             println!(
                 "{}",
@@ -1324,15 +1475,18 @@ pub fn run_schema_command(command: &[String], as_json: bool) {
         std::process::exit(2);
     };
 
+    let view = build_schema_view(&built_root, spec);
     let payload = serde_json::json!({
         "schema_version": CLI_SCHEMA_VERSION,
-        "command": spec.command,
-        "payload_schema_version": spec.payload_schema_version,
-        "root_kind": spec.root_kind,
-        "top_level_keys": spec.top_level_keys,
-        "optional_top_level_keys": spec.optional_top_level_keys,
-        "key_paths": spec.key_paths,
-        "example_jq": spec.example_jq,
+        "command": view.command,
+        "payload_schema_version": view.payload_schema_version,
+        "root_kind": view.root_kind,
+        "top_level_keys": view.top_level_keys,
+        "optional_top_level_keys": view.optional_top_level_keys,
+        "key_paths": view.key_paths,
+        "example_jq": view.example_jq,
+        "flags": view.flags,
+        "positionals": view.positionals,
     });
     println!(
         "{}",

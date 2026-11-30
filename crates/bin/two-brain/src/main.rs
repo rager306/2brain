@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use notify::{RecursiveMode, Watcher};
 use tb_app::{App, AppDispatcher, ProcedureSpec, TaskStorePort};
 use tb_contracts::{
@@ -390,7 +390,7 @@ enum Command {
         audit_log: Option<PathBuf>,
         /// Optional hybrid static-embedding reranker flags (only valid with `--in-process` and `--features hybrid-rerank`).
         #[command(flatten)]
-        hybrid: HybridCliArgs,
+        hybrid: Box<HybridCliArgs>,
         /// Print MCP protocol surface and launch information, then exit.
         #[arg(long = "info")]
         info: bool,
@@ -422,6 +422,18 @@ struct HybridCliArgs {
     /// Disable the `SEM-48` negation polarity guard (ablation only).
     #[arg(long = "hybrid-no-negation-guard")]
     no_negation_guard: bool,
+    /// Enable first-stage dense semantic recall + Reciprocal Rank Fusion (RRF) alongside BM25.
+    #[arg(long = "semantic-recall")]
+    semantic_recall: bool,
+    /// Maximum first-stage semantic recall candidates per query (`>= 1`, default: `25`; requires `--semantic-recall`).
+    #[arg(long = "recall-top-k")]
+    recall_top_k: Option<usize>,
+    /// Minimum cosine similarity in `[0.0, 1.0]` for semantic recall admission (default: `0.25`; requires `--semantic-recall`).
+    #[arg(long = "recall-min-cos")]
+    recall_min_cos: Option<f64>,
+    /// Reciprocal Rank Fusion smoothing constant `k > 0` (default: `60.0`; requires `--semantic-recall`).
+    #[arg(long = "rrf-k")]
+    rrf_k: Option<f64>,
 }
 
 impl HybridCliArgs {
@@ -433,6 +445,10 @@ impl HybridCliArgs {
             || self.idle_ttl_secs.is_some()
             || self.max_ram_mib.is_some()
             || self.no_negation_guard
+            || self.semantic_recall
+            || self.recall_top_k.is_some()
+            || self.recall_min_cos.is_some()
+            || self.rrf_k.is_some()
     }
 }
 
@@ -694,6 +710,18 @@ enum ExperimentCommand {
         /// Hard RAM ceiling in MiB for model + document vectors.
         #[arg(long = "max-ram-mib", default_value_t = 32)]
         max_ram_mib: usize,
+        /// Enable first-stage dense semantic recall + Reciprocal Rank Fusion (RRF) alongside BM25.
+        #[arg(long = "semantic-recall")]
+        semantic_recall: bool,
+        /// Maximum first-stage semantic recall candidates per query (`>= 1`, default: `25`; requires `--semantic-recall`).
+        #[arg(long = "recall-top-k")]
+        recall_top_k: Option<usize>,
+        /// Minimum cosine similarity in `[0.0, 1.0]` for semantic recall admission (default: `0.25`; requires `--semantic-recall`).
+        #[arg(long = "recall-min-cos")]
+        recall_min_cos: Option<f64>,
+        /// Reciprocal Rank Fusion smoothing constant `k > 0` (default: `60.0`; requires `--semantic-recall`).
+        #[arg(long = "rrf-k")]
+        rrf_k: Option<f64>,
         /// Emit machine-readable JSON report.
         #[arg(long = "json")]
         json: bool,
@@ -816,7 +844,7 @@ fn main() {
             }
         }
         Command::Schema { command, json } => {
-            schema_cmd::run_schema_command(&command, json);
+            schema_cmd::run_schema_command(&Cli::command(), &command, json);
         }
         Command::Wakeup {
             path,
@@ -1966,12 +1994,70 @@ fn default_true_hybrid() -> bool {
     true
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ValidatedSemanticRecallArgs {
+    enabled: bool,
+    top_k: usize,
+    min_cosine: f64,
+    rrf_k: f64,
+}
+
+fn validate_semantic_recall_args(
+    enabled: bool,
+    top_k: Option<usize>,
+    min_cos: Option<f64>,
+    rrf_k: Option<f64>,
+) -> Result<ValidatedSemanticRecallArgs, String> {
+    if !enabled && (top_k.is_some() || min_cos.is_some() || rrf_k.is_some()) {
+        return Err(
+            "--recall-top-k, --recall-min-cos, and --rrf-k require --semantic-recall".to_owned(),
+        );
+    }
+    let resolved_top_k = top_k.unwrap_or(25);
+    let resolved_min_cos = min_cos.unwrap_or(0.25);
+    let resolved_rrf_k = rrf_k.unwrap_or(60.0);
+    if resolved_top_k == 0 {
+        return Err("invalid --recall-top-k '0' (must be >= 1)".to_owned());
+    }
+    if !resolved_min_cos.is_finite() || !(0.0..=1.0).contains(&resolved_min_cos) {
+        return Err(format!(
+            "invalid --recall-min-cos '{resolved_min_cos}' (must be finite in [0.0, 1.0])"
+        ));
+    }
+    if !resolved_rrf_k.is_finite() || resolved_rrf_k <= 0.0 {
+        return Err(format!(
+            "invalid --rrf-k '{resolved_rrf_k}' (must be finite and > 0.0)"
+        ));
+    }
+    #[cfg(feature = "hybrid-rerank")]
+    {
+        let cfg = tb_search::hybrid::SemanticRecallConfig {
+            enabled,
+            top_k: resolved_top_k,
+            min_cosine: resolved_min_cos,
+            rrf_k: resolved_rrf_k,
+        };
+        cfg.validate()?;
+    }
+    Ok(ValidatedSemanticRecallArgs {
+        enabled,
+        top_k: resolved_top_k,
+        min_cosine: resolved_min_cos,
+        rrf_k: resolved_rrf_k,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn validate_hybrid_eval_args(
     alpha: Option<f64>,
     auto_alpha: bool,
     pool: usize,
     max_ram_mib: usize,
-) -> Result<(f64, usize), String> {
+    semantic_recall: bool,
+    recall_top_k: Option<usize>,
+    recall_min_cos: Option<f64>,
+    rrf_k: Option<f64>,
+) -> Result<(f64, usize, ValidatedSemanticRecallArgs), String> {
     if alpha.is_some() && auto_alpha {
         return Err("--alpha and --auto-alpha cannot be combined".to_owned());
     }
@@ -1990,7 +2076,9 @@ fn validate_hybrid_eval_args(
     let max_ram_bytes = max_ram_mib
         .checked_mul(1024 * 1024)
         .ok_or_else(|| format!("--max-ram-mib '{max_ram_mib}' overflows usize"))?;
-    Ok((resolved_alpha, max_ram_bytes))
+    let recall =
+        validate_semantic_recall_args(semantic_recall, recall_top_k, recall_min_cos, rrf_k)?;
+    Ok((resolved_alpha, max_ram_bytes, recall))
 }
 
 /// Open a regular file strictly via single-FD `openat(O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)`
@@ -2072,7 +2160,7 @@ impl<R: std::io::Read> std::io::Read for BoundedReader<R> {
     }
 }
 
-fn read_regular_file_to_string_nofollow(
+pub(crate) fn read_regular_file_to_string_nofollow(
     path: &std::path::Path,
     max_bytes: u64,
     label: &str,
@@ -2290,13 +2378,17 @@ struct PreparedHybridConfig;
 fn prepare_hybrid_cli_config(
     hybrid: &HybridCliArgs,
 ) -> Result<Option<PreparedHybridConfig>, String> {
-    use tb_search::hybrid::{DEFAULT_HYBRID_IDLE_TTL_SECS, HybridRerankConfig};
+    use tb_search::hybrid::{
+        DEFAULT_HYBRID_IDLE_TTL_SECS, HybridRerankConfig, SemanticRecallConfig,
+    };
 
     if !hybrid.has_any_flag() {
         return Ok(None);
     }
     let Some(model_path) = hybrid.model.as_deref() else {
-        return Err("--hybrid-* flags require --hybrid-model <path>".to_owned());
+        return Err(
+            "--hybrid-* / --semantic-recall flags require --hybrid-model <path>".to_owned(),
+        );
     };
     if hybrid.alpha.is_some() && hybrid.auto_alpha {
         return Err("--hybrid-alpha and --hybrid-auto-alpha cannot be combined".to_owned());
@@ -2318,6 +2410,12 @@ fn prepare_hybrid_cli_config(
     let max_ram_bytes = max_ram_mib
         .checked_mul(1024 * 1024)
         .ok_or_else(|| format!("--hybrid-max-ram-mib '{max_ram_mib}' overflows usize"))?;
+    let recall = validate_semantic_recall_args(
+        hybrid.semantic_recall,
+        hybrid.recall_top_k,
+        hybrid.recall_min_cos,
+        hybrid.rrf_k,
+    )?;
     let idle_ttl_secs = hybrid.idle_ttl_secs.unwrap_or(DEFAULT_HYBRID_IDLE_TTL_SECS);
     let model = load_hybrid_model_file(model_path, max_ram_bytes)?;
 
@@ -2330,6 +2428,12 @@ fn prepare_hybrid_cli_config(
             auto_alpha: hybrid.auto_alpha,
             max_ram_bytes,
             idle_ttl_secs,
+            semantic_recall: SemanticRecallConfig {
+                enabled: recall.enabled,
+                top_k: recall.top_k,
+                min_cosine: recall.min_cosine,
+                rrf_k: recall.rrf_k,
+            },
         },
     }))
 }
@@ -2340,7 +2444,7 @@ fn prepare_hybrid_cli_config(
 ) -> Result<Option<PreparedHybridConfig>, String> {
     if hybrid.has_any_flag() {
         return Err(
-            "--hybrid-model / --hybrid-* flags require building with `--features hybrid-rerank`"
+            "--hybrid-model / --hybrid-* / --semantic-recall flags require building with `--features hybrid-rerank`"
                 .to_owned(),
         );
     }
@@ -2500,8 +2604,7 @@ fn run_daemon_status(workspace: &std::path::Path) {
 
 fn resolve_http_token(token_file: Option<&std::path::Path>) -> Result<Option<String>, String> {
     if let Some(path) = token_file {
-        let raw = std::fs::read_to_string(path)
-            .map_err(|e| format!("cannot read token file '{}': {e}", path.display()))?;
+        let raw = read_regular_file_to_string_nofollow(path, 64 * 1024, "HTTP token file")?;
         let token = raw.trim_end_matches(['\r', '\n']).to_owned();
         if token.trim().is_empty() {
             return Err(format!("token file '{}' is empty", path.display()));
@@ -2559,7 +2662,7 @@ impl AuditRecorder for FileAuditAdapter {
 }
 
 fn load_egress_policy(path: &std::path::Path) -> Result<EgressPolicy, String> {
-    let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let raw = read_regular_file_to_string_nofollow(path, 1024 * 1024, "egress policy")?;
     serde_json::from_str(&raw).map_err(|e| e.to_string())
 }
 
@@ -3110,6 +3213,10 @@ fn run_experiment_command(command: ExperimentCommand) {
             min_should_match,
             no_negation_guard,
             max_ram_mib,
+            semantic_recall,
+            recall_top_k,
+            recall_min_cos,
+            rrf_k,
             json,
         } => run_hybrid_eval(
             &workspace,
@@ -3123,6 +3230,10 @@ fn run_experiment_command(command: ExperimentCommand) {
             min_should_match,
             !no_negation_guard,
             max_ram_mib,
+            semantic_recall,
+            recall_top_k,
+            recall_min_cos,
+            rrf_k,
             json,
         ),
         ExperimentCommand::ContextEval {
@@ -3751,16 +3862,28 @@ fn run_hybrid_eval(
     _min_should_match: Option<usize>,
     _negation_guard: bool,
     max_ram_mib: usize,
+    semantic_recall: bool,
+    recall_top_k: Option<usize>,
+    recall_min_cos: Option<f64>,
+    rrf_k: Option<f64>,
     _json: bool,
 ) {
-    let (_alpha, max_ram_bytes) =
-        match validate_hybrid_eval_args(alpha, auto_alpha, pool, max_ram_mib) {
-            Ok(v) => v,
-            Err(err) => {
-                eprintln!("error: {err}");
-                std::process::exit(2);
-            }
-        };
+    let (_alpha, max_ram_bytes, _recall) = match validate_hybrid_eval_args(
+        alpha,
+        auto_alpha,
+        pool,
+        max_ram_mib,
+        semantic_recall,
+        recall_top_k,
+        recall_min_cos,
+        rrf_k,
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("error: {err}");
+            std::process::exit(2);
+        }
+    };
     if let Some(path) = model_vectors
         && let Err(err) =
             validate_hybrid_model_file_with_cap(path, MAX_HYBRID_MODEL_FILE_BYTES, max_ram_bytes)
@@ -3788,21 +3911,34 @@ fn run_hybrid_eval(
     min_should_match: Option<usize>,
     negation_guard: bool,
     max_ram_mib: usize,
+    semantic_recall: bool,
+    recall_top_k: Option<usize>,
+    recall_min_cos: Option<f64>,
+    rrf_k: Option<f64>,
     as_json: bool,
 ) {
     use crate::eval_common::{EvalSuite, evaluate_search_hits};
     use tb_search::hybrid::{
-        HybridDocVectors, HybridRerankConfig, StaticEmbeddingModel, rerank_hits,
+        HybridDocVectors, HybridRerankConfig, SemanticRecallConfig, StaticEmbeddingModel,
+        fuse_lexical_and_semantic_rrf, rerank_hits,
     };
 
-    let (alpha, max_ram_bytes) =
-        match validate_hybrid_eval_args(alpha, auto_alpha, pool, max_ram_mib) {
-            Ok(v) => v,
-            Err(err) => {
-                eprintln!("error: {err}");
-                std::process::exit(2);
-            }
-        };
+    let (alpha, max_ram_bytes, recall) = match validate_hybrid_eval_args(
+        alpha,
+        auto_alpha,
+        pool,
+        max_ram_mib,
+        semantic_recall,
+        recall_top_k,
+        recall_min_cos,
+        rrf_k,
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("error: {err}");
+            std::process::exit(2);
+        }
+    };
 
     // Validate explicit model vectors file BEFORE loading workspace snapshot (Rule #33).
     let preloaded_model = match model_vectors {
@@ -3883,12 +4019,20 @@ fn run_hybrid_eval(
         auto_alpha,
         max_ram_bytes,
         idle_ttl_secs: tb_search::hybrid::DEFAULT_HYBRID_IDLE_TTL_SECS,
+        semantic_recall: SemanticRecallConfig {
+            enabled: recall.enabled,
+            top_k: recall.top_k,
+            min_cosine: recall.min_cosine,
+            rrf_k: recall.rrf_k,
+        },
     };
     let k = top_k.max(1);
+    let ref_days = snap.search.default_reference_days();
 
     let mut outcomes = Vec::with_capacity(parsed_suite.tasks.len());
     let mut base_total_us = 0.0f64;
     let mut cand_total_us = 0.0f64;
+    let mut semantic_only_recalls = 0usize;
 
     for task in &parsed_suite.tasks {
         let t0 = Instant::now();
@@ -3898,16 +4042,38 @@ fn run_hybrid_eval(
         base_total_us += t0.elapsed().as_secs_f64() * 1_000_000.0;
 
         let t1 = Instant::now();
-        // Use the exact same `min_should_match` and `repo` as baseline so `alpha=0.0` is an
-        // exact identity and paired G5 evaluation is unconfounded.
-        let pool_hits = snap.search.query(
-            &task.query,
-            false,
-            min_should_match,
-            repo,
-            cfg.candidate_pool.max(k),
-        );
-        let cand_hits = rerank_hits(&task.query, &pool_hits, &model, &doc_vecs, &cfg, k);
+        // Rule #33 / Debt #1 parity with `App::search_with_options`: bypass both rerank and
+        // first-stage semantic recall for `QueryClass::Locator` exact-path queries.
+        let is_locator = tb_search::classify_query(&task.query) == tb_search::QueryClass::Locator;
+        let cand_hits = if is_locator {
+            base_hits.clone()
+        } else {
+            // Use the exact same `min_should_match` and `repo` as baseline so `alpha=0.0` is an
+            // exact identity and paired G5 evaluation is unconfounded.
+            let pool_hits = snap.search.query(
+                &task.query,
+                false,
+                min_should_match,
+                repo,
+                cfg.candidate_pool.max(k),
+            );
+            if cfg.semantic_recall.enabled {
+                let fused = fuse_lexical_and_semantic_rrf(
+                    &task.query,
+                    &pool_hits,
+                    &model,
+                    &doc_vecs,
+                    &cfg,
+                    repo,
+                    |loc| snap.search.freshness_multiplier_for(loc, ref_days, true),
+                    k,
+                );
+                semantic_only_recalls += fused.iter().filter(|h| h.matched_terms == 0).count();
+                fused
+            } else {
+                rerank_hits(&task.query, &pool_hits, &model, &doc_vecs, &cfg, k)
+            }
+        };
         cand_total_us += t1.elapsed().as_secs_f64() * 1_000_000.0;
 
         let (b_ok, b_crit, b_rr, b_tok) = evaluate_search_hits(&snap, task, &base_hits);
@@ -3945,19 +4111,28 @@ fn run_hybrid_eval(
         });
     }
 
+    let alpha_tag = if auto_alpha {
+        "auto_alpha=true".to_owned()
+    } else {
+        format!("alpha={alpha:.2}")
+    };
+    let arm_name = if cfg.semantic_recall.enabled {
+        format!(
+            "hybrid-recall(dim={},{alpha_tag},top_k={},min_cos={:.2},rrf_k={:.1},neg_guard={negation_guard})",
+            model.dim(),
+            cfg.semantic_recall.top_k,
+            cfg.semantic_recall.min_cosine,
+            cfg.semantic_recall.rrf_k,
+        )
+    } else {
+        format!(
+            "hybrid-rerank(dim={},{alpha_tag},neg_guard={negation_guard})",
+            model.dim()
+        )
+    };
     let policy = tb_cognition::ExperimentPolicy {
         experiment_id: parsed_suite.experiment_id,
-        arm_name: if auto_alpha {
-            format!(
-                "hybrid-rerank(dim={},auto_alpha=true,neg_guard={negation_guard})",
-                model.dim()
-            )
-        } else {
-            format!(
-                "hybrid-rerank(dim={},alpha={alpha:.2},neg_guard={negation_guard})",
-                model.dim()
-            )
-        },
+        arm_name,
         rollback_ref: parsed_suite.rollback_ref,
         min_tasks: parsed_suite.min_tasks,
         min_families: parsed_suite.min_families,
@@ -3974,6 +4149,11 @@ fn run_hybrid_eval(
             "feature": "hybrid-rerank",
             "dim": model.dim(),
             "auto_alpha": auto_alpha,
+            "semantic_recall": cfg.semantic_recall.enabled,
+            "recall_top_k": cfg.semantic_recall.top_k,
+            "recall_min_cos": cfg.semantic_recall.min_cosine,
+            "rrf_k": cfg.semantic_recall.rrf_k,
+            "semantic_only_recalls": semantic_only_recalls,
             "vocab_len": model.vocab_len(),
             "docs_indexed": doc_vecs.len(),
             "vector_build_ms": vector_build_ms,
@@ -3991,10 +4171,11 @@ fn run_hybrid_eval(
         );
     } else {
         println!(
-            "hybrid-eval arm='{}' verdict={:?} tasks={} ram_kb={:.1} build_ms={:.2} base_rate={:?} cand_rate={:?} base_mrr={:?} cand_mrr={:?} base_ndcg={:?} cand_ndcg={:?}",
+            "hybrid-eval arm='{}' verdict={:?} tasks={} semantic_only_recalls={} ram_kb={:.1} build_ms={:.2} base_rate={:?} cand_rate={:?} base_mrr={:?} cand_mrr={:?} base_ndcg={:?} cand_ndcg={:?}",
             evaluation.arm_name,
             evaluation.verdict,
             evaluation.task_count,
+            semantic_only_recalls,
             (total_ram_bytes as f64) / 1024.0,
             vector_build_ms,
             evaluation.baseline_fulfillment_rate,
@@ -4487,14 +4668,90 @@ mod tests {
 
     #[test]
     fn hybrid_eval_args_and_model_json_fail_closed() {
-        assert!(validate_hybrid_eval_args(Some(1.5), false, 32, 32).is_err());
-        assert!(validate_hybrid_eval_args(Some(-0.1), false, 32, 32).is_err());
-        assert!(validate_hybrid_eval_args(Some(f64::NAN), false, 32, 32).is_err());
-        assert!(validate_hybrid_eval_args(Some(0.2), true, 32, 32).is_err());
-        assert!(validate_hybrid_eval_args(Some(0.25), false, 0, 32).is_err());
-        assert!(validate_hybrid_eval_args(Some(0.25), false, 32, 0).is_err());
-        assert!(validate_hybrid_eval_args(None, true, 32, 32).is_ok());
-        assert!(validate_hybrid_eval_args(Some(0.25), false, 32, 32).is_ok());
+        assert!(
+            validate_hybrid_eval_args(Some(1.5), false, 32, 32, false, None, None, None).is_err()
+        );
+        assert!(
+            validate_hybrid_eval_args(Some(-0.1), false, 32, 32, false, None, None, None).is_err()
+        );
+        assert!(
+            validate_hybrid_eval_args(Some(f64::NAN), false, 32, 32, false, None, None, None)
+                .is_err()
+        );
+        assert!(
+            validate_hybrid_eval_args(Some(0.2), true, 32, 32, false, None, None, None).is_err()
+        );
+        assert!(
+            validate_hybrid_eval_args(Some(0.25), false, 0, 32, false, None, None, None).is_err()
+        );
+        assert!(
+            validate_hybrid_eval_args(Some(0.25), false, 32, 0, false, None, None, None).is_err()
+        );
+        assert!(validate_hybrid_eval_args(None, true, 32, 32, false, None, None, None).is_ok());
+        assert!(
+            validate_hybrid_eval_args(Some(0.25), false, 32, 32, false, None, None, None).is_ok()
+        );
+
+        // T7: Fail-closed semantic recall CLI argument validation.
+        assert!(
+            validate_semantic_recall_args(true, Some(0), None, None).is_err(),
+            "top_k == 0 must fail closed"
+        );
+        for bad_cos in [f64::NAN, -0.1, 1.1, f64::INFINITY] {
+            assert!(
+                validate_semantic_recall_args(true, None, Some(bad_cos), None).is_err(),
+                "min_cos={bad_cos} must fail closed"
+            );
+        }
+        for bad_rrf in [0.0, -5.0, f64::INFINITY, f64::NAN] {
+            assert!(
+                validate_semantic_recall_args(true, None, None, Some(bad_rrf)).is_err(),
+                "rrf_k={bad_rrf} must fail closed"
+            );
+        }
+        assert!(
+            validate_semantic_recall_args(false, Some(10), None, None).is_err(),
+            "--recall-top-k without --semantic-recall must fail closed"
+        );
+        assert!(
+            validate_semantic_recall_args(false, None, Some(0.3), None).is_err(),
+            "--recall-min-cos without --semantic-recall must fail closed"
+        );
+        assert!(
+            validate_semantic_recall_args(false, None, None, Some(30.0)).is_err(),
+            "--rrf-k without --semantic-recall must fail closed"
+        );
+        assert!(validate_semantic_recall_args(true, Some(25), Some(0.25), Some(60.0)).is_ok());
+
+        // Every recall flag sets HybridCliArgs::has_any_flag() so mcp --info, socket mode,
+        // and missing --hybrid-model all fail closed before workspace load.
+        let recall_only = HybridCliArgs {
+            semantic_recall: true,
+            ..HybridCliArgs::default()
+        };
+        assert!(recall_only.has_any_flag());
+        assert!(prepare_hybrid_cli_config(&recall_only).is_err());
+        assert!(
+            HybridCliArgs {
+                recall_top_k: Some(10),
+                ..HybridCliArgs::default()
+            }
+            .has_any_flag()
+        );
+        assert!(
+            HybridCliArgs {
+                recall_min_cos: Some(0.2),
+                ..HybridCliArgs::default()
+            }
+            .has_any_flag()
+        );
+        assert!(
+            HybridCliArgs {
+                rrf_k: Some(60.0),
+                ..HybridCliArgs::default()
+            }
+            .has_any_flag()
+        );
 
         let tmp = tempfile::tempdir().unwrap();
         // Directory is non-regular -> must fail closed.
@@ -4510,6 +4767,90 @@ mod tests {
         .unwrap();
         let unk_err = read_hybrid_model_file_json(&bad_json).err().unwrap();
         assert!(unk_err.contains("unknown field"), "got: {unk_err}");
+
+        // Debt #3: --http-token-file and --policy reject symlinks fail-closed via O_NOFOLLOW.
+        let real_tok = tmp.path().join("token.txt");
+        std::fs::write(&real_tok, "super-secret-token\n").unwrap();
+        assert_eq!(
+            resolve_http_token(Some(&real_tok)).unwrap(),
+            Some("super-secret-token".to_owned())
+        );
+        let sym_tok = tmp.path().join("token-link.txt");
+        std::os::unix::fs::symlink(&real_tok, &sym_tok).unwrap();
+        assert!(resolve_http_token(Some(&sym_tok)).is_err());
+
+        let real_pol = tmp.path().join("policy.json");
+        std::fs::write(&real_pol, r#"{"allowed_repos":["public"]}"#).unwrap();
+        assert!(load_egress_policy(&real_pol).is_ok());
+        let sym_pol = tmp.path().join("policy-link.json");
+        std::os::unix::fs::symlink(&real_pol, &sym_pol).unwrap();
+        assert!(load_egress_policy(&sym_pol).is_err());
+    }
+
+    #[test]
+    fn t10_clap_json_leaves_and_cli_schemas_are_in_strict_bijection() {
+        fn collect_json_subcommands(
+            cmd: &clap::Command,
+            prefix: &mut Vec<String>,
+            out: &mut std::collections::BTreeSet<String>,
+        ) {
+            let has_json = cmd
+                .get_arguments()
+                .any(|a| !a.is_hide_set() && a.get_long() == Some("json"));
+            let has_subcommands = cmd
+                .get_subcommands()
+                .any(|s| !s.is_hide_set() && s.get_name() != "help");
+            if has_json && !prefix.is_empty() && !has_subcommands {
+                out.insert(prefix.join(" "));
+            }
+            for sub in cmd.get_subcommands() {
+                if sub.is_hide_set() || sub.get_name() == "help" {
+                    continue;
+                }
+                prefix.push(sub.get_name().to_owned());
+                collect_json_subcommands(sub, prefix, out);
+                prefix.pop();
+            }
+        }
+
+        let mut root = Cli::command();
+        root.build();
+        let mut clap_json_cmds = std::collections::BTreeSet::new();
+        let mut prefix = Vec::new();
+        collect_json_subcommands(&root, &mut prefix, &mut clap_json_cmds);
+
+        let mut schema_cmds = std::collections::BTreeSet::new();
+        for spec in schema_cmd::CLI_SCHEMAS {
+            assert!(
+                schema_cmds.insert(spec.command.to_owned()),
+                "duplicate CLI_SCHEMAS entry '{}'",
+                spec.command
+            );
+            let resolved =
+                schema_cmd::resolve_clap_subcommand(&root, spec.command).unwrap_or_else(|| {
+                    panic!(
+                        "CLI_SCHEMAS entry '{}' does not resolve in Cli::command()",
+                        spec.command
+                    )
+                });
+            let (flags, _positionals) = schema_cmd::extract_clap_args(resolved);
+            assert!(
+                flags.iter().any(|f| f.long.as_deref() == Some("--json")),
+                "CLI_SCHEMAS entry '{}' resolved in clap but lacks --json flag",
+                spec.command
+            );
+        }
+
+        let missing_in_schemas: Vec<&String> = clap_json_cmds.difference(&schema_cmds).collect();
+        let extra_in_schemas: Vec<&String> = schema_cmds.difference(&clap_json_cmds).collect();
+        assert!(
+            missing_in_schemas.is_empty(),
+            "clap --json commands missing from CLI_SCHEMAS: {missing_in_schemas:?}"
+        );
+        assert!(
+            extra_in_schemas.is_empty(),
+            "CLI_SCHEMAS entries missing from clap --json leaves: {extra_in_schemas:?}"
+        );
     }
 
     #[test]

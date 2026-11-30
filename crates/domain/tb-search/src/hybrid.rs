@@ -10,7 +10,7 @@
 //!   control assertions.
 //! - Preserves freshness multipliers and deterministic canonical `Locator` tie-breaking.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::sync::Arc;
 
@@ -27,9 +27,77 @@ pub use crate::tbvec::{
 const DEFAULT_MAX_RAM_BYTES: usize = 32 * 1024 * 1024; // 32 MiB default hard ceiling
 /// Default idle eviction TTL for resident packed f16 document vectors (`30m` = `1800s`).
 pub const DEFAULT_HYBRID_IDLE_TTL_SECS: u64 = 30 * 60;
+/// Default number of first-stage semantic recall candidates retrieved via dense scan.
+pub const DEFAULT_RECALL_TOP_K: usize = 25;
+/// Default minimum cosine similarity threshold for first-stage semantic recall admission.
+pub const DEFAULT_RECALL_MIN_COS: f64 = 0.25;
+/// Default Reciprocal Rank Fusion smoothing constant `k`.
+pub const DEFAULT_RRF_K: f64 = 60.0;
 
 fn default_idle_ttl_secs() -> u64 {
     DEFAULT_HYBRID_IDLE_TTL_SECS
+}
+
+fn default_recall_top_k() -> usize {
+    DEFAULT_RECALL_TOP_K
+}
+
+fn default_recall_min_cos() -> f64 {
+    DEFAULT_RECALL_MIN_COS
+}
+
+fn default_rrf_k() -> f64 {
+    DEFAULT_RRF_K
+}
+
+/// Configuration for optional first-stage dense semantic recall + Reciprocal Rank Fusion (RRF).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SemanticRecallConfig {
+    /// Enable first-stage semantic recall + RRF fusion alongside BM25 (default: `false`).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Maximum semantic candidates admitted per query (`>= 1`, default: `25`).
+    #[serde(default = "default_recall_top_k")]
+    pub top_k: usize,
+    /// Minimum cosine similarity in `[0.0, 1.0]` for semantic recall admission (default: `0.25`).
+    #[serde(default = "default_recall_min_cos")]
+    pub min_cosine: f64,
+    /// Reciprocal Rank Fusion smoothing constant `k > 0` (default: `60.0`).
+    #[serde(default = "default_rrf_k")]
+    pub rrf_k: f64,
+}
+
+impl Default for SemanticRecallConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            top_k: DEFAULT_RECALL_TOP_K,
+            min_cosine: DEFAULT_RECALL_MIN_COS,
+            rrf_k: DEFAULT_RRF_K,
+        }
+    }
+}
+
+impl SemanticRecallConfig {
+    /// Validate bounds and finiteness fail-closed.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.top_k == 0 {
+            return Err("invalid --recall-top-k '0' (must be >= 1)".to_owned());
+        }
+        if !self.min_cosine.is_finite() || !(0.0..=1.0).contains(&self.min_cosine) {
+            return Err(format!(
+                "invalid --recall-min-cos '{}' (must be finite in [0.0, 1.0])",
+                self.min_cosine
+            ));
+        }
+        if !self.rrf_k.is_finite() || self.rrf_k <= 0.0 {
+            return Err(format!(
+                "invalid --rrf-k '{}' (must be finite and > 0.0)",
+                self.rrf_k
+            ));
+        }
+        Ok(())
+    }
 }
 
 const NEGATION_TOKENS: &[&str] = &[
@@ -85,6 +153,9 @@ pub struct HybridRerankConfig {
     /// Idle TTL in seconds before resident f16 document vectors are evicted (`0` disables eviction; default `1800` = 30m).
     #[serde(default = "default_idle_ttl_secs")]
     pub idle_ttl_secs: u64,
+    /// Optional first-stage dense semantic recall + Reciprocal Rank Fusion (off by default).
+    #[serde(default)]
+    pub semantic_recall: SemanticRecallConfig,
 }
 
 impl Default for HybridRerankConfig {
@@ -96,6 +167,7 @@ impl Default for HybridRerankConfig {
             auto_alpha: false,
             max_ram_bytes: DEFAULT_MAX_RAM_BYTES,
             idle_ttl_secs: DEFAULT_HYBRID_IDLE_TTL_SECS,
+            semantic_recall: SemanticRecallConfig::default(),
         }
     }
 }
@@ -435,6 +507,13 @@ impl StaticEmbeddingModel {
     }
 }
 
+/// One candidate returned by first-stage dense semantic recall over [`HybridDocVectors`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SemanticCandidate {
+    pub locator: Locator,
+    pub cosine: f64,
+}
+
 /// Precomputed per-document dense embedding cache stored in packed IEEE-754 f16 (`[]u16`)
 /// for fast low-RAM hybrid reranking.
 #[derive(Clone, Debug)]
@@ -495,6 +574,61 @@ impl HybridDocVectors {
             vectors,
             negation_flags,
         })
+    }
+
+    /// First-stage dense semantic recall over resident packed f16 document vectors.
+    ///
+    /// Strictly enforces:
+    /// 1. Rule #18 `repo_filter` BEFORE scoring, counting, or top-K slot admission.
+    /// 2. Strict `SEM-48` negation polarity guard (`q_has_neg == doc_has_neg`) BEFORE top-K admission.
+    /// 3. Finite cosine threshold `cos >= min_cosine`.
+    /// 4. Rule #25 deterministic ordering (`cosine DESC, locator ASC`).
+    #[must_use]
+    pub fn semantic_top_k_scoped(
+        &self,
+        q_vec: &[f32],
+        q_has_neg: bool,
+        repo_filter: Option<&str>,
+        negation_guard: bool,
+        min_cosine: f64,
+        top_k: usize,
+    ) -> Vec<SemanticCandidate> {
+        if top_k == 0
+            || q_vec.len() != self.dim
+            || q_vec.iter().all(|&v| v == 0.0)
+            || !min_cosine.is_finite()
+        {
+            return Vec::new();
+        }
+        let mut candidates: Vec<SemanticCandidate> = Vec::new();
+        for (loc, dv) in &self.vectors {
+            // Rule #18: filter unauthorized repositories before scoring or slot admission.
+            if let Some(allowed) = repo_filter
+                && loc.repo != allowed
+            {
+                continue;
+            }
+            // Strict SEM-48 negation polarity guard before top-K admission.
+            let doc_has_neg = self.negation_flags.get(loc).copied().unwrap_or(false);
+            if negation_guard && q_has_neg != doc_has_neg {
+                continue;
+            }
+            let cos = dot_f32_f16(q_vec, dv);
+            if !cos.is_finite() || cos < min_cosine {
+                continue;
+            }
+            candidates.push(SemanticCandidate {
+                locator: loc.clone(),
+                cosine: cos,
+            });
+        }
+        candidates.sort_by(|a, b| {
+            b.cosine
+                .total_cmp(&a.cosine)
+                .then_with(|| a.locator.cmp(&b.locator))
+        });
+        candidates.truncate(top_k);
+        candidates
     }
 
     #[must_use]
@@ -867,6 +1001,206 @@ pub fn rerank_hits_preserving_tail(
         ceiling = next.score;
         out.push(next);
     }
+    out
+}
+
+/// Fuse BM25 lexical hits with first-stage dense semantic recall candidates via Reciprocal Rank
+/// Fusion (RRF), preserving full `total` and monotonically non-increasing tail scores on the exact
+/// same RRF scale (Rule #18 repo scoping, strict `SEM-48` polarity guard, Rule #25 deterministic
+/// tie-break, Rule #33 tail continuity).
+///
+/// - When effective `alpha <= 0.0`, skips semantic recall completely so `alpha = 0.0` injects
+///   zero semantic-only hits.
+/// - Semantic hits that already appear in `bm25_hits[pool_len..]` (tail) are promoted once into
+///   the fused head with BOTH `rank_lex` and `rank_sem` and are never duplicated in the tail.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn fuse_lexical_and_semantic_rrf_preserving_tail<F>(
+    query: &str,
+    bm25_hits: &[SearchHit],
+    model: &StaticEmbeddingModel,
+    doc_vectors: &HybridDocVectors,
+    cfg: &HybridRerankConfig,
+    repo_filter: Option<&str>,
+    freshness_lookup: F,
+) -> Vec<SearchHit>
+where
+    F: Fn(&Locator) -> f64,
+{
+    let alpha = if cfg.auto_alpha {
+        crate::query_channel_profile(query, true)
+            .alpha
+            .clamp(0.0, 1.0)
+    } else if cfg.alpha.is_finite() {
+        cfg.alpha.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let rrf_k = if cfg.semantic_recall.rrf_k.is_finite() && cfg.semantic_recall.rrf_k > 0.0 {
+        cfg.semantic_recall.rrf_k
+    } else {
+        DEFAULT_RRF_K
+    };
+    let safe_fmult = |f: f64| {
+        if f.is_finite() {
+            f.clamp(0.01, 1.0)
+        } else {
+            1.0
+        }
+    };
+
+    let semantic_candidates = if alpha <= 0.0 {
+        Vec::new()
+    } else {
+        let q_vec = model.encode(query);
+        let q_has_neg = contains_negation_cue(query);
+        doc_vectors.semantic_top_k_scoped(
+            &q_vec,
+            q_has_neg,
+            repo_filter,
+            cfg.negation_guard,
+            cfg.semantic_recall.min_cosine,
+            cfg.semantic_recall.top_k,
+        )
+    };
+
+    if bm25_hits.is_empty() && semantic_candidates.is_empty() {
+        return Vec::new();
+    }
+
+    let bm25_pos: HashMap<&Locator, usize> = bm25_hits
+        .iter()
+        .enumerate()
+        .map(|(idx, hit)| (&hit.locator, idx))
+        .collect();
+    let sem_pos: HashMap<&Locator, usize> = semantic_candidates
+        .iter()
+        .enumerate()
+        .map(|(idx, cand)| (&cand.locator, idx))
+        .collect();
+
+    let pool_len = cfg.candidate_pool.max(1).min(bm25_hits.len());
+    let mut emitted: HashSet<Locator> =
+        HashSet::with_capacity(pool_len + semantic_candidates.len());
+    let mut fused_head: Vec<SearchHit> = Vec::with_capacity(pool_len + semantic_candidates.len());
+
+    let compute_rrf = |rank_lex: Option<usize>, rank_sem: Option<usize>, fmult: f64| -> f64 {
+        // Lexical hits from `SearchIndex` are already scored and ordered by freshness; apply
+        // `fmult` strictly to the dense cosine channel so lexical hits are never double-penalized
+        // and `alpha == 0.0` preserves exact BM25 order (Rule #38).
+        let lex_term = rank_lex.map_or(0.0, |r| (1.0 - alpha) / (rrf_k + (r as f64)));
+        let sem_term = rank_sem.map_or(0.0, |r| (alpha / (rrf_k + (r as f64))) * fmult);
+        let s = lex_term + sem_term;
+        if s.is_finite() { s.max(0.0) } else { 0.0 }
+    };
+
+    for (idx, hit) in bm25_hits[..pool_len].iter().enumerate() {
+        if !emitted.insert(hit.locator.clone()) {
+            continue;
+        }
+        let fmult = safe_fmult(hit.freshness_multiplier);
+        let rank_sem = sem_pos.get(&hit.locator).map(|&j| j + 1);
+        let mut next = hit.clone();
+        next.freshness_multiplier = fmult;
+        next.score = compute_rrf(Some(idx + 1), rank_sem, fmult);
+        fused_head.push(next);
+    }
+
+    for (sem_idx, cand) in semantic_candidates.iter().enumerate() {
+        if !emitted.insert(cand.locator.clone()) {
+            continue;
+        }
+        if let Some(&tail_idx) = bm25_pos.get(&cand.locator) {
+            // Promote tail lexical hit into fused head with both ranks (never duplicated in tail).
+            let orig = &bm25_hits[tail_idx];
+            let fmult = safe_fmult(orig.freshness_multiplier);
+            let mut next = orig.clone();
+            next.freshness_multiplier = fmult;
+            next.score = compute_rrf(Some(tail_idx + 1), Some(sem_idx + 1), fmult);
+            fused_head.push(next);
+        } else {
+            let fmult = safe_fmult(freshness_lookup(&cand.locator));
+            let score = compute_rrf(None, Some(sem_idx + 1), fmult);
+            fused_head.push(SearchHit {
+                locator: cand.locator.clone(),
+                score,
+                matched_terms: 0,
+                weak: false,
+                freshness_multiplier: fmult,
+            });
+        }
+    }
+
+    fused_head.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.locator.cmp(&b.locator))
+    });
+
+    if bm25_hits.len() <= pool_len {
+        return fused_head;
+    }
+
+    // Rule #33 / #38: project unpromoted tail hits onto the exact same lexical RRF scale
+    // without double-applying `freshness_multiplier`, clamped to the running monotonic ceiling.
+    let mut ceiling = fused_head.last().map_or(1.0, |h| h.score);
+    fused_head.reserve(bm25_hits.len() - pool_len);
+    for (offset, hit) in bm25_hits[pool_len..].iter().enumerate() {
+        if emitted.contains(&hit.locator) {
+            continue;
+        }
+        let tail_idx = pool_len + offset;
+        let fmult = safe_fmult(hit.freshness_multiplier);
+        let raw_tail = (1.0 - alpha) / (rrf_k + ((tail_idx + 1) as f64));
+        let scaled = if raw_tail.is_finite() {
+            raw_tail.clamp(0.0, ceiling)
+        } else {
+            0.0
+        };
+        let mut next = hit.clone();
+        next.freshness_multiplier = fmult;
+        next.score = scaled;
+        ceiling = next.score;
+        fused_head.push(next);
+    }
+
+    fused_head
+}
+
+/// Top-`limit` convenience wrapper over [`fuse_lexical_and_semantic_rrf_preserving_tail`].
+///
+/// Mirrors [`rerank_hits`] by expanding the lexical fusion pool to `cfg.candidate_pool.max(limit)`
+/// so lexical hits within `pool..limit` compete in `fused_head` instead of dropping to the tail.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn fuse_lexical_and_semantic_rrf<F>(
+    query: &str,
+    bm25_hits: &[SearchHit],
+    model: &StaticEmbeddingModel,
+    doc_vectors: &HybridDocVectors,
+    cfg: &HybridRerankConfig,
+    repo_filter: Option<&str>,
+    freshness_lookup: F,
+    limit: usize,
+) -> Vec<SearchHit>
+where
+    F: Fn(&Locator) -> f64,
+{
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut effective_cfg = cfg.clone();
+    effective_cfg.candidate_pool = cfg.candidate_pool.max(limit);
+    let mut out = fuse_lexical_and_semantic_rrf_preserving_tail(
+        query,
+        bm25_hits,
+        model,
+        doc_vectors,
+        &effective_cfg,
+        repo_filter,
+        freshness_lookup,
+    );
+    out.truncate(limit);
     out
 }
 
@@ -1397,5 +1731,473 @@ mod tests {
         bad_utf8.extend_from_slice(&f32_to_f16(1.0).to_le_bytes());
         bad_utf8.extend_from_slice(&f32_to_f16(0.0).to_le_bytes());
         assert!(StaticEmbeddingModel::from_tbvec_bytes(&bad_utf8, 64 * 1024).is_err());
+    }
+
+    #[test]
+    fn t1_cross_lingual_zero_bm25_semantic_recall_rrf_rescues_doc() {
+        let model = StaticEmbeddingModel::deterministic_subword(
+            32,
+            &[&["откат", "rollback", "recovery", "compensation"]],
+        );
+        let en_doc = Locator::new("vault", "rollback-guide.md").unwrap();
+        let other = Locator::new("vault", "unrelated.md").unwrap();
+        let doc_vecs = HybridDocVectors::build(
+            &model,
+            [
+                (en_doc.clone(), "Rollback recovery and compensation steps."),
+                (other, "Gardening botany culinary recipes."),
+            ],
+            1024 * 1024,
+        )
+        .unwrap();
+
+        let cfg = HybridRerankConfig {
+            alpha: 0.4,
+            semantic_recall: SemanticRecallConfig {
+                enabled: true,
+                top_k: 10,
+                min_cosine: 0.25,
+                rrf_k: 60.0,
+            },
+            ..HybridRerankConfig::default()
+        };
+        let hits =
+            fuse_lexical_and_semantic_rrf("откат", &[], &model, &doc_vecs, &cfg, None, |_| 0.7, 5);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].locator, en_doc);
+        assert_eq!(hits[0].matched_terms, 0);
+        assert!(!hits[0].weak);
+        assert!((hits[0].freshness_multiplier - 0.7).abs() < 1e-12);
+        let expected_score = (0.4 / (60.0 + 1.0)) * 0.7;
+        assert!(
+            (hits[0].score - expected_score).abs() < 1e-12,
+            "expected {expected_score}, got {}",
+            hits[0].score
+        );
+    }
+
+    #[test]
+    fn t2_semantic_top_k_scoped_enforces_rule18_repo_isolation_before_scoring() {
+        let mut vecs = BTreeMap::new();
+        vecs.insert("target".to_owned(), vec![1.0, 0.0, 0.0, 0.0]);
+        vecs.insert("near".to_owned(), vec![0.8, 0.6, 0.0, 0.0]);
+        let model = StaticEmbeddingModel::from_vectors(4, vecs, false, 64 * 1024).unwrap();
+
+        let pub_a = Locator::new("public", "a.md").unwrap();
+        let pub_b = Locator::new("public", "b.md").unwrap();
+        let sec = Locator::new("secret", "top-secret.md").unwrap();
+
+        let dv_only_pub = HybridDocVectors::build(
+            &model,
+            [(pub_a.clone(), "near"), (pub_b.clone(), "target near")],
+            64 * 1024,
+        )
+        .unwrap();
+        let dv_with_sec = HybridDocVectors::build(
+            &model,
+            [
+                (pub_a.clone(), "near"),
+                (pub_b.clone(), "target near"),
+                (sec.clone(), "target"),
+            ],
+            64 * 1024,
+        )
+        .unwrap();
+
+        let q = model.encode("target");
+        let r_only = dv_only_pub.semantic_top_k_scoped(&q, false, Some("public"), true, 0.1, 1);
+        let r_with = dv_with_sec.semantic_top_k_scoped(&q, false, Some("public"), true, 0.1, 1);
+        assert_eq!(r_only, r_with);
+        assert_eq!(r_with.len(), 1);
+        assert_eq!(r_with[0].locator, pub_b);
+        assert!(r_with.iter().all(|c| c.locator != sec));
+    }
+
+    #[test]
+    fn t3_sem48_negation_polarity_guard_blocks_injection_and_boost_in_rrf() {
+        let mut vecs = BTreeMap::new();
+        vecs.insert("symlink".to_owned(), vec![1.0, 0.0, 0.0, 0.0]);
+        vecs.insert("allow".to_owned(), vec![0.9, 0.435_89, 0.0, 0.0]);
+        let model = StaticEmbeddingModel::from_vectors(4, vecs, false, 64 * 1024).unwrap();
+
+        let pos_loc = Locator::new("vault", "allow-symlink.md").unwrap();
+        let neg_loc = Locator::new("vault", "forbid-symlink.md").unwrap();
+        let doc_vecs = HybridDocVectors::build(
+            &model,
+            [
+                (pos_loc.clone(), "allow symlink"),
+                (neg_loc.clone(), "never allow symlink"),
+            ],
+            64 * 1024,
+        )
+        .unwrap();
+
+        let cfg = HybridRerankConfig {
+            alpha: 0.4,
+            negation_guard: true,
+            semantic_recall: SemanticRecallConfig {
+                enabled: true,
+                top_k: 10,
+                min_cosine: 0.1,
+                rrf_k: 60.0,
+            },
+            ..HybridRerankConfig::default()
+        };
+
+        // 1. Negated query with zero lexical hits NEVER injects positive doc.
+        let neg_recall = fuse_lexical_and_semantic_rrf(
+            "never allow symlink",
+            &[],
+            &model,
+            &doc_vecs,
+            &cfg,
+            None,
+            |_| 1.0,
+            10,
+        );
+        assert_eq!(neg_recall.len(), 1);
+        assert_eq!(neg_recall[0].locator, neg_loc);
+
+        // 2. Positive query NEVER injects negated doc.
+        let pos_recall = fuse_lexical_and_semantic_rrf(
+            "allow symlink",
+            &[],
+            &model,
+            &doc_vecs,
+            &cfg,
+            None,
+            |_| 1.0,
+            10,
+        );
+        assert_eq!(pos_recall.len(), 1);
+        assert_eq!(pos_recall[0].locator, pos_loc);
+
+        // 3. Existing opposite-polarity lexical hit keeps ONLY lexical RRF term (no semantic boost).
+        let lex_hits = vec![SearchHit {
+            locator: pos_loc.clone(),
+            score: 5.0,
+            matched_terms: 1,
+            weak: false,
+            freshness_multiplier: 1.0,
+        }];
+        let fused = fuse_lexical_and_semantic_rrf(
+            "never allow symlink",
+            &lex_hits,
+            &model,
+            &doc_vecs,
+            &cfg,
+            None,
+            |_| 1.0,
+            10,
+        );
+        let pos_entry = fused.iter().find(|h| h.locator == pos_loc).unwrap();
+        let expected_lex_only = (1.0 - 0.4) / (60.0 + 1.0);
+        assert!(
+            (pos_entry.score - expected_lex_only).abs() < 1e-12,
+            "expected lex-only {expected_lex_only}, got {}",
+            pos_entry.score
+        );
+    }
+
+    #[test]
+    fn t4_rrf_tail_promotion_deduplicates_and_maintains_monotonic_tail_scores() {
+        let mut vecs = BTreeMap::new();
+        vecs.insert("rescue".to_owned(), vec![1.0, 0.0, 0.0, 0.0]);
+        vecs.insert("noise".to_owned(), vec![0.0, 1.0, 0.0, 0.0]);
+        let model = StaticEmbeddingModel::from_vectors(4, vecs, false, 64 * 1024).unwrap();
+
+        let mut bm25_hits = Vec::new();
+        let mut docs: Vec<(Locator, &str)> = Vec::new();
+        for i in 0..10usize {
+            let loc = Locator::new("vault", format!("doc-{i:02}.md")).unwrap();
+            let text = if i == 8 { "rescue" } else { "noise" };
+            docs.push((loc.clone(), text));
+            bm25_hits.push(SearchHit {
+                locator: loc,
+                score: 20.0 - (i as f64),
+                matched_terms: 1,
+                weak: false,
+                freshness_multiplier: 1.0,
+            });
+        }
+        let promoted_loc = Locator::new("vault", "doc-08.md").unwrap();
+        let doc_vecs = HybridDocVectors::build(&model, docs, 64 * 1024).unwrap();
+
+        let cfg = HybridRerankConfig {
+            alpha: 0.4,
+            candidate_pool: 2,
+            semantic_recall: SemanticRecallConfig {
+                enabled: true,
+                top_k: 5,
+                min_cosine: 0.5,
+                rrf_k: 60.0,
+            },
+            ..HybridRerankConfig::default()
+        };
+        let fused = fuse_lexical_and_semantic_rrf_preserving_tail(
+            "rescue",
+            &bm25_hits,
+            &model,
+            &doc_vecs,
+            &cfg,
+            None,
+            |_| 1.0,
+        );
+        assert_eq!(fused.len(), 10, "promoted tail doc must not duplicate");
+        let unique: HashSet<&Locator> = fused.iter().map(|h| &h.locator).collect();
+        assert_eq!(unique.len(), 10);
+        // Promoted doc-08 has both rank_lex=9 and rank_sem=1 -> outranks head docs with lex-only!
+        assert_eq!(fused[0].locator, promoted_loc);
+        for w in fused.windows(2) {
+            assert!(
+                w[0].score >= w[1].score,
+                "scores must be monotonically non-increasing: {} < {}",
+                w[0].score,
+                w[1].score
+            );
+            assert!((0.0..=1.0).contains(&w[0].score));
+            assert!((0.0..=1.0).contains(&w[1].score));
+        }
+    }
+
+    #[test]
+    fn t5_semantic_recall_thresholds_alpha_zero_nan_and_locator_tie_break() {
+        let mut vecs = BTreeMap::new();
+        vecs.insert("exact".to_owned(), vec![1.0, 0.0, 0.0, 0.0]);
+        vecs.insert("low".to_owned(), vec![0.1, 0.994_987, 0.0, 0.0]);
+        let model = StaticEmbeddingModel::from_vectors(4, vecs, false, 64 * 1024).unwrap();
+
+        let loc_z = Locator::new("vault", "z.md").unwrap();
+        let loc_a = Locator::new("vault", "a.md").unwrap();
+        let loc_low = Locator::new("vault", "low.md").unwrap();
+        let doc_vecs = HybridDocVectors::build(
+            &model,
+            [
+                (loc_z.clone(), "exact"),
+                (loc_a.clone(), "exact"),
+                (loc_low.clone(), "low"),
+            ],
+            64 * 1024,
+        )
+        .unwrap();
+
+        // 1. min_cosine drops low similarity; equal cosines tie-break strictly by Locator ASC.
+        let q = model.encode("exact");
+        let cands = doc_vecs.semantic_top_k_scoped(&q, false, None, true, 0.5, 10);
+        assert_eq!(cands.len(), 2);
+        assert_eq!(cands[0].locator, loc_a);
+        assert_eq!(cands[1].locator, loc_z);
+
+        // 2. NaN min_cosine returns empty fail-closed.
+        assert!(
+            doc_vecs
+                .semantic_top_k_scoped(&q, false, None, true, f64::NAN, 10)
+                .is_empty()
+        );
+
+        // 3. alpha == 0.0 injects zero semantic-only hits.
+        let cfg_zero = HybridRerankConfig {
+            alpha: 0.0,
+            semantic_recall: SemanticRecallConfig {
+                enabled: true,
+                top_k: 10,
+                min_cosine: 0.1,
+                rrf_k: 60.0,
+            },
+            ..HybridRerankConfig::default()
+        };
+        assert!(
+            fuse_lexical_and_semantic_rrf(
+                "exact",
+                &[],
+                &model,
+                &doc_vecs,
+                &cfg_zero,
+                None,
+                |_| 1.0,
+                10,
+            )
+            .is_empty()
+        );
+
+        // 4. SemanticRecallConfig::validate rejects invalid bounds.
+        assert!(SemanticRecallConfig::default().validate().is_ok());
+        assert!(
+            SemanticRecallConfig {
+                top_k: 0,
+                ..SemanticRecallConfig::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            SemanticRecallConfig {
+                min_cosine: -0.1,
+                ..SemanticRecallConfig::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            SemanticRecallConfig {
+                min_cosine: 1.1,
+                ..SemanticRecallConfig::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            SemanticRecallConfig {
+                min_cosine: f64::NAN,
+                ..SemanticRecallConfig::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            SemanticRecallConfig {
+                rrf_k: 0.0,
+                ..SemanticRecallConfig::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            SemanticRecallConfig {
+                rrf_k: f64::INFINITY,
+                ..SemanticRecallConfig::default()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn rrf_single_freshness_preserves_alpha_zero_lexical_order_and_limit_pool_expansion() {
+        let mut vecs = BTreeMap::new();
+        vecs.insert("semantic".to_owned(), vec![1.0, 0.0, 0.0, 0.0]);
+        vecs.insert("other".to_owned(), vec![0.0, 1.0, 0.0, 0.0]);
+        let model = StaticEmbeddingModel::from_vectors(4, vecs, false, 64 * 1024).unwrap();
+
+        let loc_stale_top = Locator::new("vault", "01-stale-rank1.md").unwrap();
+        let loc_fresh_2 = Locator::new("vault", "02-fresh-rank2.md").unwrap();
+        let loc_stale_tail = Locator::new("vault", "03-stale-tail.md").unwrap();
+        let loc_fresh_tail = Locator::new("vault", "04-fresh-tail.md").unwrap();
+        let loc_sem_only = Locator::new("vault", "05-sem-only.md").unwrap();
+
+        let doc_vecs = HybridDocVectors::build(
+            &model,
+            [
+                (loc_stale_top.clone(), "other"),
+                (loc_fresh_2.clone(), "other"),
+                (loc_stale_tail.clone(), "other"),
+                (loc_fresh_tail.clone(), "other"),
+                (loc_sem_only.clone(), "semantic"),
+            ],
+            64 * 1024,
+        )
+        .unwrap();
+
+        // BM25 hits already weighted/ordered by freshness: stale rank-1 (fmult=0.3) > fresh rank-2 (fmult=1.0).
+        let bm25_hits = vec![
+            SearchHit {
+                locator: loc_stale_top.clone(),
+                score: 3.0,
+                matched_terms: 2,
+                weak: false,
+                freshness_multiplier: 0.3,
+            },
+            SearchHit {
+                locator: loc_fresh_2.clone(),
+                score: 2.5,
+                matched_terms: 2,
+                weak: false,
+                freshness_multiplier: 1.0,
+            },
+            SearchHit {
+                locator: loc_stale_tail.clone(),
+                score: 2.0,
+                matched_terms: 1,
+                weak: false,
+                freshness_multiplier: 0.3,
+            },
+            SearchHit {
+                locator: loc_fresh_tail.clone(),
+                score: 1.5,
+                matched_terms: 1,
+                weak: false,
+                freshness_multiplier: 1.0,
+            },
+        ];
+
+        // B1: at alpha == 0.0, stale rank-1 MUST stay ahead of fresh rank-2 (no double-freshness),
+        // and stale tail doc at pool_len MUST NOT crush subsequent fresher tail hits.
+        let cfg_zero = HybridRerankConfig {
+            alpha: 0.0,
+            candidate_pool: 2,
+            semantic_recall: SemanticRecallConfig {
+                enabled: true,
+                top_k: 10,
+                min_cosine: 0.1,
+                rrf_k: 60.0,
+            },
+            ..HybridRerankConfig::default()
+        };
+        let fused_zero = fuse_lexical_and_semantic_rrf_preserving_tail(
+            "semantic",
+            &bm25_hits,
+            &model,
+            &doc_vecs,
+            &cfg_zero,
+            None,
+            |_| 1.0,
+        );
+        let locs_zero: Vec<&Locator> = fused_zero.iter().map(|h| &h.locator).collect();
+        assert_eq!(
+            locs_zero,
+            vec![
+                &loc_stale_top,
+                &loc_fresh_2,
+                &loc_stale_tail,
+                &loc_fresh_tail
+            ],
+            "alpha=0.0 RRF must preserve exact BM25 order without double freshness penalty"
+        );
+        // Verify uncrushed exact RRF tail scores: 1/61 > 1/62 > 1/63 > 1/64.
+        assert!((fused_zero[0].score - 1.0 / 61.0).abs() < 1e-12);
+        assert!((fused_zero[1].score - 1.0 / 62.0).abs() < 1e-12);
+        assert!((fused_zero[2].score - 1.0 / 63.0).abs() < 1e-12);
+        assert!((fused_zero[3].score - 1.0 / 64.0).abs() < 1e-12);
+
+        // NB3: when `limit > candidate_pool`, `fuse_lexical_and_semantic_rrf` expands the lexical
+        // fusion pool to `candidate_pool.max(limit)` so lexical hits in `pool..limit` compete in
+        // `fused_head` instead of being forced behind semantic-only hits in the tail.
+        let cfg_small_pool = HybridRerankConfig {
+            alpha: 0.25,
+            candidate_pool: 2,
+            semantic_recall: SemanticRecallConfig {
+                enabled: true,
+                top_k: 5,
+                min_cosine: 0.5,
+                rrf_k: 60.0,
+            },
+            ..HybridRerankConfig::default()
+        };
+        let top5 = fuse_lexical_and_semantic_rrf(
+            "semantic",
+            &bm25_hits,
+            &model,
+            &doc_vecs,
+            &cfg_small_pool,
+            None,
+            |_| 1.0,
+            5,
+        );
+        // Lexical rank-3 score = 0.75/63 = 0.01190, semantic-only rank-1 = 0.25/61 = 0.00410.
+        // Because pool expanded to max(2, 5) = 5, all 4 lexical hits outrank semantic-only hit!
+        assert_eq!(top5.len(), 5);
+        assert_eq!(top5[2].locator, loc_stale_tail);
+        assert_eq!(top5[3].locator, loc_fresh_tail);
+        assert_eq!(top5[4].locator, loc_sem_only);
     }
 }

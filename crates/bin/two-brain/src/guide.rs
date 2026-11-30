@@ -12,7 +12,7 @@ const TOPIC_SEARCH: &str = r#"# 2brain Guide: Search & Retrieval (SEM-09)
 - Use `tb_grep` for exact literal substrings, identifiers, file names, or error codes (supports `case_sensitive`, `limit`, `offset`).
 - Use `tb_context` (v2 kernel-seeded PPR + orthogonal slots + graded fidelity) with optional `strategy` (`v2`, `v2_cochange`, `baseline`), `criterion` (`2brain.criterion/v1`), `max_tokens`, and `if_none_match` ETag caching.
 - Record adaptive retrieval selections via `tb_record_feedback` (`--allow-cognitive`), and inspect/slice/grep cached full reads via `tb_response_ring`.
-- Optional resident flat-slab F16 static-embedding reranker (`--features hybrid-rerank`): pass `--hybrid-model <path>` (streaming binary `.tbvec` `TBVEC\x00\x01` via `tools/eval/export_model2vec.py` or legacy JSON) to `2brain daemon start` or `2brain mcp --in-process` (with `SEM-48` negation guard and 30m idle-TTL eviction).
+- Optional resident flat-slab F16 static-embedding reranker & first-stage semantic recall (`--features hybrid-rerank`): pass `--hybrid-model <path>` (streaming binary `.tbvec` `TBVEC\x00\x01` via `tools/eval/export_model2vec.py` or legacy JSON) and optional `--semantic-recall` (`--recall-top-k`, `--recall-min-cos`, `--rrf-k`) to `2brain daemon start` or `2brain mcp --in-process` (with strict Rule #18 repo scoping, `SEM-48` negation guard, and 30m idle-TTL eviction).
 - Override BM25 weights and freshness half-life in `workspace.yaml` (priority 1) or `.2brain/repo.yaml` under `search.weights` and `search.freshness`.
 - Pass `max_bytes` or `max_tokens` to MCP tools to cap response size with graceful degradation, or launch MCP with `--tools facade` for 2–4 compact routers.
 "#;
@@ -31,12 +31,12 @@ const TOPIC_DOCTOR: &str = r#"# 2brain Guide: Doctor Diagnostics, Health & Gover
 
 - Run full read-only DAG diagnostics across host, journals, config, schema, 6-class broken links, anchors, content, graph health, and governance:
   `2brain doctor <workspace> --strict --json` (MCP: `tb_doctor` under `--allow-cognitive`).
-- Scope to specific categories via `--only` (`env`, `journals`, `config`, `schema`, `links`, `content`, `graph`, `governance`) or exact check IDs (e.g. `governance/open-work`).
+- Scope to specific categories via `--only` (`env`, `journals`, `config`, `schema`, `links`, `content`, `graph`, `governance`) or exact check IDs (e.g. `env/stale-worktrees`, `governance/open-work`).
 - Preview or apply SpeculativeOverlay-verified Tier 1 Safe fixes (deterministic Git renames, case/folder drift, stale daemon sockets, recoverable outcome journals):
   `2brain doctor <workspace> --fix --dry-run --json` then `2brain doctor <workspace> --fix`.
 - Inspect multi-axis vault health grade, blast radius, and surprising cross-community bridges:
   `2brain health <workspace> --json` (`tb_health_grade`), `2brain blast-radius <workspace> <path> --json` (`tb_blast_radius`), `2brain surprising <workspace> --json` (`tb_surprising_connections`).
-- `governance/open-work` flags open `finding.open` and `correction.open` notes (with `recurs` recurrence counts), blocked tasks, and `ERROR` on unresolved `pending_operations`.
+- `env/stale-worktrees` flags prunable, missing, or leftover `/tmp` linked Git worktrees read-only; `governance/open-work` flags open `finding.open` and `correction.open` notes (with `recurs` recurrence counts), blocked tasks, and `ERROR` on unresolved `pending_operations`.
 "#;
 
 const TOPIC_ENRICH: &str = r#"# 2brain Guide: Offline Note Enrichment & G5 Gates
@@ -87,7 +87,7 @@ const TOPIC_EVAL: &str = r#"# 2brain Guide: G5 Paired Evaluation & Semantic Suit
   `2brain experiment replay-ranker <ws> --suite <suite.json> --json`
 - Paired `tb_context` v2 vs baseline evaluation with null-graph Z-score control:
   `2brain experiment context-eval <ws> --suite <suite.json> --json`
-- Optional flat-slab F16 hybrid reranker paired evaluation (`--features hybrid-rerank`, streaming `.tbvec` or legacy JSON, computes MRR & NDCG, supports `--repo` & `--auto-alpha`):
+- Optional flat-slab F16 hybrid reranker & first-stage semantic recall paired evaluation (`--features hybrid-rerank`, streaming `.tbvec` or legacy JSON, computes MRR & NDCG, supports `--repo`, `--auto-alpha`, and `--semantic-recall` / `--recall-top-k` / `--recall-min-cos` / `--rrf-k`):
   `2brain experiment hybrid-eval <ws> --suite <suite.json> --json`
 - Export Model2Vec safetensors into compact streaming `.tbvec` (`TBVEC\x00\x01`):
   `python3 tools/eval/export_model2vec.py <model_dir> --out model.tbvec`

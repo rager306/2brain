@@ -1128,6 +1128,235 @@ pub fn evaluate_governance_check(
     }
 }
 
+/// One parsed stanza from `git worktree list --porcelain` (pure-domain, 0 I/O).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WorktreeEntry {
+    pub path: String,
+    pub branch: Option<String>,
+    pub is_bare: bool,
+    pub is_detached: bool,
+    pub locked_reason: Option<String>,
+    pub prunable_reason: Option<String>,
+    pub path_exists: bool,
+    pub is_main: bool,
+}
+
+fn parse_worktree_tokens<'a>(tokens: impl Iterator<Item = &'a str>) -> Vec<WorktreeEntry> {
+    let mut entries: Vec<WorktreeEntry> = Vec::new();
+    let mut current: Option<WorktreeEntry> = None;
+
+    for token in tokens {
+        if token.is_empty() {
+            if let Some(entry) = current.take() {
+                entries.push(entry);
+            }
+            continue;
+        }
+        if let Some(path) = token.strip_prefix("worktree ") {
+            if let Some(entry) = current.take() {
+                entries.push(entry);
+            }
+            current = Some(WorktreeEntry {
+                path: path.to_owned(),
+                branch: None,
+                is_bare: false,
+                is_detached: false,
+                locked_reason: None,
+                prunable_reason: None,
+                path_exists: true,
+                is_main: entries.is_empty(),
+            });
+            continue;
+        }
+        let Some(entry) = current.as_mut() else {
+            continue;
+        };
+        if let Some(branch) = token.strip_prefix("branch ") {
+            entry.branch = Some(branch.to_owned());
+        } else if token == "bare" {
+            entry.is_bare = true;
+        } else if token == "detached" {
+            entry.is_detached = true;
+        } else if token == "locked" {
+            entry.locked_reason = Some(String::new());
+        } else if let Some(reason) = token.strip_prefix("locked ") {
+            entry.locked_reason = Some(reason.to_owned());
+        } else if token == "prunable" {
+            entry.prunable_reason = Some(String::new());
+        } else if let Some(reason) = token.strip_prefix("prunable ") {
+            entry.prunable_reason = Some(reason.to_owned());
+        }
+    }
+    if let Some(entry) = current.take() {
+        entries.push(entry);
+    }
+    entries
+}
+
+/// Parse the newline-delimited stdout of `git worktree list --porcelain` into [`WorktreeEntry`] records.
+///
+/// The first stanza is marked `is_main = true`. `path_exists` defaults to `true` and should be
+/// populated by the host adapter via read-only `symlink_metadata`.
+#[must_use]
+pub fn parse_git_worktree_porcelain(stdout: &str) -> Vec<WorktreeEntry> {
+    parse_worktree_tokens(stdout.lines().map(|l| l.trim_end_matches('\r')))
+}
+
+/// Parse the NUL-delimited stdout of `git worktree list --porcelain -z` into [`WorktreeEntry`]
+/// records, preserving paths containing spaces or literal newlines.
+#[must_use]
+pub fn parse_git_worktree_porcelain_z(stdout: &str) -> Vec<WorktreeEntry> {
+    parse_worktree_tokens(stdout.split('\0'))
+}
+
+fn is_temp_linked_worktree_path(path: &str) -> bool {
+    let trimmed = path.trim_end_matches('/');
+    trimmed == "/tmp"
+        || trimmed.starts_with("/tmp/")
+        || trimmed == "/var/tmp"
+        || trimmed.starts_with("/var/tmp/")
+        || trimmed == "/private/tmp"
+        || trimmed.starts_with("/private/tmp/")
+        || trimmed == "/private/var/tmp"
+        || trimmed.starts_with("/private/var/tmp/")
+}
+
+fn shell_quote_path(path: &str) -> String {
+    if !path.is_empty()
+        && path.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_' | b':' | b'@')
+        })
+    {
+        path.to_owned()
+    } else {
+        format!("'{}'", path.replace('\'', "'\\''"))
+    }
+}
+
+/// Evaluate parsed Git worktrees for stale, prunable, missing, or leftover `/tmp` linked worktrees
+/// (`env/stale-worktrees`, pure-domain, 0 I/O, Miri-clean).
+///
+/// The main worktree (first stanza or matching `workspace_root`) is never flagged, even when a
+/// test repository itself lives inside `/tmp/*`.
+#[must_use]
+pub fn evaluate_stale_worktrees_check(
+    entries: &[WorktreeEntry],
+    workspace_root: &str,
+    limit: usize,
+) -> DoctorCheck {
+    let cap = limit.max(1);
+    let norm_root = workspace_root.trim_end_matches('/');
+
+    let mut linked: Vec<&WorktreeEntry> = entries
+        .iter()
+        .filter(|entry| !entry.is_main && entry.path.trim_end_matches('/') != norm_root)
+        .collect();
+    linked.sort_by(|a, b| a.path.cmp(&b.path));
+
+    let mut findings: Vec<DoctorFinding> = Vec::new();
+    let mut issue_count = 0usize;
+
+    for entry in &linked {
+        let quoted_path = shell_quote_path(&entry.path);
+        if entry.prunable_reason.is_some() || !entry.path_exists {
+            issue_count += 1;
+            if findings.len() < cap {
+                let cause = if entry.prunable_reason.is_some() {
+                    "prunable-worktree"
+                } else {
+                    "missing-worktree-path"
+                };
+                let detail = match entry.prunable_reason.as_deref() {
+                    Some(reason) if !reason.trim().is_empty() => format!(" ({})", reason.trim()),
+                    _ if !entry.path_exists => " (directory does not exist on disk)".to_owned(),
+                    _ => String::new(),
+                };
+                let mut suggestions = vec!["git worktree prune".to_owned()];
+                let fix_command = if entry.path_exists {
+                    suggestions.push(format!("git worktree remove --force {quoted_path}"));
+                    Some(format!(
+                        "git worktree remove --force {quoted_path} && git worktree prune"
+                    ))
+                } else {
+                    Some("git worktree prune".to_owned())
+                };
+                findings.push(DoctorFinding {
+                    check_id: "env/stale-worktrees".to_owned(),
+                    category: CheckCategory::Env,
+                    severity: CheckStatus::Warn,
+                    locator: None,
+                    line: None,
+                    cause: cause.to_owned(),
+                    message: format!("linked Git worktree '{}' is stale{detail}", entry.path),
+                    fix_safety: FixSafety::Manual,
+                    suggestions,
+                    fix_command,
+                });
+            }
+        } else if is_temp_linked_worktree_path(&entry.path) {
+            issue_count += 1;
+            if findings.len() < cap {
+                let branch_suffix = entry
+                    .branch
+                    .as_deref()
+                    .map(|b| format!(" [branch {b}]"))
+                    .unwrap_or_default();
+                findings.push(DoctorFinding {
+                    check_id: "env/stale-worktrees".to_owned(),
+                    category: CheckCategory::Env,
+                    severity: CheckStatus::Warn,
+                    locator: None,
+                    line: None,
+                    cause: "temp-linked-worktree".to_owned(),
+                    message: format!(
+                        "linked Git worktree '{}' resides under a temporary directory{branch_suffix}",
+                        entry.path
+                    ),
+                    fix_safety: FixSafety::Manual,
+                    suggestions: vec![
+                        format!("git worktree remove {quoted_path}"),
+                        "git worktree prune".to_owned(),
+                    ],
+                    fix_command: Some(format!("git worktree remove {quoted_path}")),
+                });
+            }
+        }
+    }
+
+    let status = if issue_count == 0 {
+        CheckStatus::Pass
+    } else {
+        CheckStatus::Warn
+    };
+    let summary = if issue_count == 0 {
+        if linked.is_empty() {
+            "No stale or temporary Git worktrees detected".to_owned()
+        } else {
+            format!(
+                "No stale or temporary Git worktrees ({} linked worktree(s) clean)",
+                linked.len()
+            )
+        }
+    } else {
+        format!("{issue_count} stale or temporary linked Git worktree(s) detected")
+    };
+
+    DoctorCheck {
+        id: "env/stale-worktrees".to_owned(),
+        category: CheckCategory::Env,
+        depends_on: Vec::new(),
+        status,
+        summary,
+        fix_safety: FixSafety::Manual,
+        issue_count,
+        safe_fix_count: 0,
+        unsafe_fix_count: 0,
+        manual_issue_count: issue_count,
+        skip_reason: None,
+        findings,
+    }
+}
+
 /// Evaluate DAG `cascade-skip` rules across `checks` and produce a complete [`DoctorReport`].
 ///
 /// If any dependency listed in `check.depends_on` is present in `checks` and has status
@@ -1621,5 +1850,103 @@ mod tests {
         assert_eq!(err.status, CheckStatus::Error);
         assert_eq!(err.findings[0].severity, CheckStatus::Error);
         assert_eq!(err.findings[0].cause, "unreconciled-task-operations");
+    }
+
+    #[test]
+    fn stale_worktrees_porcelain_parser_and_evaluator_enforce_main_exempt_and_limit() {
+        let porcelain = "\
+worktree /tmp/my-test-vault
+HEAD 1111111111111111111111111111111111111111
+branch refs/heads/main
+
+worktree /srv/worktrees/feature with spaces
+HEAD 2222222222222222222222222222222222222222
+branch refs/heads/feat-clean
+
+worktree /tmp/leftover-wt-b
+HEAD 3333333333333333333333333333333333333333
+detached
+
+worktree /var/tmp/leftover-wt-a
+HEAD 4444444444444444444444444444444444444444
+locked working on release
+
+worktree /srv/worktrees/gone
+HEAD 5555555555555555555555555555555555555555
+branch refs/heads/old
+prunable gitdir file points to non-existent location";
+
+        let mut parsed = parse_git_worktree_porcelain(porcelain);
+        assert_eq!(parsed.len(), 5);
+        assert!(parsed[0].is_main);
+        assert_eq!(parsed[0].path, "/tmp/my-test-vault");
+        assert!(!parsed[1].is_main);
+        assert_eq!(parsed[1].path, "/srv/worktrees/feature with spaces");
+        assert!(parsed[2].is_detached);
+        assert_eq!(
+            parsed[3].locked_reason.as_deref(),
+            Some("working on release")
+        );
+        assert_eq!(
+            parsed[4].prunable_reason.as_deref(),
+            Some("gitdir file points to non-existent location")
+        );
+
+        // 1. Clean main in /tmp/* + clean non-/tmp linked -> PASS (no false positive on main in /tmp).
+        let clean = evaluate_stale_worktrees_check(&parsed[..2], "/tmp/my-test-vault", 50);
+        assert_eq!(clean.id, "env/stale-worktrees");
+        assert_eq!(clean.category, CheckCategory::Env);
+        assert_eq!(clean.status, CheckStatus::Pass);
+        assert_eq!(clean.issue_count, 0);
+        assert!(clean.findings.is_empty());
+
+        // 2. Missing path without prunable flag -> WARN with `missing-worktree-path`.
+        let mut missing_only = vec![parsed[0].clone(), parsed[1].clone()];
+        missing_only[1].path_exists = false;
+        let missing_res = evaluate_stale_worktrees_check(&missing_only, "/tmp/my-test-vault", 50);
+        assert_eq!(missing_res.status, CheckStatus::Warn);
+        assert_eq!(missing_res.issue_count, 1);
+        assert_eq!(missing_res.findings[0].cause, "missing-worktree-path");
+
+        // 3. Prunable + /tmp/* + /var/tmp/* linked worktrees -> WARN with deterministic sort and exact issue_count under limit=2.
+        parsed[4].path_exists = false;
+        let capped = evaluate_stale_worktrees_check(&parsed, "/tmp/my-test-vault", 2);
+        assert_eq!(capped.status, CheckStatus::Warn);
+        assert_eq!(capped.issue_count, 3);
+        assert_eq!(capped.manual_issue_count, 3);
+        assert_eq!(capped.findings.len(), 2);
+        // Sorted by path: `/srv/worktrees/gone` < `/tmp/leftover-wt-b` < `/var/tmp/leftover-wt-a`
+        assert_eq!(capped.findings[0].cause, "prunable-worktree");
+        assert_eq!(capped.findings[1].cause, "temp-linked-worktree");
+        assert!(capped.findings[1].message.contains("/tmp/leftover-wt-b"));
+
+        let uncapped = evaluate_stale_worktrees_check(&parsed, "/tmp/my-test-vault", 50);
+        assert_eq!(uncapped.findings.len(), 3);
+        assert_eq!(uncapped.findings[2].cause, "temp-linked-worktree");
+        assert!(
+            uncapped.findings[2]
+                .message
+                .contains("/var/tmp/leftover-wt-a")
+        );
+
+        // NB2: NUL-delimited `--porcelain -z` handles newlines & spaces, `/private/tmp/*` &
+        // `/private/var/tmp/*` are detected, and paths with spaces are shell-quoted in fix_command.
+        let porcelain_z = concat!(
+            "worktree /srv/main\0HEAD 1111\0branch refs/heads/main\0\0",
+            "worktree /private/tmp/wt with spaces\0HEAD 2222\0detached\0\0",
+            "worktree /private/var/tmp/wt\nnewline\0HEAD 3333\0detached\0\0"
+        );
+        let parsed_z = parse_git_worktree_porcelain_z(porcelain_z);
+        assert_eq!(parsed_z.len(), 3);
+        assert_eq!(parsed_z[1].path, "/private/tmp/wt with spaces");
+        assert_eq!(parsed_z[2].path, "/private/var/tmp/wt\nnewline");
+        let z_check = evaluate_stale_worktrees_check(&parsed_z, "/srv/main", 50);
+        assert_eq!(z_check.status, CheckStatus::Warn);
+        assert_eq!(z_check.issue_count, 2);
+        assert_eq!(
+            z_check.findings[0].fix_command.as_deref(),
+            Some("git worktree remove '/private/tmp/wt with spaces'")
+        );
+        assert_eq!(z_check.findings[1].cause, "temp-linked-worktree");
     }
 }

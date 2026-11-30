@@ -1356,6 +1356,32 @@ impl SearchIndex {
             .is_some_and(|&doc_id| self.index.docs.get(doc_id).is_some_and(|slot| slot.alive))
     }
 
+    /// Return the type-aware freshness multiplier for a live indexed `locator`, matching
+    /// [`SearchIndex::query_with_options`] bit-for-bit. Returns `1.0` when `!apply_freshness`
+    /// or when `locator` is absent/dead.
+    #[must_use]
+    pub fn freshness_multiplier_for(
+        &self,
+        locator: &Locator,
+        reference_days: Option<i64>,
+        apply_freshness: bool,
+    ) -> f64 {
+        if !apply_freshness {
+            return 1.0;
+        }
+        let Some(&doc_id) = self.locator_to_doc.get(locator) else {
+            return 1.0;
+        };
+        if !self.index.docs.get(doc_id).is_some_and(|slot| slot.alive) {
+            return 1.0;
+        }
+        self.freshness
+            .get(doc_id)
+            .copied()
+            .unwrap_or_default()
+            .multiplier_as_of_with_policy(reference_days, self.freshness_policy)
+    }
+
     /// Returns true iff this index's stored body postings for `locator` match `body` byte-for-byte
     /// (by FNV-1a64 digest; empty bodies match when absent or indexed with an empty body).
     #[must_use]

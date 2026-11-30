@@ -2,7 +2,6 @@
 //! audit hash-chain) + workspace DAG checks + SpeculativeOverlay-verified `--fix` / `--unsafe-fixes`.
 
 use std::fs;
-use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -18,6 +17,7 @@ use tb_app::{
 };
 use tb_cognition::{
     CheckCategory, CheckStatus, DoctorCheck, DoctorFinding, DoctorReport, FixSafety,
+    evaluate_stale_worktrees_check, parse_git_worktree_porcelain_z,
 };
 use tb_ipc::{DaemonLock, IpcClient, IpcError};
 
@@ -210,6 +210,9 @@ fn run_host_checks(
     }
     if filter_matches(&args.only, "env/legacy-drift", CheckCategory::Env) {
         host_checks.push(check_legacy_drift(canonical));
+    }
+    if filter_matches(&args.only, "env/stale-worktrees", CheckCategory::Env) {
+        host_checks.push(check_stale_worktrees(canonical, args.limit.clamp(1, 500)));
     }
     if filter_matches(
         &args.only,
@@ -674,14 +677,14 @@ fn check_legacy_drift(canonical: &Path) -> DoctorCheck {
     }
 
     // NB6: respect `$2BRAIN_HOME` with fallback to `$HOME/.2brain`.
+    // Debt #2 (Rule #1 / #16 / #30): read strictly via single-FD `O_NOFOLLOW` + bounded cap.
     if let Some(tb_home) = two_brain_home_dir() {
         let health_script = tb_home.join("bin").join("tb-engine-health.sh");
-        if let Ok(meta) = fs::symlink_metadata(&health_script)
-            && meta.file_type().is_file()
-            && !meta.file_type().is_socket()
-            && meta.len() <= 128 * 1024
-            && let Ok(text) = fs::read_to_string(&health_script)
-            && text.contains("tb-mcp-rs/scripts/install.sh")
+        if let Ok(text) = crate::read_regular_file_to_string_nofollow(
+            &health_script,
+            128 * 1024,
+            "host health script",
+        ) && text.contains("tb-mcp-rs/scripts/install.sh")
         {
             findings.push(DoctorFinding {
                 check_id: "env/legacy-drift".to_owned(),
@@ -728,6 +731,99 @@ fn check_legacy_drift(canonical: &Path) -> DoctorCheck {
         skip_reason: None,
         findings,
     }
+}
+
+fn check_stale_worktrees(canonical: &Path, limit: usize) -> DoctorCheck {
+    let output = match std::process::Command::new("git")
+        .arg("-C")
+        .arg(canonical)
+        .args(["worktree", "list", "--porcelain", "-z"])
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) => {
+            return DoctorCheck {
+                id: "env/stale-worktrees".to_owned(),
+                category: CheckCategory::Env,
+                depends_on: Vec::new(),
+                status: CheckStatus::Skip,
+                summary: format!("Skipped (git unavailable: {err})"),
+                fix_safety: FixSafety::Manual,
+                issue_count: 0,
+                safe_fix_count: 0,
+                unsafe_fix_count: 0,
+                manual_issue_count: 0,
+                skip_reason: Some(format!("git unavailable: {err}")),
+                findings: Vec::new(),
+            };
+        }
+    };
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let lower = stderr.to_ascii_lowercase();
+        if lower.contains("not a git repository") {
+            return DoctorCheck {
+                id: "env/stale-worktrees".to_owned(),
+                category: CheckCategory::Env,
+                depends_on: Vec::new(),
+                status: CheckStatus::Skip,
+                summary: "Skipped (workspace is not a Git repository)".to_owned(),
+                fix_safety: FixSafety::Manual,
+                issue_count: 0,
+                safe_fix_count: 0,
+                unsafe_fix_count: 0,
+                manual_issue_count: 0,
+                skip_reason: Some("workspace is not a Git repository".to_owned()),
+                findings: Vec::new(),
+            };
+        }
+        let msg = format!("git worktree list --porcelain -z failed: {}", stderr.trim());
+        return DoctorCheck {
+            id: "env/stale-worktrees".to_owned(),
+            category: CheckCategory::Env,
+            depends_on: Vec::new(),
+            status: CheckStatus::Warn,
+            summary: msg.clone(),
+            fix_safety: FixSafety::Manual,
+            issue_count: 1,
+            safe_fix_count: 0,
+            unsafe_fix_count: 0,
+            manual_issue_count: 1,
+            skip_reason: None,
+            findings: vec![DoctorFinding {
+                check_id: "env/stale-worktrees".to_owned(),
+                category: CheckCategory::Env,
+                severity: CheckStatus::Warn,
+                locator: None,
+                line: None,
+                cause: "git-worktree-probe-failed".to_owned(),
+                message: msg,
+                fix_safety: FixSafety::Manual,
+                suggestions: vec![format!(
+                    "run `git -C {} worktree list --porcelain` to inspect worktrees",
+                    canonical.display()
+                )],
+                fix_command: None,
+            }],
+        };
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut entries = parse_git_worktree_porcelain_z(&stdout);
+    for entry in &mut entries {
+        // NB2: require an actual directory (reject dangling symlinks or regular files),
+        // and exempt an entry whose canonical target matches `canonical`.
+        let meta = fs::symlink_metadata(&entry.path);
+        entry.path_exists = meta.as_ref().is_ok_and(|m| m.is_dir());
+        if !entry.is_main
+            && entry.path_exists
+            && fs::canonicalize(&entry.path).ok().as_deref() == Some(canonical)
+        {
+            entry.is_main = true;
+        }
+    }
+    evaluate_stale_worktrees_check(&entries, &canonical.to_string_lossy(), limit)
 }
 
 fn check_outcome_registry(
@@ -1253,8 +1349,9 @@ mod tests {
             host_checks,
         )
         .unwrap();
-        assert_eq!(clean_out.report.summary.total_checks, 12);
+        assert_eq!(clean_out.report.summary.total_checks, 13);
         assert_eq!(clean_out.report.summary.passed, 12);
+        assert_eq!(clean_out.report.summary.skipped, 1);
         assert_eq!(clean_out.report.summary.warned, 0);
         assert_eq!(clean_out.report.summary.errored, 0);
         assert_eq!(clean_out.report.summary.exit_code, 0);
@@ -1358,5 +1455,132 @@ mod tests {
         .unwrap();
         assert_eq!(pub_out.report.checks[0].status, CheckStatus::Pass);
         assert_eq!(pub_out.report.summary.exit_code, 0);
+    }
+
+    #[test]
+    fn t9_live_stale_worktrees_host_check_skips_non_git_passes_clean_and_warns_temp_and_prunable() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(ws.join(".2brain")).unwrap();
+        fs::write(ws.join(".2brain/repo.yaml"), "name: primary\n").unwrap();
+        fs::write(
+            ws.join("a.md"),
+            "---\ndescription: Clean primary note linking to b\n---\n\n# A\n\nSee [[b]].\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("b.md"),
+            "---\ndescription: Clean companion note linking to a\n---\n\n# B\n\nSee [[a]].\n",
+        )
+        .unwrap();
+
+        // 1. Non-git tempdir -> env/stale-worktrees SKIP (exit 0 even --strict).
+        let non_git_check = check_stale_worktrees(&ws, 50);
+        assert_eq!(non_git_check.id, "env/stale-worktrees");
+        assert_eq!(non_git_check.status, CheckStatus::Skip);
+        assert!(
+            non_git_check
+                .skip_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("not a Git repository")
+        );
+
+        // 2. Initialize clean Git repo -> 13/13 PASS (main worktree in /tmp is NEVER flagged).
+        for git_args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "test@2brain.local"],
+            vec!["config", "user.name", "Test"],
+            vec!["add", "."],
+            vec!["commit", "-q", "-m", "initial"],
+        ] {
+            let st = std::process::Command::new("git")
+                .current_dir(&ws)
+                .args(&git_args)
+                .status()
+                .expect("git");
+            assert!(st.success(), "git {git_args:?} failed");
+        }
+        let clean_git = check_stale_worktrees(&ws, 50);
+        assert_eq!(clean_git.status, CheckStatus::Pass);
+
+        let (store, snap) = tb_fs_git::load_snapshot(&ws).unwrap();
+        let mut host_fixes = Vec::new();
+        let cli_args = DoctorCliArgs {
+            path: ws.clone(),
+            repo: None,
+            only: Vec::new(),
+            fix: false,
+            unsafe_fixes: false,
+            dry_run: false,
+            strict: true,
+            limit: 50,
+            audit_log: None,
+            json: true,
+        };
+        let host_checks = run_host_checks(&ws, &cli_args, &mut host_fixes);
+        let (gov_tasks, gov_err) = load_governance_tasks(&ws, None);
+        let full_clean = run_workspace_doctor(
+            &store,
+            &snap,
+            &DoctorOptions {
+                strict: true,
+                governance_tasks: gov_tasks,
+                governance_task_error: gov_err,
+                ..DoctorOptions::default()
+            },
+            host_checks,
+        )
+        .unwrap();
+        assert_eq!(full_clean.report.summary.total_checks, 13);
+        assert_eq!(full_clean.report.summary.passed, 13);
+        assert_eq!(full_clean.report.summary.skipped, 0);
+        assert_eq!(full_clean.report.summary.exit_code, 0);
+
+        // 3. Add a linked worktree explicitly under `/tmp` -> WARN `temp-linked-worktree`
+        //    (exit 0 normal, exit 1 --strict, 0 writes). Use `tempdir_in("/tmp")` so the path
+        //    is guaranteed under `/tmp/*` even when `$TMPDIR` points elsewhere, and auto-cleans.
+        let tmp_parent = tempfile::tempdir_in("/tmp").unwrap();
+        let linked_wt = tmp_parent.path().join("linked-temp-wt");
+        let add_st = std::process::Command::new("git")
+            .current_dir(&ws)
+            .args([
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "tmp-branch",
+                linked_wt.to_str().unwrap(),
+            ])
+            .status()
+            .expect("git worktree add");
+        assert!(add_st.success());
+        assert!(linked_wt.exists());
+
+        let normal_code = run_doctor(&DoctorCliArgs {
+            only: vec!["env/stale-worktrees".to_owned()],
+            strict: false,
+            ..cli_args.clone()
+        });
+        assert_eq!(normal_code, 0);
+        let strict_code = run_doctor(&DoctorCliArgs {
+            only: vec!["env/stale-worktrees".to_owned()],
+            strict: true,
+            ..cli_args.clone()
+        });
+        assert_eq!(strict_code, 1);
+        let temp_check = check_stale_worktrees(&ws, 50);
+        assert_eq!(temp_check.status, CheckStatus::Warn);
+        assert_eq!(temp_check.findings[0].cause, "temp-linked-worktree");
+        assert!(
+            linked_wt.exists(),
+            "doctor probe must be strictly read-only"
+        );
+
+        // 4. Delete the linked worktree directory without pruning -> WARN `prunable-worktree`.
+        fs::remove_dir_all(&linked_wt).unwrap();
+        let prunable_check = check_stale_worktrees(&ws, 50);
+        assert_eq!(prunable_check.status, CheckStatus::Warn);
+        assert_eq!(prunable_check.findings[0].cause, "prunable-worktree");
     }
 }

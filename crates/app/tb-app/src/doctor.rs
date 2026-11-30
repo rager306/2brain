@@ -43,6 +43,7 @@ pub const WORKSPACE_CHECK_IDS: &[&str] = &[
 pub const HOST_CHECK_IDS: &[&str] = &[
     "env/daemon-socket",
     "env/legacy-drift",
+    "env/stale-worktrees",
     "journals/outcome-registry",
     "journals/audit-log",
 ];

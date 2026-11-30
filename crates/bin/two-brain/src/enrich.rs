@@ -511,6 +511,22 @@ pub fn run_enrich_command(command: EnrichCommand) {
 
                 let (b_ok, b_crit, b_rr, b_tok) = evaluate_search_hits(&snap, task, &base_hits);
                 let (c_ok, c_crit, c_rr, c_tok) = evaluate_search_hits(&snap, task, &cand_hits);
+                let b_replay: Vec<tb_cognition::ReplayRankedItem> = base_hits
+                    .iter()
+                    .map(|h| tb_cognition::ReplayRankedItem {
+                        locator: h.locator.clone(),
+                        score: h.score,
+                    })
+                    .collect();
+                let c_replay: Vec<tb_cognition::ReplayRankedItem> = cand_hits
+                    .iter()
+                    .map(|h| tb_cognition::ReplayRankedItem {
+                        locator: h.locator.clone(),
+                        score: h.score,
+                    })
+                    .collect();
+                let b_ndcg = tb_cognition::ndcg_at_k(&b_replay, &task.expected_paths, k);
+                let c_ndcg = tb_cognition::ndcg_at_k(&c_replay, &task.expected_paths, k);
                 outcomes.push(PairedTaskOutcome {
                     task_id: task.task_id.clone(),
                     family: task.family.clone(),
@@ -521,8 +537,8 @@ pub fn run_enrich_command(command: EnrichCommand) {
                     candidate_critical_violation: c_crit,
                     baseline_rank_score: b_rr,
                     candidate_rank_score: c_rr,
-                    baseline_ndcg: None,
-                    candidate_ndcg: None,
+                    baseline_ndcg: Some(b_ndcg),
+                    candidate_ndcg: Some(c_ndcg),
                     baseline_tokens: b_tok,
                     candidate_tokens: c_tok,
                 });

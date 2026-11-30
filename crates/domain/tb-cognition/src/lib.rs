@@ -48,10 +48,12 @@ pub use doctor::{
     DOCTOR_SCHEMA_VERSION, DoctorCheck, DoctorFinding, DoctorReport, DoctorSummary,
     FUZZY_AUTOFIX_MIN_MARGIN, FUZZY_AUTOFIX_MIN_SCORE, FUZZY_SUGGESTION_MIN_SCORE, FixSafety,
     GovernanceNoteItem, GovernanceTaskItem, HIGH_DEMAND_STUB_THRESHOLD, LinkSuggestion,
-    LiveTargetInfo, PLACEHOLDER_DIR_PREFIXES, check_anchor_drift, classify_broken_link,
-    evaluate_doctor_dag, evaluate_governance_check, is_confident_fuzzy_autofix,
-    is_explicit_placeholder_token, is_placeholder_source, levenshtein_distance,
-    normalize_slug_tokens, placeholder_ignore_dir, suggest_schema_types,
+    LiveTargetInfo, PLACEHOLDER_DIR_PREFIXES, WorktreeEntry, check_anchor_drift,
+    classify_broken_link, evaluate_doctor_dag, evaluate_governance_check,
+    evaluate_stale_worktrees_check, is_confident_fuzzy_autofix, is_explicit_placeholder_token,
+    is_placeholder_source, levenshtein_distance, normalize_slug_tokens,
+    parse_git_worktree_porcelain, parse_git_worktree_porcelain_z, placeholder_ignore_dir,
+    suggest_schema_types,
 };
 pub use health::{
     BlastRadiusEntry, BlastRadiusReport, HealthAxis, HealthGrade, HitsRow, KCoreNode, KCoreReport,

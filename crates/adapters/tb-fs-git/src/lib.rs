@@ -93,10 +93,11 @@ impl FsWorkspaceStore {
         }
 
         // Phase 2: Write all files via confined dirfd + O_NOFOLLOW; rollback on first error.
-        let mut applied: Vec<(OwnedFd, std::ffi::OsString, Option<Vec<u8>>)> =
-            Vec::with_capacity(items.len());
+        // Drop each parent dirfd immediately after writing so large batches (>1,024 notes) keep
+        // strictly O(1) open file descriptors (preventing EMFILE / os error 24).
+        let mut applied: Vec<(String, Option<Vec<u8>>)> = Vec::with_capacity(items.len());
         for (item, prior) in items.iter().zip(preflight) {
-            let write_res: Result<(OwnedFd, std::ffi::OsString), StoreError> = (|| {
+            let write_res: Result<(), StoreError> = (|| {
                 let create_parents = item.expected_hash.is_none();
                 let (parent_fd, file_name) =
                     open_confined_parent_dir(&canonical_root, &item.locator.path, create_parents)?;
@@ -111,12 +112,12 @@ impl FsWorkspaceStore {
                     reject_symlink_leaf(&parent_fd, &file_name)?;
                 }
                 atomic_write_in_dirfd(&parent_fd, &file_name, item.content.as_bytes())?;
-                Ok((parent_fd, file_name))
+                Ok(())
             })();
             match write_res {
-                Ok((parent_fd, file_name)) => applied.push((parent_fd, file_name, prior)),
+                Ok(()) => applied.push((item.locator.path.clone(), prior)),
                 Err(write_err) => {
-                    return Err(rollback_applied_batch(applied, write_err));
+                    return Err(rollback_applied_batch(&canonical_root, applied, write_err));
                 }
             }
         }
@@ -126,7 +127,7 @@ impl FsWorkspaceStore {
         let commit = match git_commit_paths(&canonical_root, &rel_paths, commit_message) {
             Ok(c) => c,
             Err(git_err) => {
-                return Err(rollback_applied_batch(applied, git_err));
+                return Err(rollback_applied_batch(&canonical_root, applied, git_err));
             }
         };
 
@@ -167,22 +168,25 @@ impl FsWorkspaceStore {
 }
 
 fn rollback_applied_batch(
-    applied: Vec<(OwnedFd, std::ffi::OsString, Option<Vec<u8>>)>,
+    canonical_root: &Path,
+    applied: Vec<(String, Option<Vec<u8>>)>,
     cause: StoreError,
 ) -> StoreError {
     let mut rollback_failures = Vec::new();
-    for (parent_fd, file_name, prior) in applied.into_iter().rev() {
-        let res = match prior {
-            Some(bytes) => atomic_write_in_dirfd(&parent_fd, &file_name, &bytes),
-            None => unlinkat(&parent_fd, &file_name, AtFlags::empty()).map_err(|e| {
-                StoreError::Io(format!(
-                    "rollback unlink '{}': {e}",
-                    file_name.to_string_lossy()
-                ))
-            }),
-        };
+    for (rel_path, prior) in applied.into_iter().rev() {
+        let res = (|| -> Result<(), StoreError> {
+            let (parent_fd, file_name) =
+                open_confined_parent_dir(canonical_root, &rel_path, false)?;
+            // NB1 (Rule #6/#7): reject leaf symlink tampering before BOTH restore and unlink.
+            reject_symlink_leaf(&parent_fd, &file_name)?;
+            match prior {
+                Some(bytes) => atomic_write_in_dirfd(&parent_fd, &file_name, &bytes),
+                None => unlinkat(&parent_fd, &file_name, AtFlags::empty())
+                    .map_err(|e| StoreError::Io(format!("rollback unlink '{rel_path}': {e}"))),
+            }
+        })();
         if let Err(err) = res {
-            rollback_failures.push(format!("{}: {err}", file_name.to_string_lossy()));
+            rollback_failures.push(format!("{rel_path}: {err}"));
         }
     }
     if rollback_failures.is_empty() {
@@ -1334,6 +1338,64 @@ fn atomic_write_in_dirfd(
     Ok(())
 }
 
+fn run_git_with_nul_pathspecs(
+    canonical_root: &Path,
+    args: &[&str],
+    rel_paths: &[&str],
+    verb: &str,
+) -> Result<std::process::Output, StoreError> {
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(canonical_root)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| StoreError::Io(format!("git {verb} failed to spawn: {e}")))?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| StoreError::Io(format!("git {verb} stdin unavailable")))?;
+
+    let mut payload = Vec::new();
+    for p in rel_paths {
+        payload.extend_from_slice(p.as_bytes());
+        payload.push(0);
+    }
+
+    // B2 (Rule #38): stream stdin on a scoped writer thread concurrently with
+    // `child.wait_with_output()` so >64 KiB pathspec buffers never deadlock, the child is always
+    // reaped (zero zombies), and git's real stderr is preserved on early BrokenPipe.
+    let (write_res, output_res) = std::thread::scope(|s| {
+        let writer = s.spawn(move || -> std::io::Result<()> {
+            stdin.write_all(&payload)?;
+            stdin.flush()?;
+            drop(stdin);
+            Ok(())
+        });
+        let out = child.wait_with_output();
+        let w = writer.join().unwrap_or_else(|_| {
+            Err(std::io::Error::other(format!(
+                "git {verb} stdin writer thread panicked"
+            )))
+        });
+        (w, out)
+    });
+
+    let output = output_res.map_err(|e| StoreError::Io(format!("git {verb} wait failed: {e}")))?;
+
+    if let Err(err) = write_res
+        && (output.status.success() || err.kind() != std::io::ErrorKind::BrokenPipe)
+    {
+        return Err(StoreError::Io(format!(
+            "git {verb} pathspec write failed: {err}"
+        )));
+    }
+    Ok(output)
+}
+
 fn git_commit_paths(
     canonical_root: &Path,
     rel_paths: &[&str],
@@ -1342,45 +1404,75 @@ fn git_commit_paths(
     if !canonical_root.join(".git").exists() {
         return Ok(None);
     }
-    let mut add = Command::new("git");
-    add.arg("-C")
-        .arg(canonical_root)
-        .arg("add")
-        .arg("-A")
-        .arg("--");
-    for p in rel_paths {
-        add.arg(p);
-    }
-    let add_out = add
-        .output()
-        .map_err(|e| StoreError::Io(format!("git add failed to spawn: {e}")))?;
+    let use_pathspec_stdin = rel_paths.len() > 256;
+    let add_out = if use_pathspec_stdin {
+        run_git_with_nul_pathspecs(
+            canonical_root,
+            &["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"],
+            rel_paths,
+            "add",
+        )?
+    } else {
+        let mut add = Command::new("git");
+        add.arg("-C")
+            .arg(canonical_root)
+            .arg("add")
+            .arg("-A")
+            .arg("--");
+        for p in rel_paths {
+            add.arg(p);
+        }
+        add.output()
+            .map_err(|e| StoreError::Io(format!("git add failed to spawn: {e}")))?
+    };
     if !add_out.status.success() {
         return Err(StoreError::Io(format!(
             "git add failed: {}",
             String::from_utf8_lossy(&add_out.stderr)
         )));
     }
-    let mut commit = Command::new("git");
-    commit.arg("-C").arg(canonical_root).args([
-        "-c",
-        "user.name=2brain",
-        "-c",
-        "user.email=2brain@local",
-        "commit",
-        "-q",
-        "-m",
-        message,
-        "--",
-    ]);
-    for p in rel_paths {
-        commit.arg(p);
-    }
-    let commit_out = commit
-        .output()
-        .map_err(|e| StoreError::Io(format!("git commit failed to spawn: {e}")))?;
+    let commit_out = if use_pathspec_stdin {
+        run_git_with_nul_pathspecs(
+            canonical_root,
+            &[
+                "-c",
+                "user.name=2brain",
+                "-c",
+                "user.email=2brain@local",
+                "commit",
+                "-q",
+                "-m",
+                message,
+                "--pathspec-from-file=-",
+                "--pathspec-file-nul",
+            ],
+            rel_paths,
+            "commit",
+        )?
+    } else {
+        let mut commit = Command::new("git");
+        commit.arg("-C").arg(canonical_root).args([
+            "-c",
+            "user.name=2brain",
+            "-c",
+            "user.email=2brain@local",
+            "commit",
+            "-q",
+            "-m",
+            message,
+            "--",
+        ]);
+        for p in rel_paths {
+            commit.arg(p);
+        }
+        commit
+            .output()
+            .map_err(|e| StoreError::Io(format!("git commit failed to spawn: {e}")))?
+    };
     if !commit_out.status.success() {
         let stderr = String::from_utf8_lossy(&commit_out.stderr);
-        if !stderr.contains("nothing to commit") {
+        let stdout = String::from_utf8_lossy(&commit_out.stdout);
+        if !stderr.contains("nothing to commit") && !stdout.contains("nothing to commit") {
             return Err(StoreError::Io(format!("git commit failed: {stderr}")));
         }
     }
@@ -4812,5 +4904,144 @@ mod tests {
         std::os::unix::fs::symlink(&outside_file, own.join(".2brain/repo.yaml")).unwrap();
         let err = load_snapshot(root2).expect_err("escaping member repo.yaml must fail closed");
         assert!(matches!(err, FsError::SymlinkEscape(_)), "got: {err:?}");
+    }
+
+    #[test]
+    fn commit_ingest_batch_handles_1200_notes_with_o1_fds_and_nul_pathspecs_and_rolls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join(".2brain")).unwrap();
+        fs::write(root.join(".2brain/repo.yaml"), "name: vault\n").unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "test@2brain.local"],
+            vec!["config", "user.name", "Test"],
+            vec!["add", "."],
+            vec!["commit", "-q", "-m", "init"],
+        ] {
+            let st = Command::new("git")
+                .current_dir(root)
+                .args(&args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        }
+
+        let (store, _) = load_snapshot(root).unwrap();
+
+        // 1. Commit 1,200 notes across 12 subdirectories (> default RLIMIT_NOFILE=1024 and > 256 pathspec threshold).
+        let mut items = Vec::with_capacity(1200);
+        for i in 0..1200usize {
+            let sub = format!("dir-{:02}", i % 12);
+            let rel = format!("{sub}/note-{i:04}.md");
+            items.push(IngestWriteOp {
+                locator: Locator::new("vault", &rel).unwrap(),
+                content: format!("---\ndescription: Batch note {i}\n---\n\nBody {i}.\n"),
+                expected_hash: None,
+            });
+        }
+        let receipts = store
+            .commit_ingest_batch("vault", &items, "batch 1200 notes")
+            .expect("1200-note batch must succeed without EMFILE or ARG_MAX");
+        assert_eq!(receipts.len(), 1200);
+        assert!(receipts[0].commit.is_some());
+        assert!(root.join("dir-11/note-1199.md").is_file());
+
+        // 2. Refresh 1,100 existing notes cleanly in one atomic commit (exercises prior-byte tracking + NUL pathspecs).
+        let refresh_items: Vec<IngestWriteOp> = items[..1100]
+            .iter()
+            .zip(receipts[..1100].iter())
+            .map(|(op, rec)| IngestWriteOp {
+                locator: op.locator.clone(),
+                content: format!("{}updated\n", op.content),
+                expected_hash: Some(rec.sha256.clone()),
+            })
+            .collect();
+        let refresh_receipts = store
+            .commit_ingest_batch("vault", &refresh_items, "refresh 1100 notes")
+            .expect("1100-note refresh batch must succeed");
+        assert_eq!(refresh_receipts.len(), 1100);
+        assert!(
+            fs::read_to_string(root.join("dir-00/note-0000.md"))
+                .unwrap()
+                .contains("updated")
+        );
+
+        // 3. Rollback on duplicate target inside a batch restores earlier written files with O(1) FDs.
+        let rollback_target = Locator::new("vault", "dir-00/note-0000.md").unwrap();
+        let before_bytes = fs::read(root.join("dir-00/note-0000.md")).unwrap();
+        let failing_batch = vec![
+            IngestWriteOp {
+                locator: rollback_target.clone(),
+                content: "temporary overwrite that must roll back\n".to_owned(),
+                expected_hash: Some(refresh_receipts[0].sha256.clone()),
+            },
+            IngestWriteOp {
+                locator: Locator::new("vault", "dir-00/brand-new-temp.md").unwrap(),
+                content: "brand new file that must be unlinked on rollback\n".to_owned(),
+                expected_hash: None,
+            },
+            // Duplicate create of the same brand-new path triggers AlreadyExists during Phase 2.
+            IngestWriteOp {
+                locator: Locator::new("vault", "dir-00/brand-new-temp.md").unwrap(),
+                content: "duplicate\n".to_owned(),
+                expected_hash: None,
+            },
+        ];
+        let err = store
+            .commit_ingest_batch("vault", &failing_batch, "should rollback")
+            .expect_err("duplicate create must fail and roll back");
+        assert!(matches!(err, StoreError::AlreadyExists(_)), "got: {err:?}");
+        assert_eq!(
+            fs::read(root.join("dir-00/note-0000.md")).unwrap(),
+            before_bytes,
+            "modified file must be restored byte-for-byte on rollback"
+        );
+        assert!(
+            !root.join("dir-00/brand-new-temp.md").exists(),
+            "newly created file must be unlinked on rollback"
+        );
+
+        // 4. B2 regression: >64 KiB NUL pathspec payload with early git failure (`.git/index.lock`)
+        //    must NOT deadlock, must reap child, and must surface git's real stderr (not BrokenPipe).
+        let long_paths: Vec<String> = (0..1800usize)
+            .map(|i| format!("subdir-with-long-name-for-pipe-stress/note-item-{i:05}.md"))
+            .collect();
+        let total_bytes: usize = long_paths.iter().map(|s| s.len() + 1).sum();
+        assert!(
+            total_bytes > 80 * 1024,
+            "expected >64 KiB payload to exceed Linux pipe buffer, got {total_bytes}"
+        );
+        let long_refs: Vec<&str> = long_paths.iter().map(String::as_str).collect();
+        let index_lock = root.join(".git/index.lock");
+        fs::write(&index_lock, b"locked").unwrap();
+        let err = git_commit_paths(root, &long_refs, "should surface index.lock stderr")
+            .expect_err("index.lock must fail git add");
+        fs::remove_file(&index_lock).unwrap();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("index.lock") || msg.contains("git add failed"),
+            "expected real git stderr on early >64 KiB exit, got: {msg}"
+        );
+        assert!(
+            !msg.contains("Broken pipe"),
+            "must surface git stderr instead of BrokenPipe, got: {msg}"
+        );
+
+        // 5. NB1 regression: `rollback_applied_batch` rejects symlinked leaf even when `prior == None`.
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("outside.md");
+        fs::write(&outside_file, "outside").unwrap();
+        let tampered = root.join("dir-00/tampered-link.md");
+        std::os::unix::fs::symlink(&outside_file, &tampered).unwrap();
+        let rb_err = rollback_applied_batch(
+            root,
+            vec![("dir-00/tampered-link.md".to_owned(), None)],
+            StoreError::Io("simulated git failure".to_owned()),
+        );
+        assert!(
+            matches!(rb_err, StoreError::PostEffectFailure(_)),
+            "expected PostEffectFailure on symlinked rollback leaf, got: {rb_err:?}"
+        );
     }
 }

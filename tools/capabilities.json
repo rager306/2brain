@@ -25,6 +25,7 @@
       ],
       "tests": [
         "schema_lists_all_commands_and_matches_live_json_outputs",
+        "t10_clap_json_leaves_and_cli_schemas_are_in_strict_bijection",
         "SEM-18"
       ]
     },
@@ -149,6 +150,7 @@
       ],
       "tests": [
         "sparse_optional_enrichment_field_is_not_penalized_by_empty_corpus_docs",
+        "commit_ingest_batch_handles_1200_notes_with_o1_fds_and_nul_pathspecs_and_rolls_back",
         "AE24"
       ]
     },
@@ -357,11 +359,12 @@
         "enabled": false
       },
       "limits": [
-        "Strict G5 paired experiment evaluator (rejecting rank/NDCG regressions and zero-lift ties), replay-ranker, origin-dedup PPR solver, and feature-gated flat-slab F16 streaming `.tbvec` hybrid reranker (--features hybrid-rerank) are shipped; optional serving arms remain disabled by default pending G5 evidence."
+        "Strict G5 paired experiment evaluator (rejecting rank/NDCG regressions and zero-lift ties across hybrid-eval, replay-ranker, and enrich evaluate), origin-dedup PPR solver, and feature-gated flat-slab F16 streaming `.tbvec` hybrid reranker + opt-in first-stage semantic recall RRF (`--features hybrid-rerank`, `--semantic-recall`) are shipped; optional serving arms remain disabled by default pending G5 evidence."
       ],
       "paths": [
         "crates/domain/tb-cognition/src/experiment.rs",
         "crates/domain/tb-cognition/src/replay.rs",
+        "crates/domain/tb-cognition/src/doctor.rs",
         "crates/domain/tb-search/src/tbvec.rs",
         "crates/domain/tb-search/src/hybrid.rs",
         "crates/bin/two-brain/src/main.rs",
@@ -382,6 +385,12 @@
         "tb_wakeup_allowed_with_explicit_repo_under_policy_and_blocked_without",
         "hybrid_rerank_lifts_paraphrase_match_and_respects_ram_budget",
         "sem48_negation_guard_prevents_embedding_inversion",
+        "t1_cross_lingual_zero_bm25_semantic_recall_rrf_rescues_doc",
+        "t2_semantic_top_k_scoped_enforces_rule18_repo_isolation_before_scoring",
+        "t3_sem48_negation_polarity_guard_blocks_injection_and_boost_in_rrf",
+        "t4_rrf_tail_promotion_deduplicates_and_maintains_monotonic_tail_scores",
+        "t6_app_search_semantic_recall_zero_bm25_guards_repo_scoping_and_ram_fallback",
+        "stale_worktrees_porcelain_parser_and_evaluator_enforce_main_exempt_and_limit",
         "AE19-20"
       ]
     }

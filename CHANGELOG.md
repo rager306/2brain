@@ -2,6 +2,22 @@
 
 All notable changes to `2brain` (clean-room MIT single-binary typed knowledge graph and MCP 2.0 server) are documented in this file.
 
+## [v0.6.5] - 2026-11-30
+
+### Highlights
+- **Waves 28A + 29A & Hardening — First-Stage Semantic Recall + RRF Fusion, `env/stale-worktrees`, Clap-Derived `2brain schema` Flags, and O(1)-FD Large-Batch Commits (`tb-search`, `tb-cognition`, `tb-fs-git`, `tb-app`, `two-brain`):**
+  - **First-Stage Semantic Recall + RRF Fusion (`tb-search`, `tb-app`, `two-brain`, opt-in under `--features hybrid-rerank`):**
+    - Added pure-domain Miri-clean `SearchIndex::freshness_multiplier_for`, `SemanticRecallConfig` (with fail-closed `validate()`), `SemanticCandidate`, `HybridDocVectors::semantic_top_k_scoped` (enforcing Rule #18 repo filtering and strict `SEM-48` negation polarity guard BEFORE top-K admission + Rule #25 deterministic `(cosine DESC, locator ASC)` ordering), `fuse_lexical_and_semantic_rrf_preserving_tail`, and `fuse_lexical_and_semantic_rrf` (`alpha <= 0.0` exact lexical identity, tail promotion without duplicates, Rule #33 monotonic RRF-scale tail projection).
+    - Wired zero-BM25 semantic recall into `App::search_with_options` (strictly bypassing `exact == true` and `QueryClass::Locator`, falling back to description excerpts for frontmatter-only semantic hits, and gracefully degrading to bounded O(pool) rerank on `max_ram_bytes` overflow without OOM or caching).
+    - Added `--semantic-recall`, `--recall-top-k`, `--recall-min-cos`, and `--rrf-k` to `2brain daemon start`, `2brain mcp --in-process`, and `2brain experiment hybrid-eval` with shared fail-closed validation, `QueryClass::Locator` eval/serving parity (Debt #1), and `semantic_recall` / `semantic_only_recalls` JSON telemetry.
+  - **`env/stale-worktrees` Doctor Check & Clap-Derived `2brain schema` (`tb-cognition`, `tb-app`, `two-brain`):**
+    - Added pure-domain Miri-clean `WorktreeEntry`, `parse_git_worktree_porcelain`, and `evaluate_stale_worktrees_check` (exempting the main worktree even inside `/tmp/*`, warning on `prunable`, missing paths, or linked `/tmp/*` & `/var/tmp/*` worktrees) and read-only host probe `check_stale_worktrees` (`13` total doctor checks; `SKIP` on non-Git dirs, `PASS` on clean Git repos, zero disk writes).
+    - Wired `&Cli::command()` (`clap::CommandFactory`) into `2brain schema` (`2brain.cli-schema/v1`) to emit exact clap-derived `flags` (including aliases, `takes_value`, `required`, `help`) and `positionals` for every JSON-capable command, enforced by a bidirectional `Cli::command()` <-> `CLI_SCHEMAS` bijection test.
+  - **O(1) Open-FD Large-Batch Commits & Security/Eval Debt Closure (`tb-fs-git`, `two-brain`):**
+    - Fixed live rehearsal `EMFILE` (`os error 24`) on >1,024-note `2brain enrich apply` / `commit_ingest_batch` batches by dropping per-item confined parent dirfds immediately after `atomic_write_in_dirfd`, reopening confined parent dirfds per item during `rollback_applied_batch`, and streaming NUL-delimited pathspecs via `git add/commit --pathspec-from-file=- --pathspec-file-nul` above 256 paths (eliminating `ARG_MAX`/`E2BIG` risk).
+    - Hardened `check_legacy_drift` (`tb-engine-health.sh`), `--http-token-file` (`resolve_http_token`), and `--policy` (`load_egress_policy`) onto single-FD `read_regular_file_to_string_nofollow` (Debt #2 & #3), and wired paired `ndcg_at_k` into `2brain enrich evaluate` so Rule #37's graded-rank non-regression guard applies to enrichment evaluations (Debt #4).
+  - Recorded Wave 28A+29A structural invariants as Rule #38 in `CODING_STANDARDS.md`.
+
 ## [v0.6.4] - 2026-11-30
 
 ### Highlights
