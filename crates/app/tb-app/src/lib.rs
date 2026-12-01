@@ -1432,22 +1432,50 @@ impl<W: WorkspaceStore> App<W> {
         limit: usize,
         offset: usize,
     ) -> Value {
+        self.diagnostics_filtered(repo, path, None, limit, offset)
+            .expect("unfiltered diagnostics cannot fail severity validation")
+    }
+
+    /// `tb_diagnostics` with optional `severity` filter (`error` | `warning` | `drift` | `info`,
+    /// case-insensitive trim; fails closed with `AppError::InvalidArguments` on unknown values).
+    pub fn diagnostics_filtered(
+        &self,
+        repo: Option<&str>,
+        path: Option<&str>,
+        severity: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Value, AppError> {
+        let sev_filter = match severity {
+            None => None,
+            Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "error" => Some(tb_schema::Severity::Error),
+                "warning" => Some(tb_schema::Severity::Warning),
+                "drift" | "info" => Some(tb_schema::Severity::Drift),
+                other => {
+                    return Err(AppError::InvalidArguments(format!(
+                        "invalid severity '{other}' (expected 'error', 'warning', 'drift', or 'info')"
+                    )));
+                }
+            },
+        };
         let snap = self.snapshot();
         let matched: Vec<&Diagnostic> = snap
             .diagnostics
             .iter()
             .filter(|d| repo.is_none_or(|r| d.repo == r))
             .filter(|d| path.is_none_or(|p| d.path == p))
+            .filter(|d| sev_filter.is_none_or(|s| d.severity == s))
             .collect();
         let total = matched.len();
         let page: Vec<&Diagnostic> = matched.into_iter().skip(offset).take(limit).collect();
         let next_offset = (offset + page.len() < total).then_some(offset + page.len());
-        json!({
+        Ok(json!({
             "diagnostics": page,
             "total": total,
             "offset": offset,
             "next_offset": next_offset,
-        })
+        }))
     }
 
     /// `tb_search` (BM25 + proximity + rare-IDF escape + type-aware freshness + enrichment + excerpts)
@@ -3095,12 +3123,24 @@ impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
                     opt_str("scope_repo"),
                 )
             }
-            "diagnostics" => Ok(self.diagnostics(
-                opt_str("repo"),
-                opt_str("path"),
-                opt_usize("limit", 50).clamp(1, 500),
-                opt_usize("offset", 0),
-            )),
+            "diagnostics" => {
+                let severity = match args.get("severity") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) => Some(s.as_str()),
+                    Some(_) => {
+                        return Err(AppError::InvalidArguments(
+                            "'severity' must be a string (error|warning|drift|info)".into(),
+                        ));
+                    }
+                };
+                self.diagnostics_filtered(
+                    opt_str("repo"),
+                    opt_str("path"),
+                    severity,
+                    opt_usize("limit", 50).clamp(1, 500),
+                    opt_usize("offset", 0),
+                )
+            }
             "search" => self.search_with_options(
                 req_str("query")?,
                 opt_str("repo"),

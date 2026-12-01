@@ -378,8 +378,8 @@ enum Command {
         /// Optional audit principal label (accepted for client compatibility; not authentication).
         #[arg(long = "principal")]
         principal: Option<String>,
-        /// Tool list schema verbosity (`concise`, `full`, or `facade` 2–4 router surface).
-        #[arg(long = "tools", default_value = "concise")]
+        /// Tool list schema verbosity (`full` [default], `concise` compact typed schemas, or `facade` 2–4 router surface).
+        #[arg(long = "tools", default_value = "full")]
         tools: String,
         /// Tool payload representation (`both`, `text`, or `structured`).
         #[arg(long = "payload", default_value = "both")]
@@ -1184,13 +1184,13 @@ fn main() {
                     log: tb_journal::FileAuditLog::new(p),
                 }) as Arc<dyn AuditRecorder>
             });
-            let tools_mode = tools.trim().to_ascii_lowercase();
-            if !matches!(tools_mode.as_str(), "concise" | "full" | "facade") {
-                eprintln!(
-                    "error: invalid --tools '{tools}' (expected 'concise', 'full', or 'facade')"
-                );
-                std::process::exit(2);
-            }
+            let tools_mode = match tb_mcp::ToolsMode::parse(&tools) {
+                Ok(m) => m,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(2);
+                }
+            };
             let effective_mutations =
                 allow_mutations || allow_composition || allow_workspace_shape || allow_ingest;
             let policy = LaunchPolicy {
@@ -1202,8 +1202,7 @@ fn main() {
                 outcome_registry,
                 allow_cognitive,
                 require_risk_ack,
-                full_schemas: tools_mode == "full",
-                facade_mode: tools_mode == "facade",
+                tools_mode,
                 payload_mode,
                 principal,
                 egress,
@@ -1981,7 +1980,7 @@ const MAX_HYBRID_MODEL_FILE_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB bounded f
 fn format_mcp_info_tools_line(catalog: &tb_mcp::CatalogSummary) -> String {
     let core_mut = catalog.mutations + catalog.composition + catalog.workspace_shape;
     format!(
-        "{} core ({} read-only, {} mutating) + {} cognitive (--allow-cognitive) + {} ingest (--allow-ingest) + {} workflow (--allow-workflows); modes: concise | full | facade",
+        "{} core ({} read-only, {} mutating) + {} cognitive (--allow-cognitive) + {} ingest (--allow-ingest) + {} workflow (--allow-workflows); modes: full (default) | concise | facade",
         catalog.core_total,
         catalog.readonly,
         core_mut,

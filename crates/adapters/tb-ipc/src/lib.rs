@@ -711,12 +711,16 @@ fn decode_ipc_error(reply: &Value) -> AppError {
         Some("quota") => AppError::OutcomeQuota(msg),
         Some("conflict") => AppError::OutcomeConflict(msg),
         _ => {
-            if msg.contains("expected_hash_mismatch") {
+            if let Some(rest) = msg.strip_prefix("invalid_arguments: ") {
+                AppError::InvalidArguments(rest.to_owned())
+            } else if msg.contains("expected_hash_mismatch") {
                 AppError::CasMismatch(msg)
             } else if msg.contains("symlink") {
                 AppError::SymlinkEscape(msg)
             } else if msg.contains("invalid_utf8") {
                 AppError::InvalidUtf8(msg)
+            } else if msg.contains("invalid_arguments") {
+                AppError::InvalidArguments(msg)
             } else {
                 AppError::Io(msg)
             }
@@ -1172,6 +1176,106 @@ mod tests {
             Err(IpcError::AlreadyRunning(_))
         ));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ipc_invalid_arguments_decodes_without_io_error_prefix() {
+        struct InvalidArgDispatcher;
+        impl AppDispatcher for InvalidArgDispatcher {
+            fn call_read(&self, verb: &str, args: &Map<String, Value>) -> Result<Value, AppError> {
+                if verb == "diagnostics"
+                    && let Some(sev) = args.get("severity").and_then(Value::as_str)
+                    && sev == "bogus"
+                {
+                    return Err(AppError::InvalidArguments(
+                        "invalid severity 'bogus' (expected error|warning|drift|info)".into(),
+                    ));
+                }
+                Ok(json!({ "ok": true }))
+            }
+            fn call_mutation(
+                &self,
+                _verb: &str,
+                _args: &Map<String, Value>,
+            ) -> Result<IdempotentOutcome, AppError> {
+                Err(AppError::InvalidArguments("'content' is required".into()))
+            }
+        }
+
+        // Direct unit check on decode_ipc_error (exact `invalid_arguments: ` prefix beats loose
+        // `contains("symlink" | "expected_hash_mismatch" | "invalid_utf8")` fallbacks).
+        let decoded = decode_ipc_error(&json!({
+            "type": "error",
+            "id": 1,
+            "error": "invalid_arguments: invalid severity 'bogus'",
+        }));
+        assert!(matches!(decoded, AppError::InvalidArguments(_)));
+        let display = decoded.to_string();
+        assert_eq!(display, "invalid_arguments: invalid severity 'bogus'");
+        assert!(!display.contains("io_error"));
+
+        for tricky in [
+            "invalid_arguments: invalid severity 'symlink'",
+            "invalid_arguments: invalid label 'expected_hash_mismatch'",
+            "invalid_arguments: invalid token 'invalid_utf8'",
+        ] {
+            let err = decode_ipc_error(&json!({ "type": "error", "id": 1, "error": tricky }));
+            assert!(
+                matches!(err, AppError::InvalidArguments(_)),
+                "exact invalid_arguments prefix must not be hijacked by substring matchers: {err:?}"
+            );
+            assert_eq!(err.to_string(), tricky);
+        }
+
+        // Live Unix-socket roundtrip check.
+        let dir = std::env::temp_dir().join(format!("tb-ipc-invarg-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("invarg.sock");
+        let disp: Arc<dyn AppDispatcher> = Arc::new(InvalidArgDispatcher);
+        let sock_c = sock.clone();
+        let srv = tokio::spawn(async move {
+            let _ = serve_unix_socket(&sock_c, disp).await;
+        });
+        for _ in 0..40 {
+            if sock.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let client = IpcClient::new(sock.clone());
+        let read_err = tokio::task::spawn_blocking({
+            let c = client.clone();
+            move || {
+                let mut a = Map::new();
+                a.insert("severity".into(), json!("bogus"));
+                c.call_read("diagnostics", &a).unwrap_err()
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(read_err, AppError::InvalidArguments(_)),
+            "expected AppError::InvalidArguments, got {read_err:?}"
+        );
+        assert!(
+            !read_err.to_string().contains("io_error"),
+            "must not emit bogus io_error prefix: {read_err}"
+        );
+
+        let mut_err = tokio::task::spawn_blocking(move || {
+            client
+                .call_mutation("create_file", &Map::new())
+                .unwrap_err()
+        })
+        .await
+        .unwrap();
+        assert!(matches!(mut_err, AppError::InvalidArguments(_)));
+        assert!(!mut_err.to_string().contains("io_error"));
+
+        srv.abort();
         let _ = fs::remove_dir_all(&dir);
     }
 }

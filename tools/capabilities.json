@@ -119,13 +119,20 @@
         "Uses labelled utf8_bytes_div_4 (exact=false) token estimator and marks full_task=unavailable; exact LLM tokenizer accounting and downstream provider egress hooks belong to the host."
       ],
       "paths": [
+        "crates/adapters/tb-mcp/src/catalog.rs",
+        "crates/adapters/tb-mcp/src/facade.rs",
+        "crates/adapters/tb-mcp/src/schemas.rs",
         "crates/adapters/tb-mcp/src/lib.rs",
+        "crates/adapters/tb-ipc/src/lib.rs",
         "crates/adapters/tb-journal/src/audit_log.rs",
         "crates/bin/two-brain/src/main.rs"
       ],
       "tests": [
         "egress_policy_enforces_revocation_external_egress_payload_mode_and_audit_log",
         "audit_log_chains_events_and_detects_tampering",
+        "adr0010_tools_mode_default_full_repaired_concise_and_annotations_reflection",
+        "adr0010_self_healing_validation_visible_hints_and_diagnostics_severity_filter",
+        "ipc_invalid_arguments_decodes_without_io_error_prefix",
         "SEM-09",
         "AE24"
       ]
@@ -146,6 +153,7 @@
         "Enforces monotonic Generation fences and live-disk SHA-256 verification on context release; does not persist cross-restart derivative caches or recall already-emitted bytes."
       ],
       "paths": [
+        "crates/domain/tb-syntax/src/lib.rs",
         "crates/domain/tb-search/src/lib.rs",
         "crates/domain/tb-search/src/negation.rs",
         "crates/domain/tb-search/src/stem.rs",
@@ -161,6 +169,8 @@
         "t4_sem09_exact_locator_symbol_and_stemming_false_bypass_expansion",
         "t5_synonym_validation_bounds_negation_and_bilingual_phrase_expansion",
         "t5_multiword_synonym_requires_all_peer_tokens_and_credits_covered_slots",
+        "t6_longest_match_covered_suppresses_sub_triggers_and_preserves_budget",
+        "extract_prose_spans_masks_fences_inline_code_wikilinks_and_block_ids",
         "t6_incremental_upsert_remove_compaction_parity_and_docmask_isolation",
         "t7_search_config_stemming_synonyms_precedence_diagnostics_git_ref_compaction_and_deps_splice",
         "t8_simulated_enriched_index_preserves_stemming_and_synonyms_config",
@@ -415,6 +425,7 @@
         "exclude_prefix_segment_boundary_and_normalization",
         "keywords_only_plan_apply_and_sim_parity",
         "heuristic_enrich_bilingual_ru_en_and_wikilink_hygiene",
+        "heuristic_enrich_excludes_fenced_code_inline_code_and_wikilink_syntax",
         "apply_enrichment_preserves_description_and_guards_yaml_edge_cases",
         "enrich_cli_exclude_templates_and_keywords_only_e2e",
         "cli_json_and_cache_loaders_reject_symlinks_and_oversized_files",

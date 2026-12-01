@@ -140,12 +140,13 @@ pub fn parse_document(bytes: &[u8]) -> Result<ParsedDocument, SyntaxError> {
 
     let body = &text[body_offset..];
     let mut anchors = Vec::new();
-    scan_body(
+    scan_body_inner(
         body,
         body_offset,
         body_start_line,
-        &mut wikilinks,
-        &mut anchors,
+        Some(&mut wikilinks),
+        Some(&mut anchors),
+        None,
     );
 
     Ok(ParsedDocument {
@@ -157,6 +158,23 @@ pub fn parse_document(bytes: &[u8]) -> Result<ParsedDocument, SyntaxError> {
         wikilinks,
         anchors,
     })
+}
+
+/// Extract syntax-masked prose byte spans `(byte_start, byte_end)` from a Markdown body
+/// (already past frontmatter, e.g. `&text[parsed.body_offset..]`).
+///
+/// Shares the exact line/fence/backtick/wikilink/block-id scanner used by [`parse_document`] so
+/// fenced code blocks (`` ``` `` / `~~~`), CommonMark inline code spans, `[[wikilinks]]`, and
+/// trailing `^block-id` anchors are excluded with zero drift and zero `ParsedDocument` RAM
+/// overhead (`ADR-0011`).
+///
+/// Every returned `(start, end)` satisfies `start < end <= body.len()` and both endpoints lie on
+/// valid UTF-8 character boundaries.
+#[must_use]
+pub fn extract_prose_spans(body: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    scan_body_inner(body, 0, 1, None, None, Some(&mut spans));
+    spans
 }
 
 /// Tokenize text per Spec §4: maximal Unicode alphanumeric runs, lowercased,
@@ -359,12 +377,13 @@ fn collect_frontmatter_links(field_name: &str, value: &FrontmatterValue, out: &m
     }
 }
 
-fn scan_body(
+fn scan_body_inner(
     body: &str,
     base_offset: usize,
     start_line: usize,
-    wikilinks: &mut Vec<WikiLink>,
-    anchors: &mut Vec<Anchor>,
+    mut wikilinks: Option<&mut Vec<WikiLink>>,
+    mut anchors: Option<&mut Vec<Anchor>>,
+    mut prose_spans: Option<&mut Vec<(usize, usize)>>,
 ) {
     let bytes = body.as_bytes();
     let mut offset = 0usize;
@@ -385,8 +404,10 @@ fn scan_body(
         } else if let Some((fc, flen)) = parse_opening_fence(line) {
             fence_char = Some((fc, flen));
         } else {
-            if let Some((level, heading_text)) = parse_atx_heading(line) {
-                anchors.push(Anchor::Heading {
+            if let Some(out_anchors) = anchors.as_deref_mut()
+                && let Some((level, heading_text)) = parse_atx_heading(line)
+            {
+                out_anchors.push(Anchor::Heading {
                     level,
                     slug: heading_slug(heading_text),
                     text: heading_text.to_owned(),
@@ -395,15 +416,26 @@ fn scan_body(
                     line: line_no,
                 });
             }
-            if let Some((id, id_start, id_end)) = parse_trailing_block_id(line) {
-                anchors.push(Anchor::Block {
+            let block_anchor = parse_trailing_block_id(line);
+            if let Some((id, id_start, id_end)) = block_anchor
+                && let Some(out_anchors) = anchors.as_deref_mut()
+            {
+                out_anchors.push(Anchor::Block {
                     id: id.to_owned(),
                     byte_start: abs_start + id_start,
                     byte_end: abs_start + id_end,
                     line: line_no,
                 });
             }
-            scan_line_wikilinks(line, abs_start, line_no, wikilinks);
+            let prose_limit = block_anchor.map_or(line.len(), |(_, id_start, _)| id_start);
+            scan_line_inline(
+                line,
+                prose_limit,
+                abs_start,
+                line_no,
+                wikilinks.as_deref_mut(),
+                prose_spans.as_deref_mut(),
+            );
         }
 
         if line_end == bytes.len() {
@@ -501,9 +533,26 @@ fn find_matching_backtick_run(bytes: &[u8], after_open: usize, ticks: usize) -> 
     None
 }
 
-fn scan_line_wikilinks(line: &str, line_abs_start: usize, line_no: usize, out: &mut Vec<WikiLink>) {
+fn scan_line_inline(
+    line: &str,
+    prose_limit: usize,
+    line_abs_start: usize,
+    line_no: usize,
+    mut wikilinks: Option<&mut Vec<WikiLink>>,
+    mut prose_spans: Option<&mut Vec<(usize, usize)>>,
+) {
     let bytes = line.as_bytes();
     let mut i = 0usize;
+    let mut prose_start = 0usize;
+
+    let push_prose = |spans: &mut Option<&mut Vec<(usize, usize)>>, s: usize, e: usize| {
+        if let Some(out) = spans.as_deref_mut() {
+            let clamped_e = e.min(prose_limit);
+            if s < clamped_e {
+                out.push((line_abs_start + s, line_abs_start + clamped_e));
+            }
+        }
+    };
 
     while i < bytes.len() {
         if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'`' {
@@ -514,7 +563,9 @@ fn scan_line_wikilinks(line: &str, line_abs_start: usize, line_no: usize, out: &
         if bytes[i] == b'`' {
             let ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
             if let Some(span_end) = find_matching_backtick_run(bytes, i + ticks, ticks) {
+                push_prose(&mut prose_spans, prose_start, i);
                 i = span_end;
+                prose_start = i;
             } else {
                 // Unmatched backtick run: literal text per CommonMark.
                 i += ticks;
@@ -529,22 +580,28 @@ fn scan_line_wikilinks(line: &str, line_abs_start: usize, line_no: usize, out: &
             let end = i + 2 + close_rel + 2;
             let inner = &line[i + 2..i + 2 + close_rel];
             if !inner.contains('[') && !inner.contains('\n') {
-                if let Some(mut link) = parse_wikilink_inner(
-                    inner,
-                    EdgeKind::Navigational,
-                    line_abs_start + i,
-                    line_abs_start + end,
-                    line_no,
-                ) {
+                push_prose(&mut prose_spans, prose_start, i);
+                if let Some(out) = wikilinks.as_deref_mut()
+                    && let Some(mut link) = parse_wikilink_inner(
+                        inner,
+                        EdgeKind::Navigational,
+                        line_abs_start + i,
+                        line_abs_start + end,
+                        line_no,
+                    )
+                {
                     link.raw = line[i..end].to_owned();
                     out.push(link);
                 }
                 i = end;
+                prose_start = i;
                 continue;
             }
         }
         i += 1;
     }
+
+    push_prose(&mut prose_spans, prose_start, bytes.len());
 }
 
 fn parse_wikilink_inner(
@@ -738,6 +795,63 @@ mod tests {
                 assert!(doc.is_char_boundary(s));
                 assert!(doc.is_char_boundary(e));
             }
+            let body = &doc[parsed.body_offset..];
+            let spans = extract_prose_spans(body);
+            let mut prev_end = 0usize;
+            for (s, e) in spans {
+                assert!(s < e && e <= body.len());
+                assert!(
+                    s >= prev_end,
+                    "prose spans must be sorted and non-overlapping"
+                );
+                assert!(body.is_char_boundary(s));
+                assert!(body.is_char_boundary(e));
+                prev_end = e;
+            }
+        }
+    }
+
+    #[test]
+    fn extract_prose_spans_masks_fences_inline_code_wikilinks_and_block_ids() {
+        let body = concat!(
+            "# Heading Title\n",
+            "Prose before `inline_code_ident` and ``double `tick` code`` then [[secret-target|Alias]] end ^blk-9\n",
+            "Escaped \\`backtick\\` and stray `` unmatched ticks stay prose.\n",
+            "```rust\n",
+            "fn fenced_rust_ident() { let hidden_var = 1; }\n",
+            "```\n",
+            "    ~~~json\n",
+            "    {\"tilde_fenced_key\": \"tilde_fenced_val\"}\n",
+            "    ~~~\n",
+            "После кода остаётся русский текст.\n"
+        );
+        let spans = extract_prose_spans(body);
+        let joined: String = spans
+            .iter()
+            .map(|&(s, e)| &body[s..e])
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(joined.contains("Heading Title"));
+        assert!(joined.contains("Prose before"));
+        assert!(joined.contains("Escaped \\`backtick\\`"));
+        assert!(joined.contains("stray `` unmatched ticks stay prose."));
+        assert!(joined.contains("После кода остаётся русский текст."));
+
+        for forbidden in [
+            "inline_code_ident",
+            "double `tick` code",
+            "secret-target",
+            "blk-9",
+            "fenced_rust_ident",
+            "hidden_var",
+            "tilde_fenced_key",
+            "tilde_fenced_val",
+        ] {
+            assert!(
+                !joined.contains(forbidden),
+                "syntax-masked prose leaked '{forbidden}' in:\n{joined}"
+            );
         }
     }
 }

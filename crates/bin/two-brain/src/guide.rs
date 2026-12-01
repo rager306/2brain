@@ -14,7 +14,8 @@ const TOPIC_SEARCH: &str = r#"# 2brain Guide: Search & Retrieval (SEM-09)
 - Record adaptive retrieval selections via `tb_record_feedback` (`--allow-cognitive`), and inspect/slice/grep cached full reads via `tb_response_ring`.
 - Optional resident flat-slab F16 static-embedding reranker & first-stage semantic recall (`--features hybrid-rerank`): pass `--hybrid-model <path>` (streaming binary `.tbvec` `TBVEC\x00\x01` via `tools/eval/export_model2vec.py` or legacy JSON) and optional `--semantic-recall` (`--recall-top-k`, `--recall-min-cos`, `--rrf-k`) to `2brain daemon start` or `2brain mcp --in-process` (with strict Rule #18 repo scoping, `SEM-48` negation guard, and 30m idle-TTL eviction).
 - Override BM25 weights, freshness half-life, stemming (`search.stemming`), and declarative synonyms (`search.synonym_weight`, `search.synonyms`) in `workspace.yaml` (priority 1) or `.2brain/repo.yaml` under `search:`.
-- Pass `max_bytes` or `max_tokens` to MCP tools to cap response size with graceful degradation, or launch MCP with `--tools facade` for 2–4 compact routers.
+- Pass `max_bytes` or `max_tokens` to MCP tools to cap response size with graceful degradation; `2brain mcp` defaults to `--tools full` (complete `inputSchema` + `ToolAnnotations`), with `--tools concise` for compact typed schemas or `--tools facade` for 2–4 compact routers.
+- Filter workspace diagnostics by severity with `tb_diagnostics` (`severity: "error" | "warning" | "drift" | "info"`).
 "#;
 
 const TOPIC_MUTATE: &str = r#"# 2brain Guide: Fail-Closed Mutations (SEM-02) & Risk-Ack
@@ -43,7 +44,7 @@ const TOPIC_ENRICH: &str = r#"# 2brain Guide: Offline Note Enrichment & G5 Gates
 
 - Path hygiene: `templates/` is excluded by default on `plan`, `heuristic`, `apply`, and `evaluate` (`skipped_excluded` reports how many notes were skipped). Add repeatable `--exclude-prefix <dir/>` for extra directories or `--include-templates` to opt templates back in.
 - Keywords-only workflow: pass `--keywords-only` to generate, simulate, or splice only `keywords` (preserving any existing `search_questions` untouched and never writing `search_questions: []`).
-- Bilingual RU/EN heuristic: `2brain enrich heuristic` strips `[[wikilinks]]` cleanly, truncates on word boundaries, skips EN/RU boilerplate headings, and generates Russian questions for Cyrillic notes/fragments and English questions for Latin notes/fragments.
+- Bilingual RU/EN heuristic: `2brain enrich heuristic` scores syntax-masked prose spans only (excluding fenced code blocks, inline backticks, `[[wikilinks]]`, and `^block-ids`), truncates on word boundaries, skips EN/RU boilerplate headings, and generates Russian questions for Cyrillic notes/fragments and English questions for Latin notes/fragments.
 
 1. Plan missing cache entries:
    `2brain enrich plan <ws> --cache <cache.jsonl> --model <m> --prompt-version v1 --only-missing [--keywords-only] [--exclude-prefix ops/] --json`

@@ -378,13 +378,18 @@ impl SynonymTable {
 
         let mut out: Vec<ExpandedSynonym> = Vec::new();
         let mut seen_peers: HashSet<Vec<String>> = HashSet::new();
+        let mut covered = vec![false; q_tokens.len()];
         let max_len = self.max_phrase_len.min(q_tokens.len());
 
-        // Match longest phrase spans first so multi-word triggers claim their full span before
-        // single-word sub-triggers.
+        // Match longest phrase spans first and mark matched spans covered so single-word
+        // sub-triggers cannot fire alongside a matched multi-word phrase or exhaust
+        // `MAX_EXPANDED_SYNONYMS_PER_QUERY` (ADR-0011).
         'outer: for span_len in (1..=max_len).rev() {
             for start in 0..=(q_tokens.len() - span_len) {
                 let end = start + span_len;
+                if covered[start..end].iter().any(|&c| c) {
+                    continue;
+                }
                 if q_is_neg[start..end].iter().any(|&neg| neg) {
                     continue;
                 }
@@ -403,6 +408,10 @@ impl SynonymTable {
                 if matched_pairs.is_empty() {
                     continue;
                 }
+
+                // Claim this span as soon as a dictionary entry matches (even if all peer
+                // phrases are already in `q_tokens`) so sub-spans cannot spuriously expand.
+                covered[start..end].fill(true);
 
                 for (g_idx, matched_e_idx) in matched_pairs {
                     for (peer_idx, peer) in self.groups[g_idx].iter().enumerate() {
@@ -551,5 +560,97 @@ mod tests {
         let capped = SynonymTable::from_groups(big_groups, DEFAULT_SYNONYM_WEIGHT).unwrap();
         let expanded = capped.expand_query(&["trigger".to_owned()], true);
         assert_eq!(expanded.len(), MAX_EXPANDED_SYNONYMS_PER_QUERY);
+    }
+
+    #[test]
+    fn t6_longest_match_covered_suppresses_sub_triggers_and_preserves_budget() {
+        // Multi-word phrase "quantum walk" + noisy single-word sub-triggers "quantum" (14 peers)
+        // and "walk" (14 peers) + independent trailing trigger "cache".
+        let mut groups = vec![
+            vec!["quantum walk".into(), "квантовое блуждание".into()],
+            vec!["cache".into(), "кэш".into(), "memoization".into()],
+        ];
+        let mut q_group = vec!["quantum".to_owned()];
+        let mut w_group = vec!["walk".to_owned()];
+        for i in 0..14 {
+            q_group.push(format!("qnoise{i}"));
+            w_group.push(format!("wnoise{i}"));
+        }
+        groups.push(q_group);
+        groups.push(w_group);
+
+        let table = SynonymTable::from_groups(groups, DEFAULT_SYNONYM_WEIGHT).unwrap();
+
+        // 1. "quantum walk cache": "quantum walk" covers 0..2, suppressing all 28 sub-trigger
+        //    peers so MAX_EXPANDED_SYNONYMS_PER_QUERY (24) is NOT exhausted and "cache" expands.
+        let q: Vec<String> = ["quantum", "walk", "cache"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let expanded = table.expand_query(&q, true);
+        let peer_lists: Vec<Vec<String>> =
+            expanded.iter().map(|e| e.exact_tokens.clone()).collect();
+        assert_eq!(expanded.len(), 3, "unexpected expansions: {peer_lists:?}");
+        assert!(peer_lists.contains(&vec!["квантовое".to_owned(), "блуждание".to_owned()]));
+        assert!(peer_lists.contains(&vec!["кэш".to_owned()]));
+        assert!(peer_lists.contains(&vec!["memoization".to_owned()]));
+        assert!(
+            !peer_lists
+                .iter()
+                .any(|p| p[0].starts_with("qnoise") || p[0].starts_with("wnoise")),
+            "sub-triggers must be suppressed once longer phrase covers their span: {peer_lists:?}"
+        );
+
+        // 2. When all peers of the matched multi-word phrase are ALREADY present in the query,
+        //    the matched phrase still marks its span covered so sub-words do not fire spuriously.
+        let q_both: Vec<String> = ["quantum", "walk", "квантовое", "блуждание"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let exp_both = table.expand_query(&q_both, true);
+        assert!(
+            exp_both.is_empty(),
+            "covered phrase whose peers are already in query must not leak sub-triggers: {exp_both:?}"
+        );
+
+        // 3. Unmatched 2-token span ("quantum cache") does NOT mark covered -> both single-word
+        //    triggers expand normally.
+        let q_unmatched: Vec<String> = ["quantum", "cache"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let exp_unmatched = table.expand_query(&q_unmatched, true);
+        assert!(
+            exp_unmatched
+                .iter()
+                .any(|e| e.exact_tokens == vec!["qnoise0".to_owned()])
+        );
+        assert!(
+            exp_unmatched
+                .iter()
+                .any(|e| e.exact_tokens == vec!["кэш".to_owned()])
+        );
+
+        // 4. Overlapping 2-word spans ("alpha beta" and "beta gamma") resolve left-to-right greedy
+        //    and leave uncovered tail token ("gamma") eligible.
+        let overlap_table = SynonymTable::from_groups(
+            vec![
+                vec!["alpha beta".into(), "abpeer".into()],
+                vec!["beta gamma".into(), "bgpeer".into()],
+                vec!["gamma".into(), "gpeer".into()],
+            ],
+            DEFAULT_SYNONYM_WEIGHT,
+        )
+        .unwrap();
+        let q_ov: Vec<String> = ["alpha", "beta", "gamma"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let exp_ov = overlap_table.expand_query(&q_ov, true);
+        let ov_peers: Vec<Vec<String>> = exp_ov.iter().map(|e| e.exact_tokens.clone()).collect();
+        assert_eq!(
+            ov_peers,
+            vec![vec!["abpeer".to_owned()], vec!["gpeer".to_owned()]]
+        );
     }
 }

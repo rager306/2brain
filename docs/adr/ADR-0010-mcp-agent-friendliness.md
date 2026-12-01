@@ -1,6 +1,6 @@
 # ADR-0010: Agent-Friendly MCP 2.0 Surface, Progressive Schema Discovery & Self-Healing Validation
 
-- **Status:** Accepted (implementation target: Wave 35A / `v0.6.9`)
+- **Status:** Implemented in `v0.6.9` (Wave 35A)
 - **Date:** 2026-12-01
 - **Scope:** `crates/adapters/tb-mcp`, `crates/adapters/tb-ipc`, `crates/app/tb-app`, `crates/bin/two-brain`
 
@@ -36,7 +36,7 @@ Four defects compounded in real client sessions (observed in Hermes agent logs):
    - Declare explicit `read_only`, `destructive`, and `idempotent` booleans on `ToolSpec` in `crates/adapters/tb-mcp/src/catalog.rs` (marking `tb_record_decision` and `tb_record_feedback` accurately as `read_only: false, destructive: false`; destructive overwrites/deletes/renames as `destructive: true`; setting `open_world_hint: Some(false)` across all workspace-confined tools).
    - For `--tools facade`, compute each router's `ToolAnnotations` dynamically by folding over its enabled `ToolSpec`s (`read_only = all`, `destructive = any`, `idempotent = all`, `open_world = false`). Verify parity in unit tests.
 4. **Additive `tb_diagnostics.severity` filter:**
-   - Accept optional `severity: "error" | "warning" | "info"` on `tb_diagnostics` across `tb-app`, `tb-ipc`, `tb-mcp`, and `schemas.rs`, failing closed with `policy/arguments` on unknown values.
+   - Accept optional `severity: "error" | "warning" | "drift" | "info"` (`"info"` aliasing `tb_schema::Severity::Drift`, case-insensitive trim) on `tb_diagnostics` across `tb-app`, `tb-ipc`, `tb-mcp`, and `schemas.rs`, failing closed with `policy/arguments` / `invalid_arguments` on empty or unknown values.
 
 ## Consequences
 

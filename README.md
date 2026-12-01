@@ -39,9 +39,9 @@ Choose the schema mode that matches your client (see [`docs/adr/ADR-0010-mcp-age
 
 | Flag | Surface | Recommended for |
 |---|---|---|
-| `--tools full` *(target default per `ADR-0010`)* | All enabled tools with complete JSON `inputSchema` (~13.6 KB RO / ~25.8 KB full) | Standard & deferred-loading MCP clients (**Hermes**, **Claude Code**, **Claude Desktop**, **Cursor**, **Codex CLI**) |
-| `--tools facade` | 2–4 effect-partitioned routers (`tb_query`, `tb_mutate`, `tb_analyze`, `tb_help`, ~1.5–2.7 KB) | Token-tight contexts and multi-MCP sessions, e.g. **Antigravity** |
-| `--tools concise` *(v0.6.8 default)* | Compact tool list; pair with `tb_describe_tool({"name": "<tool>"})` | Legacy / minimal discovery clients |
+| `--tools full` *(default in `v0.6.9+` per `ADR-0010`)* | All enabled tools with complete JSON `inputSchema` + MCP `ToolAnnotations` (~13.6 KB RO / ~25.8 KB full) | Standard & deferred-loading MCP clients (**Hermes**, **Claude Code**, **Claude Desktop**, **Cursor**, **Codex CLI**) |
+| `--tools facade` | 2–4 effect-partitioned routers (`tb_query`, `tb_mutate`, `tb_analyze`, `tb_help`) with dynamically folded `ToolAnnotations` (~1.5–2.7 KB) | Token-tight contexts and multi-MCP sessions, e.g. **Antigravity** |
+| `--tools concise` | Compact typed schemas (strips nested prose `description` strings; `tb_describe_tool` & `tb_search_tools` keep full schemas) | Mid-size clients wanting typed parameters without prose descriptions |
 
 ```json
 {
@@ -90,7 +90,7 @@ Start here when operating or contributing to this repository:
 2. tb_search (BM25) or tb_grep (exact literal, SEM-09)  → locate candidate notes
 3. tb_content {"repo": "vault", "path": "note.md"}      → full text (truncated=false) + sha256 + read_receipt
 4. tb_preview_mutation {...}                            → zero-clone SpeculativeOverlay diff (+ risk_ack_token if required)
-5. tb_edit_file {"repo": "...", "path": "...", "old_text": "...", "new_text": "...", "expected_hash": "<sha256>"}
+5. tb_edit_file {"repo": "...", "path": "...", "old_str": "...", "new_str": "...", "expected_hash": "<sha256>"}
 ```
 
 ---

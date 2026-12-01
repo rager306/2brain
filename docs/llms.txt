@@ -12,10 +12,11 @@
 - `2brain guide [topic]` — offline agent guides (`overview`, `llms`, `search`, `mutate`, `doctor`, `enrich`, `ingest`, `workflows`, `eval`).
 
 ## Search, Context & Progressive MCP Surface
-- `tb_search`: 5-field sparse-safe BM25 (`body 1.0`, `description 3.0`, `keywords 2.2`, `search_questions 1.4`, opt-in filename stem `title 0.0` default with zero-weight posting gate) + `QueryClass` lift + conservative EN+RU stemming (`exact 1.0 > stem 0.85 > synonym 0.45`, `SEM-48` negation-safe, bypassed on `exact`/`Locator`/`Symbol`) + declarative `search.synonyms` + type-aware freshness (durable types do not decay; transient notes decay by half-life). Overridable via `workspace.yaml` (priority 1) or `.2brain/repo.yaml` `search:`.
+- `tb_search`: 5-field sparse-safe BM25 (`body 1.0`, `description 3.0`, `keywords 2.2`, `search_questions 1.4`, opt-in filename stem `title 0.0` default with zero-weight posting gate) + `QueryClass` lift + conservative EN+RU stemming (`exact 1.0 > stem 0.85 > synonym 0.45`, `SEM-48` negation-safe, bypassed on `exact`/`Locator`/`Symbol`) + longest-match covered declarative `search.synonyms` + type-aware freshness (durable types do not decay; transient notes decay by half-life). Overridable via `workspace.yaml` (priority 1) or `.2brain/repo.yaml` `search:`.
 - `tb_grep`: exact literal substring match (use for identifiers, codes, URLs — SEM-09; supports `case_sensitive`, `limit`, `offset`).
 - `tb_context` / `tb_neighborhood`: bounded multi-hop graph expansion with v2 kernel-seeded PPR (`strategy: v2|v2_cochange|baseline`), `criterion` (`2brain.criterion/v1`), `max_tokens`, and `if_none_match` ETag delta caching.
-- `tb_response_ring` (`peek`/`slice`/`grep`/`savings`) + `tb_record_feedback` (`--allow-cognitive`) + `--tools concise|full|facade` (2–4 effect-partitioned routers).
+- `tb_diagnostics`: workspace schema/UTF-8/link diagnostics with optional `severity` (`error|warning|drift|info`) filter and paging.
+- `tb_response_ring` (`peek`/`slice`/`grep`/`savings`) + `tb_record_feedback` (`--allow-cognitive`) + `--tools full|concise|facade` (default `full`; `facade` for 2–4 effect-partitioned routers; MCP `ToolAnnotations` + single-round self-healing argument validation + visible `| hint:` recovery text).
 - Optional `--features hybrid-rerank`: pure-domain flat-slab F16 static embedding reranker & opt-in first-stage semantic recall (`--hybrid-model` auto-detecting streaming binary `.tbvec` `TBVEC\x00\x01` or legacy JSON, plus `--semantic-recall` / `--recall-top-k` / `--recall-min-cos` / `--rrf-k` RRF fusion) with Rule #18 repo scoping, `SEM-48` negation polarity guard, 30m idle-TTL sweeper, and hard RAM cap.
 
 ## Safe Mutations (Fail-Closed)

@@ -13,6 +13,250 @@ pub fn full_schema_for(name: &str) -> Arc<Map<String, Value>> {
     Arc::new(schema.as_object().expect("schema is a JSON object").clone())
 }
 
+/// Return a compact typed JSON Schema for `--tools concise` (`ADR-0010`).
+///
+/// - `tb_describe_tool` and `tb_search_tools` ALWAYS emit their full `inputSchema` verbatim so
+///   discovery never fails blind.
+/// - Every other tool preserves `"type"`, `"required"`, and typed `"properties"` while stripping
+///   nested prose `"description"` metadata strings (never empty `"properties": {}` for tools that
+///   take arguments, and omitting `additionalProperties: false` so legacy aliases remain valid).
+#[must_use]
+pub fn compact_schema_for(name: &str) -> Arc<Map<String, Value>> {
+    if matches!(name, "tb_describe_tool" | "tb_search_tools") {
+        return full_schema_for(name);
+    }
+    let raw =
+        explicit_schema_for(name).unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+    let compact = strip_schema_descriptions(&raw);
+    Arc::new(
+        compact
+            .as_object()
+            .expect("compact schema is a JSON object")
+            .clone(),
+    )
+}
+
+fn strip_schema_descriptions(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut out = Map::with_capacity(map.len());
+            for (k, v) in map {
+                if k == "description" && v.is_string() {
+                    continue;
+                }
+                if k == "properties"
+                    && let Value::Object(props) = v
+                {
+                    let mut clean_props = Map::with_capacity(props.len());
+                    for (prop_name, prop_schema) in props {
+                        clean_props
+                            .insert(prop_name.clone(), strip_schema_descriptions(prop_schema));
+                    }
+                    out.insert(k.clone(), Value::Object(clean_props));
+                } else {
+                    out.insert(k.clone(), strip_schema_descriptions(v));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(strip_schema_descriptions).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Legacy parameter aliases accepted by `AppDispatcher` / `TwoBrainMcp` for specific tools.
+fn legacy_aliases_for(tool_name: &str, key: &str) -> &'static [&'static str] {
+    match (tool_name, key) {
+        ("tb_type" | "tb_subtypes" | "tb_instances_of" | "tb_candidates", "type")
+        | ("tb_add_dep" | "tb_remove_dep", "dep") => &["name"],
+        ("tb_grep", "pattern") => &["query"],
+        ("tb_rename" | "tb_preview_mutation", "new_path") => &["to"],
+        ("tb_edit_file" | "tb_preview_mutation", "old_str") => &["old_string"],
+        ("tb_edit_file" | "tb_preview_mutation", "new_str") => &["new_string"],
+        ("tb_record_decision", "target_id") => &["id"],
+        ("tb_ingest", "stem") => &["title"],
+        _ => &[],
+    }
+}
+
+fn json_value_kind(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(n) if n.is_i64() || n.is_u64() => "integer",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn matches_json_type(tool_name: &str, key: &str, expected_type: &str, val: &Value) -> bool {
+    // Compatibility parity with `AppDispatcher` (`tb_doctor` accepts a single string or array for `only`).
+    if tool_name == "tb_doctor" && key == "only" && val.is_string() {
+        return true;
+    }
+    match expected_type {
+        "string" => val.is_string(),
+        "integer" => val.is_i64() || val.is_u64(),
+        "number" => val.is_number(),
+        "boolean" => val.is_boolean(),
+        "array" => val.is_array(),
+        "object" => val.is_object(),
+        _ => true,
+    }
+}
+
+fn format_expected_params(
+    props: &Map<String, Value>,
+    required: &std::collections::HashSet<&str>,
+) -> String {
+    let mut parts = Vec::with_capacity(props.len());
+    for (k, v) in props {
+        let ty = v.get("type").and_then(Value::as_str).unwrap_or("any");
+        let star = if required.contains(k.as_str()) {
+            "*"
+        } else {
+            ""
+        };
+        parts.push(format!("{k}: {ty}{star}"));
+    }
+    format!("{{{}}}", parts.join(", "))
+}
+
+/// Schema-driven single-round pre-dispatch validator (`ADR-0010`).
+///
+/// Backed directly by [`full_schema_for`] (zero hardcoded per-tool parameter lists): checks ALL
+/// `required` fields (respecting supported legacy aliases) and top-level JSON value types in one
+/// pass, returning ONE `policy/arguments:` error listing EVERY missing/mismatched parameter plus
+/// a compact `expected: {k: type*, ...}` signature so agents self-heal on attempt #2.
+pub fn validate_tool_args(tool_name: &str, args: &Map<String, Value>) -> Result<(), String> {
+    if !has_explicit_schema(tool_name) {
+        return Ok(());
+    }
+    let schema = full_schema_for(tool_name);
+    let required_list: Vec<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let required_set: std::collections::HashSet<&str> = required_list.iter().copied().collect();
+    let empty_props = Map::new();
+    let props = schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .unwrap_or(&empty_props);
+
+    let mut problems: Vec<String> = Vec::new();
+    let mut checked_keys: std::collections::HashSet<&str> = std::collections::HashSet::new();
+
+    // 1. Check ALL required fields in schema order.
+    for &req_key in &required_list {
+        let prop_schema = props.get(req_key).and_then(Value::as_object);
+        let expected_type = prop_schema
+            .and_then(|p| p.get("type"))
+            .and_then(Value::as_str);
+
+        let present_entry: Option<(&str, &Value)> = if expected_type.is_some() {
+            args.get(req_key)
+                .filter(|v| !v.is_null())
+                .map(|v| (req_key, v))
+                .or_else(|| {
+                    legacy_aliases_for(tool_name, req_key)
+                        .iter()
+                        .find_map(|&alias| {
+                            args.get(alias).filter(|v| !v.is_null()).map(|v| (alias, v))
+                        })
+                })
+                .or_else(|| args.get(req_key).map(|v| (req_key, v)))
+                .or_else(|| {
+                    legacy_aliases_for(tool_name, req_key)
+                        .iter()
+                        .find_map(|&alias| args.get(alias).map(|v| (alias, v)))
+                })
+        } else {
+            args.get(req_key).map(|v| (req_key, v)).or_else(|| {
+                legacy_aliases_for(tool_name, req_key)
+                    .iter()
+                    .find_map(|&alias| args.get(alias).map(|v| (alias, v)))
+            })
+        };
+
+        checked_keys.insert(req_key);
+        match present_entry {
+            None => {
+                problems.push(format!("missing required '{req_key}'"));
+            }
+            Some((used_key, val)) => {
+                checked_keys.insert(used_key);
+                if val.is_null() {
+                    // Untyped properties (e.g. `tb_validate_value.value`) explicitly allow null.
+                    if expected_type.is_some() {
+                        problems.push(format!("missing required '{req_key}' (got null)"));
+                    }
+                } else if let Some(ty) = expected_type
+                    && !matches_json_type(tool_name, req_key, ty, val)
+                {
+                    problems.push(format!(
+                        "'{used_key}' expected {ty}, got {}",
+                        json_value_kind(val)
+                    ));
+                }
+            }
+        }
+    }
+
+    // 2. Check top-level JSON types of ALL provided optional properties (and their aliases).
+    for (prop_key, prop_val) in props {
+        if required_set.contains(prop_key.as_str()) || checked_keys.contains(prop_key.as_str()) {
+            continue;
+        }
+        let Some(expected_type) = prop_val
+            .as_object()
+            .and_then(|o| o.get("type"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        if let Some(actual) = args.get(prop_key)
+            && !actual.is_null()
+            && !matches_json_type(tool_name, prop_key, expected_type, actual)
+        {
+            problems.push(format!(
+                "'{prop_key}' expected {expected_type}, got {}",
+                json_value_kind(actual)
+            ));
+        }
+        checked_keys.insert(prop_key.as_str());
+        for &alias in legacy_aliases_for(tool_name, prop_key) {
+            if checked_keys.contains(alias) || props.contains_key(alias) {
+                continue;
+            }
+            if args.get(prop_key).is_none_or(Value::is_null)
+                && let Some(actual) = args.get(alias)
+                && !actual.is_null()
+                && !matches_json_type(tool_name, prop_key, expected_type, actual)
+            {
+                problems.push(format!(
+                    "'{alias}' expected {expected_type}, got {}",
+                    json_value_kind(actual)
+                ));
+            }
+            checked_keys.insert(alias);
+        }
+    }
+
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        let summary = format_expected_params(props, &required_set);
+        Err(format!(
+            "policy/arguments: invalid arguments for '{tool_name}': {}; expected: {summary}",
+            problems.join(", ")
+        ))
+    }
+}
+
 /// Returns `true` if `name` has an explicit schema definition (not falling through to default).
 #[must_use]
 pub fn has_explicit_schema(name: &str) -> bool {
@@ -95,6 +339,11 @@ fn explicit_schema_for(name: &str) -> Option<Value> {
             "properties": {
                 "repo": { "type": "string" },
                 "path": { "type": "string" },
+                "severity": {
+                    "type": "string",
+                    "enum": ["error", "warning", "drift", "info"],
+                    "description": "Optional severity filter (error, warning, drift, or info)"
+                },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 500 },
                 "offset": { "type": "integer", "minimum": 0 }
             }
@@ -721,7 +970,12 @@ fn explicit_schema_for(name: &str) -> Option<Value> {
 /// Classify an error string into a machine-readable `(reason_code, recovery_hint)` pair.
 #[must_use]
 pub fn classify_error_with_hint(msg: &str) -> (&'static str, &'static str) {
-    if msg.contains("policy/launch_grant") {
+    if msg.starts_with("policy/arguments:") || msg.starts_with("invalid_arguments:") {
+        (
+            "invalid_arguments",
+            "Call tb_describe_tool({\"name\": \"<tool>\"}) to inspect required parameters and valid value formats.",
+        )
+    } else if msg.contains("policy/launch_grant") {
         (
             "launch_grant",
             "Restart '2brain mcp' with the required capability flag (--allow-mutations, --allow-composition, --allow-workspace-shape, --allow-ingest, --allow-cognitive, or --allow-workflows).",
@@ -799,12 +1053,30 @@ pub fn classify_error_with_hint(msg: &str) -> (&'static str, &'static str) {
     } else if msg.contains("policy/arguments") || msg.contains("invalid_arguments") {
         (
             "invalid_arguments",
-            "Call tb_describe_tool(name) to inspect required parameters and valid value formats.",
+            "Call tb_describe_tool({\"name\": \"<tool>\"}) to inspect required parameters and valid value formats.",
         )
     } else {
         (
             "internal_error",
             "Inspect server diagnostics and verify workspace health with tb_overview and tb_diagnostics.",
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_error_prefers_exact_invalid_arguments_prefix_over_echoed_substrings() {
+        for msg in [
+            "invalid_arguments: invalid severity 'symlink' (expected 'error', 'warning', 'drift', or 'info')",
+            "policy/arguments: tb_diagnostics invalid field 'not found' or 'expected_hash_mismatch'",
+            "invalid_arguments: bad token 'invalid_utf8'",
+        ] {
+            let (code, hint) = classify_error_with_hint(msg);
+            assert_eq!(code, "invalid_arguments", "msg: {msg}");
+            assert!(hint.contains("tb_describe_tool"), "hint: {hint}");
+        }
     }
 }

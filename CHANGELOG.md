@@ -2,6 +2,25 @@
 
 All notable changes to `2brain` (clean-room MIT single-binary typed knowledge graph and MCP 2.0 server) are documented in this file.
 
+## [v0.6.9] - 2026-12-01
+
+### Highlights
+- **Wave 35 — Agent-Friendly MCP 2.0 Surface (`ADR-0010`) & Syntax-Masked Token Matching (`ADR-0011` Adopt Slices) (`tb-syntax`, `tb-search`, `tb-app`, `tb-ipc`, `tb-mcp`, `two-brain`):**
+  - **Algebraic `ToolsMode` & Pit-of-Success Default `--tools full` (`tb-mcp`, `two-brain`):**
+    - Replaced `(full_schemas: bool, facade_mode: bool)` on `LaunchPolicy` with algebraic `pub enum ToolsMode { #[default] Full, Concise, Facade }`, making invalid flag combinations unrepresentable at compile time and promoting `--tools full` to the out-of-the-box CLI default (`2brain mcp --info` updated).
+    - Repaired `--tools concise` (`schemas::compact_schema_for`): `tb_describe_tool` and `tb_search_tools` ALWAYS emit their complete `inputSchema`, while all other tools emit compact typed schemas (`type`, `required`, typed `properties` with nested prose `description` strings stripped) — never empty `"properties": {}` for parameterized tools, and omitting `additionalProperties: false` so legacy aliases remain valid.
+  - **Self-Healing Single-Round Argument Validation, Visible Recovery Hints & Clean IPC Errors (`tb-mcp`, `tb-ipc`):**
+    - Added one schema-driven pre-dispatch validator (`schemas::validate_tool_args`) backed directly by `schemas::full_schema_for` (zero hardcoded per-tool parameter lists; preserving supported legacy aliases and fail-closed launch-grant precedence) across both direct and unwrapped facade calls, returning ONE `policy/arguments:` error listing ALL missing required fields and top-level type mismatches plus a compact `expected: {k: type*, ...}` signature.
+    - Updated `tb-mcp::err_text()` to append ` | hint: {recovery_hint}` directly inside `content[0].text` (unless already present) while keeping `structured_content` (`error`, `reason_code`, `recovery_hint`) intact.
+    - Fixed `tb-ipc::decode_ipc_error` so `"invalid_arguments: ..."` decodes cleanly to `AppError::InvalidArguments(...)` without bogus `io_error: invalid_arguments:` prefixes.
+  - **Single-Source MCP `ToolAnnotations` & Optional `tb_diagnostics.severity` Filter (`tb-mcp`, `tb-app`):**
+    - Added explicit `read_only`, `destructive`, and `idempotent` booleans on `ToolSpec` in `tb-mcp/src/catalog.rs` (accurately marking `tb_record_decision` and `tb_record_feedback` as `read_only: false, destructive: false`, destructive overwrites/deletes/renames as `destructive: true`, pure reads & deterministic setters like `tb_set_workspace_member_role` as `idempotent: true`, and `open_world_hint: Some(false)` across all tools), plus dynamic facade router folding (`annotations_for_router`: `read_only = all`, `destructive = any`, `idempotent = all`, `open_world = false`).
+    - Added optional `severity` (`error | warning | drift | info`, case-insensitive trim, fail-closed `invalid_arguments` on unknown/empty values, post-filter paging) to `App::diagnostics_filtered` and `tb_diagnostics`.
+  - **Longest-Match Synonym Covering & Syntax-Masked Prose Enrichment (`tb-search`, `tb-syntax`, `tb-app`, `ADR-0011`):**
+    - Added `covered: Vec<bool>` longest-match span covering to `SynonymTable::expand_query` so matched multi-word phrases suppress single-word sub-triggers and never exhaust `MAX_EXPANDED_SYNONYMS_PER_QUERY = 24` (Miri-clean, `SEM-48` & `SEM-09` intact).
+    - Shared one internal Markdown body scanner in `tb-syntax` to expose zero-extra-pass `extract_prose_spans(body: &str) -> Vec<(usize, usize)>` (excluding fenced code blocks, CommonMark inline backtick spans, `[[wikilinks]]`, and trailing `^block-id` anchors with zero `ParsedDocument` RAM overhead) and wired `tb-app::enrich::{heuristic_enrich, detect_note_language}` to score prose spans only.
+    - Recorded Wave 35 structural invariants as Rule #42 in `CODING_STANDARDS.md`.
+
 ## [v0.6.8] - 2026-12-01
 
 ### Highlights

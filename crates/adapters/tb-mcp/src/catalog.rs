@@ -7,6 +7,7 @@
 //! - Rule #18 workspace-wide blocklist, explicit-repo exemptions, and `scope_repo` injection
 //! - Dynamic CLI introspection (`2brain mcp --info`, `2brain info --json`)
 
+use rmcp::model::ToolAnnotations;
 use serde::{Deserialize, Serialize};
 
 use crate::LaunchPolicy;
@@ -52,6 +53,9 @@ pub struct ToolSpec {
     pub tier: ToolTier,
     pub facade_router: FacadeRouter,
     pub is_mutating: bool,
+    pub read_only: bool,
+    pub destructive: bool,
+    pub idempotent: bool,
     pub budget_exempt: bool,
     pub blocked_under_repo_policy: bool,
     pub exempt_from_explicit_repo_arg: bool,
@@ -76,6 +80,16 @@ impl ToolSpec {
     #[must_use]
     pub const fn is_searchable(&self, policy: &LaunchPolicy) -> bool {
         matches!(self.tier, ToolTier::SessionInternal) || self.is_enabled(policy)
+    }
+
+    /// Build standard MCP `ToolAnnotations` (`openWorldHint = false` across all workspace-confined tools).
+    #[must_use]
+    pub fn annotations(&self) -> ToolAnnotations {
+        ToolAnnotations::new()
+            .read_only(self.read_only)
+            .destructive(self.destructive)
+            .idempotent(self.idempotent)
+            .open_world(false)
     }
 }
 
@@ -103,6 +117,9 @@ const fn ro(name: &'static str, action: &'static str, description: &'static str)
         tier: ToolTier::ReadOnly,
         facade_router: FacadeRouter::Query,
         is_mutating: false,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
         budget_exempt: false,
         blocked_under_repo_policy: false,
         exempt_from_explicit_repo_arg: false,
@@ -123,6 +140,9 @@ const fn mut_spec(
         tier,
         facade_router: FacadeRouter::Mutate,
         is_mutating: true,
+        read_only: false,
+        destructive: true,
+        idempotent: false,
         budget_exempt: false,
         blocked_under_repo_policy: false,
         exempt_from_explicit_repo_arg: false,
@@ -138,6 +158,9 @@ const fn cog(name: &'static str, action: &'static str, description: &'static str
         tier: ToolTier::Cognitive,
         facade_router: FacadeRouter::Analyze,
         is_mutating: false,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
         budget_exempt: false,
         blocked_under_repo_policy: false,
         exempt_from_explicit_repo_arg: false,
@@ -409,18 +432,24 @@ pub const TOOL_CATALOG: &[ToolSpec] = &[
         tier: ToolTier::SessionInternal,
         facade_router: FacadeRouter::Query,
         is_mutating: false,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
         budget_exempt: false,
         blocked_under_repo_policy: false,
         exempt_from_explicit_repo_arg: true,
         inject_scope_repo: false,
     },
     // ── Core Mutations (11) ──────────────────────────────────────────────────
-    mut_spec(
-        "tb_assign_block_id",
-        "assign_block_id",
-        "Assign a ^block-id to a block in a note.",
-        ToolTier::Mutation,
-    ),
+    ToolSpec {
+        destructive: false,
+        ..mut_spec(
+            "tb_assign_block_id",
+            "assign_block_id",
+            "Assign a ^block-id to a block in a note.",
+            ToolTier::Mutation,
+        )
+    },
     ToolSpec {
         exempt_from_explicit_repo_arg: true,
         ..mut_spec(
@@ -430,12 +459,15 @@ pub const TOOL_CATALOG: &[ToolSpec] = &[
             ToolTier::Mutation,
         )
     },
-    mut_spec(
-        "tb_create_file",
-        "create_file",
-        "Create a new note (refuses existing paths).",
-        ToolTier::Mutation,
-    ),
+    ToolSpec {
+        destructive: false,
+        ..mut_spec(
+            "tb_create_file",
+            "create_file",
+            "Create a new note (refuses existing paths).",
+            ToolTier::Mutation,
+        )
+    },
     mut_spec(
         "tb_delete_file",
         "delete_file",
@@ -485,20 +517,28 @@ pub const TOOL_CATALOG: &[ToolSpec] = &[
         ToolTier::Mutation,
     ),
     // ── Composition Mutations (2) ────────────────────────────────────────────
-    mut_spec(
-        "tb_add_dep",
-        "add_dep",
-        "Add a repository dependency.",
-        ToolTier::Composition,
-    ),
-    mut_spec(
-        "tb_remove_dep",
-        "remove_dep",
-        "Remove a repository dependency.",
-        ToolTier::Composition,
-    ),
+    ToolSpec {
+        destructive: false,
+        idempotent: true,
+        ..mut_spec(
+            "tb_add_dep",
+            "add_dep",
+            "Add a repository dependency.",
+            ToolTier::Composition,
+        )
+    },
+    ToolSpec {
+        idempotent: true,
+        ..mut_spec(
+            "tb_remove_dep",
+            "remove_dep",
+            "Remove a repository dependency.",
+            ToolTier::Composition,
+        )
+    },
     // ── Workspace Shape Mutations (3) ────────────────────────────────────────
     ToolSpec {
+        destructive: false,
         blocked_under_repo_policy: true,
         ..mut_spec(
             "tb_add_workspace_member",
@@ -517,6 +557,8 @@ pub const TOOL_CATALOG: &[ToolSpec] = &[
         )
     },
     ToolSpec {
+        destructive: false,
+        idempotent: true,
         blocked_under_repo_policy: true,
         ..mut_spec(
             "tb_set_workspace_member_role",
@@ -619,6 +661,9 @@ pub const TOOL_CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         is_mutating: true,
+        read_only: false,
+        destructive: false,
+        idempotent: false,
         blocked_under_repo_policy: true,
         ..cog(
             "tb_record_decision",
@@ -634,11 +679,16 @@ pub const TOOL_CATALOG: &[ToolSpec] = &[
             "List persisted D07/D11 review decisions from workspace Negative Memory.",
         )
     },
-    cog(
-        "tb_record_feedback",
-        "record_feedback",
-        "Record a retrieval selection feedback event (query, selected note, skipped_above) for adaptive re-ranking.",
-    ),
+    ToolSpec {
+        read_only: false,
+        destructive: false,
+        idempotent: false,
+        ..cog(
+            "tb_record_feedback",
+            "record_feedback",
+            "Record a retrieval selection feedback event (query, selected note, skipped_above) for adaptive re-ranking.",
+        )
+    },
     // ── Durable Workflows & Procedures (5) ───────────────────────────────────
     ToolSpec {
         name: "tb_task_checkpoint",
@@ -647,6 +697,9 @@ pub const TOOL_CATALOG: &[ToolSpec] = &[
         tier: ToolTier::Workflow,
         facade_router: FacadeRouter::Mutate,
         is_mutating: true,
+        read_only: false,
+        destructive: false,
+        idempotent: false,
         budget_exempt: true,
         blocked_under_repo_policy: false,
         exempt_from_explicit_repo_arg: true,
@@ -659,6 +712,9 @@ pub const TOOL_CATALOG: &[ToolSpec] = &[
         tier: ToolTier::Workflow,
         facade_router: FacadeRouter::Query,
         is_mutating: false,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
         budget_exempt: true,
         blocked_under_repo_policy: false,
         exempt_from_explicit_repo_arg: true,
@@ -671,6 +727,9 @@ pub const TOOL_CATALOG: &[ToolSpec] = &[
         tier: ToolTier::Workflow,
         facade_router: FacadeRouter::Query,
         is_mutating: false,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
         budget_exempt: true,
         blocked_under_repo_policy: false,
         exempt_from_explicit_repo_arg: true,
@@ -683,6 +742,9 @@ pub const TOOL_CATALOG: &[ToolSpec] = &[
         tier: ToolTier::Workflow,
         facade_router: FacadeRouter::Query,
         is_mutating: false,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
         budget_exempt: true,
         blocked_under_repo_policy: false,
         exempt_from_explicit_repo_arg: true,
@@ -695,6 +757,9 @@ pub const TOOL_CATALOG: &[ToolSpec] = &[
         tier: ToolTier::Workflow,
         facade_router: FacadeRouter::Mutate,
         is_mutating: true,
+        read_only: false,
+        destructive: true,
+        idempotent: false,
         budget_exempt: true,
         blocked_under_repo_policy: false,
         exempt_from_explicit_repo_arg: true,

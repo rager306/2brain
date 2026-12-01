@@ -1,6 +1,6 @@
 # ADR-0011: Syntax-Masked Token Matching & Graded Synthesis of FlashText Patterns
 
-- **Status:** Accepted (Adopt slices: Wave 35B / `v0.6.9`; Trial spikes: Wave 35C)
+- **Status:** Implemented in `v0.6.9` (Adopt slices shipped in Wave 35B; Trial spikes evaluated independently)
 - **Date:** 2026-12-01
 - **Scope:** `crates/domain/tb-syntax`, `crates/domain/tb-search`, `crates/app/tb-app`, `crates/domain/tb-cognition`
 

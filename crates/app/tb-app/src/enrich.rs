@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tb_contracts::{Locator, RevisionDigest};
 use tb_search::{FreshnessMeta, SearchDocInput, SearchIndex};
-use tb_syntax::{FrontmatterValue, parse_document, tokenize};
+use tb_syntax::{FrontmatterValue, extract_prose_spans, parse_document, tokenize};
 
 use crate::VaultSnapshot;
 use crate::ingest::IngestWriteOp;
@@ -489,12 +489,17 @@ pub fn detect_script_language(text: &str) -> NoteLanguage {
     classify_script_counts(cyr, lat)
 }
 
-/// Detect dominant script language across a note's title, description, and body.
+/// Detect dominant script language across a note's title, description, and syntax-masked body prose.
 #[must_use]
 pub fn detect_note_language(title: &str, description: Option<&str>, body: &str) -> NoteLanguage {
     let (c1, l1) = count_script_letters(title);
     let (c2, l2) = description.map_or((0, 0), count_script_letters);
-    let (c3, l3) = count_script_letters(body);
+    let (mut c3, mut l3) = (0usize, 0usize);
+    for (start, end) in extract_prose_spans(body) {
+        let (sc, sl) = count_script_letters(&body[start..end]);
+        c3 += sc;
+        l3 += sl;
+    }
     classify_script_counts(c1 + c2 + c3, l1 + l2 + l3)
 }
 
@@ -805,7 +810,10 @@ pub fn heuristic_enrich(
     if let Some(desc) = description {
         score_text(desc, 3);
     }
-    score_text(body, 1);
+    let prose_spans = extract_prose_spans(body);
+    for &(start, end) in &prose_spans {
+        score_text(&body[start..end], 1);
+    }
 
     let mut ranked: Vec<(String, usize)> = scores.into_iter().collect();
     ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -855,9 +863,22 @@ pub fn heuristic_enrich(
         }
     }
 
-    for line in body.lines() {
+    let mut line_offset = 0usize;
+    for raw_line in body.split_inclusive('\n') {
+        let this_offset = line_offset;
+        line_offset += raw_line.len();
         if questions.len() >= 4 {
             break;
+        }
+        let no_lf = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+        let line = no_lf.strip_suffix('\r').unwrap_or(no_lf);
+        let lead = line.len() - line.trim_start().len();
+        let content_start = this_offset + lead;
+        if !prose_spans
+            .iter()
+            .any(|&(s, e)| s <= content_start && content_start < e)
+        {
+            continue;
         }
         let trimmed = line.trim();
         if let Some(h2) = trimmed.strip_prefix("## ") {
@@ -2293,5 +2314,71 @@ mod tests {
         assert_eq!(sim_hits.len(), 1);
         assert_eq!(sim_hits[0].locator, loc);
         assert!((sim_hits[0].score - live_hits[0].score).abs() < 1e-12);
+    }
+
+    #[test]
+    fn heuristic_enrich_excludes_fenced_code_inline_code_and_wikilink_syntax() {
+        let body = concat!(
+            "# Архитектура шлюза\n\n",
+            "Шлюз изоляции проверяет маршрутизацию и квоты памяти через `inline_secret_ident` и [[hidden-target-slug::other-repo#^blk-7]].\n\n",
+            "```rust\n",
+            "fn fenced_leak_alpha() { let fenced_leak_alpha = fenced_leak_alpha + fenced_leak_alpha; }\n",
+            "fn fenced_leak_beta() { let fenced_leak_beta = fenced_leak_beta + fenced_leak_beta; }\n",
+            "```\n\n",
+            "```json\n",
+            "{\"json_code_tok\": \"json_code_tok\", \"json_code_tok2\": \"json_code_tok\"}\n",
+            "```\n\n",
+            "~~~bash\n",
+            "## fenced_heading_leak\n",
+            "tilde_code_tok tilde_code_tok tilde_code_tok tilde_code_tok\n",
+            "~~~\n",
+            "## Контроль маршрутизации\n",
+            "Маршрутизация шлюза защищает границы репозиториев ^blk-99\n"
+        );
+        let (kw, qs) =
+            heuristic_enrich("Архитектура шлюза", Some("Изоляция и маршрутизация"), body);
+        for leaked in [
+            "inline",
+            "secret",
+            "ident",
+            "hidden",
+            "target",
+            "slug",
+            "fenced",
+            "leak",
+            "alpha",
+            "beta",
+            "json_code_tok",
+            "tilde",
+            "blk",
+        ] {
+            assert!(
+                !kw.iter().any(|k| k.contains(leaked)),
+                "code/wikilink/block-id token '{leaked}' leaked into keywords: {kw:?}"
+            );
+        }
+        assert!(
+            !qs.iter().any(|q| q.contains("fenced_heading_leak")),
+            "fenced code block H2 comment leaked into search_questions: {qs:?}"
+        );
+        assert!(
+            qs.iter().any(|q| q.contains("Контроль маршрутизации")),
+            "real prose H2 heading must still produce a search question: {qs:?}"
+        );
+        assert!(
+            kw.iter()
+                .any(|k| k == "архитектура" || k == "маршрутизация"),
+            "expected Russian prose keywords, got {kw:?}"
+        );
+        // Large English code blocks must NOT flip Russian prose language detection to English.
+        assert_eq!(
+            detect_note_language("Архитектура шлюза", Some("Изоляция"), body),
+            NoteLanguage::Russian
+        );
+        assert!(
+            qs.iter()
+                .all(|q| !q.starts_with("What is ") && !q.starts_with("How does ")),
+            "expected Russian questions despite English code blocks, got {qs:?}"
+        );
     }
 }

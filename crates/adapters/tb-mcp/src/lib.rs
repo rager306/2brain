@@ -166,6 +166,43 @@ pub enum McpServerError {
     Transport(String),
 }
 
+/// Tool list schema verbosity (`--tools full|concise|facade`, default `full`, `ADR-0010`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ToolsMode {
+    /// Complete JSON Schema (`inputSchema`) for every advertised tool (default — Pit of Success).
+    #[default]
+    Full,
+    /// Compact typed schemas (`type`, `required`, typed `properties` with nested prose
+    /// `description` strings stripped); `tb_describe_tool` and `tb_search_tools` always emit
+    /// their complete `inputSchema`.
+    Concise,
+    /// Ultra-compact 2–4 effect-partitioned domain routers (`tb_query`, `tb_help`, `tb_mutate`,
+    /// `tb_analyze`).
+    Facade,
+}
+
+impl ToolsMode {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "full" => Ok(Self::Full),
+            "concise" => Ok(Self::Concise),
+            "facade" => Ok(Self::Facade),
+            other => Err(format!(
+                "invalid --tools '{other}' (expected 'full', 'concise', or 'facade')"
+            )),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Concise => "concise",
+            Self::Facade => "facade",
+        }
+    }
+}
+
 /// Output representation for MCP tool results (`--payload both|text|structured`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum PayloadMode {
@@ -260,8 +297,7 @@ pub struct LaunchPolicy {
     pub outcome_registry: bool,
     pub allow_cognitive: bool,
     pub require_risk_ack: bool,
-    pub full_schemas: bool,
-    pub facade_mode: bool,
+    pub tools_mode: ToolsMode,
     pub payload_mode: PayloadMode,
     pub principal: Option<String>,
     pub egress: Option<EgressPolicy>,
@@ -586,7 +622,7 @@ impl TwoBrainMcp {
         audit: Option<Arc<dyn AuditRecorder>>,
     ) -> Result<Self, McpServerError> {
         let underlying_tools = Arc::new(build_tool_catalog(&policy));
-        let tools = if policy.facade_mode {
+        let tools = if policy.tools_mode == ToolsMode::Facade {
             Arc::new(facade::build_facade_catalog(&policy))
         } else {
             Arc::clone(&underlying_tools)
@@ -1021,7 +1057,7 @@ impl TwoBrainMcp {
         name: &str,
         args: &Map<String, Value>,
     ) -> Result<(String, Map<String, Value>), CallToolResult> {
-        if !self.policy.facade_mode {
+        if self.policy.tools_mode != ToolsMode::Facade {
             return Ok((name.to_owned(), args.clone()));
         }
         match name {
@@ -1118,8 +1154,20 @@ impl TwoBrainMcp {
                     }
                 }))
             }
-            "describe_tool" => self.dispatch_tool_inner("tb_describe_tool", args),
-            "search_tools" => self.dispatch_tool_inner("tb_search_tools", args),
+            "describe_tool" => {
+                if let Err(reason) = schemas::validate_tool_args("tb_describe_tool", args) {
+                    err_text(reason)
+                } else {
+                    self.dispatch_tool_inner("tb_describe_tool", args)
+                }
+            }
+            "search_tools" => {
+                if let Err(reason) = schemas::validate_tool_args("tb_search_tools", args) {
+                    err_text(reason)
+                } else {
+                    self.dispatch_tool_inner("tb_search_tools", args)
+                }
+            }
             other => err_text(format!(
                 "policy/arguments: invalid tb_help action '{other}' (expected capabilities|describe_tool|search_tools)"
             )),
@@ -1137,8 +1185,10 @@ impl TwoBrainMcp {
             Some(format!(
                 "policy/audit_unavailable: refusing unaudited mutation because audit log is not ready: {audit_err}"
             ))
+        } else if let Err(grant_err) = check_launch_grant(name, &self.policy) {
+            Some(grant_err)
         } else {
-            None
+            schemas::validate_tool_args(name, args).err()
         };
 
         let mut res = if let Some(reason) = pre_err {
@@ -1203,8 +1253,8 @@ impl TwoBrainMcp {
                     if let Some(spec) = catalog::find_tool_spec(tool_name)
                         && spec.is_searchable(&self.policy)
                     {
-                        let mut described = make_tool(spec.name, spec.description);
-                        described.input_schema = schemas::full_schema_for(spec.name);
+                        let described =
+                            make_tool_for_spec(spec, schemas::full_schema_for(spec.name));
                         ok_json(json!({ "describe_tool": described }))
                     } else {
                         err_text(format!("unknown tool '{tool_name}'"))
@@ -1224,7 +1274,9 @@ impl TwoBrainMcp {
                                 || spec.description.to_lowercase().contains(&q_lower)
                         })
                         .take(limit)
-                        .map(|spec| make_tool(spec.name, spec.description))
+                        .map(|spec| {
+                            make_tool_for_spec(spec, schemas::compact_schema_for(spec.name))
+                        })
                         .collect();
                     ok_json(json!({ "search_tools": matched }))
                 }
@@ -3012,7 +3064,12 @@ fn ok_json(value: Value) -> CallToolResult {
 fn err_text(msg: impl Into<String>) -> CallToolResult {
     let text = msg.into();
     let (reason_code, recovery_hint) = schemas::classify_error_with_hint(&text);
-    let mut res = CallToolResult::error(vec![ContentBlock::text(text.clone())]);
+    let visible_text = if text.contains(recovery_hint) {
+        text.clone()
+    } else {
+        format!("{text} | hint: {recovery_hint}")
+    };
+    let mut res = CallToolResult::error(vec![ContentBlock::text(visible_text)]);
     res.structured_content = Some(json!({
         "error": text,
         "reason_code": reason_code,
@@ -3077,35 +3134,58 @@ fn opt_usize(args: &Map<String, Value>, key: &str, default: usize) -> usize {
         .map_or(default, |v| v as usize)
 }
 
-fn empty_object_schema() -> Arc<Map<String, Value>> {
-    Arc::new(
-        json!({ "type": "object", "properties": {} })
-            .as_object()
-            .expect("object")
-            .clone(),
-    )
+fn check_launch_grant(name: &str, policy: &LaunchPolicy) -> Result<(), String> {
+    let Some(spec) = catalog::find_tool_spec(name) else {
+        return Ok(());
+    };
+    if spec.is_searchable(policy) {
+        return Ok(());
+    }
+    Err(match spec.tier {
+        ToolTier::Mutation => "policy/launch_grant: mutations are disabled".to_owned(),
+        ToolTier::Composition => {
+            "policy/launch_grant: composition mutations require --allow-mutations and --allow-composition"
+                .to_owned()
+        }
+        ToolTier::WorkspaceShape => {
+            "policy/launch_grant: workspace-shape mutations require --allow-mutations and --allow-workspace-shape"
+                .to_owned()
+        }
+        ToolTier::Ingest => {
+            "policy/launch_grant: ingest mutations require --allow-mutations and --allow-ingest"
+                .to_owned()
+        }
+        ToolTier::Cognitive => {
+            "policy/launch_grant: cognitive analytics tools require --allow-cognitive".to_owned()
+        }
+        ToolTier::Workflow => {
+            "policy/launch_grant: task/procedure workflow tools require --allow-workflows"
+                .to_owned()
+        }
+        ToolTier::ReadOnly | ToolTier::SessionInternal => return Ok(()),
+    })
 }
 
-fn make_tool(name: &'static str, description: &'static str) -> Tool {
-    Tool::new(name, description, empty_object_schema())
+fn make_tool_for_spec(spec: &ToolSpec, input_schema: Arc<Map<String, Value>>) -> Tool {
+    let mut tool = Tool::new(spec.name, spec.description, input_schema);
+    tool.annotations = Some(spec.annotations());
+    tool
 }
 
 /// Build the active tool catalogue driven directly from [`catalog::TOOL_CATALOG`].
 /// Preserves exact 38 read-only / 54 core / +15 cognitive / +1 ingest / +5 workflow counts.
 fn build_tool_catalog(policy: &LaunchPolicy) -> Vec<Tool> {
-    let mut tools: Vec<Tool> = catalog::TOOL_CATALOG
+    catalog::TOOL_CATALOG
         .iter()
         .filter(|spec| spec.is_enabled(policy))
-        .map(|spec| make_tool(spec.name, spec.description))
-        .collect();
-
-    if policy.full_schemas {
-        for tool in &mut tools {
-            tool.input_schema = schemas::full_schema_for(tool.name.as_ref());
-        }
-    }
-
-    tools
+        .map(|spec| {
+            let schema = match policy.tools_mode {
+                ToolsMode::Concise => schemas::compact_schema_for(spec.name),
+                ToolsMode::Full | ToolsMode::Facade => schemas::full_schema_for(spec.name),
+            };
+            make_tool_for_spec(spec, schema)
+        })
+        .collect()
 }
 
 const WORKFLOW_ANSWER_SHAPE: &str = "# Answer shape\n\n1. Direct answer first.\n2. Backing cited by (repo, path) from full tb_content reads.\n3. Implications in reader vocabulary.\n4. Tensions stated explicitly.\n5. Concrete next explorations.\n6. Sources consulted with counts.\n";
@@ -3140,7 +3220,7 @@ mod tests {
             allow_ingest: false,
             outcome_registry: false,
             allow_cognitive: false,
-            full_schemas: false,
+            tools_mode: ToolsMode::Concise,
             ..LaunchPolicy::default()
         });
         assert_eq!(full.len(), 54);
@@ -3181,7 +3261,7 @@ mod tests {
         );
 
         let full_schema_cat = build_tool_catalog(&LaunchPolicy {
-            full_schemas: true,
+            tools_mode: ToolsMode::Full,
             ..LaunchPolicy::default()
         });
         let content_tool = full_schema_cat
@@ -3802,7 +3882,7 @@ mod tests {
         let mcp = TwoBrainMcp::new(
             app,
             LaunchPolicy {
-                facade_mode: true,
+                tools_mode: ToolsMode::Facade,
                 allow_mutations: true,
                 allow_cognitive: true,
                 ..LaunchPolicy::default()
@@ -4306,7 +4386,7 @@ mod tests {
         // 2. Facade + allow_cognitive + repo revocation enforces Rule #18 on tb_doctor.
         let pol = LaunchPolicy {
             allow_cognitive: true,
-            facade_mode: true,
+            tools_mode: ToolsMode::Facade,
             egress: Some(EgressPolicy {
                 revoked_repos: vec!["secret".to_owned()],
                 ..EgressPolicy::default()
@@ -4733,7 +4813,7 @@ mod tests {
         //    unscoped and revoked TaskPackets under `--policy` (Rule #18).
         let wf_pol = LaunchPolicy {
             allow_workflows: true,
-            facade_mode: true,
+            tools_mode: ToolsMode::Facade,
             egress: Some(EgressPolicy {
                 allowed_repos: vec!["public".to_owned()],
                 revoked_repos: vec!["secret".to_owned()],
@@ -5126,5 +5206,372 @@ mod tests {
         assert!(sc_str.contains("Public governance reminder"));
         assert!(!sc_str.contains("SECRET_CORRECTION_LEAK"));
         assert!(!sc_str.contains("secret"));
+    }
+
+    #[test]
+    fn adr0010_tools_mode_default_full_repaired_concise_and_annotations_reflection() {
+        // 1. Default LaunchPolicy uses ToolsMode::Full and emits complete schemas.
+        let def = LaunchPolicy::default();
+        assert_eq!(def.tools_mode, ToolsMode::Full);
+        assert_eq!(ToolsMode::parse("full").unwrap(), ToolsMode::Full);
+        assert_eq!(ToolsMode::parse("CONCISE").unwrap(), ToolsMode::Concise);
+        assert_eq!(ToolsMode::parse("facade").unwrap(), ToolsMode::Facade);
+        assert!(ToolsMode::parse("bogus").is_err());
+
+        let all_full_pol = LaunchPolicy {
+            allow_mutations: true,
+            allow_composition: true,
+            allow_workspace_shape: true,
+            allow_ingest: true,
+            allow_cognitive: true,
+            allow_workflows: true,
+            tools_mode: ToolsMode::Full,
+            ..LaunchPolicy::default()
+        };
+        let full_tools = build_tool_catalog(&all_full_pol);
+        let concise_pol = LaunchPolicy {
+            tools_mode: ToolsMode::Concise,
+            ..all_full_pol.clone()
+        };
+        let concise_tools = build_tool_catalog(&concise_pol);
+        assert_eq!(full_tools.len(), concise_tools.len());
+
+        // 2. Concise mode: tb_describe_tool & tb_search_tools keep complete schemas verbatim;
+        //    all other tools keep required + typed properties (never empty `{}` for parameterized
+        //    tools), strip nested prose description strings, and omit `additionalProperties: false`.
+        for (ft, ct) in full_tools.iter().zip(concise_tools.iter()) {
+            assert_eq!(ft.name, ct.name);
+            let full_props = ft.input_schema["properties"].as_object().unwrap();
+            let concise_props = ct.input_schema["properties"].as_object().unwrap();
+            assert_eq!(
+                full_props.len(),
+                concise_props.len(),
+                "concise mode dropped properties for {}",
+                ct.name
+            );
+            assert_eq!(
+                ft.input_schema.get("required"),
+                ct.input_schema.get("required"),
+                "concise mode altered required keys for {}",
+                ct.name
+            );
+            assert_ne!(
+                ct.input_schema.get("additionalProperties"),
+                Some(&Value::Bool(false)),
+                "must omit additionalProperties:false so legacy aliases remain valid ({})",
+                ct.name
+            );
+            if matches!(ct.name.as_ref(), "tb_describe_tool" | "tb_search_tools") {
+                assert_eq!(
+                    ft.input_schema, ct.input_schema,
+                    "{} must emit full schema verbatim in concise mode",
+                    ct.name
+                );
+            } else {
+                // Nested property descriptions are stripped in concise mode.
+                for (pname, pval) in concise_props {
+                    if let Some(pobj) = pval.as_object() {
+                        assert!(
+                            !pobj.contains_key("description"),
+                            "concise mode should strip description on {}.{}",
+                            ct.name,
+                            pname
+                        );
+                    }
+                }
+            }
+
+            // 3. Single-source ToolAnnotations reflection across every advertised tool.
+            let spec = catalog::find_tool_spec(ft.name.as_ref()).expect("catalog spec");
+            let ann = ft
+                .annotations
+                .as_ref()
+                .expect("every tool must emit ToolAnnotations");
+            assert_eq!(ann.read_only_hint, Some(spec.read_only));
+            assert_eq!(ann.destructive_hint, Some(spec.destructive));
+            assert_eq!(ann.idempotent_hint, Some(spec.idempotent));
+            assert_eq!(ann.open_world_hint, Some(false));
+            assert_eq!(ct.annotations, ft.annotations);
+        }
+
+        // Verify key semantic annotation assignments explicitly.
+        for name in ["tb_record_decision", "tb_record_feedback"] {
+            let spec = catalog::find_tool_spec(name).unwrap();
+            assert!(!spec.read_only, "{name} mutates state");
+            assert!(!spec.destructive, "{name} is non-destructive");
+            assert!(!spec.idempotent, "{name} is append-only");
+        }
+        for name in [
+            "tb_write_file",
+            "tb_edit_file",
+            "tb_delete_file",
+            "tb_rename",
+            "tb_rename_type",
+        ] {
+            let spec = catalog::find_tool_spec(name).unwrap();
+            assert!(!spec.read_only);
+            assert!(spec.destructive, "{name} must be destructive");
+        }
+        let setter = catalog::find_tool_spec("tb_set_workspace_member_role").unwrap();
+        assert!(!setter.read_only && !setter.destructive && setter.idempotent);
+
+        // 4. Facade routers fold annotations dynamically over their enabled ToolSpecs.
+        let facade_pol = LaunchPolicy {
+            tools_mode: ToolsMode::Facade,
+            ..all_full_pol
+        };
+        let routers = facade::build_facade_catalog(&facade_pol);
+        assert_eq!(routers.len(), 4);
+        for r in &routers {
+            let expected = match r.name.as_ref() {
+                "tb_query" => facade::annotations_for_router(FacadeRouter::Query, &facade_pol),
+                "tb_help" => facade::annotations_for_router(FacadeRouter::Help, &facade_pol),
+                "tb_mutate" => facade::annotations_for_router(FacadeRouter::Mutate, &facade_pol),
+                "tb_analyze" => facade::annotations_for_router(FacadeRouter::Analyze, &facade_pol),
+                other => panic!("unexpected router {other}"),
+            };
+            assert_eq!(r.annotations.as_ref(), Some(&expected));
+            assert_eq!(expected.open_world_hint, Some(false));
+        }
+    }
+
+    #[test]
+    fn adr0010_self_healing_validation_visible_hints_and_diagnostics_severity_filter() {
+        let mut snap = VaultSnapshot::empty();
+        snap.members.insert(
+            "vault".to_owned(),
+            tb_app::MemberMeta {
+                repo: "vault".to_owned(),
+                root: "/virtual".to_owned(),
+                role: "primary".to_owned(),
+                deps: vec![],
+            },
+        );
+        snap.diagnostics = vec![
+            tb_schema::Diagnostic {
+                repo: "vault".to_owned(),
+                path: "a.md".to_owned(),
+                byte_start: 0,
+                code: "broken-link".to_owned(),
+                severity: tb_schema::Severity::Error,
+                message: "err 1".to_owned(),
+            },
+            tb_schema::Diagnostic {
+                repo: "vault".to_owned(),
+                path: "b.md".to_owned(),
+                byte_start: 0,
+                code: "missing-desc".to_owned(),
+                severity: tb_schema::Severity::Warning,
+                message: "warn 1".to_owned(),
+            },
+            tb_schema::Diagnostic {
+                repo: "vault".to_owned(),
+                path: "c.md".to_owned(),
+                byte_start: 0,
+                code: "broken-link".to_owned(),
+                severity: tb_schema::Severity::Error,
+                message: "err 2".to_owned(),
+            },
+            tb_schema::Diagnostic {
+                repo: "vault".to_owned(),
+                path: "d.md".to_owned(),
+                byte_start: 0,
+                code: "location-mismatch".to_owned(),
+                severity: tb_schema::Severity::Drift,
+                message: "drift 1".to_owned(),
+            },
+        ];
+        let app: Arc<dyn AppDispatcher> = Arc::new(App::new(DummyStore, snap));
+
+        let mcp = TwoBrainMcp::new(
+            Arc::clone(&app),
+            LaunchPolicy {
+                allow_mutations: true,
+                allow_cognitive: true,
+                ..LaunchPolicy::default()
+            },
+        );
+
+        // 1. Single-round validation returns ALL missing required fields + expected summary + visible hint.
+        let bad_val = mcp.dispatch_tool("tb_validate_value", &Map::new());
+        assert_eq!(bad_val.is_error, Some(true));
+        let vis_text = format!("{:?}", bad_val.content[0]);
+        assert!(vis_text.contains("missing required 'type'"), "{vis_text}");
+        assert!(vis_text.contains("missing required 'field'"), "{vis_text}");
+        assert!(vis_text.contains("missing required 'value'"), "{vis_text}");
+        assert!(vis_text.contains("expected: {"), "{vis_text}");
+        assert!(vis_text.contains(" | hint: "), "{vis_text}");
+        let sc = bad_val.structured_content.as_ref().unwrap();
+        assert_eq!(sc["reason_code"], "invalid_arguments");
+        assert!(
+            sc["recovery_hint"]
+                .as_str()
+                .unwrap()
+                .contains("tb_describe_tool")
+        );
+        // Structured `error` keeps clean error text without duplicating ` | hint: `.
+        assert!(!sc["error"].as_str().unwrap().contains(" | hint: "));
+
+        // 2. Type mismatches are caught in one pass alongside missing required fields.
+        let bad_types = mcp.dispatch_tool(
+            "tb_search",
+            json!({ "limit": "ten", "exact": "yes" })
+                .as_object()
+                .unwrap(),
+        );
+        assert_eq!(bad_types.is_error, Some(true));
+        let bt_txt = bad_types.structured_content.as_ref().unwrap()["error"]
+            .as_str()
+            .unwrap();
+        assert!(bt_txt.contains("missing required 'query'"), "{bt_txt}");
+        assert!(
+            bt_txt.contains("'limit' expected integer, got string"),
+            "{bt_txt}"
+        );
+        assert!(
+            bt_txt.contains("'exact' expected boolean, got string"),
+            "{bt_txt}"
+        );
+
+        // 3. Legacy aliases remain accepted (including when canonical key is explicitly `null`),
+        //    and wrong-typed alias keys are reported strictly once without duplicate pass-2 errors.
+        let grep_alias =
+            mcp.dispatch_tool("tb_grep", json!({ "query": "needle" }).as_object().unwrap());
+        assert_ne!(grep_alias.is_error, Some(true));
+
+        let grep_null_canon = mcp.dispatch_tool(
+            "tb_grep",
+            json!({ "pattern": null, "query": "needle" })
+                .as_object()
+                .unwrap(),
+        );
+        assert_ne!(grep_null_canon.is_error, Some(true));
+
+        assert!(
+            schemas::validate_tool_args(
+                "tb_record_decision",
+                json!({ "target_id": null, "id": "q_1", "target_kind": "question" })
+                    .as_object()
+                    .unwrap(),
+            )
+            .is_ok(),
+            "null canonical target_id with valid legacy alias id must pass validation"
+        );
+
+        let dup_alias_err = schemas::validate_tool_args(
+            "tb_record_decision",
+            json!({ "id": 123, "target_kind": "question" })
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            dup_alias_err
+                .matches("'id' expected string, got integer")
+                .count(),
+            1,
+            "alias key in properties must not emit duplicate errors: {dup_alias_err}"
+        );
+
+        let pm_alias_err = schemas::validate_tool_args(
+            "tb_preview_mutation",
+            json!({ "op": "edit_file", "old_string": 42, "to": 7 })
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap_err();
+        assert!(
+            pm_alias_err.contains("'old_string' expected string, got integer"),
+            "{pm_alias_err}"
+        );
+        assert!(
+            pm_alias_err.contains("'to' expected string, got integer"),
+            "{pm_alias_err}"
+        );
+
+        // 4. Unwrapped facade calls ALSO run single-round validation.
+        let facade_mcp = TwoBrainMcp::new(
+            Arc::clone(&app),
+            LaunchPolicy {
+                tools_mode: ToolsMode::Facade,
+                allow_mutations: true,
+                ..LaunchPolicy::default()
+            },
+        );
+        let facade_err = facade_mcp.dispatch_entrypoint(
+            "tb_mutate",
+            json!({ "action": "write_file", "args": {} })
+                .as_object()
+                .unwrap(),
+        );
+        assert_eq!(facade_err.is_error, Some(true));
+        let fe_err = facade_err.structured_content.as_ref().unwrap()["error"]
+            .as_str()
+            .unwrap();
+        assert!(fe_err.contains("missing required 'repo'"), "{fe_err}");
+        assert!(fe_err.contains("missing required 'path'"), "{fe_err}");
+        assert!(
+            fe_err.contains("missing required 'expected_hash'"),
+            "{fe_err}"
+        );
+        assert!(fe_err.contains("missing required 'content'"), "{fe_err}");
+
+        // 5. Launch grants still take precedence over argument validation (fail-closed order).
+        let ro_mcp = TwoBrainMcp::new(Arc::clone(&app), LaunchPolicy::default());
+        let grant_err = ro_mcp.dispatch_tool("tb_write_file", &Map::new());
+        assert_eq!(grant_err.is_error, Some(true));
+        assert_eq!(
+            grant_err.structured_content.as_ref().unwrap()["reason_code"],
+            "launch_grant"
+        );
+
+        // 6. `tb_diagnostics` optional `severity` filter (case-insensitive trim + paging + fail-closed).
+        let err_page1 = mcp.dispatch_tool(
+            "tb_diagnostics",
+            json!({ "severity": " ERROR ", "limit": 1, "offset": 0 })
+                .as_object()
+                .unwrap(),
+        );
+        assert_ne!(err_page1.is_error, Some(true));
+        let ep1 = err_page1.structured_content.as_ref().unwrap();
+        assert_eq!(ep1["total"], 2);
+        assert_eq!(ep1["diagnostics"].as_array().unwrap().len(), 1);
+        assert_eq!(ep1["next_offset"], 1);
+        assert_eq!(ep1["diagnostics"][0]["severity"], "error");
+
+        let warn_res = mcp.dispatch_tool(
+            "tb_diagnostics",
+            json!({ "severity": "warning" }).as_object().unwrap(),
+        );
+        assert_ne!(warn_res.is_error, Some(true));
+        assert_eq!(warn_res.structured_content.as_ref().unwrap()["total"], 1);
+
+        let info_res = mcp.dispatch_tool(
+            "tb_diagnostics",
+            json!({ "severity": "info" }).as_object().unwrap(),
+        );
+        assert_ne!(info_res.is_error, Some(true));
+        assert_eq!(info_res.structured_content.as_ref().unwrap()["total"], 1);
+
+        let bad_sev = mcp.dispatch_tool(
+            "tb_diagnostics",
+            json!({ "severity": "critical" }).as_object().unwrap(),
+        );
+        assert_eq!(bad_sev.is_error, Some(true));
+        assert_eq!(
+            bad_sev.structured_content.as_ref().unwrap()["reason_code"],
+            "invalid_arguments"
+        );
+
+        // Empty string severity also fails closed.
+        let empty_sev = mcp.dispatch_tool(
+            "tb_diagnostics",
+            json!({ "severity": "   " }).as_object().unwrap(),
+        );
+        assert_eq!(empty_sev.is_error, Some(true));
+        assert_eq!(
+            empty_sev.structured_content.as_ref().unwrap()["reason_code"],
+            "invalid_arguments"
+        );
     }
 }
