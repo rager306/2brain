@@ -571,7 +571,7 @@ fn explicit_schema_for(name: &str) -> Option<Value> {
                 "repo": { "type": "string" },
                 "path": { "type": "string" },
                 "expected_hash": { "type": "string" },
-                "read_receipt": { "type": "string", "description": "Optional stateless MCP 2.0 HMAC receipt from whole tb_content" },
+                "read_receipt": { "type": "string", "description": "Optional stateless MCP 2.0 HMAC receipt from whole tb_content (omit on stateful stdio after fresh tb_content; pass verbatim without truncation if supplied)" },
                 "content": { "type": "string" },
                 "request_id": { "type": "string" }
             }
@@ -583,7 +583,7 @@ fn explicit_schema_for(name: &str) -> Option<Value> {
                 "repo": { "type": "string" },
                 "path": { "type": "string" },
                 "expected_hash": { "type": "string" },
-                "read_receipt": { "type": "string" },
+                "read_receipt": { "type": "string", "description": "Optional stateless MCP 2.0 HMAC receipt from whole tb_content (omit on stateful stdio after fresh tb_content; pass verbatim without truncation if supplied)" },
                 "old_str": { "type": "string" },
                 "new_str": { "type": "string" },
                 "request_id": { "type": "string" }
@@ -596,7 +596,7 @@ fn explicit_schema_for(name: &str) -> Option<Value> {
                 "repo": { "type": "string" },
                 "path": { "type": "string" },
                 "expected_hash": { "type": "string" },
-                "read_receipt": { "type": "string" },
+                "read_receipt": { "type": "string", "description": "Optional stateless MCP 2.0 HMAC receipt from whole tb_content (omit on stateful stdio after fresh tb_content; pass verbatim without truncation if supplied)" },
                 "risk_ack_token": { "type": "string", "description": "HMAC token from tb_preview_mutation required for high blast-radius targets under --require-risk-ack" },
                 "request_id": { "type": "string" }
             }
@@ -608,7 +608,7 @@ fn explicit_schema_for(name: &str) -> Option<Value> {
                 "repo": { "type": "string" },
                 "path": { "type": "string" },
                 "expected_hash": { "type": "string" },
-                "read_receipt": { "type": "string" },
+                "read_receipt": { "type": "string", "description": "Optional stateless MCP 2.0 HMAC receipt from whole tb_content (omit on stateful stdio after fresh tb_content; pass verbatim without truncation if supplied)" },
                 "risk_ack_token": { "type": "string", "description": "HMAC token from tb_preview_mutation required for high blast-radius targets under --require-risk-ack" },
                 "new_path": { "type": "string" },
                 "request_id": { "type": "string" }
@@ -621,7 +621,7 @@ fn explicit_schema_for(name: &str) -> Option<Value> {
                 "repo": { "type": "string" },
                 "path": { "type": "string" },
                 "expected_hash": { "type": "string" },
-                "read_receipt": { "type": "string" },
+                "read_receipt": { "type": "string", "description": "Optional stateless MCP 2.0 HMAC receipt from whole tb_content (omit on stateful stdio after fresh tb_content; pass verbatim without truncation if supplied)" },
                 "block_id": { "type": "string" },
                 "line": { "type": "integer", "minimum": 1 },
                 "match_text": { "type": "string" },
@@ -636,7 +636,7 @@ fn explicit_schema_for(name: &str) -> Option<Value> {
                 "repo": { "type": "string" },
                 "path": { "type": "string" },
                 "expected_hash": { "type": "string" },
-                "read_receipt": { "type": "string" },
+                "read_receipt": { "type": "string", "description": "Optional stateless MCP 2.0 HMAC receipt from whole tb_content (omit on stateful stdio after fresh tb_content; pass verbatim without truncation if supplied)" },
                 "old_id": { "type": "string" },
                 "new_id": { "type": "string" },
                 "request_id": { "type": "string" }
@@ -660,7 +660,7 @@ fn explicit_schema_for(name: &str) -> Option<Value> {
                 "repo": { "type": "string" },
                 "path": { "type": "string" },
                 "expected_hash": { "type": "string" },
-                "read_receipt": { "type": "string" },
+                "read_receipt": { "type": "string", "description": "Optional stateless MCP 2.0 HMAC receipt from whole tb_content (omit on stateful stdio after fresh tb_content; pass verbatim without truncation if supplied)" },
                 "target": { "type": "string" },
                 "request_id": { "type": "string" }
             }
@@ -672,7 +672,7 @@ fn explicit_schema_for(name: &str) -> Option<Value> {
                 "repo": { "type": "string" },
                 "path": { "type": "string" },
                 "expected_hash": { "type": "string" },
-                "read_receipt": { "type": "string" },
+                "read_receipt": { "type": "string", "description": "Optional stateless MCP 2.0 HMAC receipt from whole tb_content (omit on stateful stdio after fresh tb_content; pass verbatim without truncation if supplied)" },
                 "block_id": { "type": "string" },
                 "heading": { "type": "string" },
                 "new_path": { "type": "string" },
@@ -756,6 +756,9 @@ fn explicit_schema_for(name: &str) -> Option<Value> {
             "properties": {
                 "suppressed_question_ids": { "type": "array", "items": { "type": "string" } },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 30 },
+                "include_mentions": { "type": "boolean", "default": false, "description": "If true, also attach offline hypothesis-only unlinked prose mentions (ADR-0011)" },
+                "mention_max_df": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 10, "description": "C4 anti-hub-collapse DF ceiling for unlinked mentions (default 10)" },
+                "mention_min_distance": { "type": "integer", "minimum": 1, "maximum": 10, "default": 3, "description": "Minimum undirected graph distance for unlinked mentions (default 3; excludes d=1 and d=2)" },
                 "async_task": { "type": "boolean" }
             }
         }),
@@ -967,10 +970,30 @@ fn explicit_schema_for(name: &str) -> Option<Value> {
     Some(schema)
 }
 
+fn is_exact_target_not_found(msg: &str) -> bool {
+    const EXACT: &str = "invalid_arguments: target text not found in current file";
+    if msg == EXACT {
+        return true;
+    }
+    if let Some(rest) = msg.strip_prefix("operation[")
+        && let Some((digits, tail)) = rest.split_once("]: ")
+        && !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return tail == EXACT;
+    }
+    false
+}
+
 /// Classify an error string into a machine-readable `(reason_code, recovery_hint)` pair.
 #[must_use]
 pub fn classify_error_with_hint(msg: &str) -> (&'static str, &'static str) {
-    if msg.starts_with("policy/arguments:") || msg.starts_with("invalid_arguments:") {
+    if is_exact_target_not_found(msg) {
+        (
+            "target_not_found",
+            "Call tb_content on the target file to inspect its exact current text, then retry tb_edit_file with an exact verbatim substring in 'old_str' (preserving whitespace and newlines).",
+        )
+    } else if msg.starts_with("policy/arguments:") || msg.starts_with("invalid_arguments:") {
         (
             "invalid_arguments",
             "Call tb_describe_tool({\"name\": \"<tool>\"}) to inspect required parameters and valid value formats.",
@@ -996,10 +1019,17 @@ pub fn classify_error_with_hint(msg: &str) -> (&'static str, &'static str) {
             "Call tb_preview_mutation on the target operation to inspect its blast radius and obtain a short-lived risk_ack_token, then retry with risk_ack_token.",
         )
     } else if msg.contains("policy/prior_read") {
-        (
-            "prior_read",
-            "Call tb_content on the target file without max_chars truncation, then retry with the returned hash (and read_receipt in stateless MCP 2.0).",
-        )
+        if msg.contains("read_receipt") {
+            (
+                "prior_read",
+                "Call tb_content on the target file without max_chars truncation to re-arm it; on stateful stdio sessions you may omit read_receipt after that fresh tb_content, or pass the exact unmodified read_receipt returned by tb_content (stateless MCP 2.0).",
+            )
+        } else {
+            (
+                "prior_read",
+                "Call tb_content on the target file without max_chars truncation, then retry with the returned hash (omit read_receipt on stateful stdio, or pass the exact read_receipt in stateless MCP 2.0).",
+            )
+        }
     } else if msg.contains("policy/freshness") || msg.contains("expected_hash_mismatch") {
         (
             "expected_hash_mismatch",
@@ -1073,10 +1103,43 @@ mod tests {
             "invalid_arguments: invalid severity 'symlink' (expected 'error', 'warning', 'drift', or 'info')",
             "policy/arguments: tb_diagnostics invalid field 'not found' or 'expected_hash_mismatch'",
             "invalid_arguments: bad token 'invalid_utf8'",
+            "invalid_arguments: bad 'target text not found'",
+            "invalid_arguments: invalid severity 'target text not found'",
         ] {
             let (code, hint) = classify_error_with_hint(msg);
             assert_eq!(code, "invalid_arguments", "msg: {msg}");
             assert!(hint.contains("tb_describe_tool"), "hint: {hint}");
         }
+    }
+
+    #[test]
+    fn t4_classify_exact_target_not_found_and_prior_read_receipt_hints() {
+        for msg in [
+            "invalid_arguments: target text not found in current file",
+            "operation[0]: invalid_arguments: target text not found in current file",
+            "operation[12]: invalid_arguments: target text not found in current file",
+        ] {
+            let (code, hint) = classify_error_with_hint(msg);
+            assert_eq!(code, "target_not_found", "msg: {msg}");
+            assert!(hint.contains("tb_content"), "hint: {hint}");
+            assert!(hint.contains("old_str"), "hint: {hint}");
+        }
+
+        // Non-numeric operation index or echoed suffix must NOT hijack into target_not_found.
+        let (bad_op_code, _) = classify_error_with_hint(
+            "operation[abc]: invalid_arguments: target text not found in current file",
+        );
+        assert_ne!(bad_op_code, "target_not_found");
+
+        let (receipt_code, receipt_hint) =
+            classify_error_with_hint("policy/prior_read: invalid read_receipt signature");
+        assert_eq!(receipt_code, "prior_read");
+        assert!(receipt_hint.contains("omit read_receipt"));
+        assert!(receipt_hint.contains("unmodified read_receipt"));
+
+        let (plain_code, plain_hint) =
+            classify_error_with_hint("policy/prior_read: file must be read before mutation");
+        assert_eq!(plain_code, "prior_read");
+        assert!(plain_hint.contains("omit read_receipt on stateful stdio"));
     }
 }

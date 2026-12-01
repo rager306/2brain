@@ -2,6 +2,24 @@
 
 All notable changes to `2brain` (clean-room MIT single-binary typed knowledge graph and MCP 2.0 server) are documented in this file.
 
+## [v0.7.0] - 2026-12-01
+
+### Highlights
+- **Wave 36 — Self-Verifying Mutations, Precision Recovery Hints, Offline Unlinked-Mention Detector (`ADR-0011` Spike 2 Graduated), and Governor CLI/Tooling Hygiene (`tb-cognition`, `tb-app`, `tb-ipc`, `tb-mcp`, `two-brain`, `tools/`):**
+  - **Self-Verifying Bounded Mutation Diagnostics (`tb-app`, `tb-mcp`, `tb-ipc`):**
+    - Upgraded `App::refresh_after_mutation` to return `Option<Arc<VaultSnapshot>>` (`KTD9` honesty: emit `post_write_diagnostics`, `post_write_diagnostics_total`, and `post_write_diagnostics_truncated` sibling keys on `tb_create_file`, `tb_write_file`, and `tb_edit_file` ONLY when reload succeeds; omit all three when reload returns `None`).
+    - Added zero-extra-disk-scan `collect_post_write_diagnostics` combining schema/frontmatter/UTF-8 diagnostics with in-memory wikilink resolution (`unresolved-link`, `ambiguous-link`), enforcing Rule #18 `scope_repo` isolation (skipping out-of-scope `::repo` link probes under `--policy` across single-file writes and `tb_batch`), sorting `Severity::Error` ahead of warnings/drift (Rule #36), capping at `MAX_POST_WRITE_DIAGNOSTICS = 20` and `<= 256`-char UTF-8 messages (safely below ADR-0009's 64 KiB journal frame cap), and recording inside `execute_with_outcomes` before `finish_committed` so ADR-0009 replays stay bit-for-bit identical.
+    - Deleted the dead `store_loc`/`content_owned` allocation in `App::create_file`.
+  - **Precision Recovery Hints (`tb-mcp/src/schemas.rs`):**
+    - Added exact match classification for `"invalid_arguments: target text not found in current file"` (and `operation[<n>]: ...` wrapped `tb_batch` variants) -> `reason_code = "target_not_found"` with a targeted `tb_content` + verbatim `old_str` hint, without allowing echoed user values to hijack `invalid_arguments` (Rule #42).
+    - Preserved 100% fail-closed `SEM-02` enforcement on tampered/stale `read_receipt` (`reason_code = "prior_read"` even after an armed `ReadLedger`), while splitting `recovery_hint` and updating `read_receipt` schema descriptions across all 8 guarded mutation tools to explain stateful stdio omission vs verbatim stateless MCP 2.0 receipts.
+  - **Offline Hypothesis-Only Unlinked-Mention Detector (`ADR-0011` Trial Spike 2 Graduated in `v0.7.0`, `tb-cognition`, `tb-app`, `tb-mcp`, `two-brain`):**
+    - Added pure-domain `crates/domain/tb-cognition/src/mentions.rs` (`0` I/O, `0` new deps, Miri-clean): deterministic `TokenTrie` (`BTreeMap` children, `MAX_TRIE_NODES = 65_536`, `MAX_MATCHES_PER_NOTE = 32`, `MAX_PHRASES_PER_TARGET = 16`, `2..=6` tokens, `>= 2` non-stopword tokens) over `tb_syntax::extract_prose_spans` + `tb_syntax::tokenize`, enforcing Rule #18 `RepoMask`-before-longest-match, `C4` anti-hub-collapse (`max_df = 10`, `min_graph_distance = 3` excluding `d=1` & `d=2`), default segment exclusions (`templates/`, `ops/sessions/`), `GapFinding { cause_kind: "structural_opportunity", cause_label: "unlinked_mention", validity: "hypothesis" }`, and unified `R12` negative-memory suppression & endpoint-edit reopening via shared `question_id` and `gap_evidence_fingerprint`.
+    - Wired standalone CLI `2brain mentions <ws> [--repo ...] [--max-df 10] [--min-distance 3] [--exclude-prefix ...] [--include-defaults] [--limit 20] [--json]` (with `2brain.cli-schema/v1` + strict clap bijection) AND opt-in `include_mentions` / `mention_max_df` / `mention_min_distance` on `tb_detect_gaps` (preserving exact `38` RO / `54` core / `15` cognitive MCP catalog counts and bit-identical default output).
+  - **Governor CLI & Tooling Hygiene (`two-brain`, `tb-mcp`, `tools/`, `Justfile`):**
+    - Made `--suite` and `--tasks` symmetric across all 4 evaluation CLI subcommands (`experiment replay-ranker`, `experiment hybrid-eval`, `experiment context-eval`, `enrich evaluate`) with visible clap aliases, clarified `health_grade.score` in `2brain schema health --fields`, replaced silent `let _ = record_audit_if_needed(...)` on facade denial paths in `tb-mcp`, hardened `tools/extract_transcript_corrections.py` with Rule #40 `O_NOFOLLOW` single-FD reads, `os.walk(..., followlinks=False)`, atomic `O_CREAT|O_EXCL|O_NOFOLLOW` output, and `json.dumps` YAML escaping, aligned `_has_recurring_detector_hit` in `tools/build_u13_lesson_bundle.py`, and gated `python3 tools/extract_transcript_corrections.py --selftest` inside `Justfile` `gate`.
+    - Recorded Wave 36 structural invariants as Rule #43 in `CODING_STANDARDS.md`.
+
 ## [v0.6.9] - 2026-12-01
 
 ### Highlights

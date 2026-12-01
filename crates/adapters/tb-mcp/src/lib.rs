@@ -1071,7 +1071,9 @@ impl TwoBrainMcp {
                     Ok(t) => t,
                     Err(e) => {
                         let denied = err_text(e);
-                        let _ = self.record_audit_if_needed(name, args, &denied);
+                        if let Err(audit_err) = self.record_audit_if_needed(name, args, &denied) {
+                            eprintln!("2brain audit log write error: {audit_err}");
+                        }
                         return Err(self.apply_payload_mode(denied));
                     }
                 };
@@ -1090,7 +1092,9 @@ impl TwoBrainMcp {
                 let denied = err_text(format!(
                     "unknown tool '{other}' (server is running in --tools facade mode; call tb_query, tb_mutate, tb_analyze, or tb_help)"
                 ));
-                let _ = self.record_audit_if_needed(other, args, &denied);
+                if let Err(audit_err) = self.record_audit_if_needed(other, args, &denied) {
+                    eprintln!("2brain audit log write error: {audit_err}");
+                }
                 Err(self.apply_payload_mode(denied))
             }
         }
@@ -1112,7 +1116,9 @@ impl TwoBrainMcp {
             && let Err(reason) = self.require_egress_allowed()
         {
             let denied = err_text(reason.message.into_owned());
-            let _ = self.record_audit_if_needed("tb_help", args, &denied);
+            if let Err(audit_err) = self.record_audit_if_needed("tb_help", args, &denied) {
+                eprintln!("2brain audit log write error: {audit_err}");
+            }
             return self.apply_payload_mode(denied);
         }
         let res = match action {
@@ -1884,7 +1890,21 @@ impl TwoBrainMcp {
         if !self.policy.allow_mutations {
             return err_text("policy/launch_grant: mutations are disabled");
         }
-        let res = self.dispatcher.call_mutation("create_file", args);
+        let res = if self
+            .policy
+            .egress
+            .as_ref()
+            .is_some_and(EgressPolicy::has_repo_restrictions)
+            && let Some(repo) = opt_str(args, "repo")
+        {
+            let mut scoped = args.clone();
+            scoped.insert("scope_repo".into(), Value::String(repo.to_owned()));
+            self.dispatcher.call_mutation("create_file", &scoped)
+        } else {
+            let mut clean = args.clone();
+            clean.remove("scope_repo");
+            self.dispatcher.call_mutation("create_file", &clean)
+        };
         if (res.is_ok() || matches!(res, Err(AppError::OutcomeUnknown(_))))
             && let (Some(repo), Some(path)) = (opt_str(args, "repo"), opt_str(args, "path"))
             && let Ok(mut ring) = self.ring.lock()
@@ -2269,7 +2289,20 @@ impl TwoBrainMcp {
                 to_invalidate.push((repo.to_owned(), path.to_owned()));
             }
         }
-        let res = self.dispatcher.call_mutation("batch", args);
+        let res = if self
+            .policy
+            .egress
+            .as_ref()
+            .is_some_and(EgressPolicy::has_repo_restrictions)
+        {
+            let mut scoped = args.clone();
+            scoped.insert("scope_to_op_repo".into(), Value::Bool(true));
+            self.dispatcher.call_mutation("batch", &scoped)
+        } else {
+            let mut clean = args.clone();
+            clean.remove("scope_to_op_repo");
+            self.dispatcher.call_mutation("batch", &clean)
+        };
         if res.is_ok() || matches!(res, Err(AppError::OutcomeUnknown(_))) {
             if let Ok(mut ledger) = self.ledger.lock() {
                 for (repo, path) in &to_invalidate {
@@ -2472,7 +2505,21 @@ impl TwoBrainMcp {
             return err_text(reason);
         }
 
-        let res = self.dispatcher.call_mutation(verb, args);
+        let res = if matches!(verb, "write_file" | "edit_file")
+            && self
+                .policy
+                .egress
+                .as_ref()
+                .is_some_and(EgressPolicy::has_repo_restrictions)
+        {
+            let mut scoped = args.clone();
+            scoped.insert("scope_repo".into(), Value::String(repo.to_owned()));
+            self.dispatcher.call_mutation(verb, &scoped)
+        } else {
+            let mut clean = args.clone();
+            clean.remove("scope_repo");
+            self.dispatcher.call_mutation(verb, &clean)
+        };
         if res.is_ok() || matches!(res, Err(AppError::OutcomeUnknown(_))) {
             let extra_path = opt_str(args, "new_path").or_else(|| opt_str(args, "to"));
             if let Ok(mut ledger) = self.ledger.lock() {
@@ -5572,6 +5619,293 @@ mod tests {
         assert_eq!(
             empty_sev.structured_content.as_ref().unwrap()["reason_code"],
             "invalid_arguments"
+        );
+    }
+
+    #[test]
+    fn t2_t4_t5_t9_wave36_mcp_mutations_hints_and_mentions_surface() {
+        // Verify exact tool catalog counts are 100% preserved (38 RO / 54 core / 15 cognitive).
+        let summary = catalog_summary();
+        assert_eq!(summary.readonly, 38);
+        assert_eq!(summary.core_total, 54);
+        assert_eq!(summary.cognitive, 15);
+
+        struct LiveEditDispatcher {
+            snapshot: Arc<VaultSnapshot>,
+            seen_scope_repos: Mutex<Vec<Option<String>>>,
+        }
+        impl AppDispatcher for LiveEditDispatcher {
+            fn local_snapshot(&self) -> Option<Arc<VaultSnapshot>> {
+                Some(Arc::clone(&self.snapshot))
+            }
+            fn call_read(&self, verb: &str, args: &Map<String, Value>) -> Result<Value, AppError> {
+                match verb {
+                    "content" => {
+                        let repo = args.get("repo").and_then(Value::as_str).unwrap_or("public");
+                        let path = args
+                            .get("path")
+                            .and_then(Value::as_str)
+                            .unwrap_or("note.md");
+                        let raw = "# Note\n\nOriginal text.\n";
+                        let digest =
+                            tb_contracts::RevisionDigest::of_bytes(raw.as_bytes()).to_hex();
+                        Ok(json!({
+                            "content": {
+                                "repo": repo,
+                                "path": path,
+                                "text": raw,
+                                "sha256": digest,
+                                "hash": &digest[..8],
+                                "truncated": false
+                            }
+                        }))
+                    }
+                    "detect_gaps" => {
+                        let inc = args
+                            .get("include_mentions")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if inc {
+                            Ok(json!({
+                                "detect_gaps": { "gaps": [] },
+                                "unlinked_mentions": {
+                                    "schema_version": "2brain.unlinked-mentions/v1",
+                                    "mentions": []
+                                },
+                                "generation": 1
+                            }))
+                        } else {
+                            Ok(json!({
+                                "detect_gaps": { "gaps": [] },
+                                "generation": 1
+                            }))
+                        }
+                    }
+                    other => Err(AppError::Unsupported(other.to_owned())),
+                }
+            }
+            fn call_mutation(
+                &self,
+                verb: &str,
+                args: &Map<String, Value>,
+            ) -> Result<tb_app::IdempotentOutcome, AppError> {
+                self.seen_scope_repos.lock().unwrap().push(
+                    args.get("scope_repo")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                );
+                if verb == "edit_file"
+                    && args.get("old_str").and_then(Value::as_str) == Some("NON_EXISTENT")
+                {
+                    return Err(AppError::InvalidArguments(
+                        "target text not found in current file".into(),
+                    ));
+                }
+                Ok(tb_app::IdempotentOutcome {
+                    payload: json!({
+                        verb: {
+                            "repo": args.get("repo").and_then(Value::as_str).unwrap_or("public"),
+                            "path": args.get("path").and_then(Value::as_str).unwrap_or("note.md"),
+                            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                            "hash": "aaaaaaaa",
+                            "commit": "c1"
+                        },
+                        "post_write_diagnostics": [],
+                        "post_write_diagnostics_total": 0,
+                        "post_write_diagnostics_truncated": false
+                    }),
+                    outcome_state: None,
+                    replayed: false,
+                })
+            }
+        }
+
+        let mut snap = VaultSnapshot::empty();
+        snap.members.insert(
+            "public".into(),
+            tb_app::MemberMeta {
+                repo: "public".into(),
+                root: "/public".into(),
+                role: "own".into(),
+                deps: Vec::new(),
+            },
+        );
+        let disp = Arc::new(LiveEditDispatcher {
+            snapshot: Arc::new(snap),
+            seen_scope_repos: Mutex::new(Vec::new()),
+        });
+        let egress = EgressPolicy {
+            allowed_repos: vec!["public".into()],
+            ..EgressPolicy::default()
+        };
+        let mcp = TwoBrainMcp::new(
+            Arc::clone(&disp) as Arc<dyn AppDispatcher>,
+            LaunchPolicy {
+                allow_mutations: true,
+                allow_cognitive: true,
+                egress: Some(egress),
+                ..LaunchPolicy::default()
+            },
+        );
+
+        // T2: Under repo restrictions, `tb_create_file` forwards `scope_repo == "public"`.
+        let created = mcp.dispatch_tool(
+            "tb_create_file",
+            json!({ "repo": "public", "path": "new.md", "content": "# New\n[[secret::revoked]]\n" })
+                .as_object()
+                .unwrap(),
+        );
+        assert_ne!(created.is_error, Some(true));
+        assert_eq!(
+            disp.seen_scope_repos.lock().unwrap().as_slice(),
+            &[Some("public".to_owned())]
+        );
+
+        // Arm ReadLedger via full `tb_content`.
+        let content_res = mcp.dispatch_tool(
+            "tb_content",
+            json!({ "repo": "public", "path": "note.md" })
+                .as_object()
+                .unwrap(),
+        );
+        assert_ne!(content_res.is_error, Some(true));
+        let expected_hash = content_res.structured_content.as_ref().unwrap()["content"]["sha256"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // T5: Even AFTER ReadLedger is armed, a tampered/stale `read_receipt` stays 100% fail-closed
+        //     (`is_error == true`, `reason_code == "prior_read"`) AND emits precision stdio hint in
+        //     BOTH `content[0].text` and `structured_content`!
+        let bad_rcpt = mcp.dispatch_tool(
+            "tb_edit_file",
+            json!({
+                "repo": "public",
+                "path": "note.md",
+                "expected_hash": expected_hash,
+                "read_receipt": "tampered.stale.receipt",
+                "old_str": "Original text.",
+                "new_str": "Updated text."
+            })
+            .as_object()
+            .unwrap(),
+        );
+        assert_eq!(bad_rcpt.is_error, Some(true));
+        let sc5 = bad_rcpt.structured_content.as_ref().unwrap();
+        assert_eq!(sc5["reason_code"], "prior_read");
+        let hint5 = sc5["recovery_hint"].as_str().unwrap();
+        assert!(hint5.contains("omit read_receipt"), "hint5: {hint5}");
+        let txt5 = bad_rcpt.content[0].as_text().unwrap().text.as_str();
+        assert!(txt5.contains("omit read_receipt"), "txt5: {txt5}");
+
+        // T4: Omitting `read_receipt` on stateful stdio uses armed ReadLedger -> reaches edit_file
+        //     and returns `reason_code == "target_not_found"` with `tb_content` + `old_str` hint!
+        let miss = mcp.dispatch_tool(
+            "tb_edit_file",
+            json!({
+                "repo": "public",
+                "path": "note.md",
+                "expected_hash": expected_hash,
+                "old_str": "NON_EXISTENT",
+                "new_str": "Updated text."
+            })
+            .as_object()
+            .unwrap(),
+        );
+        assert_eq!(miss.is_error, Some(true));
+        let sc4 = miss.structured_content.as_ref().unwrap();
+        assert_eq!(sc4["reason_code"], "target_not_found");
+        let hint4 = sc4["recovery_hint"].as_str().unwrap();
+        assert!(hint4.contains("tb_content") && hint4.contains("old_str"));
+        let txt4 = miss.content[0].as_text().unwrap().text.as_str();
+        assert!(txt4.contains("old_str"), "txt4: {txt4}");
+        // Also verify `edit_file` forwarded `scope_repo == "public"`.
+        assert_eq!(
+            disp.seen_scope_repos.lock().unwrap().last(),
+            Some(&Some("public".to_owned()))
+        );
+
+        // T9: `tb_detect_gaps` schema advertises `include_mentions`, `mention_max_df`, `mention_min_distance`
+        //     and unrestricted MCP passes them cleanly.
+        let unres_mcp = TwoBrainMcp::new(
+            Arc::clone(&disp) as Arc<dyn AppDispatcher>,
+            LaunchPolicy {
+                allow_mutations: true,
+                allow_cognitive: true,
+                ..LaunchPolicy::default()
+            },
+        );
+        // B2: Unrestricted writes MUST strip caller-spoofed `"scope_repo"`.
+        let spoof_create = unres_mcp.dispatch_tool(
+            "tb_create_file",
+            json!({
+                "repo": "public",
+                "path": "spoof.md",
+                "content": "# Spoof\n",
+                "scope_repo": "other-repo"
+            })
+            .as_object()
+            .unwrap(),
+        );
+        assert_ne!(spoof_create.is_error, Some(true));
+        assert_eq!(
+            disp.seen_scope_repos.lock().unwrap().last(),
+            Some(&None),
+            "unrestricted tb_create_file must strip caller-spoofed scope_repo"
+        );
+        let unres_content = unres_mcp.dispatch_tool(
+            "tb_content",
+            json!({ "repo": "public", "path": "note.md" })
+                .as_object()
+                .unwrap(),
+        );
+        let unres_hash = unres_content.structured_content.as_ref().unwrap()["content"]["sha256"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let spoof_write = unres_mcp.dispatch_tool(
+            "tb_write_file",
+            json!({
+                "repo": "public",
+                "path": "note.md",
+                "expected_hash": unres_hash,
+                "content": "# Updated\n",
+                "scope_repo": "other-repo"
+            })
+            .as_object()
+            .unwrap(),
+        );
+        assert_ne!(spoof_write.is_error, Some(true));
+        assert_eq!(
+            disp.seen_scope_repos.lock().unwrap().last(),
+            Some(&None),
+            "unrestricted tb_write_file must strip caller-spoofed scope_repo"
+        );
+
+        let g_def = unres_mcp.dispatch_tool("tb_detect_gaps", &Map::new());
+        assert_ne!(g_def.is_error, Some(true));
+        assert!(
+            g_def
+                .structured_content
+                .as_ref()
+                .unwrap()
+                .get("unlinked_mentions")
+                .is_none()
+        );
+        let g_inc = unres_mcp.dispatch_tool(
+            "tb_detect_gaps",
+            json!({ "include_mentions": true, "mention_max_df": 5, "mention_min_distance": 3 })
+                .as_object()
+                .unwrap(),
+        );
+        assert_ne!(g_inc.is_error, Some(true));
+        assert!(
+            g_inc
+                .structured_content
+                .as_ref()
+                .unwrap()
+                .get("unlinked_mentions")
+                .is_some()
         );
     }
 }

@@ -645,8 +645,12 @@ impl<W: WorkspaceStore> App<W> {
     }
 
     pub fn swap_snapshot(&self, next: VaultSnapshot) {
+        self.swap_snapshot_arc(Arc::new(next));
+    }
+
+    fn swap_snapshot_arc(&self, next: Arc<VaultSnapshot>) {
         let next_gen = next.generation.0;
-        self.snapshot.store(Arc::new(next));
+        self.snapshot.store(next);
         #[cfg(feature = "hybrid-rerank")]
         if let Ok(mut guard) = self.hybrid_runtime.lock()
             && let Some(rt) = guard.as_mut()
@@ -2386,6 +2390,55 @@ impl<W: WorkspaceStore> App<W> {
         suppressed_question_ids: &HashSet<String>,
         limit: usize,
     ) -> Result<Value, AppError> {
+        self.detect_gaps_with_options(
+            suppressed_question_ids,
+            limit,
+            false,
+            tb_cognition::DEFAULT_MAX_DF,
+            tb_cognition::DEFAULT_MIN_GRAPH_DISTANCE,
+        )
+    }
+
+    /// `tb_detect_gaps` with optional additive offline unlinked-mention detection (`ADR-0011`).
+    ///
+    /// When `include_mentions == false`, returns the exact legacy payload
+    /// `{ "detect_gaps": report, "generation": gen }`.
+    /// When `include_mentions == true`, attaches generation-fenced `"unlinked_mentions"` alongside
+    /// `"detect_gaps"` using the same snapshot and Negative Memory decisions.
+    pub fn detect_gaps_with_options(
+        &self,
+        suppressed_question_ids: &HashSet<String>,
+        limit: usize,
+        include_mentions: bool,
+        mention_max_df: usize,
+        mention_min_distance: usize,
+    ) -> Result<Value, AppError> {
+        let clamped_limit = limit.clamp(1, 30);
+        let mention_cfg = if include_mentions {
+            if !(1..=1000).contains(&mention_max_df) {
+                return Err(AppError::InvalidArguments(format!(
+                    "'mention_max_df' must be in 1..=1000 (got {mention_max_df})"
+                )));
+            }
+            if !(1..=10).contains(&mention_min_distance) {
+                return Err(AppError::InvalidArguments(format!(
+                    "'mention_min_distance' must be in 1..=10 (got {mention_min_distance})"
+                )));
+            }
+            Some(tb_cognition::UnlinkedMentionConfig {
+                repo_filter: None,
+                max_df: mention_max_df,
+                min_graph_distance: mention_min_distance,
+                limit: clamped_limit,
+                exclude_prefixes: tb_cognition::DEFAULT_MENTION_EXCLUDE_PREFIXES
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect(),
+            })
+        } else {
+            None
+        };
+
         let snap = self.snapshot();
         let gen_before = snap.generation;
         let prior_decisions = self.load_latest_question_decisions()?;
@@ -2401,13 +2454,68 @@ impl<W: WorkspaceStore> App<W> {
             &doc_digests,
             suppressed_question_ids,
             &prior_decisions,
-            limit.clamp(1, 30),
+            clamped_limit,
         );
+        let mentions_report = if let Some(ref cfg) = mention_cfg {
+            Some(detect_unlinked_mentions_in_snapshot(
+                &snap,
+                cfg,
+                suppressed_question_ids,
+                &prior_decisions,
+            )?)
+        } else {
+            None
+        };
         if self.snapshot.load().generation != gen_before {
             return Err(AppError::SnapshotStale);
         }
+        if let Some(unlinked_mentions) = mentions_report {
+            Ok(json!({
+                "detect_gaps": report,
+                "unlinked_mentions": unlinked_mentions,
+                "generation": gen_before.0,
+            }))
+        } else {
+            Ok(json!({
+                "detect_gaps": report,
+                "generation": gen_before.0,
+            }))
+        }
+    }
+
+    /// Detect offline hypothesis-only unlinked prose mentions (`ADR-0011`, generation-fenced)
+    /// returning the typed [`tb_cognition::UnlinkedMentionReport`].
+    pub fn detect_unlinked_mentions_report(
+        &self,
+        config: &tb_cognition::UnlinkedMentionConfig,
+        suppressed_question_ids: &HashSet<String>,
+    ) -> Result<(tb_cognition::UnlinkedMentionReport, Generation), AppError> {
+        config.validate().map_err(AppError::InvalidArguments)?;
+        let snap = self.snapshot();
+        let gen_before = snap.generation;
+        let prior_decisions = self.load_latest_question_decisions()?;
+        let report = detect_unlinked_mentions_in_snapshot(
+            &snap,
+            config,
+            suppressed_question_ids,
+            &prior_decisions,
+        )?;
+        if self.snapshot.load().generation != gen_before {
+            return Err(AppError::SnapshotStale);
+        }
+        Ok((report, gen_before))
+    }
+
+    /// Detect offline hypothesis-only unlinked prose mentions (`ADR-0011`, generation-fenced).
+    pub fn detect_unlinked_mentions(
+        &self,
+        config: &tb_cognition::UnlinkedMentionConfig,
+        suppressed_question_ids: &HashSet<String>,
+    ) -> Result<Value, AppError> {
+        let (report, gen_before) =
+            self.detect_unlinked_mentions_report(config, suppressed_question_ids)?;
         Ok(json!({
-            "detect_gaps": report,
+            "unlinked_mentions": report,
             "generation": gen_before.0,
         }))
     }
@@ -2704,11 +2812,17 @@ impl<W: WorkspaceStore> App<W> {
     }
 
     /// Refresh the snapshot synchronously after a committed mutation.
-    fn refresh_after_mutation(&self) {
+    ///
+    /// Returns `Some(fresh)` only when the workspace store actually reloaded and swapped a
+    /// new snapshot; returns `None` when reload is unsupported or fails (`KTD9` honesty).
+    fn refresh_after_mutation(&self) -> Option<Arc<VaultSnapshot>> {
         let next_gen = self.generation().next();
         if let Ok(Some(fresh)) = self.store.reload_snapshot(next_gen) {
-            self.swap_snapshot(fresh);
+            let arc = Arc::new(fresh);
+            self.swap_snapshot_arc(Arc::clone(&arc));
+            return Some(arc);
         }
+        None
     }
 
     /// `tb_create_file`
@@ -2718,19 +2832,32 @@ impl<W: WorkspaceStore> App<W> {
         content: &str,
         request_id: Option<&str>,
     ) -> Result<IdempotentOutcome, AppError> {
+        self.create_file_scoped(locator, content, request_id, None)
+    }
+
+    /// `tb_create_file` with optional Rule #18 `scope_repo` confinement for `post_write_diagnostics`.
+    pub fn create_file_scoped(
+        &self,
+        locator: &Locator,
+        content: &str,
+        request_id: Option<&str>,
+        scope_repo: Option<&str>,
+    ) -> Result<IdempotentOutcome, AppError> {
         let commit_msg = format!("2brain: create {}", locator.path);
         let run = || {
             let receipt = self.store.create_file(locator, content, &commit_msg)?;
-            self.refresh_after_mutation();
-            Ok(json!({ "create_file": receipt }))
+            let mut payload = json!({ "create_file": receipt });
+            attach_post_write_diagnostics(
+                &mut payload,
+                self.refresh_after_mutation(),
+                locator,
+                scope_repo,
+            );
+            Ok(payload)
         };
         if let Some(req_id) = request_id {
             let args = json!({ "repo": locator.repo, "path": locator.path, "content": content });
             let pre = json!({});
-            let store_loc = locator.clone();
-            let content_owned = content.to_owned();
-            // Capture store/self via direct execution under outcome port:
-            let _ = (store_loc, content_owned);
             return self.execute_with_outcomes(
                 req_id,
                 "create_file",
@@ -2755,13 +2882,31 @@ impl<W: WorkspaceStore> App<W> {
         content: &str,
         request_id: Option<&str>,
     ) -> Result<IdempotentOutcome, AppError> {
+        self.write_file_scoped(locator, expected_hash, content, request_id, None)
+    }
+
+    /// `tb_write_file` with optional Rule #18 `scope_repo` confinement for `post_write_diagnostics`.
+    pub fn write_file_scoped(
+        &self,
+        locator: &Locator,
+        expected_hash: &str,
+        content: &str,
+        request_id: Option<&str>,
+        scope_repo: Option<&str>,
+    ) -> Result<IdempotentOutcome, AppError> {
         let commit_msg = format!("2brain: write {}", locator.path);
         let run = || {
             let receipt =
                 self.store
                     .write_file_cas(locator, expected_hash, content, &commit_msg)?;
-            self.refresh_after_mutation();
-            Ok(json!({ "write_file": receipt }))
+            let mut payload = json!({ "write_file": receipt });
+            attach_post_write_diagnostics(
+                &mut payload,
+                self.refresh_after_mutation(),
+                locator,
+                scope_repo,
+            );
+            Ok(payload)
         };
         if let Some(req_id) = request_id {
             let args = json!({ "repo": locator.repo, "path": locator.path, "content": content });
@@ -2791,13 +2936,32 @@ impl<W: WorkspaceStore> App<W> {
         new_str: &str,
         request_id: Option<&str>,
     ) -> Result<IdempotentOutcome, AppError> {
+        self.edit_file_scoped(locator, expected_hash, old_str, new_str, request_id, None)
+    }
+
+    /// `tb_edit_file` with optional Rule #18 `scope_repo` confinement for `post_write_diagnostics`.
+    pub fn edit_file_scoped(
+        &self,
+        locator: &Locator,
+        expected_hash: &str,
+        old_str: &str,
+        new_str: &str,
+        request_id: Option<&str>,
+        scope_repo: Option<&str>,
+    ) -> Result<IdempotentOutcome, AppError> {
         let commit_msg = format!("2brain: edit {}", locator.path);
         let run = || {
             let receipt =
                 self.store
                     .edit_file_cas(locator, expected_hash, old_str, new_str, &commit_msg)?;
-            self.refresh_after_mutation();
-            Ok(json!({ "edit_file": receipt }))
+            let mut payload = json!({ "edit_file": receipt });
+            attach_post_write_diagnostics(
+                &mut payload,
+                self.refresh_after_mutation(),
+                locator,
+                scope_repo,
+            );
+            Ok(payload)
         };
         if let Some(req_id) = request_id {
             let args = json!({
@@ -3225,7 +3389,33 @@ impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
             }
             "detect_gaps" => {
                 let suppressed = string_set_arg(args, "suppressed_question_ids");
-                self.detect_gaps(&suppressed, opt_usize("limit", 15))
+                let include_mentions = args
+                    .get("include_mentions")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let mention_max_df = match args.get("mention_max_df") {
+                    None | Some(Value::Null) => tb_cognition::DEFAULT_MAX_DF,
+                    Some(v) => v.as_u64().map(|n| n as usize).ok_or_else(|| {
+                        AppError::InvalidArguments(
+                            "'mention_max_df' must be an integer in 1..=1000".into(),
+                        )
+                    })?,
+                };
+                let mention_min_distance = match args.get("mention_min_distance") {
+                    None | Some(Value::Null) => tb_cognition::DEFAULT_MIN_GRAPH_DISTANCE,
+                    Some(v) => v.as_u64().map(|n| n as usize).ok_or_else(|| {
+                        AppError::InvalidArguments(
+                            "'mention_min_distance' must be an integer in 1..=10".into(),
+                        )
+                    })?,
+                };
+                self.detect_gaps_with_options(
+                    &suppressed,
+                    opt_usize("limit", 15),
+                    include_mentions,
+                    mention_max_df,
+                    mention_min_distance,
+                )
             }
             "audit_bias" => {
                 let response_text = req_str("response_text")?;
@@ -3460,7 +3650,7 @@ impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
                     .get("content")
                     .and_then(Value::as_str)
                     .ok_or_else(|| AppError::InvalidArguments("'content' is required".into()))?;
-                self.create_file(&loc, content, request_id)
+                self.create_file_scoped(&loc, content, request_id, opt_str("scope_repo"))
             }
             "write_file" => {
                 let loc = self.parse_locator_arg(args)?;
@@ -3469,7 +3659,13 @@ impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
                     .get("content")
                     .and_then(Value::as_str)
                     .ok_or_else(|| AppError::InvalidArguments("'content' is required".into()))?;
-                self.write_file(&loc, expected_hash, content, request_id)
+                self.write_file_scoped(
+                    &loc,
+                    expected_hash,
+                    content,
+                    request_id,
+                    opt_str("scope_repo"),
+                )
             }
             "edit_file" => {
                 let loc = self.parse_locator_arg(args)?;
@@ -3484,7 +3680,14 @@ impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
                     .or_else(|| args.get("new_string"))
                     .and_then(Value::as_str)
                     .ok_or_else(|| AppError::InvalidArguments("'new_str' is required".into()))?;
-                self.edit_file(&loc, expected_hash, old_str, new_str, request_id)
+                self.edit_file_scoped(
+                    &loc,
+                    expected_hash,
+                    old_str,
+                    new_str,
+                    request_id,
+                    opt_str("scope_repo"),
+                )
             }
             "delete_file" => {
                 let loc = self.parse_locator_arg(args)?;
@@ -3565,7 +3768,11 @@ impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
                     .ok_or_else(|| {
                         AppError::InvalidArguments("'operations' array is required".into())
                     })?;
-                self.batch_mutations(ops, request_id)
+                let scope_to_op_repo = args
+                    .get("scope_to_op_repo")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.batch_mutations_scoped(ops, request_id, scope_to_op_repo)
             }
             "add_dep" | "remove_dep" => {
                 let repo = opt_str("repo")
@@ -3641,6 +3848,219 @@ impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
 
 const MAX_MCP_INGEST_BYTES: usize = 2 * 1024 * 1024; // 2 MiB inline MCP payload cap
 const MAX_DURABLE_RESPONSE_BYTES: usize = 48 * 1024; // Stays safely under 64 KiB journal frame cap
+/// Maximum number of per-file diagnostics attached to a self-verifying mutation receipt
+/// (`post_write_diagnostics`), keeping serialized payloads well below ADR-0009's 64 KiB frame cap.
+pub const MAX_POST_WRITE_DIAGNOSTICS: usize = 20;
+const MAX_POST_WRITE_DIAG_MESSAGE_CHARS: usize = 256;
+
+fn truncate_diag_message(msg: &str) -> String {
+    if msg.chars().count() <= MAX_POST_WRITE_DIAG_MESSAGE_CHARS {
+        return msg.to_owned();
+    }
+    let keep = MAX_POST_WRITE_DIAG_MESSAGE_CHARS.saturating_sub(3);
+    let mut out: String = msg.chars().take(keep).collect();
+    out.push_str("...");
+    out
+}
+
+/// Collect bounded, deterministic post-write diagnostics for a single mutated note directly
+/// from an already-reloaded in-memory [`VaultSnapshot`] (zero extra disk scans).
+///
+/// Combines schema/frontmatter/UTF-8 diagnostics from `snap.diagnostics` with in-memory
+/// wikilink resolution (`unresolved-link`, `ambiguous-link`), enforces Rule #18 `scope_repo`
+/// isolation (never probing out-of-scope `::repo` targets), sorts `Severity::Error` ahead of
+/// warnings/drift (Rule #36), truncates messages on UTF-8 char boundaries to `<= 256` chars,
+/// and caps the returned vector at [`MAX_POST_WRITE_DIAGNOSTICS`] (`20`).
+#[must_use]
+pub fn collect_post_write_diagnostics(
+    snap: &VaultSnapshot,
+    locator: &Locator,
+    scope_repo: Option<&str>,
+) -> (Vec<Diagnostic>, usize, bool) {
+    let mut items: Vec<Diagnostic> = snap
+        .diagnostics
+        .iter()
+        .filter(|d| d.repo == locator.repo && d.path == locator.path)
+        .cloned()
+        .collect();
+
+    if let Some(file) = snap.files.get(locator)
+        && scope_repo.is_none_or(|sr| locator.repo == sr)
+    {
+        for wl in &file.doc.wikilinks {
+            let explicit_repo = wl.repo.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            if let (Some(sr), Some(target_repo)) = (scope_repo, explicit_repo)
+                && target_repo != sr
+            {
+                // Rule #18 / Rule #28: skip probing out-of-scope repos to prevent existence oracles.
+                continue;
+            }
+            match snap.resolve_link(&locator.repo, &wl.target, explicit_repo) {
+                LinkResolution::Resolved(_) => {}
+                LinkResolution::Unresolved => {
+                    items.push(Diagnostic {
+                        repo: locator.repo.clone(),
+                        path: locator.path.clone(),
+                        byte_start: wl.byte_start,
+                        code: "unresolved-link".to_owned(),
+                        severity: tb_schema::Severity::Warning,
+                        message: format!("unresolved wikilink '{}'", wl.raw),
+                    });
+                }
+                LinkResolution::Ambiguous(matches) => {
+                    let cands: Vec<String> = matches
+                        .iter()
+                        .filter(|m| scope_repo.is_none_or(|sr| m.repo == sr))
+                        .map(|m| format!("{}::{}", m.repo, m.path))
+                        .collect();
+                    items.push(Diagnostic {
+                        repo: locator.repo.clone(),
+                        path: locator.path.clone(),
+                        byte_start: wl.byte_start,
+                        code: "ambiguous-link".to_owned(),
+                        severity: tb_schema::Severity::Warning,
+                        message: format!(
+                            "ambiguous wikilink '{}' matches {}",
+                            wl.raw,
+                            cands.join(", ")
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    items.sort_by(|a, b| {
+        a.severity
+            .cmp(&b.severity)
+            .then_with(|| a.byte_start.cmp(&b.byte_start))
+            .then_with(|| a.code.cmp(&b.code))
+            .then_with(|| a.message.cmp(&b.message))
+    });
+
+    let total = items.len();
+    let truncated = total > MAX_POST_WRITE_DIAGNOSTICS;
+    items.truncate(MAX_POST_WRITE_DIAGNOSTICS);
+    for d in &mut items {
+        d.message = truncate_diag_message(&d.message);
+    }
+    (items, total, truncated)
+}
+
+fn attach_post_write_diagnostics(
+    payload: &mut Value,
+    fresh: Option<Arc<VaultSnapshot>>,
+    locator: &Locator,
+    scope_repo: Option<&str>,
+) {
+    if let Some(snap) = fresh
+        && let Some(obj) = payload.as_object_mut()
+    {
+        let (diags, total, truncated) = collect_post_write_diagnostics(&snap, locator, scope_repo);
+        obj.insert("post_write_diagnostics".to_owned(), json!(diags));
+        obj.insert("post_write_diagnostics_total".to_owned(), json!(total));
+        obj.insert(
+            "post_write_diagnostics_truncated".to_owned(),
+            json!(truncated),
+        );
+    }
+}
+
+fn extract_note_title_for_mentions(file: &IndexedFile) -> Option<String> {
+    if let Some(ref fm) = file.doc.frontmatter
+        && let Some(t) = fm.get("title").and_then(FrontmatterValue::as_str)
+    {
+        let trimmed = t.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    let body = file.body();
+    for (s, e) in tb_syntax::extract_prose_spans(body) {
+        let Some(slice) = body.get(s..e) else {
+            continue;
+        };
+        for line in slice.lines() {
+            let t = line.trim();
+            if let Some(h) = t.strip_prefix("# ") {
+                let trimmed = h.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_note_aliases_for_mentions(file: &IndexedFile) -> Vec<String> {
+    let Some(ref fm) = file.doc.frontmatter else {
+        return Vec::new();
+    };
+    match fm.get("aliases") {
+        Some(FrontmatterValue::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                Vec::new()
+            } else {
+                vec![t.to_owned()]
+            }
+        }
+        Some(FrontmatterValue::Seq(seq)) => seq
+            .iter()
+            .filter_map(FrontmatterValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Run the pure-domain offline unlinked-mention detector (`ADR-0011`) over a [`VaultSnapshot`].
+pub fn detect_unlinked_mentions_in_snapshot(
+    snap: &VaultSnapshot,
+    config: &tb_cognition::UnlinkedMentionConfig,
+    caller_suppressed_ids: &HashSet<String>,
+    prior_decisions: &BTreeMap<String, (String, Option<String>)>,
+) -> Result<tb_cognition::UnlinkedMentionReport, AppError> {
+    struct OwnedMentionRow<'a> {
+        locator: &'a Locator,
+        title: Option<String>,
+        aliases: Vec<String>,
+        body: &'a str,
+        digest: String,
+    }
+    let rows: Vec<OwnedMentionRow<'_>> = snap
+        .files
+        .iter()
+        .map(|(loc, file)| OwnedMentionRow {
+            locator: loc,
+            title: extract_note_title_for_mentions(file),
+            aliases: extract_note_aliases_for_mentions(file),
+            body: file.body(),
+            digest: file.sha256.to_hex(),
+        })
+        .collect();
+    let borrowed: Vec<tb_cognition::MentionNote<'_>> = rows
+        .iter()
+        .map(|r| tb_cognition::MentionNote {
+            locator: r.locator,
+            title: r.title.as_deref(),
+            aliases: &r.aliases,
+            body: r.body,
+            content_digest: &r.digest,
+        })
+        .collect();
+    tb_cognition::detect_unlinked_mentions(
+        &snap.graph,
+        borrowed,
+        config,
+        caller_suppressed_ids,
+        prior_decisions,
+    )
+    .map_err(AppError::InvalidArguments)
+}
 
 impl<W: WorkspaceStore> App<W> {
     /// Fail-closed inline ingest (`tb_ingest`) converting text/md/html/csv/json/jsonl payloads,
@@ -5347,5 +5767,472 @@ mod wave12_tests {
                 assert_eq!(w["digest"].as_str().unwrap(), "");
             }
         }
+    }
+
+    #[test]
+    fn t1_t2_post_write_diagnostics_bounded_sorted_scoped_and_adr0009_replay_identical() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct MemMutStore {
+            files: Mutex<BTreeMap<Locator, String>>,
+            extra_diags: Mutex<Vec<Diagnostic>>,
+            allow_reload: AtomicBool,
+            members: BTreeMap<String, MemberMeta>,
+        }
+
+        impl MemMutStore {
+            fn build_snapshot(&self, generation: Generation) -> VaultSnapshot {
+                let mut snap = VaultSnapshot::empty();
+                snap.generation = generation;
+                snap.members = self.members.clone();
+                let files = self.files.lock().unwrap();
+                let mut locs = Vec::new();
+                for (loc, raw) in files.iter() {
+                    let doc = tb_syntax::parse_document(raw.as_bytes()).unwrap();
+                    let stem = file_stem(&loc.path).to_owned();
+                    snap.path_index
+                        .insert((loc.repo.clone(), loc.path.clone()), loc.clone());
+                    snap.stem_index
+                        .entry((loc.repo.clone(), stem))
+                        .or_default()
+                        .push(loc.clone());
+                    let digest = RevisionDigest::of_bytes(raw.as_bytes());
+                    snap.files.insert(
+                        loc.clone(),
+                        IndexedFile {
+                            locator: loc.clone(),
+                            sha256: digest,
+                            short_hash: digest.to_hex()[..8].to_owned(),
+                            size_bytes: raw.len(),
+                            raw_text: raw.clone(),
+                            doc,
+                            description: None,
+                            declared_type: None,
+                        },
+                    );
+                    locs.push(loc.clone());
+                }
+                snap.graph = TypedLinkGraph::build(locs, &[]);
+                snap.diagnostics = self.extra_diags.lock().unwrap().clone();
+                snap
+            }
+        }
+
+        impl WorkspaceStore for MemMutStore {
+            fn read_exact(
+                &self,
+                locator: &Locator,
+            ) -> Result<(Vec<u8>, EvidenceReceipt), StoreError> {
+                let files = self.files.lock().unwrap();
+                let raw = files
+                    .get(locator)
+                    .ok_or_else(|| StoreError::NotFound(locator.path.clone()))?;
+                let bytes = raw.as_bytes().to_vec();
+                let sha256 = RevisionDigest::of_bytes(&bytes);
+                let total_bytes = bytes.len();
+                Ok((
+                    bytes,
+                    EvidenceReceipt {
+                        locator: locator.clone(),
+                        sha256,
+                        write_guard: tb_contracts::WriteGuardHash::of_bytes(raw.as_bytes()),
+                        total_bytes,
+                        byte_start: 0,
+                        byte_end: total_bytes,
+                        truncated: false,
+                        generation: Generation(1),
+                    },
+                ))
+            }
+
+            fn commit_verified(
+                &self,
+                _intent: WriteIntent<CasVerified>,
+            ) -> Result<String, StoreError> {
+                Ok("deadbeef".into())
+            }
+
+            fn reload_snapshot(
+                &self,
+                next_generation: Generation,
+            ) -> Result<Option<VaultSnapshot>, StoreError> {
+                if !self.allow_reload.load(Ordering::SeqCst) {
+                    return Ok(None);
+                }
+                Ok(Some(self.build_snapshot(next_generation)))
+            }
+
+            fn create_file(
+                &self,
+                locator: &Locator,
+                content: &str,
+                _commit_message: &str,
+            ) -> Result<MutationReceipt, StoreError> {
+                let mut files = self.files.lock().unwrap();
+                files.insert(locator.clone(), content.to_owned());
+                let digest = RevisionDigest::of_bytes(content.as_bytes()).to_hex();
+                Ok(MutationReceipt {
+                    repo: locator.repo.clone(),
+                    path: locator.path.clone(),
+                    hash: digest[..8].to_owned(),
+                    sha256: digest,
+                    commit: Some("c1".into()),
+                })
+            }
+
+            fn write_file_cas(
+                &self,
+                locator: &Locator,
+                _expected_hash: &str,
+                content: &str,
+                _commit_message: &str,
+            ) -> Result<MutationReceipt, StoreError> {
+                let mut files = self.files.lock().unwrap();
+                files.insert(locator.clone(), content.to_owned());
+                let digest = RevisionDigest::of_bytes(content.as_bytes()).to_hex();
+                Ok(MutationReceipt {
+                    repo: locator.repo.clone(),
+                    path: locator.path.clone(),
+                    hash: digest[..8].to_owned(),
+                    sha256: digest,
+                    commit: Some("c2".into()),
+                })
+            }
+
+            fn edit_file_cas(
+                &self,
+                locator: &Locator,
+                _expected_hash: &str,
+                old_str: &str,
+                new_str: &str,
+                _commit_message: &str,
+            ) -> Result<MutationReceipt, StoreError> {
+                let mut files = self.files.lock().unwrap();
+                let cur = files
+                    .get(locator)
+                    .ok_or_else(|| StoreError::NotFound(locator.path.clone()))?
+                    .clone();
+                if !cur.contains(old_str) {
+                    return Err(StoreError::InvalidEdit(
+                        "target text not found in current file".into(),
+                    ));
+                }
+                let updated = cur.replacen(old_str, new_str, 1);
+                files.insert(locator.clone(), updated.clone());
+                let digest = RevisionDigest::of_bytes(updated.as_bytes()).to_hex();
+                Ok(MutationReceipt {
+                    repo: locator.repo.clone(),
+                    path: locator.path.clone(),
+                    hash: digest[..8].to_owned(),
+                    sha256: digest,
+                    commit: Some("c3".into()),
+                })
+            }
+        }
+
+        // In-memory OutcomePort verifying ADR-0009 bit-identical replay including post_write_diagnostics.
+        struct MemSession {
+            req_id: String,
+            saved: Arc<Mutex<BTreeMap<String, Value>>>,
+        }
+        impl OutcomeSession for MemSession {
+            fn record_executing(&mut self) -> Result<(), AppError> {
+                Ok(())
+            }
+            fn finish_committed(self: Box<Self>, response: &Value) -> Result<(), AppError> {
+                self.saved
+                    .lock()
+                    .unwrap()
+                    .insert(self.req_id.clone(), response.clone());
+                Ok(())
+            }
+            fn finish_rejected(self: Box<Self>, _reason: &str) -> Result<(), AppError> {
+                Ok(())
+            }
+        }
+        struct ArcMemOutcomePort(Arc<Mutex<BTreeMap<String, Value>>>);
+        impl OutcomePort for ArcMemOutcomePort {
+            fn observe(&self, request_id: &str) -> Result<OutcomeObservation, AppError> {
+                let present = self.0.lock().unwrap().contains_key(request_id);
+                Ok(OutcomeObservation {
+                    enabled: true,
+                    present,
+                    request_id: request_id.to_owned(),
+                    state: if present { "committed" } else { "absent" }.to_owned(),
+                    replay: if present { "available" } else { "absent" }.to_owned(),
+                })
+            }
+            fn begin_mutation(
+                &self,
+                request_id: &str,
+                _verb: &str,
+                _workspace: &str,
+                _arguments: &Value,
+                _preconditions: &Value,
+            ) -> Result<OutcomeBegin, AppError> {
+                if let Some(payload) = self.0.lock().unwrap().get(request_id).cloned() {
+                    return Ok(OutcomeBegin::Replay {
+                        payload,
+                        outcome_state: "committed",
+                    });
+                }
+                Ok(OutcomeBegin::Reserved(Box::new(MemSession {
+                    req_id: request_id.to_owned(),
+                    saved: Arc::clone(&self.0),
+                })))
+            }
+        }
+
+        let mut members = BTreeMap::new();
+        for r in ["public", "revoked"] {
+            members.insert(
+                r.to_owned(),
+                MemberMeta {
+                    repo: r.to_owned(),
+                    root: format!("/{r}"),
+                    role: "own".to_owned(),
+                    deps: Vec::new(),
+                },
+            );
+        }
+        let mut init_files = BTreeMap::new();
+        init_files.insert(
+            Locator::new("public", "a/dup.md").unwrap(),
+            "# Dup A\n".to_owned(),
+        );
+        init_files.insert(
+            Locator::new("public", "b/dup.md").unwrap(),
+            "# Dup B\n".to_owned(),
+        );
+        init_files.insert(
+            Locator::new("revoked", "secret.md").unwrap(),
+            "# Secret\n".to_owned(),
+        );
+
+        let store = MemMutStore {
+            files: Mutex::new(init_files),
+            extra_diags: Mutex::new(Vec::new()),
+            allow_reload: AtomicBool::new(true),
+            members,
+        };
+        let initial_snap = store.build_snapshot(Generation(0));
+        let outcomes = Arc::new(ArcMemOutcomePort(Arc::new(Mutex::new(BTreeMap::new()))));
+        let app = App::with_outcomes(store, initial_snap, outcomes);
+
+        // 1. Clean note -> post_write_diagnostics: [], total: 0, truncated: false.
+        let clean_loc = Locator::new("public", "clean.md").unwrap();
+        let clean_res = app
+            .create_file(&clean_loc, "# Clean\n\nValid body.\n", None)
+            .unwrap();
+        assert_eq!(clean_res.payload["post_write_diagnostics"], json!([]));
+        assert_eq!(clean_res.payload["post_write_diagnostics_total"], json!(0));
+        assert_eq!(
+            clean_res.payload["post_write_diagnostics_truncated"],
+            json!(false)
+        );
+
+        // 2. Broken note with >20 warnings + 1 Error with >256-char UTF-8 message + ambiguous link:
+        //    Error MUST sort first, capped at 20, message <= 256 chars, serialized < 8 KiB.
+        let broken_loc = Locator::new("public", "broken.md").unwrap();
+        let long_err_msg = format!("Ошибка схемы: {}", "я".repeat(320));
+        app.store().extra_diags.lock().unwrap().push(Diagnostic {
+            repo: "public".into(),
+            path: "broken.md".into(),
+            byte_start: 999,
+            code: "missing-required-field".into(),
+            severity: tb_schema::Severity::Error,
+            message: long_err_msg,
+        });
+        let mut body = String::from("# Broken\n\nSee [[dup]] ");
+        for i in 0..25 {
+            body.push_str(&format!("[[missing-{i}]] "));
+        }
+        let req_id = "0123456789abcdef0123456789abcdef";
+        let m1 = app
+            .create_file_scoped(&broken_loc, &body, Some(req_id), Some("public"))
+            .unwrap();
+        let diags = m1.payload["post_write_diagnostics"].as_array().unwrap();
+        assert_eq!(diags.len(), MAX_POST_WRITE_DIAGNOSTICS);
+        assert_eq!(m1.payload["post_write_diagnostics_total"], json!(27)); // 1 err + 1 ambig + 25 unresolved
+        assert_eq!(m1.payload["post_write_diagnostics_truncated"], json!(true));
+        // Error sorted FIRST ahead of warnings despite byte_start=999!
+        assert_eq!(diags[0]["severity"], "error");
+        assert_eq!(diags[0]["code"], "missing-required-field");
+        let capped_msg = diags[0]["message"].as_str().unwrap();
+        assert!(capped_msg.chars().count() <= 256);
+        assert!(capped_msg.ends_with("..."));
+        // Contains ambiguous-link and unresolved-link warnings.
+        assert!(diags.iter().any(|d| d["code"] == "ambiguous-link"));
+        assert!(diags.iter().any(|d| d["code"] == "unresolved-link"));
+        // Well under ADR-0009 64 KiB frame limit.
+        assert!(serde_json::to_vec(&m1.payload).unwrap().len() < 8 * 1024);
+
+        // ADR-0009 replay returns bit-for-bit identical payload including post_write_diagnostics!
+        let m_replay = app
+            .create_file_scoped(&broken_loc, &body, Some(req_id), Some("public"))
+            .unwrap();
+        assert!(m_replay.replayed);
+        assert_eq!(m1.payload, m_replay.payload);
+
+        // 3. Rule #18 isolation: writing a note with `[[secret::revoked]]` under scope_repo="public"
+        //    must NEVER probe or emit a diagnostic revealing whether `revoked` exists or not.
+        let iso_loc = Locator::new("public", "iso.md").unwrap();
+        let iso_res = app
+            .create_file_scoped(
+                &iso_loc,
+                "# Iso\n\nSee [[secret::revoked]] and [[nonexistent::revoked]].\n",
+                None,
+                Some("public"),
+            )
+            .unwrap();
+        assert_eq!(iso_res.payload["post_write_diagnostics"], json!([]));
+
+        // 4. KTD9 honesty: when reload_snapshot returns None, omit post_write_diagnostics* keys!
+        app.store().allow_reload.store(false, Ordering::SeqCst);
+        let edit_res = app
+            .edit_file(&clean_loc, "abcd1234", "Valid body.", "Edited body.", None)
+            .unwrap();
+        let edit_obj = edit_res.payload.as_object().unwrap();
+        assert!(edit_obj.contains_key("edit_file"));
+        assert!(!edit_obj.contains_key("post_write_diagnostics"));
+        assert!(!edit_obj.contains_key("post_write_diagnostics_total"));
+        assert!(!edit_obj.contains_key("post_write_diagnostics_truncated"));
+
+        // 5. B2: Unrestricted `batch_mutations` ignores caller-spoofed per-op `scope_repo`
+        //    (so `[[missing::revoked]]` IS reported as unresolved when unrestricted).
+        app.store().allow_reload.store(true, Ordering::SeqCst);
+        let spoof_batch = app
+            .batch_mutations(
+                &[json!({
+                    "op": "create_file",
+                    "repo": "public",
+                    "path": "batch-spoof.md",
+                    "content": "# Batch Spoof\n\nSee [[missing::revoked]].\n",
+                    "scope_repo": "public"
+                })],
+                None,
+            )
+            .unwrap();
+        let step0_diags = spoof_batch.payload["batch"]["results"][0]["post_write_diagnostics"]
+            .as_array()
+            .unwrap();
+        assert!(
+            step0_diags.iter().any(|d| d["code"] == "unresolved-link"),
+            "unrestricted batch must ignore caller-spoofed per-op scope_repo: {step0_diags:?}"
+        );
+
+        // 6. B3: Large `batch_mutations` with ADR-0009 `request_id` trims per-step
+        //    `post_write_diagnostics` arrays to stay <= MAX_DURABLE_RESPONSE_BYTES (48 KiB)
+        //    while preserving counts + `post_write_diagnostics_truncated: true` and replay identity.
+        let mut big_ops = Vec::new();
+        let mut noisy_body = String::from("# Noisy\n\n");
+        for j in 0..20 {
+            noisy_body.push_str(&format!("[[very-long-missing-link-target-name-{j:02}]] "));
+        }
+        for i in 0..24 {
+            big_ops.push(json!({
+                "op": "create_file",
+                "repo": "public",
+                "path": format!("batch-big-{i:02}.md"),
+                "content": noisy_body,
+            }));
+        }
+        let batch_req_id = "fedcba9876543210fedcba9876543210";
+        let b1 = app
+            .batch_mutations(&big_ops, Some(batch_req_id))
+            .expect("durable batch must cap payload under 48 KiB");
+        let b1_bytes = serde_json::to_vec(&b1.payload).unwrap().len();
+        assert!(
+            b1_bytes <= MAX_DURABLE_RESPONSE_BYTES,
+            "durable batch payload {b1_bytes} exceeded {MAX_DURABLE_RESPONSE_BYTES}"
+        );
+        let b1_results = b1.payload["batch"]["results"].as_array().unwrap();
+        assert_eq!(b1_results.len(), 24);
+        assert!(b1_results[0].get("post_write_diagnostics").is_none());
+        assert_eq!(b1_results[0]["post_write_diagnostics_total"], json!(20));
+        assert_eq!(
+            b1_results[0]["post_write_diagnostics_truncated"],
+            json!(true)
+        );
+        let b_replay = app.batch_mutations(&big_ops, Some(batch_req_id)).unwrap();
+        assert!(b_replay.replayed);
+        assert_eq!(b1.payload, b_replay.payload);
+    }
+
+    #[test]
+    fn t9_detect_gaps_include_mentions_opt_in_and_default_bit_identical() {
+        let mut snap = VaultSnapshot::empty();
+        snap.members.insert(
+            "v".into(),
+            MemberMeta {
+                repo: "v".into(),
+                root: "/v".into(),
+                role: "own".into(),
+                deps: Vec::new(),
+            },
+        );
+        let insert_note = |snap: &mut VaultSnapshot, path: &str, raw: &str| {
+            let loc = Locator::new("v", path).unwrap();
+            let doc = tb_syntax::parse_document(raw.as_bytes()).unwrap();
+            let digest = RevisionDigest::of_bytes(raw.as_bytes());
+            snap.files.insert(
+                loc.clone(),
+                IndexedFile {
+                    locator: loc.clone(),
+                    sha256: digest,
+                    short_hash: digest.to_hex()[..8].to_owned(),
+                    size_bytes: raw.len(),
+                    raw_text: raw.to_owned(),
+                    doc,
+                    description: None,
+                    declared_type: None,
+                },
+            );
+            loc
+        };
+        let l1 = insert_note(
+            &mut snap,
+            "a/photon-router.md",
+            "# Photon Router\n\nRouting.\n",
+        );
+        // NB2: note with `# Python Comment` ONLY inside a fenced code block (and single-token stem)
+        // must NOT extract the code comment as a title phrase!
+        let l_code = insert_note(
+            &mut snap,
+            "a/snippet.md",
+            "```python\n# Secret Code Comment\nprint(1)\n```\n\nBody text.\n",
+        );
+        let l2 = insert_note(
+            &mut snap,
+            "b/notes.md",
+            "# Field Notes\n\nWe inspected the photon router latency and secret code comment carefully.\n",
+        );
+        snap.graph = TypedLinkGraph::build(vec![l1.clone(), l_code.clone(), l2.clone()], &[]);
+        let app = App::new(NoopStore, snap);
+
+        // Default `detect_gaps` (include_mentions=false) has exact legacy keys only.
+        let def = app.detect_gaps(&HashSet::new(), 15).unwrap();
+        let def_obj = def.as_object().unwrap();
+        assert!(def_obj.contains_key("detect_gaps"));
+        assert!(def_obj.contains_key("generation"));
+        assert!(!def_obj.contains_key("unlinked_mentions"));
+
+        // Opt-in `include_mentions=true` returns generation-fenced `unlinked_mentions`.
+        let with_m = app
+            .detect_gaps_with_options(&HashSet::new(), 15, true, 10, 3)
+            .unwrap();
+        assert_eq!(with_m["detect_gaps"], def["detect_gaps"]);
+        assert_eq!(with_m["generation"], def["generation"]);
+        let mentions = with_m["unlinked_mentions"]["mentions"].as_array().unwrap();
+        assert_eq!(mentions.len(), 1);
+        assert_eq!(mentions[0]["matched_phrase"], "photon router");
+        assert_eq!(mentions[0]["finding"]["validity"], "hypothesis");
+        assert_eq!(mentions[0]["finding"]["cause_label"], "unlinked_mention");
+        assert!(
+            !mentions
+                .iter()
+                .any(|m| m["matched_phrase"] == "secret code comment"),
+            "fenced code `# ` comment must never leak as a note title phrase"
+        );
     }
 }

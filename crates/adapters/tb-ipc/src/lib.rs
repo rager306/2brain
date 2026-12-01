@@ -1278,4 +1278,99 @@ mod tests {
         srv.abort();
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn t3_ipc_roundtrip_preserves_post_write_diagnostics_and_target_not_found() {
+        struct Wave36IpcDispatcher;
+        impl AppDispatcher for Wave36IpcDispatcher {
+            fn call_read(
+                &self,
+                _verb: &str,
+                _args: &Map<String, Value>,
+            ) -> Result<Value, AppError> {
+                Ok(json!({ "ok": true }))
+            }
+            fn call_mutation(
+                &self,
+                verb: &str,
+                _args: &Map<String, Value>,
+            ) -> Result<IdempotentOutcome, AppError> {
+                if verb == "edit_file" {
+                    return Err(AppError::InvalidArguments(
+                        "target text not found in current file".into(),
+                    ));
+                }
+                Ok(IdempotentOutcome {
+                    payload: json!({
+                        "create_file": {
+                            "repo": "primary",
+                            "path": "a.md",
+                            "sha256": "deadbeef",
+                            "hash": "deadbeef",
+                            "commit": "c1"
+                        },
+                        "post_write_diagnostics": [
+                            {
+                                "repo": "primary",
+                                "path": "a.md",
+                                "byte_start": 10,
+                                "code": "unresolved-link",
+                                "severity": "warning",
+                                "message": "unresolved wikilink '[[missing]]'"
+                            }
+                        ],
+                        "post_write_diagnostics_total": 1,
+                        "post_write_diagnostics_truncated": false
+                    }),
+                    outcome_state: Some("committed"),
+                    replayed: false,
+                })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("tb-ipc-w36-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("w36.sock");
+        let disp: Arc<dyn AppDispatcher> = Arc::new(Wave36IpcDispatcher);
+        let sock_c = sock.clone();
+        let srv = tokio::spawn(async move {
+            let _ = serve_unix_socket(&sock_c, disp).await;
+        });
+        for _ in 0..40 {
+            if sock.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let client = IpcClient::new(sock.clone());
+        let ok_res = tokio::task::spawn_blocking({
+            let c = client.clone();
+            move || c.call_mutation("create_file", &Map::new()).unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(ok_res.payload["post_write_diagnostics_total"], 1);
+        assert_eq!(ok_res.payload["post_write_diagnostics_truncated"], false);
+        assert_eq!(
+            ok_res.payload["post_write_diagnostics"][0]["code"],
+            "unresolved-link"
+        );
+
+        let err = tokio::task::spawn_blocking(move || {
+            client.call_mutation("edit_file", &Map::new()).unwrap_err()
+        })
+        .await
+        .unwrap();
+        assert!(matches!(err, AppError::InvalidArguments(_)));
+        assert_eq!(
+            err.to_string(),
+            "invalid_arguments: target text not found in current file"
+        );
+        assert!(!err.to_string().contains("io_error"));
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

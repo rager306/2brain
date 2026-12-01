@@ -13,10 +13,15 @@ import argparse
 from dataclasses import dataclass, field
 from datetime import date
 import json
+import os
 from pathlib import Path
 import re
+import secrets
+import stat
 import sys
 import tempfile
+
+MAX_INPUT_BYTES = 16 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -135,14 +140,137 @@ def _is_error_record(rec: dict[str, object], text: str) -> bool:
     )
 
 
-def load_transcript_records(path: Path, *, skip_malformed: bool = False) -> list[dict[str, object]]:
-    if not path.is_file():
-        raise RuntimeError(f"transcript path is not a regular file: {path}")
-    records: list[dict[str, object]] = []
+def _read_regular_utf8_nofollow(path: Path, label: str) -> str:
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
     try:
-        raw_lines = path.read_text(encoding="utf-8").splitlines()
+        fd = os.open(str(path), flags)
     except OSError as err:
-        raise RuntimeError(f"failed reading transcript '{path}': {err}") from err
+        raise RuntimeError(
+            f"cannot open {label} '{path}' (symlinks and special paths refused): {err}"
+        ) from err
+    fd_owned = True
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise RuntimeError(f"{label} is not a regular file: {path}")
+        if st.st_size > MAX_INPUT_BYTES:
+            raise RuntimeError(f"{label} exceeds {MAX_INPUT_BYTES} byte cap: {path}")
+        fd_owned = False
+        with os.fdopen(fd, "rb") as fh:
+            data = fh.read(MAX_INPUT_BYTES + 1)
+    except OSError as err:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise RuntimeError(f"failed reading {label} '{path}': {err}") from err
+    except Exception:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
+    if len(data) > MAX_INPUT_BYTES:
+        raise RuntimeError(f"{label} exceeds {MAX_INPUT_BYTES} byte cap: {path}")
+    try:
+        return data.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as err:
+        raise RuntimeError(f"{label} '{path}' is not valid UTF-8: {err}") from err
+
+
+def _ensure_dir_nofollow(out_dir: Path) -> None:
+    try:
+        st = os.lstat(out_dir)
+    except FileNotFoundError:
+        st = None
+    except OSError as err:
+        raise RuntimeError(f"cannot inspect output directory '{out_dir}': {err}") from err
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode):
+            raise RuntimeError(f"refusing symlink output directory: {out_dir}")
+        if not stat.S_ISDIR(st.st_mode):
+            raise RuntimeError(f"output directory path is not a directory: {out_dir}")
+    else:
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as err:
+            raise RuntimeError(f"cannot create output directory '{out_dir}': {err}") from err
+
+
+def _write_atomic_nofollow(out_dir: Path, filename: str, content: str) -> Path:
+    _ensure_dir_nofollow(out_dir)
+    out_file = out_dir / filename
+    try:
+        st_existing = os.lstat(out_file)
+    except FileNotFoundError:
+        st_existing = None
+    except OSError as err:
+        raise RuntimeError(f"cannot inspect output path '{out_file}': {err}") from err
+    if st_existing is not None:
+        if stat.S_ISLNK(st_existing.st_mode):
+            raise RuntimeError(f"refusing to overwrite symlink output path: {out_file}")
+        if not stat.S_ISREG(st_existing.st_mode):
+            raise RuntimeError(f"output path is not a regular file: {out_file}")
+
+    tmp_path = out_dir / f".{filename}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    try:
+        fd = os.open(str(tmp_path), flags, 0o600)
+    except OSError as err:
+        raise RuntimeError(f"failed creating temp output '{tmp_path}': {err}") from err
+    fd_owned = True
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise RuntimeError(f"temp output is not a regular file: {tmp_path}")
+        fd_owned = False
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(str(tmp_path), str(out_file))
+    except OSError as err:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            if tmp_path.exists() or tmp_path.is_symlink():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise RuntimeError(f"failed writing output '{out_file}': {err}") from err
+    except Exception:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            if tmp_path.exists() or tmp_path.is_symlink():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+    return out_file
+
+
+def load_transcript_records(path: Path, *, skip_malformed: bool = False) -> list[dict[str, object]]:
+    raw_lines = _read_regular_utf8_nofollow(path, "transcript").splitlines()
+    records: list[dict[str, object]] = []
 
     for lineno, line in enumerate(raw_lines, start=1):
         stripped = line.strip()
@@ -165,15 +293,35 @@ def load_transcript_records(path: Path, *, skip_malformed: bool = False) -> list
 def collect_transcript_files(paths: list[Path]) -> list[tuple[str, Path]]:
     files: list[tuple[str, Path]] = []
     for p in paths:
-        if p.is_file():
+        try:
+            st = os.lstat(p)
+        except OSError as err:
+            raise RuntimeError(f"transcript path does not exist or cannot be inspected: {p} ({err})") from err
+        if stat.S_ISLNK(st.st_mode):
+            raise RuntimeError(f"refusing symlink transcript path: {p}")
+        if stat.S_ISREG(st.st_mode):
             label = f"{p.parent.name}/{p.name}" if p.parent.name else p.name
             files.append((label, p))
-        elif p.is_dir():
-            for found in sorted(p.rglob("transcript.jsonl")):
-                rel = found.relative_to(p).as_posix()
-                files.append((rel, found))
+        elif stat.S_ISDIR(st.st_mode):
+            for dirpath, dirnames, filenames in os.walk(p, followlinks=False):
+                dp = Path(dirpath)
+                kept_dirs: list[str] = []
+                for d in sorted(dirnames):
+                    cand = dp / d
+                    if cand.is_symlink():
+                        raise RuntimeError(f"refusing symlink directory inside transcript tree: {cand}")
+                    kept_dirs.append(d)
+                dirnames[:] = kept_dirs
+                for fname in sorted(filenames):
+                    if fname != "transcript.jsonl":
+                        continue
+                    fpath = dp / fname
+                    if fpath.is_symlink():
+                        raise RuntimeError(f"refusing symlink transcript file: {fpath}")
+                    rel = fpath.relative_to(p).as_posix()
+                    files.append((rel, fpath))
         else:
-            raise RuntimeError(f"transcript path does not exist: {p}")
+            raise RuntimeError(f"transcript path is neither regular file nor directory: {p}")
     if not files:
         raise RuntimeError("no transcript.jsonl files found in provided --transcript paths")
     return files
@@ -307,15 +455,23 @@ def scan_records(transcript_label: str, records: list[dict[str, object]]) -> lis
 
 
 def find_existing_recurs_slugs(existing_dir: Path | None, detector_slug: str) -> list[str]:
-    if existing_dir is None or not existing_dir.is_dir():
+    if existing_dir is None:
         return []
+    try:
+        st = os.lstat(existing_dir)
+    except OSError:
+        return []
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise RuntimeError(f"refusing non-directory or symlink --existing-dir: {existing_dir}")
     matches: list[str] = []
     slug_re = re.compile(re.escape(detector_slug), re.IGNORECASE)
     for md_file in sorted(existing_dir.glob("*.md")):
+        if md_file.is_symlink():
+            continue
         stem = md_file.stem
         try:
-            body = md_file.read_text(encoding="utf-8")
-        except OSError:
+            body = _read_regular_utf8_nofollow(md_file, "existing correction note")
+        except RuntimeError:
             continue
         if slug_re.search(stem) or slug_re.search(body):
             matches.append(stem)
@@ -327,8 +483,8 @@ def render_correction_markdown(agg: AggregatedCorrection, created_iso: str) -> s
     lines = [
         "---",
         "type: correction.open::tb-govern",
-        f'tldr: "{spec.tldr}"',
-        f'description: "{spec.description}"',
+        f"tldr: {json.dumps(spec.tldr, ensure_ascii=False)}",
+        f"description: {json.dumps(spec.description, ensure_ascii=False)}",
         f"created: {created_iso}",
     ]
     if agg.recurs_slugs:
@@ -504,7 +660,60 @@ def _run_selftest() -> int:
         except RuntimeError as err:
             assert "malformed JSONL" in str(err)
 
-    print("extract_transcript_corrections.py selftest: OK (all 6 detectors, recurs chaining, threshold, fail-closed JSONL, tb-govern Markdown verified)")
+        # Verify YAML escaping for quotes/backslashes in tldr/description
+        special_spec = DetectorSpec(
+            slug="yaml-escape",
+            tldr='Quote "inside" and \\slash',
+            description='Desc with "quotes" and \\backslash',
+            what_i_did="did",
+            what_they_wanted="wanted",
+        )
+        special_md = render_correction_markdown(
+            AggregatedCorrection(spec=special_spec, hits=fmt_agg.hits), "2026-12-01"
+        )
+        assert 'tldr: "Quote \\"inside\\" and \\\\slash"' in special_md
+        assert 'description: "Desc with \\"quotes\\" and \\\\backslash"' in special_md
+
+        # Verify O_NOFOLLOW symlink refusal on --transcript (file + tree) and --out-dir
+        sym_tr = tmp / "sym-transcript.jsonl"
+        sym_tr.symlink_to(tr)
+        try:
+            collect_transcript_files([sym_tr])
+            raise AssertionError("symlink --transcript file must fail closed")
+        except RuntimeError as err:
+            assert "symlink" in str(err)
+
+        tree_with_sym = tmp / "tree-sym"
+        tree_with_sym.mkdir()
+        (tree_with_sym / "linked-sub").symlink_to(conv_dir)
+        try:
+            collect_transcript_files([tree_with_sym])
+            raise AssertionError("symlink directory inside transcript tree must fail closed")
+        except RuntimeError as err:
+            assert "symlink" in str(err)
+
+        real_out = tmp / "real-out"
+        real_out.mkdir()
+        sym_out_dir = tmp / "sym-out"
+        sym_out_dir.symlink_to(real_out)
+        try:
+            _write_atomic_nofollow(sym_out_dir, "draft.md", "hello\n")
+            raise AssertionError("symlink --out-dir must fail closed")
+        except RuntimeError as err:
+            assert "symlink" in str(err)
+
+        sym_target = real_out / "existing-sym.md"
+        sym_target.symlink_to(tr)
+        try:
+            _write_atomic_nofollow(real_out, "existing-sym.md", "hello\n")
+            raise AssertionError("symlink output file must fail closed")
+        except RuntimeError as err:
+            assert "symlink" in str(err)
+
+        written = _write_atomic_nofollow(real_out, "clean.md", special_md)
+        assert written.read_text(encoding="utf-8") == special_md
+
+    print("extract_transcript_corrections.py selftest: OK (all 6 detectors, recurs chaining, threshold, fail-closed JSONL, O_NOFOLLOW symlink refusal, YAML escaping verified)")
     return 0
 
 
@@ -577,12 +786,19 @@ def main() -> int:
 
     written_paths: list[str] = []
     if args.out_dir is not None:
-        args.out_dir.mkdir(parents=True, exist_ok=True)
-        for agg in aggs:
-            filename = f"correction-{args.created_date}-{agg.spec.slug}.md"
-            out_file = args.out_dir / filename
-            out_file.write_text(render_correction_markdown(agg, args.created_date), encoding="utf-8")
-            written_paths.append(str(out_file))
+        try:
+            _ensure_dir_nofollow(args.out_dir)
+            for agg in aggs:
+                filename = f"correction-{args.created_date}-{agg.spec.slug}.md"
+                out_file = _write_atomic_nofollow(
+                    args.out_dir,
+                    filename,
+                    render_correction_markdown(agg, args.created_date),
+                )
+                written_paths.append(str(out_file))
+        except Exception as err:
+            print(f"error: {err}", file=sys.stderr)
+            return 1
 
     summary = {
         "dry_run": args.out_dir is None,

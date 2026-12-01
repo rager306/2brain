@@ -1139,6 +1139,15 @@ impl<W: WorkspaceStore + 'static> App<W> {
         operations: &[Value],
         request_id: Option<&str>,
     ) -> Result<IdempotentOutcome, AppError> {
+        self.batch_mutations_scoped(operations, request_id, false)
+    }
+
+    pub fn batch_mutations_scoped(
+        &self,
+        operations: &[Value],
+        request_id: Option<&str>,
+        scope_to_op_repo: bool,
+    ) -> Result<IdempotentOutcome, AppError> {
         if operations.is_empty() || operations.len() > 64 {
             return Err(AppError::InvalidArguments(
                 "operations must contain 1..=64 items".into(),
@@ -1189,7 +1198,7 @@ impl<W: WorkspaceStore + 'static> App<W> {
         let run = || {
             let mut results = Vec::with_capacity(parsed_ops.len());
             for (idx, (verb, op_args)) in parsed_ops.iter().enumerate() {
-                match self.execute_batch_step(verb, op_args) {
+                match self.execute_batch_step(verb, op_args, scope_to_op_repo) {
                     Ok(res) => results.push(res.payload),
                     Err(e) => {
                         if results.is_empty() {
@@ -1205,14 +1214,51 @@ impl<W: WorkspaceStore + 'static> App<W> {
                     }
                 }
             }
-            Ok(json!({
+            let completed = results.len();
+            let total = parsed_ops.len();
+            let gen_now = self.generation().0;
+            let mut payload = json!({
                 "batch": {
-                    "completed": results.len(),
-                    "total": parsed_ops.len(),
+                    "completed": completed,
+                    "total": total,
                     "results": results,
-                    "generation": self.generation().0,
+                    "generation": gen_now,
                 }
-            }))
+            });
+            // B3 / Rule #17: keep durable ADR-0009 batch outcomes safely below the 64 KiB journal
+            // frame limit by stripping per-step `post_write_diagnostics` arrays first (preserving
+            // counts + `truncated: true`), and falling back to summary-only if still > 48 KiB.
+            if request_id.is_some()
+                && serde_json::to_vec(&payload).map_or(usize::MAX, |v| v.len())
+                    > crate::MAX_DURABLE_RESPONSE_BYTES
+            {
+                if let Some(arr) = payload
+                    .get_mut("batch")
+                    .and_then(|b| b.get_mut("results"))
+                    .and_then(Value::as_array_mut)
+                {
+                    for step_val in arr.iter_mut() {
+                        if let Some(obj) = step_val.as_object_mut()
+                            && obj.remove("post_write_diagnostics").is_some()
+                        {
+                            obj.insert("post_write_diagnostics_truncated".into(), json!(true));
+                        }
+                    }
+                }
+                if serde_json::to_vec(&payload).map_or(usize::MAX, |v| v.len())
+                    > crate::MAX_DURABLE_RESPONSE_BYTES
+                {
+                    payload = json!({
+                        "batch": {
+                            "completed": completed,
+                            "total": total,
+                            "results_truncated": true,
+                            "generation": gen_now,
+                        }
+                    });
+                }
+            }
+            Ok(payload)
         };
         if let Some(req_id) = request_id {
             let args = json!({ "operations": operations });
@@ -1230,6 +1276,7 @@ impl<W: WorkspaceStore + 'static> App<W> {
         &self,
         verb: &str,
         args: &Map<String, Value>,
+        scope_to_op_repo: bool,
     ) -> Result<IdempotentOutcome, AppError> {
         let opt_str = |k: &str| {
             args.get(k)
@@ -1246,7 +1293,9 @@ impl<W: WorkspaceStore + 'static> App<W> {
                     .get("content")
                     .and_then(Value::as_str)
                     .ok_or_else(|| AppError::InvalidArguments("'content' is required".into()))?;
-                self.create_file(&loc, content, None)
+                // B2: only derive `scope_repo` from trusted `scope_to_op_repo`, never untrusted per-op args.
+                let scope_repo = scope_to_op_repo.then_some(loc.repo.as_str());
+                self.create_file_scoped(&loc, content, None, scope_repo)
             }
             "write_file" => {
                 let loc = self.parse_locator_arg(args)?;
@@ -1255,7 +1304,8 @@ impl<W: WorkspaceStore + 'static> App<W> {
                     .get("content")
                     .and_then(Value::as_str)
                     .ok_or_else(|| AppError::InvalidArguments("'content' is required".into()))?;
-                self.write_file(&loc, expected_hash, content, None)
+                let scope_repo = scope_to_op_repo.then_some(loc.repo.as_str());
+                self.write_file_scoped(&loc, expected_hash, content, None, scope_repo)
             }
             "edit_file" => {
                 let loc = self.parse_locator_arg(args)?;
@@ -1270,7 +1320,8 @@ impl<W: WorkspaceStore + 'static> App<W> {
                     .or_else(|| args.get("new_string"))
                     .and_then(Value::as_str)
                     .ok_or_else(|| AppError::InvalidArguments("'new_str' is required".into()))?;
-                self.edit_file(&loc, expected_hash, old_str, new_str, None)
+                let scope_repo = scope_to_op_repo.then_some(loc.repo.as_str());
+                self.edit_file_scoped(&loc, expected_hash, old_str, new_str, None, scope_repo)
             }
             "delete_file" => {
                 let loc = self.parse_locator_arg(args)?;

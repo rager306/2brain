@@ -146,7 +146,7 @@ pub enum EnrichCommand {
         #[arg(long = "keywords-only")]
         keywords_only: bool,
         /// Path to a paired query suite JSON (`{experiment_id, rollback_ref, min_tasks, min_families, min_utility_gain, max_token_overhead_ratio, tasks: [...]}`).
-        #[arg(long = "suite")]
+        #[arg(long = "suite", visible_alias = "tasks")]
         suite: PathBuf,
         /// Top-k cutoff for retrieval evaluation (default: 5).
         #[arg(long = "top-k", default_value_t = 5)]

@@ -286,6 +286,10 @@ fn schema_lists_all_commands_and_matches_live_json_outputs() {
         &run_json(&["surprising", ws_s, "--json"]),
     );
     assert_matches_schema(
+        &by_cmd["mentions"],
+        &run_json(&["mentions", ws_s, "--json"]),
+    );
+    assert_matches_schema(
         &by_cmd["blast-radius"],
         &run_json(&["blast-radius", ws_s, "alpha.md", "--json"]),
     );
@@ -930,4 +934,122 @@ fn t12_corrupt_outcome_registry_fails_closed_and_context_eval_populates_paired_n
         "expected outcome registry error message: {}",
         String::from_utf8_lossy(&mcp_out.stderr)
     );
+}
+
+#[test]
+fn t10_mentions_cli_end_to_end_and_symmetric_suite_tasks_aliases() {
+    // 1. Symmetric `--suite` / `--tasks` aliases across ALL 4 eval subcommands.
+    let rr = run_json(&["schema", "experiment", "replay-ranker"]);
+    assert!(
+        rr["flags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["long"] == "--tasks"
+                && f["aliases"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|a| a == "--suite")),
+        "replay-ranker --tasks must advertise --suite alias"
+    );
+    for cmd_path in [
+        &["schema", "experiment", "hybrid-eval"][..],
+        &["schema", "experiment", "context-eval"][..],
+        &["schema", "enrich", "evaluate"][..],
+    ] {
+        let s = run_json(cmd_path);
+        assert!(
+            s["flags"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["long"] == "--suite"
+                    && f["aliases"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|a| a == "--tasks")),
+            "{cmd_path:?} --suite must advertise --tasks alias: {s}"
+        );
+    }
+
+    // Verify `2brain schema health --fields` exposes `health_grade.score (number)`.
+    let health_fields = bin()
+        .args(["schema", "health", "--fields"])
+        .output()
+        .unwrap();
+    assert!(health_fields.status.success());
+    let hf_str = String::from_utf8_lossy(&health_fields.stdout);
+    assert!(
+        hf_str.contains("health_grade.score (number)"),
+        "expected health_grade.score (number), got:\n{hf_str}"
+    );
+
+    // 2. End-to-end `2brain mentions <ws> --json` including --repo, --max-df, --min-distance,
+    //    --exclude-prefix, and fail-closed exit 2 on invalid flags.
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    init_git_workspace(&ws);
+    fs::write(
+        ws.join("quantum-router.md"),
+        "---\ndescription: Quantum router design note.\n---\n\n# Quantum Router\n\nRouter spec.\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("observer.md"),
+        "---\ndescription: Observer note mentioning quantum router.\n---\n\n# Observer\n\nObserved quantum router behavior in detail.\n",
+    )
+    .unwrap();
+    fs::create_dir_all(ws.join("custom-skip")).unwrap();
+    fs::write(
+        ws.join("custom-skip/draft.md"),
+        "# Draft\n\nMentions quantum router too.\n",
+    )
+    .unwrap();
+
+    let ws_s = ws.to_str().unwrap();
+    let live = run_json(&[
+        "mentions",
+        ws_s,
+        "--repo",
+        "primary",
+        "--max-df",
+        "10",
+        "--min-distance",
+        "3",
+        "--exclude-prefix",
+        "custom-skip/",
+        "--limit",
+        "10",
+        "--json",
+    ]);
+    let m_schema = run_json(&["schema", "mentions", "--json"]);
+    assert_matches_schema(&m_schema, &live);
+    let um = &live["unlinked_mentions"];
+    assert_eq!(um["schema_version"], "2brain.unlinked-mentions/v1");
+    assert_eq!(um["notes_excluded"], 1);
+    let mentions = um["mentions"].as_array().unwrap();
+    assert_eq!(mentions.len(), 1, "live mentions: {um}");
+    assert_eq!(mentions[0]["matched_phrase"], "quantum router");
+    assert_eq!(mentions[0]["finding"]["validity"], "hypothesis");
+    assert_eq!(mentions[0]["finding"]["cause_label"], "unlinked_mention");
+
+    // Fail-closed exit 2 on invalid flags (--max-df 0, --min-distance 0, --limit 0, empty --exclude-prefix, unknown --repo).
+    for bad_args in [
+        vec!["mentions", ws_s, "--max-df", "0"],
+        vec!["mentions", ws_s, "--min-distance", "0"],
+        vec!["mentions", ws_s, "--limit", "0"],
+        vec!["mentions", ws_s, "--exclude-prefix", "///"],
+        vec!["mentions", ws_s, "--repo", "nonexistent"],
+    ] {
+        let out = bin().args(&bad_args).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {bad_args:?}, got {:?}: stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }

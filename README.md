@@ -75,7 +75,7 @@ Start here when operating or contributing to this repository:
 | [`AGENTS.md`](AGENTS.md) | Repository boundaries, layer rules, build/test tiers, and workflow constraints |
 | [`docs/llms.txt`](docs/llms.txt) | Compact agent reference (`2brain guide llms`) |
 | [`skill/2brain/SKILL.md`](skill/2brain/SKILL.md) | `done-when` workflow checklist and `SEM-02`/`SEM-09` safety rules (`2brain guide`) |
-| `2brain schema [cmd] [--fields]` | Authoritative `2brain.cli-schema/v1` JSON contracts, nested `key_paths`, and clap flags for all 33 JSON CLI commands |
+| `2brain schema [cmd] [--fields]` | Authoritative `2brain.cli-schema/v1` JSON contracts, nested `key_paths`, and clap flags for all 34 JSON CLI commands |
 | `2brain info --json` / `2brain mcp --info` | Live version, build features, and single-source MCP tool counts |
 | [`CODING_STANDARDS.md`](CODING_STANDARDS.md) | Defect classes and structural invariants enforced during code review |
 | [`REVIEW.md`](REVIEW.md) | Adversarial review policy and evidence requirements |
@@ -129,6 +129,7 @@ Compile-time layer boundaries are enforced in CI by [`scripts/check_layer_deps.p
 2brain health /path/to/vault --json
 2brain blast-radius /path/to/vault notes/hub.md --json
 2brain surprising /path/to/vault --json
+2brain mentions /path/to/vault --json
 ```
 
 ### Graph, Claims & Git Evolution

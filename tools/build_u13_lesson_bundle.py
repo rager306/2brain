@@ -582,16 +582,26 @@ def _has_recurring_detector_hit(records: list[dict[str, object]]) -> bool:
             or "exited with code 101" in text
             or "target not found" in text
             or "target string not found" in text
+            or "could not find target" in text
+            or "not found in file" in text
             or "keyerror:" in text
+            or "jq: error" in text
+            or "cannot index" in text
+            or "null mismatch" in text
             or "unexpected argument" in text
         )
         if "cargo fmt" in text or "rustfmt" in text:
             last_fmt_step = step_idx
         if (
             is_err
-            and ("target not found" in text or "target string not found" in text)
+            and (
+                "target not found" in text
+                or "target string not found" in text
+                or "could not find target" in text
+                or "not found in file" in text
+            )
             and last_fmt_step is not None
-            and 0 < step_idx - last_fmt_step <= 4
+            and 0 <= step_idx - last_fmt_step <= 5
         ):
             return True
         if is_err and ("cargo clippy" in text or "just gate" in text):
@@ -600,7 +610,13 @@ def _has_recurring_detector_hit(records: list[dict[str, object]]) -> bool:
                 return True
         else:
             consecutive_clippy = 0
-        if "keyerror:" in text or "unexpected argument" in text:
+        if (
+            "keyerror:" in text
+            or "jq: error" in text
+            or "cannot index" in text
+            or "null mismatch" in text
+            or "unexpected argument" in text
+        ):
             return True
         if "blocking waiting for file lock on build directory" in text:
             return True

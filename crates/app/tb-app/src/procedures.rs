@@ -506,7 +506,9 @@ impl<W: WorkspaceStore + 'static> App<W> {
                     request_id,
                 } => Locator::new(repo, path)
                     .map_err(|e| AppError::InvalidArguments(e.to_string()))
-                    .and_then(|loc| self.create_file(&loc, content, request_id.as_deref())),
+                    .and_then(|loc| {
+                        self.create_file_scoped(&loc, content, request_id.as_deref(), scope_repo)
+                    }),
                 ProcedureStep::WriteFile {
                     repo,
                     path,
@@ -516,7 +518,13 @@ impl<W: WorkspaceStore + 'static> App<W> {
                 } => Locator::new(repo, path)
                     .map_err(|e| AppError::InvalidArguments(e.to_string()))
                     .and_then(|loc| {
-                        self.write_file(&loc, expected_hash, content, request_id.as_deref())
+                        self.write_file_scoped(
+                            &loc,
+                            expected_hash,
+                            content,
+                            request_id.as_deref(),
+                            scope_repo,
+                        )
                     }),
                 ProcedureStep::EditFile {
                     repo,
@@ -528,7 +536,14 @@ impl<W: WorkspaceStore + 'static> App<W> {
                 } => Locator::new(repo, path)
                     .map_err(|e| AppError::InvalidArguments(e.to_string()))
                     .and_then(|loc| {
-                        self.edit_file(&loc, expected_hash, old_str, new_str, request_id.as_deref())
+                        self.edit_file_scoped(
+                            &loc,
+                            expected_hash,
+                            old_str,
+                            new_str,
+                            request_id.as_deref(),
+                            scope_repo,
+                        )
                     }),
             };
             match res {
@@ -536,7 +551,7 @@ impl<W: WorkspaceStore + 'static> App<W> {
                     let commit = outcome
                         .payload
                         .as_object()
-                        .and_then(|m| m.values().next())
+                        .and_then(|m| m.get(op))
                         .and_then(|v| v.get("commit"))
                         .and_then(serde_json::Value::as_str)
                         .map(str::to_owned);
@@ -1431,6 +1446,211 @@ mod tests {
         assert_eq!(
             rec_oracle.postconditions[1].detail,
             "unresolved link target 'truly-missing'"
+        );
+    }
+
+    #[test]
+    fn b1_procedure_write_file_preserves_commit_with_reload_and_honors_scope_repo() {
+        use std::sync::Arc;
+        struct ReloadWriteStore {
+            files: Mutex<BTreeMap<Locator, Vec<u8>>>,
+        }
+        impl WorkspaceStore for ReloadWriteStore {
+            fn read_exact(
+                &self,
+                locator: &Locator,
+            ) -> Result<(Vec<u8>, EvidenceReceipt), StoreError> {
+                let map = self.files.lock().unwrap();
+                let bytes = map
+                    .get(locator)
+                    .cloned()
+                    .ok_or_else(|| StoreError::NotFound(locator.path.clone()))?;
+                let rec = EvidenceReceipt {
+                    locator: locator.clone(),
+                    sha256: RevisionDigest::of_bytes(&bytes),
+                    write_guard: WriteGuardHash::of_bytes(&bytes),
+                    total_bytes: bytes.len(),
+                    byte_start: 0,
+                    byte_end: bytes.len(),
+                    truncated: false,
+                    generation: Generation(1),
+                };
+                Ok((bytes, rec))
+            }
+            fn commit_verified(
+                &self,
+                _intent: WriteIntent<CasVerified>,
+            ) -> Result<String, StoreError> {
+                Ok("c-verified".into())
+            }
+            fn reload_snapshot(
+                &self,
+                next_generation: Generation,
+            ) -> Result<Option<VaultSnapshot>, StoreError> {
+                let mut snap = VaultSnapshot::empty();
+                snap.generation = next_generation;
+                for repo in ["public", "revoked"] {
+                    snap.members.insert(
+                        repo.to_owned(),
+                        crate::MemberMeta {
+                            repo: repo.to_owned(),
+                            root: format!("/{repo}"),
+                            role: "own".to_owned(),
+                            deps: Vec::new(),
+                        },
+                    );
+                }
+                let map = self.files.lock().unwrap();
+                for (loc, bytes) in map.iter() {
+                    let raw = String::from_utf8_lossy(bytes).into_owned();
+                    let doc = tb_syntax::parse_document(bytes).unwrap();
+                    let stem = crate::file_stem(&loc.path).to_owned();
+                    snap.path_index
+                        .insert((loc.repo.clone(), loc.path.clone()), loc.clone());
+                    snap.stem_index
+                        .entry((loc.repo.clone(), stem))
+                        .or_default()
+                        .push(loc.clone());
+                    let sha = RevisionDigest::of_bytes(bytes);
+                    snap.files.insert(
+                        loc.clone(),
+                        crate::IndexedFile {
+                            locator: loc.clone(),
+                            sha256: sha,
+                            short_hash: sha.to_hex()[..8].to_owned(),
+                            size_bytes: bytes.len(),
+                            raw_text: raw,
+                            doc,
+                            description: None,
+                            declared_type: None,
+                        },
+                    );
+                }
+                Ok(Some(snap))
+            }
+            fn write_file_cas(
+                &self,
+                locator: &Locator,
+                _expected_hash: &str,
+                content: &str,
+                _commit_message: &str,
+            ) -> Result<MutationReceipt, StoreError> {
+                self.files
+                    .lock()
+                    .unwrap()
+                    .insert(locator.clone(), content.as_bytes().to_vec());
+                let sha = RevisionDigest::of_bytes(content.as_bytes()).to_hex();
+                Ok(MutationReceipt {
+                    repo: locator.repo.clone(),
+                    path: locator.path.clone(),
+                    hash: sha[..8].to_owned(),
+                    sha256: sha,
+                    commit: Some("commit-write-file-123".to_owned()),
+                })
+            }
+        }
+
+        struct CaptureSession {
+            captured: Arc<Mutex<Option<serde_json::Value>>>,
+        }
+        impl crate::OutcomeSession for CaptureSession {
+            fn record_executing(&mut self) -> Result<(), AppError> {
+                Ok(())
+            }
+            fn finish_committed(
+                self: Box<Self>,
+                response_payload: &serde_json::Value,
+            ) -> Result<(), AppError> {
+                *self.captured.lock().unwrap() = Some(response_payload.clone());
+                Ok(())
+            }
+            fn finish_rejected(self: Box<Self>, _reason: &str) -> Result<(), AppError> {
+                Ok(())
+            }
+        }
+        struct CaptureOutcomePort(Arc<Mutex<Option<serde_json::Value>>>);
+        impl crate::OutcomePort for CaptureOutcomePort {
+            fn observe(&self, request_id: &str) -> Result<crate::OutcomeObservation, AppError> {
+                Ok(crate::OutcomeObservation {
+                    enabled: true,
+                    present: false,
+                    request_id: request_id.to_owned(),
+                    state: "absent".to_owned(),
+                    replay: "absent".to_owned(),
+                })
+            }
+            fn begin_mutation(
+                &self,
+                _request_id: &str,
+                _verb: &str,
+                _workspace: &str,
+                _arguments: &serde_json::Value,
+                _preconditions: &serde_json::Value,
+            ) -> Result<crate::OutcomeBegin, AppError> {
+                Ok(crate::OutcomeBegin::Reserved(Box::new(CaptureSession {
+                    captured: Arc::clone(&self.0),
+                })))
+            }
+        }
+
+        let mut init_files = BTreeMap::new();
+        let target_loc = Locator::new("public", "notes/target.md").unwrap();
+        init_files.insert(target_loc.clone(), b"# Target\n\nOld.\n".to_vec());
+        init_files.insert(
+            Locator::new("revoked", "secret.md").unwrap(),
+            b"# Secret\n".to_vec(),
+        );
+        let store = ReloadWriteStore {
+            files: Mutex::new(init_files),
+        };
+        let snap0 = store.reload_snapshot(Generation(0)).unwrap().unwrap();
+        let captured = Arc::new(Mutex::new(None));
+        let app = App::with_outcomes(
+            store,
+            snap0,
+            Arc::new(CaptureOutcomePort(Arc::clone(&captured))),
+        );
+
+        let spec = ProcedureSpec {
+            schema_version: PROCEDURE_SCHEMA_VERSION.to_owned(),
+            id: "proc-write-commit".to_owned(),
+            title: "WriteFile preserves commit with post_write_diagnostics".to_owned(),
+            required_grants: vec!["mutations".to_owned()],
+            dry_run: false,
+            steps: vec![ProcedureStep::WriteFile {
+                repo: "public".to_owned(),
+                path: "notes/target.md".to_owned(),
+                expected_hash: "00000000".to_owned(),
+                content: "# Target\n\nUpdated with [[missing::revoked]].\n".to_owned(),
+                request_id: Some("11111111111111111111111111111111".to_owned()),
+            }],
+            postconditions: vec![Postcondition::FileExists {
+                repo: "public".to_owned(),
+                path: "notes/target.md".to_owned(),
+            }],
+        };
+
+        let receipt = app
+            .run_procedure_scoped(&spec, &["mutations"], Some("public"))
+            .unwrap();
+        assert_eq!(receipt.operation_outcome, "committed");
+        assert!(receipt.verified_success);
+        // B1: `"post_write_diagnostics" < "write_file"` in BTreeMap order, so `.values().next()`
+        // previously returned `None` for commit! Explicit `m.get(op)` MUST preserve `commit`.
+        assert_eq!(
+            receipt.steps[0].commit.as_deref(),
+            Some("commit-write-file-123")
+        );
+        // B1: `write_file_scoped(..., Some("public"))` skipped probing `[[missing::revoked]]`.
+        let payload = captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("outcome payload captured");
+        assert_eq!(payload["post_write_diagnostics"], serde_json::json!([]));
+        assert_eq!(
+            payload["post_write_diagnostics_total"],
+            serde_json::json!(0)
         );
     }
 }

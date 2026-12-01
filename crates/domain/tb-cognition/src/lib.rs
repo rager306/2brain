@@ -32,6 +32,7 @@ pub mod experience;
 pub mod experiment;
 pub mod health;
 pub mod investigation;
+pub mod mentions;
 pub mod replay;
 pub mod surprising;
 
@@ -103,6 +104,14 @@ pub use experiment::{
 pub use investigation::{
     CandidateRoute, ControllerDecision, InvestigationAttempt, InvestigationBudget,
     InvestigationSession, TerminationReason, route_fingerprint,
+};
+pub use mentions::{
+    DEFAULT_MAX_DF, DEFAULT_MENTION_EXCLUDE_PREFIXES, DEFAULT_MIN_GRAPH_DISTANCE,
+    MAX_MATCHES_PER_NOTE, MAX_PHRASE_TOKENS, MAX_PHRASES_PER_TARGET, MAX_TRIE_NODES,
+    MENTIONS_SCHEMA_VERSION, MIN_NON_STOPWORD_TOKENS, MIN_PHRASE_TOKENS, MentionNote,
+    UnlinkedMention, UnlinkedMentionConfig, UnlinkedMentionReport, detect_unlinked_mentions,
+    is_excluded_mention_path, normalize_mention_exclude_prefix,
+    shortest_undirected_distance_scoped,
 };
 
 /// One node's Brandes centrality and conceptual gateway metrics.

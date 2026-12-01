@@ -1,6 +1,6 @@
 # ADR-0011: Syntax-Masked Token Matching & Graded Synthesis of FlashText Patterns
 
-- **Status:** Implemented in `v0.6.9` (Adopt slices shipped in Wave 35B; Trial spikes evaluated independently)
+- **Status:** Adopt slices shipped in `v0.6.9` (Wave 35B); Trial Spike 2 (offline hypothesis-only unlinked-mention detector) **Graduated in `v0.7.0` (Wave 36B)** with all 3 mandatory invariants enforced
 - **Date:** 2026-12-01
 - **Scope:** `crates/domain/tb-syntax`, `crates/domain/tb-search`, `crates/app/tb-app`, `crates/domain/tb-cognition`
 
@@ -23,7 +23,7 @@ Apply a **graded, slice-by-slice synthesis** instead of a monolithic automaton:
 2. **Trial (Wave 35C — offline / G5-gated only):**
    - Multi-word vault-concept extraction via a pure-Rust `TokenTrie` over `tb_syntax::TokenSpan` in offline `2brain enrich`, promoted ONLY if paired G5 evaluation passes across `v1`/`v2`/`v3` with `0` critical regressions.
    - Clause-scoped `SEM-48` negation window in `tb-search::negation`, promoted ONLY if concrete `tb_context`/hybrid fixtures prove whole-doc false-positive polarity blocking.
-   - Offline unlinked-mention detector reusing `GapFinding { validity: "hypothesis" }` + `R12` negative memory, promoted ONLY if a read-only spike demonstrates material non-overlap with `U7` (`tb_detect_gaps`).
+   - Offline unlinked-mention detector reusing `GapFinding { validity: "hypothesis" }` + `R12` negative memory — **Graduated in `v0.7.0` (Wave 36B)** as pure-domain `crates/domain/tb-cognition/src/mentions.rs` (`2brain mentions` + opt-in `tb_detect_gaps(include_mentions=true)`), enforcing all 3 mandatory invariants below (`RepoMask`-before-longest-match, bounded `TokenTrie` `MAX_TRIE_NODES = 65_536` / `MAX_MATCHES_PER_NOTE = 32` / `0` I/O / Miri-clean, and `C4` anti-hub-collapse `max_df` + `min_graph_distance = 3`).
 3. **Hold:**
    - Live `ConceptAutomaton` / Shadow Mention Graph inside `VaultSnapshot` and `SpeculativeOverlay` (revisit only above ~5,000–10,000 notes or if `U7` proves insufficient in production).
    - Adding `aho-corasick` to `Cargo.toml` (byte-oriented; lacks Unicode word boundaries; unnecessary at current dictionary scale).

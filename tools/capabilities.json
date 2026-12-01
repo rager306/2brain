@@ -119,6 +119,7 @@
         "Uses labelled utf8_bytes_div_4 (exact=false) token estimator and marks full_task=unavailable; exact LLM tokenizer accounting and downstream provider egress hooks belong to the host."
       ],
       "paths": [
+        "crates/app/tb-app/src/lib.rs",
         "crates/adapters/tb-mcp/src/catalog.rs",
         "crates/adapters/tb-mcp/src/facade.rs",
         "crates/adapters/tb-mcp/src/schemas.rs",
@@ -133,6 +134,11 @@
         "adr0010_tools_mode_default_full_repaired_concise_and_annotations_reflection",
         "adr0010_self_healing_validation_visible_hints_and_diagnostics_severity_filter",
         "ipc_invalid_arguments_decodes_without_io_error_prefix",
+        "t1_t2_post_write_diagnostics_bounded_sorted_scoped_and_adr0009_replay_identical",
+        "t3_ipc_roundtrip_preserves_post_write_diagnostics_and_target_not_found",
+        "t4_classify_exact_target_not_found_and_prior_read_receipt_hints",
+        "t2_t4_t5_t9_wave36_mcp_mutations_hints_and_mentions_surface",
+        "t10_mentions_cli_end_to_end_and_symmetric_suite_tasks_aliases",
         "SEM-09",
         "AE24"
       ]
@@ -196,15 +202,21 @@
         "enabled": false
       },
       "limits": [
-        "CLI '2brain analyze|fragility|diff' is always available, while MCP cognitive analytics (tb_analyze_topology, tb_detect_gaps, tb_orient) remain opt-in behind '--allow-cognitive'. Structural gaps are labelled as hypothesis findings (not_checked includes task_relevance/answerability/source_dependence)."
+        "CLI '2brain analyze|fragility|diff|mentions' is always available, while MCP cognitive analytics (tb_analyze_topology, tb_detect_gaps including opt-in include_mentions=true, tb_orient) remain opt-in behind '--allow-cognitive'. Both dual-layer structural gaps and offline unlinked mentions ('2brain mentions' / 'tb_detect_gaps(include_mentions=true)') are labelled strictly as hypothesis findings (never auto-rewriting prose; not_checked includes task_relevance/answerability/source_dependence/homonym_disambiguation)."
       ],
       "paths": [
         "crates/domain/tb-cognition/src/lib.rs",
-        "crates/domain/tb-cognition/src/evolution.rs"
+        "crates/domain/tb-cognition/src/evolution.rs",
+        "crates/domain/tb-cognition/src/mentions.rs"
       ],
       "tests": [
         "planted_barbell_identifies_bridge_gateway_communities_and_peel",
         "dual_layer_gap_detector_finds_disconnected_lexical_twins_and_respects_negative_memory",
+        "t6_syntax_masked_en_ru_greedy_longest_match_and_caps",
+        "t7_anti_hub_collapse_and_rule18_repo_mask_before_longest_match",
+        "t8_r12_negative_memory_suppression_and_reopening",
+        "t9_detect_gaps_include_mentions_opt_in_and_default_bit_identical",
+        "t10_mentions_cli_end_to_end_and_symmetric_suite_tasks_aliases",
         "AE07-26"
       ]
     },

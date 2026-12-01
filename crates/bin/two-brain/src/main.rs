@@ -189,6 +189,32 @@ enum Command {
         #[arg(long = "json")]
         json: bool,
     },
+    /// Detect offline hypothesis-only unlinked prose mentions (`2brain.unlinked-mentions/v1`, ADR-0011).
+    Mentions {
+        /// Path to the workspace directory.
+        path: PathBuf,
+        /// Optional repository slug to scope dictionary, scan, DF, and graph distance (Rule #18 isolation).
+        #[arg(long = "repo")]
+        repo: Option<String>,
+        /// Maximum document frequency before C4 anti-hub-collapse rejection (default: 10).
+        #[arg(long = "max-df", default_value_t = tb_cognition::DEFAULT_MAX_DF)]
+        max_df: usize,
+        /// Minimum undirected graph distance between mentioning and target notes (default: 3; excludes d=1 and d=2).
+        #[arg(long = "min-distance", default_value_t = tb_cognition::DEFAULT_MIN_GRAPH_DISTANCE)]
+        min_distance: usize,
+        /// Exclude note paths matching this segment prefix (repeatable; defaults to `templates/` and `ops/sessions/` unless `--include-defaults`).
+        #[arg(long = "exclude-prefix", value_name = "PREFIX")]
+        exclude_prefix: Vec<String>,
+        /// Include default excluded prefixes (`templates/`, `ops/sessions/`).
+        #[arg(long = "include-defaults")]
+        include_defaults: bool,
+        /// Maximum unlinked mentions to return (default: 20).
+        #[arg(long = "limit", default_value_t = 20)]
+        limit: usize,
+        /// Emit machine-readable JSON output (`2brain.unlinked-mentions/v1`).
+        #[arg(long = "json")]
+        json: bool,
+    },
     /// Compute reverse-reachability Epistemic Blast Radius for mutating/renaming/deleting a note.
     BlastRadius {
         /// Path to the workspace directory.
@@ -683,7 +709,7 @@ enum ExperimentCommand {
         /// Path to the workspace directory.
         workspace: PathBuf,
         /// Path to a paired query suite JSON (`tasks` with `expected_paths` and `forbidden_top1_paths` for SEM-48).
-        #[arg(long = "suite")]
+        #[arg(long = "suite", visible_alias = "tasks")]
         suite: PathBuf,
         /// Optional JSON static embedding table (`{dim, vectors: {token: [f32; dim]}}`); defaults to deterministic subword projection.
         #[arg(long = "model-vectors")]
@@ -734,7 +760,7 @@ enum ExperimentCommand {
         /// Path to the workspace directory.
         workspace: PathBuf,
         /// Path to a paired query suite JSON (`tasks` with `expected_paths` and `forbidden_top1_paths`).
-        #[arg(long = "suite")]
+        #[arg(long = "suite", visible_alias = "tasks")]
         suite: PathBuf,
         /// Maximum notes per context pack.
         #[arg(long = "max-notes", default_value_t = 6)]
@@ -765,7 +791,7 @@ enum ExperimentCommand {
         /// Path to the workspace directory.
         workspace: PathBuf,
         /// Path to a holdout/feedback task suite JSON (`EvalSuite` format).
-        #[arg(long = "tasks", alias = "suite")]
+        #[arg(long = "tasks", visible_alias = "suite")]
         tasks: PathBuf,
         /// Optional JSON file overriding candidate BM25 field weights (`{body, description, keywords, search_questions, title}`).
         #[arg(long = "candidate-weights")]
@@ -774,7 +800,7 @@ enum ExperimentCommand {
         #[arg(long = "candidate-freshness")]
         candidate_freshness: Option<PathBuf>,
         /// Optional YAML or JSON file overriding candidate declarative synonym groups (`[[term, ...]]`, `{synonyms: [...]}`, or `{search: {synonyms: [...]}}`).
-        #[arg(long = "candidate-synonyms", alias = "synonyms")]
+        #[arg(long = "candidate-synonyms", visible_alias = "synonyms")]
         candidate_synonyms: Option<PathBuf>,
         /// Optional candidate synonym match weight in `(0.0, 1.0]` (default: workspace or `0.45`).
         #[arg(long = "candidate-synonym-weight")]
@@ -951,6 +977,25 @@ fn main() {
             limit,
             json,
         } => run_surprising(&path, repo.as_deref(), limit, json),
+        Command::Mentions {
+            path,
+            repo,
+            max_df,
+            min_distance,
+            exclude_prefix,
+            include_defaults,
+            limit,
+            json,
+        } => run_mentions(
+            &path,
+            repo.as_deref(),
+            max_df,
+            min_distance,
+            &exclude_prefix,
+            include_defaults,
+            limit,
+            json,
+        ),
         Command::BlastRadius {
             path,
             target_path,
@@ -1625,6 +1670,133 @@ fn run_surprising(path: &std::path::Path, repo: Option<&str>, limit: usize, json
                 conn.explanation,
             ),
         }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CLI handler mirrors 2brain mentions flags directly"
+)]
+fn run_mentions(
+    path: &std::path::Path,
+    repo: Option<&str>,
+    max_df: usize,
+    min_distance: usize,
+    exclude_prefix: &[String],
+    include_defaults: bool,
+    limit: usize,
+    json_out: bool,
+) {
+    if max_df < 1 {
+        eprintln!("error: --max-df must be >= 1");
+        std::process::exit(2);
+    }
+    if min_distance < 1 {
+        eprintln!("error: --min-distance must be >= 1");
+        std::process::exit(2);
+    }
+    if limit < 1 {
+        eprintln!("error: --limit must be >= 1");
+        std::process::exit(2);
+    }
+    let mut excludes = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    if !include_defaults {
+        for &def in tb_cognition::DEFAULT_MENTION_EXCLUDE_PREFIXES {
+            if let Some(norm) = tb_cognition::normalize_mention_exclude_prefix(def)
+                && seen.insert(norm.clone())
+            {
+                excludes.push(norm);
+            }
+        }
+    }
+    for raw in exclude_prefix {
+        let Some(norm) = tb_cognition::normalize_mention_exclude_prefix(raw) else {
+            eprintln!(
+                "error: invalid --exclude-prefix '{raw}': must contain at least one path segment"
+            );
+            std::process::exit(2);
+        };
+        if seen.insert(norm.clone()) {
+            excludes.push(norm);
+        }
+    }
+
+    let started = Instant::now();
+    let (store, snap) = match tb_fs_git::load_snapshot(path) {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!("error loading workspace: {err}");
+            std::process::exit(1);
+        }
+    };
+    if let Some(r) = repo
+        && !snap.members.contains_key(r)
+    {
+        eprintln!("error: unknown --repo '{r}'");
+        std::process::exit(2);
+    }
+    let app = App::new(store, snap);
+    let cfg = tb_cognition::UnlinkedMentionConfig {
+        repo_filter: repo.map(str::to_owned),
+        max_df,
+        min_graph_distance: min_distance,
+        limit: limit.clamp(1, 500),
+        exclude_prefixes: excludes,
+    };
+    let (report, _) =
+        match app.detect_unlinked_mentions_report(&cfg, &std::collections::HashSet::new()) {
+            Ok(pair) => pair,
+            Err(err) => {
+                eprintln!("error detecting unlinked mentions: {err}");
+                std::process::exit(1);
+            }
+        };
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "unlinked_mentions": report,
+                "elapsed_ms": elapsed_ms,
+            }))
+            .expect("json serialization")
+        );
+        return;
+    }
+    println!(
+        "2brain mentions: {} hypothesis mention(s) (scanned={} excluded={} phrases={} trie_nodes={} filtered_df={} filtered_dist={} suppressed={} reopened={} {:.1} ms)",
+        report.mentions.len(),
+        report.notes_scanned,
+        report.notes_excluded,
+        report.dictionary_phrases,
+        report.trie_nodes,
+        report.filtered_by_max_df,
+        report.filtered_by_graph_distance,
+        report.suppressed_by_negative_memory,
+        report.reopened_questions,
+        elapsed_ms
+    );
+    for (idx, m) in report.mentions.iter().enumerate() {
+        let dist_label = m
+            .graph_distance
+            .map_or_else(|| "disconnected".to_owned(), |d| format!("d={d}"));
+        let reopened_tag = if m.reopened { " [reopened]" } else { "" };
+        println!(
+            "  {:>2}. [{:.3}] {}::{} -> {}::{}  phrase='{}' (occ={} df={} {} q={}){}",
+            idx + 1,
+            m.score,
+            m.from.repo,
+            m.from.path,
+            m.to.repo,
+            m.to.path,
+            m.matched_phrase,
+            m.occurrence_count,
+            m.phrase_df,
+            dist_label,
+            m.question_id,
+            reopened_tag,
+        );
     }
 }
 

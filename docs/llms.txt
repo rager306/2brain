@@ -4,10 +4,10 @@
 
 ## Quick Orientation & Diagnostics
 - `2brain info --json` / `2brain mcp --info` — live version, build features, and single-source MCP tool catalog counts (`38` RO / `54` core + `15` cognitive + `1` ingest + `5` workflows).
-- `2brain schema [command] [--json | --fields]` — declarative `2brain.cli-schema/v1` introspection of exact top-level keys, complete nested `key_paths`, clap-derived `flags`/`positionals`, compact `--fields` output, and `jq` selectors for all 33 JSON-capable CLI commands.
+- `2brain schema [command] [--json | --fields]` — declarative `2brain.cli-schema/v1` introspection of exact top-level keys, complete nested `key_paths`, clap-derived `flags`/`positionals`, compact `--fields` output, and `jq` selectors for all 34 JSON-capable CLI commands.
 - `2brain wakeup <workspace> [--repo <slug>] [--max-tokens 500] [--json]` — deterministic ~500-token digest (scale, active `tb-govern` `correction.open` / `finding.open` when non-empty, fast top communities, hubs, diagnostics; MCP: `tb_wakeup`, repo-isolated under `--policy`).
 - `2brain doctor <workspace> [--only <cat|id>] [--fix] [--dry-run] [--strict] [--json]` — DAG diagnostics across host (including `env/stale-worktrees`), journals, config, schema, 6-class broken links, anchors, content, graph health, and `governance/open-work` (MCP: `tb_doctor`).
-- `2brain health <workspace> [--json]` (`tb_health_grade`), `2brain blast-radius <workspace> <path> [--json]` (`tb_blast_radius`), `2brain surprising <workspace> [--json]` (`tb_surprising_connections`).
+- `2brain health <workspace> [--json]` (`tb_health_grade`, field `health_grade.score`), `2brain blast-radius <workspace> <path> [--json]` (`tb_blast_radius`), `2brain surprising <workspace> [--json]` (`tb_surprising_connections`), `2brain mentions <workspace> [--json]` (offline hypothesis-only unlinked prose mentions, `ADR-0011`, also opt-in via `tb_detect_gaps(include_mentions=true)`).
 - `2brain check <workspace> [--audit-descriptions] [--json]` — read-only parse, schema, graph, and description audit.
 - `2brain guide [topic]` — offline agent guides (`overview`, `llms`, `search`, `mutate`, `doctor`, `enrich`, `ingest`, `workflows`, `eval`).
 
@@ -20,7 +20,7 @@
 - Optional `--features hybrid-rerank`: pure-domain flat-slab F16 static embedding reranker & opt-in first-stage semantic recall (`--hybrid-model` auto-detecting streaming binary `.tbvec` `TBVEC\x00\x01` or legacy JSON, plus `--semantic-recall` / `--recall-top-k` / `--recall-min-cos` / `--rrf-k` RRF fusion) with Rule #18 repo scoping, `SEM-48` negation polarity guard, 30m idle-TTL sweeper, and hard RAM cap.
 
 ## Safe Mutations (Fail-Closed)
-- Always call `tb_content` with no truncation (`truncated == false`) before calling mutating tools (`tb_edit_file`, `tb_write_file`, `tb_delete_file`, `tb_rename`, `tb_batch`).
+- Always call `tb_content` with no truncation (`truncated == false`) before calling mutating tools (`tb_edit_file`, `tb_write_file`, `tb_delete_file`, `tb_rename`, `tb_batch`); on stateful stdio you may omit `read_receipt` after fresh `tb_content`, or pass the exact unmodified `read_receipt` in stateless MCP 2.0. `tb_create_file`/`tb_write_file`/`tb_edit_file` return bounded `post_write_diagnostics` from the reloaded snapshot with zero extra disk scans.
 - Preview high-impact changes with `tb_preview_mutation`; under `--require-risk-ack`, pass the short-lived HMAC `risk_ack_token` to destructive high fan-in operations (`tb_delete_file`, `tb_rename`, `tb_rename_type`).
 - Mutations require `--allow-mutations`, CAS SHA-256 match, and optional `--policy` + `--audit-log` (hash-chained JSONL).
 - `2brain backup <ws> --out <dir>` / `2brain restore <backup> --to <dir>` provide SHA-256 verified, symlink-safe snapshots.

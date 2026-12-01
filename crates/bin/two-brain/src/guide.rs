@@ -22,7 +22,7 @@ const TOPIC_MUTATE: &str = r#"# 2brain Guide: Fail-Closed Mutations (SEM-02) & R
 
 1. Read the target note completely with `tb_content` (`truncated == false`) to obtain `hash` (`sha256`) and stateless `read_receipt`.
 2. Preview destructive or high fan-in edits with `tb_preview_mutation` (`tb_blast_radius` shows impact); under `--require-risk-ack`, pass the returned `risk_ack_token` to `tb_delete_file`, `tb_rename`, or `tb_rename_type`.
-3. Pass `expected_hash` and `read_receipt` to `tb_edit_file`, `tb_write_file`, `tb_delete_file`, `tb_rename`, or `tb_batch`.
+3. Pass `expected_hash` (and verbatim `read_receipt` in stateless MCP 2.0; on stateful stdio you may omit `read_receipt` after a fresh whole `tb_content`) to `tb_edit_file`, `tb_write_file`, `tb_delete_file`, `tb_rename`, or `tb_batch`. `tb_create_file`/`tb_write_file`/`tb_edit_file` return bounded `post_write_diagnostics` directly from the reloaded snapshot.
 4. Mutations are refused by default unless the MCP server was launched with `--allow-mutations`.
 5. Read-only `dependency` members in `workspace.yaml` are always refused for writes and ingest.
 6. After editing, run `2brain doctor <workspace> --strict --json` (and `2brain health <workspace> --json`) — done-when: `0` errors, `0` warnings, clean `governance/open-work`.
@@ -35,8 +35,8 @@ const TOPIC_DOCTOR: &str = r#"# 2brain Guide: Doctor Diagnostics, Health & Gover
 - Scope to specific categories via `--only` (`env`, `journals`, `config`, `schema`, `links`, `content`, `graph`, `governance`) or exact check IDs (e.g. `env/stale-worktrees`, `governance/open-work`).
 - Preview or apply SpeculativeOverlay-verified Tier 1 Safe fixes (deterministic Git renames, case/folder drift, stale daemon sockets, recoverable outcome journals):
   `2brain doctor <workspace> --fix --dry-run --json` then `2brain doctor <workspace> --fix`.
-- Inspect multi-axis vault health grade, blast radius, and surprising cross-community bridges:
-  `2brain health <workspace> --json` (`tb_health_grade`), `2brain blast-radius <workspace> <path> --json` (`tb_blast_radius`), `2brain surprising <workspace> --json` (`tb_surprising_connections`).
+- Inspect multi-axis vault health grade, blast radius, surprising bridges, and offline hypothesis-only unlinked prose mentions (`ADR-0011`):
+  `2brain health <workspace> --json` (`tb_health_grade`, `health_grade.score`), `2brain blast-radius <workspace> <path> --json` (`tb_blast_radius`), `2brain surprising <workspace> --json` (`tb_surprising_connections`), `2brain mentions <workspace> --json` (or `tb_detect_gaps(include_mentions=true)`).
 - `env/stale-worktrees` flags prunable, missing, or leftover `/tmp` linked Git worktrees read-only; `governance/open-work` flags open `finding.open` and `correction.open` notes (with `recurs` recurrence counts), blocked tasks, and `ERROR` on unresolved `pending_operations`.
 "#;
 
