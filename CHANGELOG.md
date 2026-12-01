@@ -2,6 +2,25 @@
 
 All notable changes to `2brain` (clean-room MIT single-binary typed knowledge graph and MCP 2.0 server) are documented in this file.
 
+## [v0.6.8] - 2026-12-01
+
+### Highlights
+- **Waves 33B + 34A & 13-Crate Debt Fixes — Configurable 5th BM25 Field `title`, Zero-Weight Posting Gate, Single-Pass `run_check`, U13 Operational Tooling (`tools/build_u13_lesson_bundle.py`), and Adapter/CLI Hardening (`tb-search`, `tb-cognition`, `tb-app`, `tb-fs-git`, `tb-ipc`, `tb-skills`, `tb-mcp`, `two-brain`, `tools/`):**
+  - **Configurable 5th BM25 Field `title` (Filename Stem) & Zero-Weight Posting Gate (`tb-search`, `tb-fs-git`, `tb-app`, `tb-cognition`, `two-brain`):**
+    - Upgraded `SearchIndex` from `Bm25Index<4>` to `Bm25Index<5>` adding opt-in filename stem field `title` (`SearchWeights.title: f64`, `DEFAULT_TITLE_WEIGHT = 0.0` via `#[serde(default = "default_title_weight")]`) populated from `file_stem(&locator.path)` strictly when `weights.title > 0.0` (preserving bit-identical baseline DF/IDF and scores when unconfigured, keeping 0-byte stub notes excluded via the 4-content-field guard, and applying Rule #23 `non_empty_docs[4]` length normalization, EN+RU stemming, declarative synonyms, `SEM-09` exact safety, Rule #18 `DocMask` isolation, and bit-exact incremental upsert/remove/compaction parity).
+    - Added defense-in-depth zero-weight posting gates in `Bm25Index::score_term_into` (`score <= 0.0`), `Bm25Index::exact` (per-term `term_score <= 0.0`), and `posting_block_admits_any` so any zero-weighted field (e.g., `keywords: 0.0`) can never fabricate phantom `score == 0.0` hits.
+    - Wired `search.weights.title` through `workspace.yaml` (P1) > `.2brain/repo.yaml` (P2) Rule #24 diagnostics, incremental compaction, `update_repo_deps`, `tb-app::enrich::build_simulated_enriched_index_with_options`, `RankerConfigSnapshot::{approx_eq, validate_ranker_config, format_proposed_yaml}`, and `2brain experiment replay-ranker --candidate-weights` (rejecting negative/non-finite weights with exit `2`).
+  - **Single-Pass `run_check`, Tightened Schema & U13 Operational Tooling (`tb-app`, `tb-fs-git`, `two-brain`, `tools/`):**
+    - Extracted shared `tb_app::ingest::audit_descriptions_iter` and added `tb_fs_git::check_workspace_with_descriptions`, eliminating `run_check`'s redundant second disk scan + BM25 index build and `.ok()` silent error-swallowing into `descriptions: null`; tightened `2brain check --json` schema (`descriptions.summary.*` and `descriptions.findings` now non-optional).
+    - Added pure-tooling Python 3 stdlib `tools/build_u13_lesson_bundle.py` (`--selftest` wired into `Justfile` `gate`) bridging vault `correction.open::tb-govern` (with `recurs` & body evidence lines) and `error-fix` notes + `--observations` / `--health-audit` / `--transcript` sources into schema-valid `2brain experiment evaluate-lesson` bundles with optional `--evaluate --bin <2brain>`, single-FD `O_NOFOLLOW` reads, atomic `O_CREAT|O_EXCL` output, and strict exit-2 validation (rejecting symlinks, malformed JSONL, invalid `arm`, and `bool`-as-`int` `tokens_used`).
+  - **13-Crate Debt Fixes (`tb-ipc`, `tb-skills`, `tb-mcp`, `two-brain`):**
+    - Eliminated `DaemonLock::try_acquire` TOCTOU in `tb-ipc` via atomic `rustix::fs::openat(O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)` + `fstat` regular-file verification (refusing both live and dangling symlinks).
+    - Hardened `tb-skills::yaml_quote` to escape `\n`, `\r`, `\t`, and all ASCII control characters so multiline vault `mcp.skill` descriptions always produce valid parseable `SKILL.md` frontmatter.
+    - Made `procedure run`, `mcp --in-process`, and `ingest` fail closed (exit `1`) on corrupt outcome registries (`tb_journal::recover_outcome_registry`), matching `daemon start`.
+    - Wired paired `ndcg_at_k` into `2brain experiment context-eval` (populating `baseline_mean_ndcg`, `candidate_mean_ndcg`, `ndcg_delta` under Rule #37 and declaring them in `2brain.cli-schema/v1`).
+    - Made `handle_response_ring` fail closed on poisoned `self.ring` locks before live SHA-256 verification and logged explicit warnings in `spawn_watcher` when filesystem watchers fail to initialize.
+    - Recorded Wave 33B+34A structural invariants as Rule #41 in `CODING_STANDARDS.md`.
+
 ## [v0.6.7] - 2026-11-30
 
 ### Highlights

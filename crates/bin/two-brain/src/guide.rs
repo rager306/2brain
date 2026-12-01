@@ -7,7 +7,7 @@ const LLMS_TXT: &str = include_str!("../../../../docs/llms.txt");
 const TOPIC_SEARCH: &str = r#"# 2brain Guide: Search & Retrieval (SEM-09)
 
 - Use `tb_search` for ranked multi-term and conceptual recall:
-  4-field sparse-safe BM25 (`body 1.0`, `description 3.0`, `keywords 2.2`, `search_questions 1.4`)
+  5-field sparse-safe BM25 (`body 1.0`, `description 3.0`, `keywords 2.2`, `search_questions 1.4`, opt-in filename stem `title 0.0` default with zero-weight posting gate)
   with `QueryClass` channel lifting, conservative EN+RU stemming (`exact 1.0 > stem 0.85 > declarative synonym 0.45`, `SEM-48` negation-safe, bypassed on `exact`/`Locator`/`Symbol`), declarative `search.synonyms`, and type-aware freshness decay (durable types never decay; transient notes use half-life).
 - Use `tb_grep` for exact literal substrings, identifiers, file names, or error codes (supports `case_sensitive`, `limit`, `offset`).
 - Use `tb_context` (v2 kernel-seeded PPR + orthogonal slots + graded fidelity) with optional `strategy` (`v2`, `v2_cochange`, `baseline`), `criterion` (`2brain.criterion/v1`), `max_tokens`, and `if_none_match` ETag caching.
@@ -87,10 +87,11 @@ const TOPIC_EVAL: &str = r#"# 2brain Guide: G5 Paired Evaluation & Semantic Suit
 - Strict paired arm evaluation (fail-closed on duplicate tasks, non-finite values, rank/NDCG regressions, and zero-lift ties):
   `2brain experiment evaluate-arm <input.json> --json`
 - Verified experience lesson promotion (`U13`):
+  `python3 tools/build_u13_lesson_bundle.py --note <correction-or-error-fix.md> --observations <obs.jsonl> --evaluate --json`
   `2brain experiment evaluate-lesson <input.json> --baseline-grant read --json`
-- Offline ranker replay (`2brain.ranker-replay/v1`, Kendall tau / NDCG / MRR / Ratio12, synchronized G5 verdict & advisory action; supports `--candidate-weights`, `--candidate-freshness`, `--synonyms <yaml|json>`, `--candidate-synonym-weight`, and `--candidate-stemming <bool>`):
+- Offline ranker replay (`2brain.ranker-replay/v1`, Kendall tau / NDCG / MRR / Ratio12, synchronized G5 verdict & advisory action; supports `--candidate-weights` `{body,description,keywords,search_questions,title}`, `--candidate-freshness`, `--synonyms <yaml|json>`, `--candidate-synonym-weight`, and `--candidate-stemming <bool>`):
   `2brain experiment replay-ranker <ws> --suite <suite.json> [--synonyms <syn.yaml>] --json`
-- Paired `tb_context` v2 vs baseline evaluation with null-graph Z-score control:
+- Paired `tb_context` v2 vs baseline evaluation with null-graph Z-score control & paired NDCG non-regression:
   `2brain experiment context-eval <ws> --suite <suite.json> --json`
 - Optional flat-slab F16 hybrid reranker & first-stage semantic recall paired evaluation (`--features hybrid-rerank`, streaming `.tbvec` or legacy JSON, computes MRR & NDCG, supports `--repo`, `--auto-alpha`, and `--semantic-recall` / `--recall-top-k` / `--recall-min-cos` / `--rrf-k`):
   `2brain experiment hybrid-eval <ws> --suite <suite.json> --json`

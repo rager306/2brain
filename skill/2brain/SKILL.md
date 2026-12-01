@@ -12,7 +12,7 @@ Offline, run `2brain guide` for this overview or `2brain guide <topic>` (`llms`,
 ## Core Invariants (Never Violate)
 
 1. **SEM-02 (Read before write):** Partial `tb_content` reads NEVER arm mutations. Always read a note completely (getting a `read_receipt` + SHA-256) before `tb_write_file`, `tb_edit_file`, `tb_delete_file`, or `tb_rename`. Preview high fan-in changes with `tb_preview_mutation` (required for `risk_ack_token` under `--require-risk-ack`).
-2. **SEM-09 (BM25 vs literal grep):** Use `tb_search` for ranked multi-term/conceptual lookup (4-field BM25 over `body`, `description`, `keywords`, `search_questions` + freshness). Use `tb_grep` for exact literal substrings, identifiers, or error codes.
+2. **SEM-09 (BM25 vs literal grep):** Use `tb_search` for ranked multi-term/conceptual lookup (5-field BM25 over `body`, `description`, `keywords`, `search_questions`, and opt-in filename stem `title` + freshness). Use `tb_grep` for exact literal substrings, identifiers, or error codes.
 3. **Fail-closed manifests & policies:** `workspace.yaml` owns multi-member composition and workspace-wide `search:` (`weights`, `freshness`, `stemming`, `synonym_weight`, `synonyms`); `.2brain/repo.yaml` is the optional per-repo identity. Under `--tools facade`, use effect-partitioned routers (`tb_query`, `tb_mutate`, `tb_analyze`, `tb_help`).
 4. **Offline enrichment & G5 gates:** Never run LLMs on the MCP serving path. Enrich notes offline (`2brain enrich plan|heuristic`, defaulting to `templates/` exclusion via `--exclude-prefix` and supporting `--keywords-only` + `scripts/enrich_llm.py`), gate changes with paired `2brain experiment evaluate-arm` / `replay-ranker` / `context-eval` / `hybrid-eval`, and apply atomically via `2brain enrich apply`.
 

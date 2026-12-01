@@ -69,7 +69,10 @@ pub fn run_ingest(args: IngestCliArgs) {
         }
     };
 
-    let _ = tb_journal::recover_outcome_registry(&canonical_ws);
+    if let Err(err) = tb_journal::recover_outcome_registry(&canonical_ws) {
+        eprintln!("error recovering outcome registry: {err}");
+        std::process::exit(1);
+    }
     let (store, snapshot) = match tb_fs_git::load_snapshot(&canonical_ws) {
         Ok(pair) => pair,
         Err(err) => {

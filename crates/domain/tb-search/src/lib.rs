@@ -3,9 +3,9 @@
 //! Architecture:
 //! - Delta-varint [`PostingBlock`] with per-field frequencies and positions
 //! - Zero-alloc [`PositionCursor`] merge walk for body proximity scoring
-//! - Configurable 4-field BM25 (`k1 = 1.2`, `b = 0.75`; default weights: `body 1.0`,
-//!   `description 3.0`, `keywords/aliases 2.2`, `search_questions 1.4`) with sparse-field
-//!   non-empty-doc length normalization so partially populated fields are never penalized
+//! - Configurable 5-field BM25 (`k1 = 1.2`, `b = 0.75`; default weights: `body 1.0`,
+//!   `description 3.0`, `keywords/aliases 2.2`, `search_questions 1.4`, `title 0.0`) with
+//!   sparse-field non-empty-doc length normalization so partially populated fields are never penalized
 //! - Configurable type-aware [`FreshnessPolicy`] (durable types do not decay; transient types
 //!   decay with a configurable half-life)
 //! - Coverage bonus (`0.6`), body adjacency proximity (`0.3`, window `5`),
@@ -81,6 +81,14 @@ const KEYWORDS_WEIGHT: f64 = 2.2;
 /// Default weight of field 3 (frontmatter search_questions).
 const SEARCH_QUESTIONS_WEIGHT: f64 = 1.4;
 
+/// Default weight of field 4 (filename stem / title; opt-in `0.0` by default to preserve
+/// bit-identical baseline scoring when unconfigured).
+pub const DEFAULT_TITLE_WEIGHT: f64 = 0.0;
+
+fn default_title_weight() -> f64 {
+    DEFAULT_TITLE_WEIGHT
+}
+
 /// Configurable per-field BM25 weights (zero hardcoded ranking lock-in).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SearchWeights {
@@ -88,6 +96,8 @@ pub struct SearchWeights {
     pub description: f64,
     pub keywords: f64,
     pub search_questions: f64,
+    #[serde(default = "default_title_weight")]
+    pub title: f64,
 }
 
 impl Default for SearchWeights {
@@ -97,6 +107,7 @@ impl Default for SearchWeights {
             description: DESCRIPTION_WEIGHT,
             keywords: KEYWORDS_WEIGHT,
             search_questions: SEARCH_QUESTIONS_WEIGHT,
+            title: DEFAULT_TITLE_WEIGHT,
         }
     }
 }
@@ -110,17 +121,19 @@ impl SearchWeights {
             description: clamp_w(self.description),
             keywords: clamp_w(self.keywords),
             search_questions: clamp_w(self.search_questions),
+            title: clamp_w(self.title),
         }
     }
 
     #[must_use]
-    pub fn as_array(self) -> [f64; 4] {
+    pub fn as_array(self) -> [f64; 5] {
         let clean = self.sanitized();
         [
             clean.body,
             clean.description,
             clean.keywords,
             clean.search_questions,
+            clean.title,
         ]
     }
 }
@@ -813,6 +826,9 @@ impl<const N: usize> Bm25Index<N> {
                         score += weight[field]
                             * tf_component(u32::from(tf), slot.lens[field], average[field]);
                     }
+                    if score <= 0.0 {
+                        continue;
+                    }
                     target
                         .entry(posting.doc)
                         .and_modify(|(best_score, best_idf)| {
@@ -834,7 +850,7 @@ impl<const N: usize> Bm25Index<N> {
                 .term_ids
                 .get(term)
                 .copied()
-                .filter(|&id| self.postings[id as usize].posting_count() > 0);
+                .filter(|&id| self.posting_block_admits_any(id, mask));
             if let Some(id) = exact_id {
                 if !primary_term_ids.contains(&id) {
                     primary_term_ids.push(id);
@@ -870,7 +886,7 @@ impl<const N: usize> Bm25Index<N> {
                             self.term_ids
                                 .get(form)
                                 .copied()
-                                .filter(|&id| self.postings[id as usize].posting_count() > 0)
+                                .filter(|&id| self.posting_block_admits_any(id, mask))
                         })
                 {
                     if !primary_term_ids.contains(&fallback_id) {
@@ -1011,8 +1027,8 @@ impl<const N: usize> Bm25Index<N> {
             return Vec::new();
         }
 
-        // Pass D: Body proximity strictly on primary exact query terms.
-        if PROXIMITY > 0.0 && primary_term_ids.len() > 1 {
+        // Pass D: Body proximity strictly on primary exact query terms when body weight > 0.
+        if PROXIMITY > 0.0 && self.weights[PROXIMITY_FIELD] > 0.0 && primary_term_ids.len() > 1 {
             for (at, &left) in primary_term_ids.iter().enumerate() {
                 for &right in &primary_term_ids[at + 1..] {
                     self.postings[left as usize].for_each_shared(
@@ -1102,18 +1118,28 @@ impl<const N: usize> Bm25Index<N> {
         for doc in candidates {
             let slot = &self.docs[doc as usize];
             let mut score = 0.0;
+            let mut all_terms_positive = true;
             for (postings, idf) in &terms {
                 if let Ok(at) = postings.binary_search_by_key(&doc, |posting| posting.doc) {
                     let posting = postings[at];
+                    let mut term_score = 0.0;
                     for (field, &tf) in posting.tf.iter().enumerate() {
                         if tf == 0 || self.weights[field] == 0.0 {
                             continue;
                         }
-                        score += self.weights[field]
+                        term_score += self.weights[field]
                             * idf
                             * tf_component(u32::from(tf), slot.lens[field], average[field]);
                     }
+                    if term_score <= 0.0 {
+                        all_terms_positive = false;
+                        break;
+                    }
+                    score += term_score;
                 }
+            }
+            if !all_terms_positive || score <= 0.0 {
+                continue;
             }
             hits.push(Hit {
                 doc_id: doc as usize,
@@ -1144,10 +1170,16 @@ impl<const N: usize> Bm25Index<N> {
         if block.posting_count() == 0 {
             return false;
         }
-        match mask.admitted {
-            None => true,
-            Some(_) => block.postings().any(|p| mask.admits(p.doc)),
+        if mask.admitted.is_none() && self.weights.iter().all(|&w| w > 0.0) {
+            return true;
         }
+        block.postings().any(|p| {
+            mask.admits(p.doc)
+                && p.tf
+                    .iter()
+                    .enumerate()
+                    .any(|(field, &tf)| tf > 0 && self.weights[field] > 0.0)
+        })
     }
 
     fn intern(&mut self, term: &str) -> u32 {
@@ -1484,12 +1516,12 @@ impl SearchConfig {
     }
 }
 
-/// Servable four-field (`body`, `description`, `keywords`, `search_questions`) BM25 index with
-/// type-aware freshness, conservative EN+RU stemming, and declarative synonyms bound to canonical
-/// [`Locator`]s.
+/// Servable five-field (`body`, `description`, `keywords`, `search_questions`, `title`) BM25
+/// index with type-aware freshness, conservative EN+RU stemming, and declarative synonyms bound to
+/// canonical [`Locator`]s.
 #[derive(Debug, Clone)]
 pub struct SearchIndex {
-    index: Bm25Index<4>,
+    index: Bm25Index<5>,
     weights: SearchWeights,
     freshness_policy: FreshnessPolicy,
     stemming: bool,
@@ -1587,6 +1619,11 @@ impl SearchIndex {
                 continue;
             }
             let doc_id = locators.len();
+            let title = if clean.weights.title > 0.0 {
+                file_stem(&doc.locator.path)
+            } else {
+                ""
+            };
             index.add(
                 doc_id,
                 [
@@ -1594,6 +1631,7 @@ impl SearchIndex {
                     doc.description,
                     doc.keywords,
                     doc.search_questions,
+                    title,
                 ],
             );
             locator_to_doc.insert(doc.locator.clone(), doc_id);
@@ -1721,11 +1759,17 @@ impl SearchIndex {
             return;
         }
         let hash = fnv1a64(doc.body.as_bytes());
+        let title = if self.weights.title > 0.0 {
+            file_stem(&doc.locator.path)
+        } else {
+            ""
+        };
         let fields = [
             doc.body,
             doc.description,
             doc.keywords,
             doc.search_questions,
+            title,
         ];
         if let Some(&doc_id) = self.locator_to_doc.get(&doc.locator) {
             self.index.add(doc_id, fields);
@@ -2758,6 +2802,7 @@ mod tests {
             description: f64::INFINITY,
             keywords: -5.0,
             search_questions: 1.5,
+            title: -1.0,
         };
         let mut safe_idx = SearchIndex::build_rich_with_weights(
             [SearchDocInput {
@@ -2779,6 +2824,7 @@ mod tests {
         assert_eq!(safe_idx.weights().description, 0.0);
         assert_eq!(safe_idx.weights().keywords, 0.0);
         assert_eq!(safe_idx.weights().search_questions, 1.5);
+        assert_eq!(safe_idx.weights().title, 0.0);
         let h_default = safe_idx.query("quorum", false, None, None, 1);
         assert_eq!(h_default.len(), 1);
         assert!(h_default[0].score.is_finite());
@@ -3398,5 +3444,435 @@ mod tests {
         let cap_hits = idx.query("capsules", false, None, None, 5);
         assert_eq!(cap_hits.len(), 1);
         assert_eq!(cap_hits[0].locator, cap_doc);
+    }
+
+    #[test]
+    fn t1_default_title_weight_zero_preserves_bit_identity_and_zero_weight_gate() {
+        // 1. Default `title` weight is `0.0` (backward-compatible JSON serde default tested in `tb-app`).
+        assert_eq!(SearchWeights::default().title, 0.0);
+        assert_eq!(SearchWeights::default().as_array()[4], 0.0);
+
+        // 2. With default `weights.title == 0.0`, filename-only EN slug terms do NOT match and
+        //    do NOT pollute corpus DF/IDF.
+        let ru_slug = Locator::new("vault", "rust-memory-kernel.md").unwrap();
+        let other_a = Locator::new("vault", "other-alpha.md").unwrap();
+        let other_b = Locator::new("vault", "other-beta.md").unwrap();
+        let idx_with_slug = SearchIndex::build_rich(
+            [
+                SearchDocInput {
+                    locator: ru_slug.clone(),
+                    body: "Архитектурная заметка про управление памятью без английских терминов.",
+                    description: "Заметка о памяти",
+                    keywords: "",
+                    search_questions: "",
+                    freshness: FreshnessMeta::default(),
+                },
+                SearchDocInput {
+                    locator: other_a.clone(),
+                    body: "kernel scheduler overview",
+                    description: "scheduler",
+                    keywords: "",
+                    search_questions: "",
+                    freshness: FreshnessMeta::default(),
+                },
+                SearchDocInput {
+                    locator: other_b.clone(),
+                    body: "unrelated operational checklist",
+                    description: "ops",
+                    keywords: "",
+                    search_questions: "",
+                    freshness: FreshnessMeta::default(),
+                },
+            ],
+            None,
+        );
+        // Same corpus with a neutral filename for doc 0: DF/IDF and scores must be bit-identical.
+        let neutral_loc = Locator::new("vault", "neutral-doc.md").unwrap();
+        let idx_neutral = SearchIndex::build_rich(
+            [
+                SearchDocInput {
+                    locator: neutral_loc,
+                    body: "Архитектурная заметка про управление памятью без английских терминов.",
+                    description: "Заметка о памяти",
+                    keywords: "",
+                    search_questions: "",
+                    freshness: FreshnessMeta::default(),
+                },
+                SearchDocInput {
+                    locator: other_a.clone(),
+                    body: "kernel scheduler overview",
+                    description: "scheduler",
+                    keywords: "",
+                    search_questions: "",
+                    freshness: FreshnessMeta::default(),
+                },
+                SearchDocInput {
+                    locator: other_b,
+                    body: "unrelated operational checklist",
+                    description: "ops",
+                    keywords: "",
+                    search_questions: "",
+                    freshness: FreshnessMeta::default(),
+                },
+            ],
+            None,
+        );
+
+        let hits_slug = idx_with_slug.query("kernel", false, None, None, 10);
+        let hits_neutral = idx_neutral.query("kernel", false, None, None, 10);
+        assert_eq!(hits_slug.len(), 1);
+        assert_eq!(hits_slug[0].locator, other_a);
+        assert_eq!(hits_neutral.len(), 1);
+        // Exact DF and vocabulary isolation (integer-exact under both native and Miri).
+        assert!(!idx_with_slug.index.term_ids.contains_key("memory"));
+        let df_slug = idx_with_slug.index.postings[idx_with_slug.index.term_ids["kernel"] as usize]
+            .posting_count();
+        let df_neutral = idx_neutral.index.postings[idx_neutral.index.term_ids["kernel"] as usize]
+            .posting_count();
+        assert_eq!(df_slug, df_neutral, "title=0.0 must not pollute term DF");
+        assert!(
+            (hits_slug[0].score - hits_neutral[0].score).abs() < 1e-12,
+            "title=0.0 must preserve identical scores: {} vs {}",
+            hits_slug[0].score,
+            hits_neutral[0].score
+        );
+        // Native libm is deterministic bit-for-bit (Miri injects bounded ULP noise into `f64::ln`).
+        #[cfg(not(miri))]
+        assert_eq!(
+            hits_slug[0].score.to_bits(),
+            hits_neutral[0].score.to_bits(),
+            "title=0.0 must keep DF/IDF and scores bit-identical"
+        );
+        assert!(
+            idx_with_slug
+                .query("memory", false, None, None, 10)
+                .is_empty(),
+            "slug-only token 'memory' must return 0 hits when title=0.0"
+        );
+        assert!(
+            idx_with_slug
+                .query("memory", true, None, None, 10)
+                .is_empty(),
+            "exact query for slug-only token must return 0 hits when title=0.0"
+        );
+
+        // 3. Zero-weight posting gate (defense-in-depth): `weights.keywords = 0.0` must emit
+        //    zero phantom `score == 0.0` hits in BOTH `search` and `exact` (single & multi-term).
+        let kw_only = Locator::new("vault", "kw-only.md").unwrap();
+        let zero_kw_idx = SearchIndex::build_rich_with_weights(
+            [SearchDocInput {
+                locator: kw_only,
+                body: "ordinary runtime alpha",
+                description: "note",
+                keywords: "zephyrmarker",
+                search_questions: "",
+                freshness: FreshnessMeta::default(),
+            }],
+            None,
+            SearchWeights {
+                keywords: 0.0,
+                ..SearchWeights::default()
+            },
+        );
+        assert!(
+            zero_kw_idx
+                .query("zephyrmarker", false, None, None, 5)
+                .is_empty(),
+            "zero-weighted keywords must never produce phantom search hits"
+        );
+        assert!(
+            zero_kw_idx
+                .query("zephyrmarker", true, None, None, 5)
+                .is_empty(),
+            "zero-weighted keywords must never produce phantom exact hits"
+        );
+        assert!(
+            zero_kw_idx
+                .query("alpha zephyrmarker", true, None, None, 5)
+                .is_empty(),
+            "conjunctive exact query must not match when one term only lives in a zero-weighted field"
+        );
+    }
+
+    #[test]
+    fn t2_title_field_enables_slug_recall_stemming_synonyms_and_sparse_normalization() {
+        let target = Locator::new("vault", "notes/a-22k-line-memory-kernel-in-rust.md").unwrap();
+        let filler = Locator::new("vault", "notes/ordinary-ops.md").unwrap();
+        let synonyms = SynonymTable::from_groups(
+            vec![vec!["ядро памяти".into(), "memory kernel".into()]],
+            0.45,
+        )
+        .unwrap();
+        let cfg = SearchConfig {
+            weights: SearchWeights {
+                title: 1.5,
+                ..SearchWeights::default()
+            },
+            stemming: true,
+            synonym_weight: 0.45,
+            synonyms,
+            ..SearchConfig::default()
+        };
+        let idx = SearchIndex::build_rich_with_config(
+            [
+                SearchDocInput {
+                    locator: target.clone(),
+                    body: "Разбор архитектуры подсистемы на языке Rust без английских слов из заголовка.",
+                    description: "Заметка о подсистеме",
+                    keywords: "",
+                    search_questions: "",
+                    freshness: FreshnessMeta::default(),
+                },
+                SearchDocInput {
+                    locator: filler,
+                    body: "Обычный чеклист деплоя и мониторинга.",
+                    description: "Операции",
+                    keywords: "",
+                    search_questions: "",
+                    freshness: FreshnessMeta::default(),
+                },
+            ],
+            None,
+            cfg,
+        );
+
+        // 1. Direct EN slug recall on RU-only body.
+        let direct = idx.query("memory kernel", false, None, None, 5);
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0].locator, target);
+        assert!(direct[0].score.is_finite() && direct[0].score > 0.0);
+
+        // 2. Conservative stem sibling recall (`kernels` -> `kernel`).
+        let stemmed = idx.query("kernels", false, None, None, 5);
+        assert_eq!(stemmed.len(), 1);
+        assert_eq!(stemmed[0].locator, target);
+        assert!(stemmed[0].score.is_finite() && stemmed[0].score > 0.0);
+
+        // 3. Declarative bilingual synonym peer (`ядро памяти` -> `memory kernel`).
+        let syn = idx.query("ядро памяти", false, None, None, 5);
+        assert_eq!(syn.len(), 1);
+        assert_eq!(syn[0].locator, target);
+        assert!(syn[0].score.is_finite() && syn[0].score > 0.0);
+    }
+
+    #[test]
+    fn t3_title_field_sem09_exact_docmask_incremental_parity_and_empty_doc_exclusion() {
+        let pub_kernel = Locator::new("public", "kernel.md").unwrap();
+        let pub_empty = Locator::new("public", "empty-ghost-slug.md").unwrap();
+        let sec_kernel = Locator::new("secret", "kernels-vault.md").unwrap();
+        let pub_extra = Locator::new("public", "scheduler-engine.md").unwrap();
+
+        let cfg = SearchConfig {
+            weights: SearchWeights {
+                title: 1.5,
+                ..SearchWeights::default()
+            },
+            ..SearchConfig::default()
+        };
+
+        let docs_all = vec![
+            SearchDocInput {
+                locator: pub_kernel.clone(),
+                body: "Заметка без английских слов.",
+                description: "",
+                keywords: "",
+                search_questions: "",
+                freshness: FreshnessMeta::default(),
+            },
+            SearchDocInput {
+                locator: pub_empty.clone(),
+                body: "",
+                description: "",
+                keywords: "",
+                search_questions: "",
+                freshness: FreshnessMeta::default(),
+            },
+            SearchDocInput {
+                locator: sec_kernel.clone(),
+                body: "Секретная заметка.",
+                description: "",
+                keywords: "",
+                search_questions: "",
+                freshness: FreshnessMeta::default(),
+            },
+            SearchDocInput {
+                locator: pub_extra.clone(),
+                body: "Планировщик задач.",
+                description: "",
+                keywords: "",
+                search_questions: "",
+                freshness: FreshnessMeta::default(),
+            },
+        ];
+
+        let full = SearchIndex::build_rich_with_config(docs_all.clone(), None, cfg.clone());
+
+        // (a) Empty 0-byte stub note stays excluded even with `weights.title > 0.0`.
+        assert!(!full.contains_locator(&pub_empty));
+        assert!(full.query("ghost", false, None, None, 5).is_empty());
+
+        // (b) SEM-09 exact: `exact("kernels")` does NOT fold to `kernel.md`, while `exact("kernel")` does.
+        let exact_plural = full.query("kernels", true, None, Some("public"), 5);
+        assert!(
+            exact_plural.is_empty(),
+            "SEM-09: exact('kernels') must not fold to title stem 'kernel'"
+        );
+        let exact_sing = full.query("kernel", true, None, Some("public"), 5);
+        assert_eq!(exact_sing.len(), 1);
+        assert_eq!(exact_sing[0].locator, pub_kernel);
+
+        // (c) Rule #18 DocMask isolates title hits and stem siblings from revoked repo `secret`.
+        let scoped = full.query("kernels", false, None, Some("public"), 10);
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].locator, pub_kernel);
+        assert!(
+            full.query("vault", false, None, Some("public"), 10)
+                .is_empty()
+        );
+
+        // (d) Incremental `upsert_rich_document` + `remove_document` matches full rebuild bit-for-bit.
+        let mut inc = SearchIndex::build_rich_with_config(
+            [docs_all[0].clone(), docs_all[2].clone()],
+            None,
+            cfg.clone(),
+        );
+        inc.upsert_rich_document(docs_all[3].clone());
+        inc.upsert_rich_document(docs_all[1].clone());
+        inc.remove_document(&sec_kernel);
+
+        let full_after_rm = SearchIndex::build_rich_with_config(
+            [docs_all[0].clone(), docs_all[3].clone()],
+            None,
+            cfg,
+        );
+        for q in ["kernel", "kernels", "scheduler"] {
+            let h_inc = inc.query(q, false, None, None, 10);
+            let h_full = full_after_rm.query(q, false, None, None, 10);
+            assert_eq!(h_inc.len(), h_full.len(), "length mismatch for '{q}'");
+            for (a, b) in h_inc.iter().zip(h_full.iter()) {
+                assert_eq!(a.locator, b.locator);
+                assert!(
+                    (a.score - b.score).abs() < 1e-12,
+                    "incremental vs full drift for '{q}': {} vs {}",
+                    a.score,
+                    b.score
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn b1_zero_weight_and_docmask_do_not_shadow_word_forms_or_apply_body_proximity() {
+        // (a1) Zero-weighted field (`keywords: 0.0`) holding exact plural `"capsules"` must NOT
+        //      suppress legacy `word_forms` fallback (`stemming: false`) to `"capsule"` in body.
+        let pub_cap = Locator::new("public", "capsule.md").unwrap();
+        let pub_kw = Locator::new("public", "kw-only-plural.md").unwrap();
+        let idx_zero_kw = SearchIndex::build_rich_with_config(
+            [
+                SearchDocInput {
+                    locator: pub_cap.clone(),
+                    body: "capsule isolation guide",
+                    description: "",
+                    keywords: "",
+                    search_questions: "",
+                    freshness: FreshnessMeta::default(),
+                },
+                SearchDocInput {
+                    locator: pub_kw,
+                    body: "unrelated ops",
+                    description: "",
+                    keywords: "capsules",
+                    search_questions: "",
+                    freshness: FreshnessMeta::default(),
+                },
+            ],
+            None,
+            SearchConfig {
+                weights: SearchWeights {
+                    keywords: 0.0,
+                    ..SearchWeights::default()
+                },
+                stemming: false,
+                ..SearchConfig::default()
+            },
+        );
+        let kw_fallback = idx_zero_kw.query("capsules", false, None, Some("public"), 5);
+        assert_eq!(kw_fallback.len(), 1);
+        assert_eq!(kw_fallback[0].locator, pub_cap);
+
+        // (a2) Revoked repository (`secret`) holding exact plural `"capsules"` must NOT shadow
+        //      `"public"`'s `word_forms` fallback under Rule #18 `DocMask`.
+        let sec_plural = Locator::new("secret", "secret-capsules.md").unwrap();
+        let idx_masked = SearchIndex::build_rich_with_config(
+            [
+                SearchDocInput {
+                    locator: pub_cap.clone(),
+                    body: "capsule isolation guide",
+                    description: "",
+                    keywords: "",
+                    search_questions: "",
+                    freshness: FreshnessMeta::default(),
+                },
+                SearchDocInput {
+                    locator: sec_plural,
+                    body: "capsules secret vault",
+                    description: "",
+                    keywords: "",
+                    search_questions: "",
+                    freshness: FreshnessMeta::default(),
+                },
+            ],
+            None,
+            SearchConfig {
+                stemming: false,
+                ..SearchConfig::default()
+            },
+        );
+        let masked_fallback = idx_masked.query("capsules", false, None, Some("public"), 5);
+        assert_eq!(masked_fallback.len(), 1);
+        assert_eq!(masked_fallback[0].locator, pub_cap);
+
+        // (b) When `weights.body == 0.0`, Pass D body-position proximity must NOT boost a doc
+        //     whose body places query terms adjacent over one whose body separates them.
+        let near_doc = Locator::new("vault", "a-near.md").unwrap();
+        let far_doc = Locator::new("vault", "b-far.md").unwrap();
+        let idx_no_body = SearchIndex::build_rich_with_config(
+            [
+                SearchDocInput {
+                    locator: near_doc.clone(),
+                    body: "alpha beta filler filler filler filler filler filler",
+                    description: "alpha beta policy",
+                    keywords: "",
+                    search_questions: "",
+                    freshness: FreshnessMeta::default(),
+                },
+                SearchDocInput {
+                    locator: far_doc.clone(),
+                    body: "alpha filler filler filler filler filler filler beta",
+                    description: "alpha beta policy",
+                    keywords: "",
+                    search_questions: "",
+                    freshness: FreshnessMeta::default(),
+                },
+            ],
+            None,
+            SearchConfig {
+                weights: SearchWeights {
+                    body: 0.0,
+                    ..SearchWeights::default()
+                },
+                ..SearchConfig::default()
+            },
+        );
+        let hits = idx_no_body.query("alpha beta", false, None, None, 5);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].locator, near_doc);
+        assert_eq!(hits[1].locator, far_doc);
+        assert!(
+            (hits[0].score - hits[1].score).abs() < 1e-12,
+            "weights.body == 0.0 must not apply body proximity boost: {} vs {}",
+            hits[0].score,
+            hits[1].score
+        );
     }
 }

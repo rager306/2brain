@@ -95,6 +95,7 @@ impl RankerConfigSnapshot {
             && (a.weights.description - b.weights.description).abs() <= 1e-12
             && (a.weights.keywords - b.weights.keywords).abs() <= 1e-12
             && (a.weights.search_questions - b.weights.search_questions).abs() <= 1e-12
+            && (a.weights.title - b.weights.title).abs() <= 1e-12
             && (a.freshness.transient_half_life_days - b.freshness.transient_half_life_days).abs()
                 <= 1e-12
             && (a.freshness.min_transient_time_factor - b.freshness.min_transient_time_factor).abs()
@@ -412,6 +413,7 @@ fn validate_ranker_config(label: &str, cfg: &RankerConfigSnapshot, errors: &mut 
         ("description", cfg.weights.description),
         ("keywords", cfg.weights.keywords),
         ("search_questions", cfg.weights.search_questions),
+        ("title", cfg.weights.title),
     ] {
         if !w.is_finite() || w < 0.0 {
             errors.push(format!(
@@ -475,6 +477,7 @@ fn format_proposed_yaml(cfg: &RankerConfigSnapshot) -> String {
          \x20\x20\x20\x20description: {:.4}\n\
          \x20\x20\x20\x20keywords: {:.4}\n\
          \x20\x20\x20\x20search_questions: {:.4}\n\
+         \x20\x20\x20\x20title: {:.4}\n\
          \x20\x20freshness:\n\
          \x20\x20\x20\x20transient_half_life_days: {:.2}\n\
          \x20\x20\x20\x20min_transient_time_factor: {:.4}",
@@ -483,6 +486,7 @@ fn format_proposed_yaml(cfg: &RankerConfigSnapshot) -> String {
         clean.weights.description,
         clean.weights.keywords,
         clean.weights.search_questions,
+        clean.weights.title,
         clean.freshness.transient_half_life_days,
         clean.freshness.min_transient_time_factor,
     );
@@ -1342,5 +1346,93 @@ mod tests {
             quote_yaml_scalar("a\x00b\x1bc\x7fd"),
             "\"a\\u0000b\\u001bc\\u007fd\""
         );
+    }
+
+    #[test]
+    fn t6_replay_supports_title_weight_identity_validation_and_yaml_snippet() {
+        let base = RankerConfigSnapshot::default();
+        let mut cand = base.clone();
+        cand.weights.title = 1.5;
+        assert!(
+            !base.approx_eq(&cand),
+            "changing only weights.title must not be treated as identity replay"
+        );
+
+        let tasks = vec![
+            ReplayTaskInput {
+                task_id: "t1".into(),
+                family: "slug-a".into(),
+                query: "memory kernel".into(),
+                expected_paths: vec!["rust-memory-kernel.md".into()],
+                forbidden_top1_paths: vec![],
+                budget_cap_tokens: 1000,
+                baseline_hits: vec![hit("noise.md", 1.0)],
+                candidate_hits: vec![hit("rust-memory-kernel.md", 3.0), hit("noise.md", 1.0)],
+                baseline_tokens: 100,
+                candidate_tokens: 100,
+            },
+            ReplayTaskInput {
+                task_id: "t2".into(),
+                family: "slug-b".into(),
+                query: "async runtime".into(),
+                expected_paths: vec!["async-runtime.md".into()],
+                forbidden_top1_paths: vec![],
+                budget_cap_tokens: 1000,
+                baseline_hits: vec![hit("async-runtime.md", 2.0)],
+                candidate_hits: vec![hit("async-runtime.md", 2.5)],
+                baseline_tokens: 100,
+                candidate_tokens: 100,
+            },
+        ];
+
+        let cfg = RankerReplayConfig {
+            k: 5,
+            ratio12_low_confidence_threshold: 1.25,
+            policy: base_policy(),
+            baseline_config: base.clone(),
+            candidate_config: cand,
+        };
+        let rep = evaluate_ranker_replay(&cfg, &tasks);
+        assert_eq!(
+            rep.g5_evaluation.verdict,
+            ExperimentVerdict::PromoteCandidate
+        );
+        assert_eq!(
+            rep.recommendation.action,
+            AdvisoryAction::RecommendManualUpdate
+        );
+        assert!(
+            rep.recommendation
+                .proposed_yaml_snippet
+                .contains("    title: 1.5000"),
+            "proposed YAML snippet must emit title weight:\n{}",
+            rep.recommendation.proposed_yaml_snippet
+        );
+
+        // Negative or NaN weights.title must fail closed to RetainBaseline.
+        for bad_title in [-0.5, f64::NAN, f64::INFINITY] {
+            let mut bad_cand = base.clone();
+            bad_cand.weights.title = bad_title;
+            let bad_rep = evaluate_ranker_replay(
+                &RankerReplayConfig {
+                    candidate_config: bad_cand,
+                    ..cfg.clone()
+                },
+                &tasks,
+            );
+            assert_eq!(
+                bad_rep.g5_evaluation.verdict,
+                ExperimentVerdict::RetainBaseline
+            );
+            assert!(
+                bad_rep
+                    .g5_evaluation
+                    .notes
+                    .iter()
+                    .any(|n| n.contains("weights.title")),
+                "expected weights.title error for {bad_title}: {:?}",
+                bad_rep.g5_evaluation.notes
+            );
+        }
     }
 }

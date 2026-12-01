@@ -251,7 +251,24 @@ fn sanitize_skill_name(raw: &str) -> String {
 }
 
 fn yaml_quote(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 const GROUNDED_ANSWER_SKILL: &str = "\
@@ -322,5 +339,66 @@ mod tests {
             assert_eq!(catalog.read_file(&f.uri), Some(f));
             assert_eq!(catalog.read_directory(&s.dir_uri).map(<[_]>::len), Some(1));
         }
+    }
+
+    #[test]
+    fn t11_vault_skill_multiline_and_control_char_description_roundtrips_cleanly() {
+        use tb_app::IndexedFile;
+        use tb_contracts::{Locator, RevisionDigest};
+        use tb_syntax::parse_document;
+
+        let tricky_desc = "Line one\nLine two\r\n\tTabbed \"quoted\" \\ slash \x07bell\u{0085}nel\u{2028}ls\u{2029}ps\u{0080}c1";
+        let loc = Locator::new("vault", "skills/multiline-ops.md").unwrap();
+        let raw = "# Multiline Skill\n\nFollow steps.\n".to_owned();
+        let mut doc = parse_document(raw.as_bytes()).expect("valid utf8");
+        doc.description = Some(tricky_desc.to_owned());
+        let mut fm = std::collections::BTreeMap::new();
+        fm.insert(
+            "type".to_owned(),
+            FrontmatterValue::String("mcp.skill".to_owned()),
+        );
+        fm.insert(
+            "name".to_owned(),
+            FrontmatterValue::String("multiline-ops".to_owned()),
+        );
+        fm.insert(
+            "description".to_owned(),
+            FrontmatterValue::String(tricky_desc.to_owned()),
+        );
+        doc.frontmatter = Some(fm);
+        let sha256 = RevisionDigest::of_bytes(raw.as_bytes());
+        let file = IndexedFile {
+            locator: loc.clone(),
+            short_hash: sha256.to_hex()[..12].to_owned(),
+            sha256,
+            size_bytes: raw.len(),
+            raw_text: raw,
+            doc,
+            description: Some(tricky_desc.to_owned()),
+            declared_type: Some("mcp.skill".to_owned()),
+        };
+        let mut snap = VaultSnapshot::empty();
+        snap.files.insert(loc, file);
+
+        let catalog = SkillCatalog::from_snapshot(&snap);
+        let skill_file = catalog
+            .read_file("skill://vault/multiline-ops/SKILL.md")
+            .expect("vault skill must be projected");
+        for raw_forbidden in ['\u{0085}', '\u{2028}', '\u{2029}', '\u{0080}', '\x07'] {
+            assert!(
+                !skill_file.content.contains(raw_forbidden),
+                "projected SKILL.md leaked raw control/separator char {:?}:\n{}",
+                raw_forbidden,
+                skill_file.content
+            );
+        }
+        let parsed = parse_document(skill_file.content.as_bytes()).expect("valid UTF-8 SKILL.md");
+        assert!(
+            parsed.frontmatter_error.is_none(),
+            "projected SKILL.md YAML frontmatter failed to parse: {:?}\n{}",
+            parsed.frontmatter_error,
+            skill_file.content
+        );
+        assert_eq!(parsed.description.as_deref(), Some(tricky_desc));
     }
 }

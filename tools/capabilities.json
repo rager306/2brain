@@ -27,6 +27,7 @@
         "schema_lists_all_commands_and_matches_live_json_outputs",
         "schema_bijection_and_guide_parity",
         "t10_clap_json_leaves_and_cli_schemas_are_in_strict_bijection",
+        "t8_check_cli_single_pass_descriptions_and_escaping_symlink_fail_closed",
         "SEM-18"
       ]
     },
@@ -163,6 +164,11 @@
         "t6_incremental_upsert_remove_compaction_parity_and_docmask_isolation",
         "t7_search_config_stemming_synonyms_precedence_diagnostics_git_ref_compaction_and_deps_splice",
         "t8_simulated_enriched_index_preserves_stemming_and_synonyms_config",
+        "t1_default_title_weight_zero_preserves_bit_identity_and_zero_weight_gate",
+        "t2_title_field_enables_slug_recall_stemming_synonyms_and_sparse_normalization",
+        "t3_title_field_sem09_exact_docmask_incremental_parity_and_empty_doc_exclusion",
+        "t4_search_weights_title_precedence_diagnostics_compaction_and_deps_splice",
+        "t5_simulated_enriched_index_preserves_title_weight_and_recalls_slug",
         "commit_ingest_batch_handles_1200_notes_with_o1_fds_and_nul_pathspecs_and_rolls_back",
         "AE24"
       ]
@@ -343,11 +349,12 @@
         "enabled": false
       },
       "limits": [
-        "G5 promotion evaluator is shipped and rehearsed via '2brain experiment evaluate-lesson'; live auto-promotion remains disabled until production holdout episodes accumulate."
+        "G5 promotion evaluator is shipped and rehearsed via '2brain experiment evaluate-lesson' plus operational bundle builder 'tools/build_u13_lesson_bundle.py' (--selftest gated in just gate); live auto-promotion remains disabled until production holdout episodes accumulate."
       ],
       "paths": [
         "crates/domain/tb-cognition/src/experience.rs",
         "crates/bin/two-brain/src/main.rs",
+        "tools/build_u13_lesson_bundle.py",
         "tools/semantic/capture.py",
         "tools/semantic/scorer.py"
       ],
@@ -415,6 +422,9 @@
         "t9_replay_ranker_cli_synonyms_and_stemming_g5_eval_and_fail_closed_validation",
         "t10_experiment_evaluation_counts_candidate_only_critical_regressions",
         "t12_enrich_unknown_repo_and_zero_top_k_fail_closed_exit_2",
+        "t6_replay_supports_title_weight_identity_validation_and_yaml_snippet",
+        "t7_replay_ranker_cli_title_weight_rescues_en_slug_ru_body_and_rejects_negative",
+        "t12_corrupt_outcome_registry_fails_closed_and_context_eval_populates_paired_ndcg",
         "AE19-20"
       ]
     }

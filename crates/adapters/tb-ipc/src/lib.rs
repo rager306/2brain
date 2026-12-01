@@ -1,7 +1,7 @@
 //! Driving/Driven adapter: Unix-socket IPC daemon server and client with big-endian `u32`
 //! length-prefixed JSON framing (max 16 MiB) compatible with the Black-Box TCK and G4 wire tests.
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream as StdUnixStream;
@@ -10,6 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fs4::fs_std::FileExt;
+use rustix::fs::{CWD, Mode, OFlags, openat};
+use rustix::io::Errno;
 use serde_json::{Map, Value, json};
 use tb_app::{AppDispatcher, AppError, IdempotentOutcome};
 use tb_contracts::Locator;
@@ -120,20 +122,30 @@ impl DaemonLock {
             let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         }
         let lock_path = socket_path.with_extension("lock");
-        if let Ok(meta) = fs::symlink_metadata(&lock_path)
-            && meta.file_type().is_symlink()
-        {
+        // Zero-TOCTOU atomic open refusing both live and dangling symlinks via O_NOFOLLOW (Rule #6/#8/#19).
+        let owned_fd = match openat(
+            CWD,
+            &lock_path,
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::from_raw_mode(0o600),
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::LOOP) => {
+                return Err(IpcError::Protocol(format!(
+                    "refusing symlink daemon lock: {}",
+                    lock_path.display()
+                )));
+            }
+            Err(err) => return Err(IpcError::Io(std::io::Error::from(err))),
+        };
+        let file = fs::File::from(owned_fd);
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
             return Err(IpcError::Protocol(format!(
-                "refusing symlink daemon lock: {}",
+                "refusing non-regular daemon lock: {}",
                 lock_path.display()
             )));
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)?;
         match file.try_lock_exclusive() {
             Ok(()) => Ok(Self { _file: file }),
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1109,6 +1121,57 @@ mod tests {
         assert_eq!(read_res["decision"], "stop");
 
         srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t10_daemon_lock_atomic_nofollow_refuses_live_and_dangling_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("tb-ipc-t10-lock-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Live symlink at `<socket>.lock` is refused without modifying/truncating target.
+        let live_target = dir.join("victim.txt");
+        fs::write(&live_target, "preserve-me").unwrap();
+        let live_sock = dir.join("live.sock");
+        let live_lock = live_sock.with_extension("lock");
+        symlink(&live_target, &live_lock).unwrap();
+        let err = DaemonLock::try_acquire(&live_sock)
+            .err()
+            .expect("live symlink lock must fail");
+        assert!(
+            matches!(err, IpcError::Protocol(ref m) if m.contains("symlink")),
+            "expected symlink Protocol error, got {err:?}"
+        );
+        assert_eq!(fs::read_to_string(&live_target).unwrap(), "preserve-me");
+
+        // 2. Dangling symlink at `<socket>.lock` is refused without creating target file.
+        let dangling_target = dir.join("must-not-be-created.txt");
+        let dangling_sock = dir.join("dangling.sock");
+        let dangling_lock = dangling_sock.with_extension("lock");
+        symlink(&dangling_target, &dangling_lock).unwrap();
+        let err2 = DaemonLock::try_acquire(&dangling_sock)
+            .err()
+            .expect("dangling symlink lock must fail");
+        assert!(
+            matches!(err2, IpcError::Protocol(ref m) if m.contains("symlink")),
+            "expected symlink Protocol error for dangling link, got {err2:?}"
+        );
+        assert!(
+            !dangling_target.exists(),
+            "O_NOFOLLOW must not create dangling symlink target"
+        );
+
+        // 3. Normal regular lock file still succeeds and holds exclusive flock.
+        let ok_sock = dir.join("ok.sock");
+        let _guard = DaemonLock::try_acquire(&ok_sock).expect("regular lock must succeed");
+        assert!(matches!(
+            DaemonLock::try_acquire(&ok_sock),
+            Err(IpcError::AlreadyRunning(_))
+        ));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

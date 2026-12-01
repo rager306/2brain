@@ -761,3 +761,173 @@ fn schema_bijection_and_guide_parity() {
         "--fields + --json must conflict with exit 2"
     );
 }
+
+#[test]
+fn t8_check_cli_single_pass_descriptions_and_escaping_symlink_fail_closed() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    init_git_workspace(&ws);
+
+    // 1. `2brain check --json` always emits non-null `descriptions.summary.*` + `descriptions.findings`.
+    let live = run_json(&["check", ws.to_str().unwrap(), "--json"]);
+    assert!(live["descriptions"].is_object());
+    assert!(live["descriptions"]["summary"]["total"].is_u64());
+    assert!(live["descriptions"]["findings"].is_array());
+    let check_schema = run_json(&["schema", "check", "--json"]);
+    assert_matches_schema(&check_schema, &live);
+
+    // 2. Escaping `.2brain/repo.yaml` symlink fails closed with exit 1 (never `descriptions: null`).
+    let outside = dir.path().join("outside-repo.yaml");
+    fs::write(&outside, "name: outside\nrole: primary\ndeps: []\n").unwrap();
+    fs::remove_file(ws.join(".2brain/repo.yaml")).unwrap();
+    symlink(&outside, ws.join(".2brain/repo.yaml")).unwrap();
+    let fail = bin()
+        .args(["check", ws.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        fail.status.code(),
+        Some(1),
+        "escaping .2brain/repo.yaml must fail closed with exit 1: stdout={} stderr={}",
+        String::from_utf8_lossy(&fail.stdout),
+        String::from_utf8_lossy(&fail.stderr)
+    );
+    assert!(
+        fail.stdout.is_empty(),
+        "failed check must not emit partial JSON with descriptions: null"
+    );
+}
+
+#[test]
+fn t12_corrupt_outcome_registry_fails_closed_and_context_eval_populates_paired_ndcg() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    init_git_workspace(&ws);
+
+    // Part (b): `experiment context-eval` populates paired `baseline_mean_ndcg`,
+    // `candidate_mean_ndcg`, and `ndcg_delta`, and passes `schema` validation.
+    let suite = dir.path().join("ctx-suite.json");
+    fs::write(
+        &suite,
+        serde_json::to_string_pretty(&json!({
+            "experiment_id": "t12-ctx-ndcg",
+            "rollback_ref": "git:HEAD",
+            "min_tasks": 2,
+            "min_families": 2,
+            "min_utility_gain": 0.0,
+            "max_token_overhead_ratio": 5.0,
+            "tasks": [
+                {
+                    "task_id": "t1",
+                    "family": "arch",
+                    "query": "alpha retry backoff",
+                    "expected_paths": ["alpha.md"],
+                    "forbidden_top1_paths": [],
+                    "budget_cap_tokens": 2000
+                },
+                {
+                    "task_id": "t2",
+                    "family": "ops",
+                    "query": "beta socket confinement",
+                    "expected_paths": ["beta.md"],
+                    "forbidden_top1_paths": [],
+                    "budget_cap_tokens": 2000
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let ctx_live = run_json(&[
+        "experiment",
+        "context-eval",
+        ws.to_str().unwrap(),
+        "--suite",
+        suite.to_str().unwrap(),
+        "--skip-null-z",
+        "--json",
+    ]);
+    assert!(
+        ctx_live["evaluation"]["baseline_mean_ndcg"].is_number(),
+        "context-eval must populate evaluation.baseline_mean_ndcg: {ctx_live}"
+    );
+    assert!(
+        ctx_live["evaluation"]["candidate_mean_ndcg"].is_number(),
+        "context-eval must populate evaluation.candidate_mean_ndcg: {ctx_live}"
+    );
+    assert!(
+        ctx_live["evaluation"]["ndcg_delta"].is_number(),
+        "context-eval must populate evaluation.ndcg_delta: {ctx_live}"
+    );
+    for row in ctx_live["outcomes"].as_array().unwrap() {
+        assert!(row["baseline_ndcg"].is_number());
+        assert!(row["candidate_ndcg"].is_number());
+    }
+    let ctx_schema = run_json(&["schema", "experiment", "context-eval", "--json"]);
+    assert_matches_schema(&ctx_schema, &ctx_live);
+
+    // Part (a): Corrupt outcome registry fails closed (exit 1) in BOTH `procedure run` and `mcp`.
+    let outcomes_dir = ws.join(".2brain/engine/outcomes");
+    fs::create_dir_all(&outcomes_dir).unwrap();
+    fs::write(
+        outcomes_dir.join("registry.version"),
+        "2brain.outcome-registry/v1\n",
+    )
+    .unwrap();
+    fs::write(outcomes_dir.join("not-a-valid-uuid.journal"), b"corrupt").unwrap();
+
+    let proc_spec = dir.path().join("proc.json");
+    fs::write(
+        &proc_spec,
+        serde_json::to_string_pretty(&json!({
+            "schema_version": "2brain.procedure/v1",
+            "id": "t12-proc",
+            "title": "T12 corrupt registry check",
+            "dry_run": true,
+            "required_grants": [],
+            "steps": [],
+            "postconditions": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let proc_out = bin()
+        .args([
+            "procedure",
+            "run",
+            ws.to_str().unwrap(),
+            proc_spec.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        proc_out.status.code(),
+        Some(1),
+        "procedure run must fail closed (exit 1) on corrupt outcome registry: stderr={}",
+        String::from_utf8_lossy(&proc_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&proc_out.stderr).contains("outcome registry"),
+        "expected outcome registry error message: {}",
+        String::from_utf8_lossy(&proc_out.stderr)
+    );
+
+    let mcp_out = bin()
+        .args(["mcp", "--in-process", ws.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        mcp_out.status.code(),
+        Some(1),
+        "mcp must fail closed (exit 1) on corrupt outcome registry: stderr={}",
+        String::from_utf8_lossy(&mcp_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&mcp_out.stderr).contains("outcome registry"),
+        "expected outcome registry error message: {}",
+        String::from_utf8_lossy(&mcp_out.stderr)
+    );
+}

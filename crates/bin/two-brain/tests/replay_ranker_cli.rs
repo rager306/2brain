@@ -405,3 +405,116 @@ fn t9_replay_ranker_cli_synonyms_and_stemming_g5_eval_and_fail_closed_validation
         serde_json::json!([["песочница", "sandbox"]])
     );
 }
+
+#[test]
+fn t7_replay_ranker_cli_title_weight_rescues_en_slug_ru_body_and_rejects_negative() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    fs::create_dir_all(ws.join(".2brain")).unwrap();
+    let repo_yaml = "name: vault\nrole: primary\ndeps: []\n";
+    let repo_yaml_path = ws.join(".2brain/repo.yaml");
+    fs::write(&repo_yaml_path, repo_yaml).unwrap();
+
+    fs::write(
+        ws.join("a-22k-line-memory-kernel-in-rust.md"),
+        "---\ndescription: Разбор ядра памяти\n---\n\n# Подсистема памяти\n\nТолько русский текст без английских терминов.\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("zero-copy-ring-buffer.md"),
+        "---\ndescription: Кольцевой буфер\n---\n\n# Буфер\n\nРусскоязычное описание кольцевого буфера.\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("filler.md"),
+        "---\ndescription: Общая заметка\n---\n\n# Обзор\n\nОбычный операционный текст.\n",
+    )
+    .unwrap();
+
+    let suite_path = dir.path().join("slug-suite.json");
+    fs::write(
+        &suite_path,
+        r#"{
+  "experiment_id": "cli-title-weight-g5",
+  "rollback_ref": "git:HEAD",
+  "min_tasks": 2,
+  "min_families": 2,
+  "min_utility_gain": 0.0,
+  "max_token_overhead_ratio": 10.0,
+  "tasks": [
+    {
+      "task_id": "t1",
+      "family": "memory-slug",
+      "query": "memory kernel",
+      "expected_paths": ["a-22k-line-memory-kernel-in-rust.md"],
+      "forbidden_top1_paths": [],
+      "budget_cap_tokens": 2000
+    },
+    {
+      "task_id": "t2",
+      "family": "buffer-slug",
+      "query": "ring buffer",
+      "expected_paths": ["zero-copy-ring-buffer.md"],
+      "forbidden_top1_paths": [],
+      "budget_cap_tokens": 2000
+    }
+  ]
+}"#,
+    )
+    .unwrap();
+
+    let title_weights = dir.path().join("title-weights.json");
+    fs::write(&title_weights, r#"{"title": 1.8}"#).unwrap();
+
+    let ok = bin()
+        .args([
+            "experiment",
+            "replay-ranker",
+            ws.to_str().unwrap(),
+            "--tasks",
+            suite_path.to_str().unwrap(),
+            "--candidate-weights",
+            title_weights.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "replay-ranker --candidate-weights title failed: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let rep: Value = serde_json::from_slice(&ok.stdout).unwrap();
+    assert_eq!(rep["g5_evaluation"]["verdict"], "promote_candidate");
+    assert_eq!(rep["recommendation"]["action"], "recommend_manual_update");
+    assert!(rep["summary"]["ndcg_delta"].as_f64().unwrap() > 0.5);
+    let snippet = rep["recommendation"]["proposed_yaml_snippet"]
+        .as_str()
+        .unwrap();
+    assert!(
+        snippet.contains("title: 1.8000"),
+        "expected title: 1.8000 in snippet:\n{snippet}"
+    );
+    assert_eq!(
+        fs::read_to_string(&repo_yaml_path).unwrap(),
+        repo_yaml,
+        "replay-ranker must never mutate repo.yaml"
+    );
+
+    // Negative title weight fails closed with exit 2.
+    let bad_title = dir.path().join("bad-title.json");
+    fs::write(&bad_title, r#"{"title": -0.5}"#).unwrap();
+    let bad = bin()
+        .args([
+            "experiment",
+            "replay-ranker",
+            ws.to_str().unwrap(),
+            "--tasks",
+            suite_path.to_str().unwrap(),
+            "--candidate-weights",
+            bad_title.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+}

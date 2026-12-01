@@ -1721,7 +1721,10 @@ impl TwoBrainMcp {
         if matches!(op, "slice" | "grep")
             && let Some(id) = ring_id
         {
-            let meta = self.ring.lock().ok().and_then(|r| r.lookup_meta(id));
+            let meta = match self.ring.lock() {
+                Ok(r) => r.lookup_meta(id),
+                Err(_) => return err_text("internal: response ring lock poisoned"),
+            };
             if let Some((repo, path, cached_sha)) = meta {
                 if !repo_allowed(&repo) {
                     return err_text(format!("ring entry {id} not found"));
@@ -1735,8 +1738,9 @@ impl TwoBrainMcp {
                     Err(_) => false,
                 };
                 if !live_matches {
-                    if let Ok(mut ring) = self.ring.lock() {
-                        ring.invalidate(&repo, &path);
+                    match self.ring.lock() {
+                        Ok(mut ring) => ring.invalidate(&repo, &path),
+                        Err(_) => return err_text("internal: response ring lock poisoned"),
                     }
                     return err_text(format!(
                         "snapshot_stale: cached ResponseRing entry {id} ({repo}/{path}) changed or was removed on disk; re-read via tb_content"

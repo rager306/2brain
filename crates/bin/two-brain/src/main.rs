@@ -767,7 +767,7 @@ enum ExperimentCommand {
         /// Path to a holdout/feedback task suite JSON (`EvalSuite` format).
         #[arg(long = "tasks", alias = "suite")]
         tasks: PathBuf,
-        /// Optional JSON file overriding candidate BM25 field weights (`{body, description, keywords, search_questions}`).
+        /// Optional JSON file overriding candidate BM25 field weights (`{body, description, keywords, search_questions, title}`).
         #[arg(long = "candidate-weights")]
         candidate_weights: Option<PathBuf>,
         /// Optional JSON file overriding candidate freshness policy (`{transient_half_life_days, min_transient_time_factor}`).
@@ -1812,17 +1812,15 @@ fn run_diff(
 
 fn run_check(path: &std::path::Path, audit_descriptions: bool, limit: usize, as_json: bool) {
     let started = Instant::now();
-    let summary = match tb_fs_git::check_workspace(path) {
-        Ok(s) => s,
-        Err(err) => {
-            eprintln!("error: {err}");
-            std::process::exit(1);
-        }
-    };
-    let desc_report = tb_fs_git::load_snapshot(path).ok().map(|(_, snap)| {
-        let report_limit = if audit_descriptions { limit } else { 0 };
-        tb_app::ingest::audit_descriptions(&snap, None, report_limit)
-    });
+    let report_limit = if audit_descriptions { limit } else { 0 };
+    let (summary, desc_report) =
+        match tb_fs_git::check_workspace_with_descriptions(path, report_limit) {
+            Ok(pair) => pair,
+            Err(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(1);
+            }
+        };
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
 
     if as_json {
@@ -1890,26 +1888,24 @@ fn run_check(path: &std::path::Path, audit_descriptions: bool, limit: usize, as_
         summary.health.triangles,
         summary.health.transitivity
     );
-    if let Some(ref rep) = desc_report {
-        println!(
-            "  descriptions total={} ok={} missing={} weak={} stale={}",
-            rep.summary.total,
-            rep.summary.ok,
-            rep.summary.missing,
-            rep.summary.weak,
-            rep.summary.stale
-        );
-        if audit_descriptions {
-            for finding in &rep.findings {
-                let kind = match finding.kind {
-                    tb_app::ingest::DescriptionIssueKind::Missing => "missing",
-                    tb_app::ingest::DescriptionIssueKind::Weak => "weak",
-                    tb_app::ingest::DescriptionIssueKind::Stale => "stale",
-                };
-                match &finding.description {
-                    Some(d) => println!("    [{kind}] {} ({d})", finding.locator.path),
-                    None => println!("    [{kind}] {}", finding.locator.path),
-                }
+    println!(
+        "  descriptions total={} ok={} missing={} weak={} stale={}",
+        desc_report.summary.total,
+        desc_report.summary.ok,
+        desc_report.summary.missing,
+        desc_report.summary.weak,
+        desc_report.summary.stale
+    );
+    if audit_descriptions {
+        for finding in &desc_report.findings {
+            let kind = match finding.kind {
+                tb_app::ingest::DescriptionIssueKind::Missing => "missing",
+                tb_app::ingest::DescriptionIssueKind::Weak => "weak",
+                tb_app::ingest::DescriptionIssueKind::Stale => "stale",
+            };
+            match &finding.description {
+                Some(d) => println!("    [{kind}] {} ({d})", finding.locator.path),
+                None => println!("    [{kind}] {}", finding.locator.path),
             }
         }
     }
@@ -3023,7 +3019,10 @@ fn run_procedure_command(command: ProcedureCommand) {
                     std::process::exit(1);
                 }
             };
-            let _ = tb_journal::recover_outcome_registry(&canonical);
+            if let Err(err) = tb_journal::recover_outcome_registry(&canonical) {
+                eprintln!("error recovering outcome registry: {err}");
+                std::process::exit(1);
+            }
             let (store, snapshot) = match tb_fs_git::load_snapshot(&canonical) {
                 Ok(pair) => pair,
                 Err(err) => {
@@ -3433,19 +3432,26 @@ fn run_context_eval(
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         let mut best_rr = 0.0f64;
+        let mut replay_items: Vec<tb_cognition::ReplayRankedItem> = Vec::with_capacity(frags.len());
         for (rank, f) in frags.iter().enumerate() {
             let repo = f["repo"].as_str().unwrap_or("");
             let path = f["path"].as_str().unwrap_or("");
-            if let Ok(loc) = tb_contracts::Locator::new(repo, path)
-                && task
-                    .expected_paths
-                    .iter()
-                    .any(|p| matches_locator_spec(p, &loc))
-            {
-                best_rr = 1.0 / ((rank + 1) as f64);
-                break;
+            if let Ok(loc) = tb_contracts::Locator::new(repo, path) {
+                if best_rr == 0.0
+                    && task
+                        .expected_paths
+                        .iter()
+                        .any(|p| matches_locator_spec(p, &loc))
+                {
+                    best_rr = 1.0 / ((rank + 1) as f64);
+                }
+                replay_items.push(tb_cognition::ReplayRankedItem {
+                    locator: loc,
+                    score: 1.0 / ((rank + 1) as f64),
+                });
             }
         }
+        let ndcg = tb_cognition::ndcg_at_k(&replay_items, &task.expected_paths, max_notes.max(1));
         let fulfilled = best_rr > 0.0;
         let critical = frags.first().is_some_and(|top| {
             let repo = top["repo"].as_str().unwrap_or("");
@@ -3466,7 +3472,7 @@ fn run_context_eval(
                 .saturating_add(task.query.len());
             wire_bytes.div_ceil(4) as u64
         };
-        (fulfilled, critical, best_rr, tokens)
+        (fulfilled, critical, best_rr, ndcg, tokens)
     };
 
     for task in &parsed_suite.tasks {
@@ -3512,8 +3518,8 @@ fn run_context_eval(
             .as_u64()
             .unwrap_or(0) as usize;
 
-        let (b_ok, b_crit, b_rr, b_tok) = eval_ctx_payload(task, &base_val);
-        let (c_ok, c_crit, c_rr, c_tok) = eval_ctx_payload(task, &cand_val);
+        let (b_ok, b_crit, b_rr, b_ndcg, b_tok) = eval_ctx_payload(task, &base_val);
+        let (c_ok, c_crit, c_rr, c_ndcg, c_tok) = eval_ctx_payload(task, &cand_val);
         outcomes.push(tb_cognition::PairedTaskOutcome {
             task_id: task.task_id.clone(),
             family: task.family.clone(),
@@ -3524,8 +3530,8 @@ fn run_context_eval(
             candidate_critical_violation: c_crit,
             baseline_rank_score: b_rr,
             candidate_rank_score: c_rr,
-            baseline_ndcg: None,
-            candidate_ndcg: None,
+            baseline_ndcg: Some(b_ndcg),
+            candidate_ndcg: Some(c_ndcg),
             baseline_tokens: b_tok,
             candidate_tokens: c_tok,
         });
@@ -3572,7 +3578,7 @@ fn run_context_eval(
         );
     } else {
         println!(
-            "context-eval arm='{}' verdict={:?} tasks={} bridges={} base_rate={:?} cand_rate={:?} base_mrr={:?} cand_mrr={:?} overhead={:?} null_z={:?}",
+            "context-eval arm='{}' verdict={:?} tasks={} bridges={} base_rate={:?} cand_rate={:?} base_mrr={:?} cand_mrr={:?} base_ndcg={:?} cand_ndcg={:?} overhead={:?} null_z={:?}",
             evaluation.arm_name,
             evaluation.verdict,
             evaluation.task_count,
@@ -3581,6 +3587,8 @@ fn run_context_eval(
             evaluation.candidate_fulfillment_rate,
             evaluation.baseline_mean_rank,
             evaluation.candidate_mean_rank,
+            evaluation.baseline_mean_ndcg,
+            evaluation.candidate_mean_ndcg,
             evaluation.token_overhead_ratio,
             evaluation.null_z_score,
         );
@@ -3731,6 +3739,7 @@ fn run_replay_ranker(args: ReplayRankerArgs<'_>) {
         description: Option<f64>,
         keywords: Option<f64>,
         search_questions: Option<f64>,
+        title: Option<f64>,
     }
 
     #[derive(serde::Deserialize)]
@@ -3805,6 +3814,7 @@ fn run_replay_ranker(args: ReplayRankerArgs<'_>) {
             ("description", patch.description),
             ("keywords", patch.keywords),
             ("search_questions", patch.search_questions),
+            ("title", patch.title),
         ] {
             if let Some(w) = val
                 && (!w.is_finite() || w < 0.0)
@@ -3915,6 +3925,9 @@ fn run_replay_ranker(args: ReplayRankerArgs<'_>) {
         }
         if let Some(v) = patch.search_questions {
             cand_weights.search_questions = v;
+        }
+        if let Some(v) = patch.title {
+            cand_weights.title = v;
         }
     }
 
@@ -4561,7 +4574,10 @@ fn run_mcp_in_process(
             std::process::exit(1);
         }
     };
-    let _ = tb_journal::recover_outcome_registry(&canonical);
+    if let Err(err) = tb_journal::recover_outcome_registry(&canonical) {
+        eprintln!("error recovering outcome registry: {err}");
+        std::process::exit(1);
+    }
     let (store, snapshot) = match tb_fs_git::load_snapshot(&canonical) {
         Ok(pair) => pair,
         Err(err) => {
@@ -4705,33 +4721,45 @@ fn spawn_watcher(
     let wake = Arc::new(tokio::sync::Notify::new());
     let overflowed_cb = Arc::clone(&overflowed);
     let wake_cb = Arc::clone(&wake);
-    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-        if let Ok(ev) = res {
-            if !is_mutating_fs_event(&ev.kind) {
-                return;
-            }
-            let relevant: Vec<PathBuf> = ev
-                .paths
-                .into_iter()
-                .filter(|p| is_relevant_watch_path(p))
-                .collect();
-            if !relevant.is_empty() {
-                match tx.try_send(relevant) {
-                    Ok(()) => {}
-                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                        // Record overflow and wake the consumer so a full reload is guaranteed
-                        // even if a burst filled the channel mid-scan.
-                        overflowed_cb.store(true, Ordering::SeqCst);
-                        wake_cb.notify_one();
+    let mut watcher =
+        match notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+            if let Ok(ev) = res {
+                if !is_mutating_fs_event(&ev.kind) {
+                    return;
+                }
+                let relevant: Vec<PathBuf> = ev
+                    .paths
+                    .into_iter()
+                    .filter(|p| is_relevant_watch_path(p))
+                    .collect();
+                if !relevant.is_empty() {
+                    match tx.try_send(relevant) {
+                        Ok(()) => {}
+                        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                            // Record overflow and wake the consumer so a full reload is guaranteed
+                            // even if a burst filled the channel mid-scan.
+                            overflowed_cb.store(true, Ordering::SeqCst);
+                            wake_cb.notify_one();
+                        }
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
                     }
-                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
                 }
             }
-        }
-    })
-    .ok();
-    if let Some(ref mut w) = watcher {
-        let _ = w.watch(&watch_root, RecursiveMode::Recursive);
+        }) {
+            Ok(w) => Some(w),
+            Err(err) => {
+                eprintln!("warning: filesystem watcher disabled: {err}");
+                None
+            }
+        };
+    if let Some(ref mut w) = watcher
+        && let Err(err) = w.watch(&watch_root, RecursiveMode::Recursive)
+    {
+        eprintln!(
+            "warning: filesystem watcher disabled for '{}': {err}",
+            watch_root.display()
+        );
+        watcher = None;
     }
     let task = tokio::spawn(async move {
         loop {

@@ -2221,4 +2221,77 @@ mod tests {
         assert_eq!(sim.index.synonyms(), &synonyms);
         assert!((sim.index.synonyms().weight() - 0.5).abs() < 1e-12);
     }
+
+    #[test]
+    fn t5_simulated_enriched_index_preserves_title_weight_and_recalls_slug() {
+        // Backward-compatible serde default: JSON lacking `title` deserializes to `title == 0.0`.
+        let legacy_weights: tb_search::SearchWeights = serde_json::from_str(
+            r#"{"body":1.0,"description":3.0,"keywords":2.2,"search_questions":1.4}"#,
+        )
+        .expect("legacy SearchWeights JSON without title must deserialize");
+        assert_eq!(legacy_weights.title, 0.0);
+
+        let raw = "---\ntype: note\ndescription: \"Заметка о ядре\"\n---\n\n# Подсистема\n\nТолько русский текст.\n";
+        let file = make_indexed_file("vault", "notes/rust-memory-kernel.md", raw);
+        let loc = file.locator.clone();
+        let mut files = BTreeMap::new();
+        files.insert(loc.clone(), file);
+        let mut members = BTreeMap::new();
+        members.insert(
+            "vault".to_owned(),
+            crate::MemberMeta {
+                repo: "vault".to_owned(),
+                root: "/virtual".to_owned(),
+                role: "primary".to_owned(),
+                deps: vec![],
+            },
+        );
+        let cfg = tb_search::SearchConfig {
+            weights: tb_search::SearchWeights {
+                title: 1.5,
+                ..tb_search::SearchWeights::default()
+            },
+            ..tb_search::SearchConfig::default()
+        };
+        let search = SearchIndex::build_rich_with_config(
+            [SearchDocInput {
+                locator: loc.clone(),
+                body: "# Подсистема\n\nТолько русский текст.\n",
+                description: "Заметка о ядре",
+                keywords: "",
+                search_questions: "",
+                freshness: tb_search::FreshnessMeta::default(),
+            }],
+            None,
+            cfg,
+        );
+        let snap = VaultSnapshot {
+            generation: tb_contracts::Generation(1),
+            members,
+            files,
+            registry: tb_schema::SchemaRegistry::default(),
+            graph: tb_graph::TypedLinkGraph::build(vec![loc.clone()], &[]),
+            search,
+            diagnostics: vec![],
+            path_index: BTreeMap::new(),
+            stem_index: BTreeMap::new(),
+            indexed_symlinks: std::collections::BTreeSet::new(),
+        };
+
+        let sim = build_simulated_enriched_index_with_options(
+            &snap,
+            &EnrichmentCache::default(),
+            "heuristic",
+            "v1",
+            false,
+            EnrichmentOptions::default(),
+        );
+        assert!((sim.index.weights().title - 1.5).abs() < 1e-12);
+        let live_hits = snap.search.query("memory kernel", false, None, None, 5);
+        let sim_hits = sim.index.query("memory kernel", false, None, None, 5);
+        assert_eq!(live_hits.len(), 1);
+        assert_eq!(sim_hits.len(), 1);
+        assert_eq!(sim_hits[0].locator, loc);
+        assert!((sim_hits[0].score - live_hits[0].score).abs() < 1e-12);
+    }
 }

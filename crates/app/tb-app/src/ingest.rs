@@ -62,24 +62,19 @@ pub struct DescriptionAuditReport {
     pub findings: Vec<DescriptionAuditFinding>,
 }
 
-/// Audit frontmatter `description` freshness and quality across a [`VaultSnapshot`] (0 I/O).
+/// Audit frontmatter `description` freshness and quality over an arbitrary iterator of
+/// `(Locator, Option<description>, body)` triples (0 I/O, single source of truth).
 #[must_use]
-pub fn audit_descriptions(
-    snapshot: &VaultSnapshot,
-    repo: Option<&str>,
+pub fn audit_descriptions_iter<'a>(
+    files: impl IntoIterator<Item = (&'a Locator, Option<&'a str>, &'a str)>,
     limit: usize,
 ) -> DescriptionAuditReport {
     let mut summary = DescriptionAuditSummary::default();
     let mut findings = Vec::new();
 
-    for (loc, file) in &snapshot.files {
-        if let Some(r) = repo
-            && loc.repo != r
-        {
-            continue;
-        }
+    for (loc, desc_raw, body) in files {
         summary.total += 1;
-        let desc_opt = file.description.as_deref().map(str::trim);
+        let desc_opt = desc_raw.map(str::trim);
         let issue = match desc_opt {
             None | Some("") => {
                 summary.missing += 1;
@@ -89,7 +84,7 @@ pub fn audit_descriptions(
                 if is_weak_description(desc) {
                     summary.weak += 1;
                     Some((DescriptionIssueKind::Weak, Some(truncate_chars(desc, 96))))
-                } else if is_lexically_disconnected(desc, file.body()) {
+                } else if is_lexically_disconnected(desc, body) {
                     summary.stale += 1;
                     Some((DescriptionIssueKind::Stale, Some(truncate_chars(desc, 96))))
                 } else {
@@ -110,6 +105,24 @@ pub fn audit_descriptions(
     }
 
     DescriptionAuditReport { summary, findings }
+}
+
+/// Audit frontmatter `description` freshness and quality across a [`VaultSnapshot`] (0 I/O).
+#[must_use]
+pub fn audit_descriptions(
+    snapshot: &VaultSnapshot,
+    repo: Option<&str>,
+    limit: usize,
+) -> DescriptionAuditReport {
+    let iter = snapshot.files.iter().filter_map(|(loc, file)| {
+        if let Some(r) = repo
+            && loc.repo != r
+        {
+            return None;
+        }
+        Some((loc, file.description.as_deref(), file.body()))
+    });
+    audit_descriptions_iter(iter, limit)
 }
 
 /// Select the unique writable member repository (`own`, `primary`, or legacy `editable`) when

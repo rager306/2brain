@@ -26,6 +26,7 @@ gate-fast:
 gate: gate-fast
     cargo nextest run --workspace
     python3 tools/check_capabilities.py
+    python3 tools/build_u13_lesson_bundle.py --selftest
     cargo deny --offline -L error check licenses bans sources
 
 # Miri UB check on pure domain crates (0 I/O)

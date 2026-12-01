@@ -2829,6 +2829,23 @@ pub struct CheckSummary {
 
 /// Read-only scan, parse, validate, and CSR graph build for a single folder-repo.
 pub fn check_workspace(root: &Path) -> Result<CheckSummary, FsError> {
+    check_workspace_inner(root, None).map(|(summary, _)| summary)
+}
+
+/// Single-pass read-only scan, parse, validate, CSR graph build, and frontmatter description
+/// audit for a single folder-repo (zero second disk scan, zero BM25 build).
+pub fn check_workspace_with_descriptions(
+    root: &Path,
+    description_limit: usize,
+) -> Result<(CheckSummary, tb_app::ingest::DescriptionAuditReport), FsError> {
+    let (summary, desc) = check_workspace_inner(root, Some(description_limit))?;
+    Ok((summary, desc.expect("description_limit was Some")))
+}
+
+fn check_workspace_inner(
+    root: &Path,
+    description_limit: Option<usize>,
+) -> Result<(CheckSummary, Option<tb_app::ingest::DescriptionAuditReport>), FsError> {
     let canonical_root = fs::canonicalize(root).map_err(|source| FsError::Io {
         path: root.to_path_buf(),
         source,
@@ -2962,7 +2979,7 @@ pub fn check_workspace(root: &Path) -> Result<CheckSummary, FsError> {
 
     // 2. Walk markdown files (excluding .git, .2brain/engine, and .2brain/ignore patterns).
     let mut stack = vec![canonical_root.clone()];
-    let mut parsed_files: Vec<(Locator, ParsedDocument)> = Vec::new();
+    let mut parsed_files: Vec<(Locator, ParsedDocument, Option<String>)> = Vec::new();
     let mut stem_index: HashMap<String, Vec<Locator>> = HashMap::new();
     let mut path_index: HashMap<String, Locator> = HashMap::new();
 
@@ -3044,7 +3061,15 @@ pub fn check_workspace(root: &Path) -> Result<CheckSummary, FsError> {
                         if let Some(no_ext) = rel_posix.strip_suffix(".md") {
                             path_index.insert(no_ext.to_owned(), loc.clone());
                         }
-                        parsed_files.push((loc, doc));
+                        let raw_text = if description_limit.is_some() {
+                            Some(
+                                String::from_utf8(bytes)
+                                    .expect("parse_document already validated UTF-8"),
+                            )
+                        } else {
+                            None
+                        };
+                        parsed_files.push((loc, doc, raw_text));
                     }
                     Err(_) => {
                         utf8_errors += 1;
@@ -3077,7 +3102,7 @@ pub fn check_workspace(root: &Path) -> Result<CheckSummary, FsError> {
     let mut ambiguous_links = 0usize;
     let mut unresolved_qualified_links = 0usize;
 
-    for (loc, doc) in &parsed_files {
+    for (loc, doc, _) in &parsed_files {
         locators.push(loc.clone());
         for link in &doc.wikilinks {
             if let Some(target_repo) = &link.repo
@@ -3128,21 +3153,37 @@ pub fn check_workspace(root: &Path) -> Result<CheckSummary, FsError> {
     let health = graph.health();
     let top_hubs = graph.hubs(5);
 
-    Ok(CheckSummary {
-        repo_name,
-        types_loaded: registry.len(),
-        markdown_files: parsed_files.len(),
-        schema_diagnostics,
-        broken_links,
-        ambiguous_links,
-        unresolved_qualified_links,
-        utf8_errors,
-        symlink_refusals,
-        diagnostics: all_diags,
-        shape,
-        health,
-        top_hubs,
-    })
+    let desc_report = description_limit.map(|desc_limit| {
+        tb_app::ingest::audit_descriptions_iter(
+            parsed_files.iter().map(|(loc, doc, raw)| {
+                let body = raw
+                    .as_deref()
+                    .and_then(|s| s.get(doc.body_offset..))
+                    .unwrap_or("");
+                (loc, doc.description.as_deref(), body)
+            }),
+            desc_limit,
+        )
+    });
+
+    Ok((
+        CheckSummary {
+            repo_name,
+            types_loaded: registry.len(),
+            markdown_files: parsed_files.len(),
+            schema_diagnostics,
+            broken_links,
+            ambiguous_links,
+            unresolved_qualified_links,
+            utf8_errors,
+            symlink_refusals,
+            diagnostics: all_diags,
+            shape,
+            health,
+            top_hubs,
+        },
+        desc_report,
+    ))
 }
 
 fn rel_posix_path(canonical_root: &Path, path: &Path) -> String {
@@ -3777,6 +3818,7 @@ fn parse_search_config_from_yaml(
                         "description" => cfg.weights.description = num,
                         "keywords" => cfg.weights.keywords = num,
                         "search_questions" => cfg.weights.search_questions = num,
+                        "title" => cfg.weights.title = num,
                         other => diags.push(manifest_config_warning(
                             repo,
                             manifest_rel,
@@ -5249,6 +5291,165 @@ mod tests {
         assert!(
             cfg_diags.iter().any(|m| m.contains("non-string")),
             "missing non-string diag: {cfg_diags:?}"
+        );
+    }
+
+    #[test]
+    fn t4_search_weights_title_precedence_diagnostics_compaction_and_deps_splice() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join(".2brain")).unwrap();
+        fs::write(
+            root.join(".2brain/repo.yaml"),
+            "name: vault\nrole: primary\ndeps: []\nsearch:\n  weights:\n    title: 1.25\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("rust-memory-kernel.md"),
+            "---\ndescription: Заметка о памяти\n---\n\nТолько русский текст без английских терминов.\n",
+        )
+        .unwrap();
+
+        // 1. P2 `.2brain/repo.yaml` loads `search.weights.title: 1.25` and recalls slug-only note.
+        let (store, snap_p2) = load_snapshot(root).unwrap();
+        assert!((snap_p2.search.weights().title - 1.25).abs() < 1e-12);
+        let hits = snap_p2.search.query("memory kernel", false, None, None, 5);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].locator.path, "rust-memory-kernel.md");
+
+        // 2. `update_repo_deps` preserves `search.weights.title` verbatim.
+        store
+            .update_repo_deps("vault", "shared-types", true)
+            .unwrap();
+        let repo_yaml_after = fs::read_to_string(root.join(".2brain/repo.yaml")).unwrap();
+        assert!(
+            repo_yaml_after.contains("title: 1.25"),
+            "update_repo_deps dropped search.weights.title:\n{repo_yaml_after}"
+        );
+
+        // 3. Incremental refresh + compaction preserves `search.weights.title`.
+        let mut temp_paths = Vec::new();
+        for i in 0..70 {
+            let p = root.join(format!("ephemeral-{i:03}.md"));
+            fs::write(&p, format!("# Ephemeral {i}\n\nfiller body {i}\n")).unwrap();
+            temp_paths.push(p);
+        }
+        let (_, mut snap_cur) = load_snapshot(root).unwrap();
+        assert!((snap_cur.search.weights().title - 1.25).abs() < 1e-12);
+        for (chunk_idx, chunk) in temp_paths.chunks(14).enumerate() {
+            for p in chunk {
+                fs::remove_file(p).unwrap();
+            }
+            snap_cur = refresh_snapshot_incremental(
+                root,
+                &snap_cur,
+                chunk,
+                Generation((chunk_idx as u64) + 2),
+            )
+            .unwrap();
+        }
+        assert!(!snap_cur.search.needs_compaction());
+        assert!((snap_cur.search.weights().title - 1.25).abs() < 1e-12);
+        let hits_after = snap_cur.search.query("memory kernel", false, None, None, 5);
+        assert_eq!(hits_after.len(), 1);
+        assert_eq!(hits_after[0].locator.path, "rust-memory-kernel.md");
+
+        // 4. P1 `workspace.yaml` overrides P2 `.2brain/repo.yaml`.
+        fs::write(
+            root.join("workspace.yaml"),
+            "members:\n  - name: vault\n    path: .\n    role: own\nsearch:\n  weights:\n    title: 1.5\n",
+        )
+        .unwrap();
+        let (_, snap_p1) = load_snapshot(root).unwrap();
+        assert!((snap_p1.search.weights().title - 1.5).abs() < 1e-12);
+
+        // 5. Rule #24 diagnostics on invalid `search.weights.title` (`-1.0`, `.nan`, `"inf"`).
+        for bad_val in ["-1.0", ".nan", "\"inf\""] {
+            fs::write(
+                root.join("workspace.yaml"),
+                format!(
+                    "members:\n  - name: vault\n    path: .\n    role: own\nsearch:\n  weights:\n    title: {bad_val}\n"
+                ),
+            )
+            .unwrap();
+            let (_, snap_bad) = load_snapshot(root).unwrap();
+            assert_eq!(
+                snap_bad.search.weights().title,
+                0.0,
+                "invalid title '{bad_val}' must keep default 0.0"
+            );
+            assert!(
+                snap_bad
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "invalid-repo-config"
+                        && d.message.contains("search.weights.title")),
+                "expected invalid-repo-config diagnostic for '{bad_val}': {:?}",
+                snap_bad.diagnostics
+            );
+        }
+    }
+
+    #[test]
+    fn t8_single_pass_check_with_descriptions_parity_and_escaping_symlink_fail_closed() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ws");
+        fs::create_dir_all(root.join(".2brain")).unwrap();
+        fs::write(
+            root.join(".2brain/repo.yaml"),
+            "name: vault\nrole: primary\ndeps: []\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("good.md"),
+            "---\ndescription: Alpha caching policy for retry backoff.\n---\n\n# Good\n\nAlpha caching policy for retry backoff.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("missing.md"),
+            "# Missing\n\nNo frontmatter description.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("weak.md"),
+            "---\ndescription: TODO\n---\n\n# Weak\n\nBody content here.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("stale.md"),
+            "---\ndescription: Quantum submarine propulsion telemetry handbook.\n---\n\n# Stale\n\nBaking sourdough bread recipes with flour and water.\n",
+        )
+        .unwrap();
+
+        let (summary, single_pass_desc) = check_workspace_with_descriptions(&root, 10).unwrap();
+        let summary_plain = check_workspace(&root).unwrap();
+        assert_eq!(summary.markdown_files, summary_plain.markdown_files);
+        assert_eq!(summary.markdown_files, 4);
+
+        let (_, snap) = load_snapshot(&root).unwrap();
+        let snap_desc = tb_app::ingest::audit_descriptions(&snap, None, 10);
+        assert_eq!(
+            single_pass_desc, snap_desc,
+            "single-pass description audit must match snapshot audit_descriptions exactly"
+        );
+        assert_eq!(single_pass_desc.summary.total, 4);
+        assert_eq!(single_pass_desc.summary.ok, 1);
+        assert_eq!(single_pass_desc.summary.missing, 1);
+        assert_eq!(single_pass_desc.summary.weak, 1);
+        assert_eq!(single_pass_desc.summary.stale, 1);
+        assert_eq!(single_pass_desc.findings.len(), 3);
+
+        // Escaping `.2brain/repo.yaml` symlink must fail closed with SymlinkEscape.
+        let outside = dir.path().join("outside-repo.yaml");
+        fs::write(&outside, "name: escaped\nrole: primary\ndeps: []\n").unwrap();
+        fs::remove_file(root.join(".2brain/repo.yaml")).unwrap();
+        symlink(&outside, root.join(".2brain/repo.yaml")).unwrap();
+        let err = check_workspace_with_descriptions(&root, 10).unwrap_err();
+        assert!(
+            matches!(err, FsError::SymlinkEscape(_)),
+            "expected SymlinkEscape for escaping .2brain/repo.yaml, got {err:?}"
         );
     }
 }
