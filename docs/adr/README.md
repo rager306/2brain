@@ -1,0 +1,15 @@
+# Architectural Decision Records (ADRs)
+
+`2brain` records cross-crate architectural and protocol decisions here in MADR format, complementing:
+- [`spec/`](../../spec/) — normative syntax, type-system, and MCP 2.0 contracts;
+- [`CODING_STANDARDS.md`](../../CODING_STANDARDS.md) — defect classes and structural invariants enforced during code review.
+
+## Index
+
+| ADR | Status | Date | Title | Scope |
+|---|---|---|---|---|
+| `ADR-0005` *(lineage)* | Accepted | 2026-11-16 | `.2brain/` runtime directory & `tb.*` identity | Workspace layout |
+| `ADR-0009` *(lineage)* | Accepted | 2026-11-28 | Crash-safe durable outcome registry (`2brain.outcome-registry/v1`) | `tb-journal`, `tb-app`, `tb-mcp` |
+| [`ADR-0010`](ADR-0010-mcp-agent-friendliness.md) | Accepted | 2026-12-01 | Agent-Friendly MCP 2.0 Surface, Progressive Schema Discovery & Self-Healing Validation | `tb-mcp`, `tb-ipc`, `tb-app` |
+| [`ADR-0011`](ADR-0011-syntax-masked-token-matching.md) | Accepted | 2026-12-01 | Syntax-Masked Token Matching & Graded Synthesis of FlashText Patterns | `tb-syntax`, `tb-search`, `tb-app`, `tb-cognition` |
+| [`ADR-0012`](ADR-0012-llm-friendly-repository.md) | Accepted | 2026-12-01 | Dual-Audience LLM-Friendly Repository Architecture | `README.md`, `docs/llms.txt`, `AGENTS.md`, `guide.rs` |
