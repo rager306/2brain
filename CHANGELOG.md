@@ -2,6 +2,19 @@
 
 All notable changes to `2brain` (clean-room MIT single-binary typed knowledge graph and MCP 2.0 server) are documented in this file.
 
+## [v0.7.3] - 2026-12-02
+
+### Highlights
+- **Wave 39 — Durable `RunReceipt` (`D10`) Persistence & Inspection (`Issue #7 U11 / R15 / G4`) and `tb-app` Modularization (`tb-app`, `tb-journal`, `tb-mcp`, `two-brain`):**
+  - **Slice 39A — Crash-Safe Dirfd-Confined `RunReceipt` Persistence & `2brain procedure history`:**
+    - Extended `RunReceipt` (`2brain.run-receipt/v1`) additively with `recorded_unix_ms: Option<u64>` (`skip_serializing_if = "Option::is_none"`) and `persisted: bool`, plus `RunReceipt::compute_content_sha256`, `RunReceipt::validate_persisted`, `RunReceiptHistory` (`2brain.run-receipt-history/v1`), `MAX_STORED_RUN_RECEIPTS = 1000`, and hexagonal `RunReceiptStorePort` wired via `App::with_run_receipt_store` and `App::procedure_history`.
+    - Enforced full persistence lifecycle in `App::run_procedure_scoped`: `dry_run: true` never touches `run_receipt_store` or `.2brain/engine/runs/`; non-`dry_run` runs read-only `check_ready()` before step 0, persists ALL outcomes (`committed`, `failed`, `unknown`), and escalates post-mutation persistence errors to `AppError::OutcomeUnknown` naming `receipt_sha256` (Rules #7/#18/#19).
+    - Implemented zero-`unsafe` `tb_journal::RunReceiptStore` under `<ws>/.2brain/engine/runs/<unix_ms>-<sha16>.json` with component-by-component `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK` confinement, post-lock `(st_dev, st_ino)` verified `runs.lock`, strictly monotonic `unix_ms`, `rustix::fs::Dir::read_from` enumeration, atomic `openat(O_CREAT|O_EXCL|O_NOFOLLOW)` + `sync_all` + `renameat` + `fsync(dir_fd)`, bounded pruning at `1000` receipts, and fail-closed reads on symlinks, corrupt/oversized (`> 2 MiB`) JSON, tampered digests, or unexpected/renamed `.json` files (empty `Ok` strictly on `ENOENT`).
+    - Attached `RunReceiptStore::for_workspace` in `daemon start`, `mcp --in-process`, and `procedure run`; added CLI `2brain procedure history <ws> [--limit 20] [--in-process] [--json]` (fail-closed exit `2` on `0` or `> 1000`, IPC-first via `"procedure_history"` with zero-snapshot-load `--in-process` fallback, full `2brain.cli-schema/v1` clap bijection) while keeping `"procedure_history"` strictly off `tb-mcp::catalog::TOOL_CATALOG` (preserving exact `38` RO / `54` core / `15` cognitive / `5` workflow MCP counts and Rule #18 isolation) and `2brain doctor` at 13 checks unchanged.
+  - **Slice 39B — `tb-app/src/lib.rs` Modularization (`6,943` LOC → `829` LOC):**
+    - Split `crates/app/tb-app/src/lib.rs` cleanly into sibling modules `read_core.rs`, `analytics.rs`, `write_core.rs`, `dispatch.rs`, and `lib_tests.rs` (`#[cfg(test)] #[path = "lib_tests.rs"] mod wave12_tests;`) with 100% preserved public re-exports and zero breaking changes to downstream crates.
+    - Recorded Wave 39 structural invariants as Rule #46 in `CODING_STANDARDS.md`.
+
 ## [v0.7.2] - 2026-12-02
 
 ### Highlights

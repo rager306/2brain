@@ -17,12 +17,15 @@ use std::time::{Duration, Instant};
 
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use notify::{RecursiveMode, Watcher};
-use tb_app::{App, AppDispatcher, ProcedureSpec, TaskStorePort};
+use tb_app::{
+    App, AppDispatcher, MAX_STORED_RUN_RECEIPTS, ProcedureSpec, RunReceiptHistory,
+    RunReceiptStorePort, TaskStorePort,
+};
 use tb_contracts::{
     TASK_PACKET_SCHEMA_VERSION, TaskBudget, TaskObligation, TaskPacket, TaskStatus,
 };
 use tb_ipc::IpcClient;
-use tb_journal::{FileOutcomeStore, FileTaskStore};
+use tb_journal::{FileOutcomeStore, FileTaskStore, RunReceiptStore};
 use tb_mcp::{
     AuditRecorder, EgressPolicy, HttpServerConfig, LaunchPolicy, PayloadMode, ResourceUpdateHub,
     TwoBrainMcp,
@@ -697,6 +700,20 @@ enum ProcedureCommand {
         #[arg(long = "grant")]
         grants: Vec<String>,
         /// Emit machine-readable JSON RunReceipt.
+        #[arg(long = "json")]
+        json: bool,
+    },
+    /// Inspect persisted D10 RunReceipts for a workspace ordered newest-first.
+    History {
+        /// Path to the workspace directory.
+        workspace: PathBuf,
+        /// Maximum number of recent receipts to return (`1..=1000`, default: 20).
+        #[arg(long = "limit", default_value_t = 20)]
+        limit: usize,
+        /// Bypass any running workspace daemon and read `.2brain/engine/runs/` directly in-process.
+        #[arg(long = "in-process")]
+        in_process: bool,
+        /// Emit machine-readable JSON (`2brain.run-receipt-history/v1`).
         #[arg(long = "json")]
         json: bool,
     },
@@ -3244,7 +3261,13 @@ fn run_daemon_start(workspace: &std::path::Path, hybrid: &HybridCliArgs) {
     };
     let outcomes = Arc::new(FileOutcomeStore::for_workspace(&canonical));
     let task_store: Arc<dyn TaskStorePort> = Arc::new(FileTaskStore::for_workspace(&canonical));
-    let app = Arc::new(App::with_outcomes(store, snapshot, outcomes).with_task_store(task_store));
+    let run_receipt_store: Arc<dyn RunReceiptStorePort> =
+        Arc::new(RunReceiptStore::for_workspace(&canonical));
+    let app = Arc::new(
+        App::with_outcomes(store, snapshot, outcomes)
+            .with_task_store(task_store)
+            .with_run_receipt_store(run_receipt_store),
+    );
     let hybrid_sweep_ttl = match apply_prepared_hybrid(&app, prepared_hybrid) {
         Ok(ttl) => ttl,
         Err(err) => {
@@ -3684,7 +3707,10 @@ fn run_procedure_command(command: ProcedureCommand) {
                 }
             };
             let outcomes = Arc::new(FileOutcomeStore::for_workspace(&canonical));
-            let app = App::with_outcomes(store, snapshot, outcomes);
+            let run_receipt_store: Arc<dyn RunReceiptStorePort> =
+                Arc::new(RunReceiptStore::for_workspace(&canonical));
+            let app = App::with_outcomes(store, snapshot, outcomes)
+                .with_run_receipt_store(run_receipt_store);
             let grant_refs: Vec<&str> = grants.iter().map(String::as_str).collect();
             match app.run_procedure(&spec, &grant_refs) {
                 Ok(receipt) => {
@@ -3695,12 +3721,13 @@ fn run_procedure_command(command: ProcedureCommand) {
                         );
                     } else {
                         println!(
-                            "procedure '{}' dry_run={} operation={} postconditions={} verified_success={} receipt={}",
+                            "procedure '{}' dry_run={} operation={} postconditions={} verified_success={} persisted={} receipt={}",
                             receipt.procedure_id,
                             receipt.dry_run,
                             receipt.operation_outcome,
                             receipt.postcondition_outcome,
                             receipt.verified_success,
+                            receipt.persisted,
                             &receipt.receipt_sha256[..16]
                         );
                     }
@@ -3711,6 +3738,92 @@ fn run_procedure_command(command: ProcedureCommand) {
                 Err(err) => {
                     eprintln!("procedure error: {err}");
                     std::process::exit(1);
+                }
+            }
+        }
+        ProcedureCommand::History {
+            workspace,
+            limit,
+            in_process,
+            json,
+        } => {
+            if limit == 0 || limit > MAX_STORED_RUN_RECEIPTS {
+                eprintln!(
+                    "error: invalid --limit ({limit}): expected 1..={MAX_STORED_RUN_RECEIPTS}"
+                );
+                std::process::exit(2);
+            }
+            let mut ipc_args = serde_json::Map::new();
+            ipc_args.insert("limit".to_owned(), serde_json::json!(limit));
+            let history: RunReceiptHistory = match ipc_cli::call_read_over_ipc(
+                &workspace,
+                in_process,
+                "procedure_history",
+                &ipc_args,
+            ) {
+                ipc_cli::IpcReadOutcome::ClientError(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(2);
+                }
+                ipc_cli::IpcReadOutcome::Ok(val) => {
+                    let Some(inner) = val.get("procedure_history") else {
+                        eprintln!("error: malformed IPC response for procedure_history");
+                        std::process::exit(1);
+                    };
+                    match serde_json::from_value(inner.clone()) {
+                        Ok(h) => h,
+                        Err(err) => {
+                            eprintln!("error decoding procedure_history IPC payload: {err}");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                ipc_cli::IpcReadOutcome::Fallback => {
+                    let canonical = match std::fs::canonicalize(&workspace) {
+                        Ok(c) => c,
+                        Err(err) => {
+                            eprintln!("error resolving workspace '{}': {err}", workspace.display());
+                            std::process::exit(1);
+                        }
+                    };
+                    let store = RunReceiptStore::for_workspace(&canonical);
+                    match store.list_receipts(limit) {
+                        Ok(h) => h,
+                        Err(err @ tb_app::AppError::InvalidArguments(_)) => {
+                            eprintln!("error: {err}");
+                            std::process::exit(2);
+                        }
+                        Err(err) => {
+                            eprintln!("procedure history error: {err}");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&history).expect("json serialization")
+                );
+            } else if history.receipts.is_empty() {
+                println!("no persisted run receipts (total=0)");
+            } else {
+                println!(
+                    "run receipts: showing {} of {} (truncated={})",
+                    history.receipts.len(),
+                    history.total,
+                    history.truncated
+                );
+                for r in &history.receipts {
+                    println!(
+                        "  {} {} op={} post={} verified={} sha={}",
+                        r.recorded_unix_ms.unwrap_or(0),
+                        r.procedure_id,
+                        r.operation_outcome,
+                        r.postcondition_outcome,
+                        r.verified_success,
+                        &r.receipt_sha256[..16.min(r.receipt_sha256.len())]
+                    );
                 }
             }
         }
@@ -5256,8 +5369,12 @@ fn run_mcp_in_process(
     };
     let outcomes = Arc::new(FileOutcomeStore::for_workspace(&canonical));
     let task_store: Arc<dyn TaskStorePort> = Arc::new(FileTaskStore::for_workspace(&canonical));
+    let run_receipt_store: Arc<dyn RunReceiptStorePort> =
+        Arc::new(RunReceiptStore::for_workspace(&canonical));
     let app = Arc::new(
-        App::with_outcomes(store, snapshot, outcomes).with_task_store(Arc::clone(&task_store)),
+        App::with_outcomes(store, snapshot, outcomes)
+            .with_task_store(Arc::clone(&task_store))
+            .with_run_receipt_store(run_receipt_store),
     );
     let hybrid_sweep_ttl = match apply_prepared_hybrid(&app, prepared_hybrid) {
         Ok(ttl) => ttl,

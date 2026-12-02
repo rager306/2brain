@@ -335,10 +335,11 @@
         "enabled": false
       },
       "limits": [
-        "CLI '2brain procedure run' is available with explicit '--grant' flags; MCP 'tb_run_procedure' remains opt-in behind '--allow-workflows' and requires caller-held launch grants."
+        "CLI '2brain procedure run' and '2brain procedure history' are available with explicit '--grant' flags and durable D10 persistence under '.2brain/engine/runs/'; MCP 'tb_run_procedure' remains opt-in behind '--allow-workflows' and requires caller-held launch grants, while 'procedure_history' stays strictly off the MCP catalog."
       ],
       "paths": [
         "crates/app/tb-app/src/procedures.rs",
+        "crates/adapters/tb-journal/src/run_receipts.rs",
         "crates/adapters/tb-mcp/src/lib.rs",
         "crates/bin/two-brain/src/main.rs",
         "tools/procedures/release-wave-v1.json"
@@ -347,7 +348,15 @@
         "procedure_enforces_grants_preview_and_separates_commit_from_postcondition",
         "workflow_tools_are_opt_in_and_enforce_launch_grants",
         "release_wave_d09_template_validates_and_dry_runs",
-        "AE15"
+        "t1_run_receipt_store_monotonic_ordering_pagination_pruning_and_missing_dir",
+        "t2_run_receipt_store_fails_closed_on_symlinks_corruption_tampering_rename_and_oversize",
+        "b1_nb1_nb5_pre_effect_check_ready_trailing_slash_at_dir_and_pre_lock_validation",
+        "t3_run_procedure_persists_all_live_outcomes_and_honors_readiness_and_dry_run",
+        "t4_procedure_run_persists_history_dry_run_skips_and_limit_bounds_exit_2",
+        "t5_daemon_persists_run_receipt_and_serves_procedure_history_over_ipc",
+        "t5_mcp_policy_rejects_procedure_history_and_preserves_catalog_counts",
+        "AE15",
+        "SEM-41"
       ]
     },
     {

@@ -719,3 +719,69 @@ fn w38_b4_ipc_cli_refuses_symlink_run_dir_and_world_writable_run_dir() {
         assert_eq!(strip_elapsed(val), expected);
     }
 }
+
+#[test]
+fn t5_daemon_persists_run_receipt_and_serves_procedure_history_over_ipc() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    build_fixture_workspace(&ws);
+    let canonical = fs::canonicalize(&ws).unwrap();
+    let ws_s = canonical.to_str().unwrap();
+    let home = dir.path().join("home");
+
+    let (_daemon, sock) = spawn_test_daemon(&canonical, &home);
+    let client = tb_ipc::IpcClient::new(sock);
+
+    // 1. Dispatch `run_procedure` through the running daemon over IPC.
+    let mut args = serde_json::Map::new();
+    args.insert(
+        "spec".to_owned(),
+        json!({
+            "schema_version": "2brain.procedure/v1",
+            "id": "proc-t5-ipc",
+            "title": "Daemon persisted receipt",
+            "required_grants": ["mutations", "procedures"],
+            "dry_run": false,
+            "steps": [
+                {
+                    "op": "create_file",
+                    "repo": "vault",
+                    "path": "notes/daemon_proc_out.md",
+                    "content": "---\ntype: note\ndescription: Created by daemon run_procedure for T5.\n---\n\nDAEMON_T5_TOKEN\n"
+                }
+            ],
+            "postconditions": [
+                { "kind": "file_exists", "repo": "vault", "path": "notes/daemon_proc_out.md" },
+                { "kind": "contains_text", "repo": "vault", "path": "notes/daemon_proc_out.md", "needle": "DAEMON_T5_TOKEN" }
+            ]
+        }),
+    );
+    args.insert("held_grants".to_owned(), json!(["mutations", "procedures"]));
+    let outcome = client
+        .call_mutation("run_procedure", &args)
+        .expect("daemon run_procedure succeeded");
+    let receipt = &outcome.payload["run_receipt"];
+    assert_eq!(receipt["procedure_id"], "proc-t5-ipc");
+    assert_eq!(receipt["operation_outcome"], "committed");
+    assert_eq!(receipt["postcondition_outcome"], "verified");
+    assert_eq!(receipt["verified_success"], true);
+    assert_eq!(receipt["persisted"], true);
+    assert!(receipt["recorded_unix_ms"].as_u64().is_some());
+
+    // 2. CLI `2brain procedure history <ws> --json` (over verified IPC) MUST match
+    //    `--in-process --json` bit-for-bit.
+    let (code_ipc, val_ipc, err_ipc) =
+        run_cli_json(&home, &["procedure", "history", ws_s, "--json"], &[]);
+    assert_eq!(code_ipc, 0, "stderr={err_ipc}");
+
+    let (code_inproc, val_inproc, err_inproc) = run_cli_json(
+        &home,
+        &["procedure", "history", ws_s, "--in-process", "--json"],
+        &[],
+    );
+    assert_eq!(code_inproc, 0, "stderr={err_inproc}");
+    assert_eq!(val_ipc, val_inproc);
+    assert_eq!(val_ipc["schema_version"], "2brain.run-receipt-history/v1");
+    assert_eq!(val_ipc["total"], 1);
+    assert_eq!(val_ipc["receipts"][0], *receipt);
+}

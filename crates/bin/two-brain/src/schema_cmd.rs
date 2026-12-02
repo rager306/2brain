@@ -1312,8 +1312,9 @@ pub static CLI_SCHEMAS: &[CliCommandSchema] = &[
             "steps",
             "postconditions",
             "receipt_sha256",
+            "persisted",
         ],
-        optional_top_level_keys: &[],
+        optional_top_level_keys: &["recorded_unix_ms"],
         key_paths: &[
             CliFieldSpec {
                 path: "schema_version",
@@ -1333,8 +1334,60 @@ pub static CLI_SCHEMAS: &[CliCommandSchema] = &[
                 optional: false,
                 description: "True iff committed and all postconditions verified",
             },
+            CliFieldSpec {
+                path: "persisted",
+                kind: "boolean",
+                optional: false,
+                description: "True iff durably persisted to .2brain/engine/runs/ (always false for dry_run)",
+            },
+            CliFieldSpec {
+                path: "recorded_unix_ms",
+                kind: "integer",
+                optional: true,
+                description: "Strictly monotonic Unix millisecond timestamp assigned when persisted (omitted on dry_run)",
+            },
         ],
-        example_jq: "2brain procedure run /path/to/vault proc.json --dry-run --json | jq '{procedure_id, operation_outcome, verified_success}'",
+        example_jq: "2brain procedure run /path/to/vault proc.json --dry-run --json | jq '{procedure_id, operation_outcome, verified_success, persisted}'",
+    },
+    CliCommandSchema {
+        command: "procedure history",
+        payload_schema_version: Some("2brain.run-receipt-history/v1"),
+        root_kind: "object",
+        top_level_keys: &["schema_version", "total", "limit", "truncated", "receipts"],
+        optional_top_level_keys: &[],
+        key_paths: &[
+            CliFieldSpec {
+                path: "schema_version",
+                kind: "string",
+                optional: false,
+                description: "RunReceiptHistory schema ('2brain.run-receipt-history/v1')",
+            },
+            CliFieldSpec {
+                path: "total",
+                kind: "integer",
+                optional: false,
+                description: "Total persisted RunReceipts currently stored in .2brain/engine/runs/",
+            },
+            CliFieldSpec {
+                path: "limit",
+                kind: "integer",
+                optional: false,
+                description: "Requested maximum number of returned receipts (1..=1000)",
+            },
+            CliFieldSpec {
+                path: "truncated",
+                kind: "boolean",
+                optional: false,
+                description: "True iff total exceeds the returned receipts slice",
+            },
+            CliFieldSpec {
+                path: "receipts",
+                kind: "array",
+                optional: false,
+                description: "Persisted RunReceipt objects ordered newest-first",
+            },
+        ],
+        example_jq: "2brain procedure history /path/to/vault --limit 20 --json | jq '{total, truncated, latest: .receipts[0]}'",
     },
     CliCommandSchema {
         command: "experiment evaluate-lesson",

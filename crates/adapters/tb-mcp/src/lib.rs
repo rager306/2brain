@@ -5963,4 +5963,98 @@ mod tests {
             "SEP-2663 elicitation must advertise keep_separate: {elicit_json}"
         );
     }
+
+    #[test]
+    fn t5_mcp_policy_rejects_procedure_history_and_preserves_catalog_counts() {
+        // 1. Exact MCP catalog baseline counts remain unchanged (38 RO / 54 core / 15 cog / 5 wf).
+        let summary = catalog_summary();
+        assert_eq!(summary.readonly, 38);
+        assert_eq!(summary.core_total, 54);
+        assert_eq!(summary.cognitive, 15);
+        assert_eq!(summary.workflows, 5);
+        assert!(
+            catalog::find_tool_spec("tb_procedure_history").is_none(),
+            "procedure_history must stay strictly off TOOL_CATALOG"
+        );
+        assert!(
+            catalog::find_tool_by_action("procedure_history").is_none(),
+            "procedure_history action must stay strictly off facade routing"
+        );
+
+        // 2. Both `Full` and `Facade` modes with `--allow-workflows --allow-cognitive --policy`
+        //    MUST reject `tb_procedure_history` and `tb_query(action="procedure_history")`.
+        let disp: Arc<dyn AppDispatcher> = Arc::new(App::new(DummyStore, VaultSnapshot::empty()));
+        let egress = EgressPolicy {
+            allowed_repos: vec!["vault".to_owned()],
+            revoked_repos: vec!["secret".to_owned()],
+            ..EgressPolicy::default()
+        };
+
+        for mode in [ToolsMode::Full, ToolsMode::Facade] {
+            let policy = LaunchPolicy {
+                allow_workflows: true,
+                allow_cognitive: true,
+                tools_mode: mode,
+                egress: Some(egress.clone()),
+                ..LaunchPolicy::default()
+            };
+
+            let server = TwoBrainMcp::try_new(Arc::clone(&disp), policy).expect("mcp init");
+
+            // 1. Direct `tb_procedure_history` entrypoint MUST be rejected as `unknown tool`
+            //    even when supplying an explicitly allowed `repo: "vault"`.
+            let direct_args = json!({ "repo": "vault", "limit": 20 });
+            let res_direct = server
+                .dispatch_entrypoint("tb_procedure_history", direct_args.as_object().unwrap());
+            assert_eq!(
+                res_direct.is_error,
+                Some(true),
+                "mode={mode:?}: tb_procedure_history must fail closed"
+            );
+            let txt_direct = format!("{:?}", res_direct.content);
+            assert!(
+                txt_direct.contains("unknown tool"),
+                "mode={mode:?}: expected unknown tool, got {txt_direct}"
+            );
+
+            // 2. Without `repo`, active `--policy` also fails closed.
+            let direct_no_repo = json!({ "limit": 20 });
+            let res_no_repo = server
+                .dispatch_entrypoint("tb_procedure_history", direct_no_repo.as_object().unwrap());
+            assert_eq!(res_no_repo.is_error, Some(true));
+
+            // 3. Exercise the actual `dispatch_entrypoint("tb_query", ...)` router path
+            //    (in `ToolsMode::Facade` this walks `resolve_entrypoint` -> `facade::resolve_facade_action`
+            //    and MUST reject `procedure_history` as `unknown action`; in `ToolsMode::Full` as `unknown tool`).
+            let facade_args = match mode {
+                ToolsMode::Facade => json!({
+                    "action": "procedure_history",
+                    "args": { "repo": "vault", "limit": 20 }
+                }),
+                ToolsMode::Full | ToolsMode::Concise => json!({
+                    "action": "procedure_history",
+                    "repo": "vault",
+                    "limit": 20
+                }),
+            };
+            let res_facade =
+                server.dispatch_entrypoint("tb_query", facade_args.as_object().unwrap());
+            assert_eq!(
+                res_facade.is_error,
+                Some(true),
+                "mode={mode:?}: tb_query(action=procedure_history) must fail closed"
+            );
+            let txt_facade = format!("{:?}", res_facade.content);
+            match mode {
+                ToolsMode::Facade => assert!(
+                    txt_facade.contains("unknown action"),
+                    "mode=Facade: expected facade unknown action, got {txt_facade}"
+                ),
+                ToolsMode::Full | ToolsMode::Concise => assert!(
+                    txt_facade.contains("unknown tool"),
+                    "mode={mode:?}: expected unknown tool, got {txt_facade}"
+                ),
+            }
+        }
+    }
 }

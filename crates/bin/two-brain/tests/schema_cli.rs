@@ -427,6 +427,20 @@ fn schema_lists_all_commands_and_matches_live_json_outputs() {
         ]),
     );
 
+    // Procedure history --in-process --json
+    assert_matches_schema(
+        &by_cmd["procedure history"],
+        &run_json(&[
+            "procedure",
+            "history",
+            ws_s,
+            "--limit",
+            "20",
+            "--in-process",
+            "--json",
+        ]),
+    );
+
     // Ingest --dry-run
     let src_md = tmp.path().join("draft.md");
     fs::write(
@@ -1371,6 +1385,133 @@ fn t10_eval_cli_zero_cutoff_fails_closed_exit_2_via_aliases() {
             out.status.code(),
             Some(2),
             "expected fail-closed exit 2 for {bad_args:?}, got {:?}: stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn t4_procedure_run_persists_history_dry_run_skips_and_limit_bounds_exit_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    init_git_workspace(&ws);
+    let ws_s = ws.to_str().unwrap();
+
+    // 1. Write a declarative procedure spec targeting the fixture workspace (`primary`).
+    let spec_path = dir.path().join("proc.json");
+    let spec_json = json!({
+        "schema_version": "2brain.procedure/v1",
+        "id": "proc-t4-live",
+        "title": "Persist live receipt",
+        "required_grants": ["mutations", "procedures"],
+        "dry_run": false,
+        "steps": [
+            {
+                "op": "create_file",
+                "repo": "primary",
+                "path": "notes/proc_t4_out.md",
+                "content": "---\ndescription: Procedure T4 created note for persistence test.\n---\n\nCreated with EXPECTED_T4_TOKEN.\n"
+            }
+        ],
+        "postconditions": [
+            { "kind": "file_exists", "repo": "primary", "path": "notes/proc_t4_out.md" },
+            { "kind": "contains_text", "repo": "primary", "path": "notes/proc_t4_out.md", "needle": "EXPECTED_T4_TOKEN" }
+        ]
+    });
+    fs::write(
+        &spec_path,
+        serde_json::to_string_pretty(&spec_json).unwrap(),
+    )
+    .unwrap();
+    let spec_s = spec_path.to_str().unwrap();
+
+    // 2. `2brain procedure run --dry-run` creates ZERO files in `.2brain/engine/runs/`.
+    let dry_val = run_json(&[
+        "procedure",
+        "run",
+        ws_s,
+        spec_s,
+        "--dry-run",
+        "--grant",
+        "mutations",
+        "--grant",
+        "procedures",
+        "--json",
+    ]);
+    assert_eq!(dry_val["operation_outcome"], "preview");
+    assert_eq!(dry_val["persisted"], false);
+    assert!(dry_val.get("recorded_unix_ms").is_none());
+    assert!(
+        !ws.join(".2brain/engine/runs").exists(),
+        "dry-run must never create .2brain/engine/runs/"
+    );
+
+    // 3. Live `2brain procedure run` persists receipt with persisted=true and recorded_unix_ms.
+    let live_val = run_json(&[
+        "procedure",
+        "run",
+        ws_s,
+        spec_s,
+        "--grant",
+        "mutations",
+        "--grant",
+        "procedures",
+        "--json",
+    ]);
+    assert_eq!(live_val["operation_outcome"], "committed");
+    assert_eq!(live_val["postcondition_outcome"], "verified");
+    assert_eq!(live_val["verified_success"], true);
+    assert_eq!(live_val["persisted"], true);
+    let ts_ms = live_val["recorded_unix_ms"].as_u64().unwrap();
+    let sha = live_val["receipt_sha256"].as_str().unwrap();
+    assert_eq!(sha.len(), 64);
+    let expected_file = ws
+        .join(".2brain/engine/runs")
+        .join(format!("{ts_ms}-{}.json", &sha[..16]));
+    assert!(
+        expected_file.is_file(),
+        "expected persisted receipt at {}",
+        expected_file.display()
+    );
+
+    // 4. `2brain procedure history <ws> --limit 20 --in-process --json` matches schema & receipt.
+    let hist = run_json(&[
+        "procedure",
+        "history",
+        ws_s,
+        "--limit",
+        "20",
+        "--in-process",
+        "--json",
+    ]);
+    let schema = run_json(&["schema", "procedure", "history", "--json"]);
+    assert_matches_schema(&schema, &hist);
+    assert_eq!(hist["schema_version"], "2brain.run-receipt-history/v1");
+    assert_eq!(hist["total"], 1);
+    assert_eq!(hist["limit"], 20);
+    assert_eq!(hist["truncated"], false);
+    assert_eq!(hist["receipts"].as_array().unwrap().len(), 1);
+    assert_eq!(hist["receipts"][0], live_val);
+
+    // 5. `--limit 0` and `--limit 1001` fail closed with exit code 2.
+    for bad_limit in ["0", "1001"] {
+        let out = bin()
+            .args([
+                "procedure",
+                "history",
+                ws_s,
+                "--limit",
+                bad_limit,
+                "--in-process",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for --limit {bad_limit}, got {:?}: stderr={}",
             out.status.code(),
             String::from_utf8_lossy(&out.stderr)
         );
