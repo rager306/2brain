@@ -372,13 +372,13 @@ mod tests {
             short_hash: sha256.to_hex()[..12].to_owned(),
             sha256,
             size_bytes: raw.len(),
-            raw_text: raw,
+            raw_text: raw.into_boxed_str(),
             doc,
             description: Some(tricky_desc.to_owned()),
             declared_type: Some("mcp.skill".to_owned()),
         };
         let mut snap = VaultSnapshot::empty();
-        snap.files.insert(loc, file);
+        snap.files.insert(loc, std::sync::Arc::new(file));
 
         let catalog = SkillCatalog::from_snapshot(&snap);
         let skill_file = catalog

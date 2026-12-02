@@ -14,6 +14,7 @@
 //! - Separated literal `grep_text` (SEM-09: never conflated with conjunctive BM25 search)
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tb_contracts::{FxHashMap, Locator, fx_hash_map, fx_hash_map_with_capacity};
@@ -619,13 +620,14 @@ impl<'a> DocMask<'a> {
 #[derive(Debug, Clone)]
 pub struct Bm25Index<const N: usize> {
     weights: [f64; N],
-    term_ids: HashMap<String, u32>,
+    term_ids: HashMap<Arc<str>, u32>,
     /// Canonical-term-sorted `(term, term_id)` buckets per stem so sibling selection is
     /// strictly independent of document/incremental arrival order (Rule #15 / Rule #40).
-    stem_to_terms: HashMap<String, Vec<(String, u32)>>,
-    postings: Vec<PostingBlock<N>>,
+    /// Each `Arc<str>` term is shared with `term_ids` to avoid duplicate vocabulary allocations.
+    stem_to_terms: HashMap<Arc<str>, Vec<(Arc<str>, u32)>>,
+    postings: Vec<Arc<PostingBlock<N>>>,
     docs: Vec<DocSlot<N>>,
-    doc_terms: Vec<Vec<u32>>,
+    doc_terms: Vec<Arc<[u32]>>,
     total_len: [u64; N],
     non_empty_docs: [usize; N],
     live_docs: usize,
@@ -683,7 +685,8 @@ impl<const N: usize> Bm25Index<N> {
         self.remove(doc_id);
         if doc_id >= self.docs.len() {
             self.docs.resize(doc_id + 1, DocSlot::empty());
-            self.doc_terms.resize(doc_id + 1, Vec::new());
+            let empty_terms: Arc<[u32]> = Arc::from([]);
+            self.doc_terms.resize(doc_id + 1, empty_terms);
         }
 
         let mut counts: FxHashMap<u32, [u32; N]> = fx_hash_map();
@@ -705,7 +708,11 @@ impl<const N: usize> Bm25Index<N> {
         for (term_id, tf) in &counts {
             let tf = std::array::from_fn(|field| u16::try_from(tf[field]).unwrap_or(u16::MAX));
             if let Some(term_positions) = positions.get(term_id) {
-                self.postings[*term_id as usize].insert(doc, tf, term_positions);
+                Arc::make_mut(&mut self.postings[*term_id as usize]).insert(
+                    doc,
+                    tf,
+                    term_positions,
+                );
             }
         }
         self.doc_terms[doc_id] = counts.into_keys().collect();
@@ -731,8 +738,9 @@ impl<const N: usize> Bm25Index<N> {
         self.docs[doc_id].lens = [0; N];
 
         let doc = doc_id as u32;
-        for term_id in std::mem::take(&mut self.doc_terms[doc_id]) {
-            self.postings[term_id as usize].remove(doc);
+        let prev_terms = std::mem::replace(&mut self.doc_terms[doc_id], Arc::from([]));
+        for &term_id in prev_terms.iter() {
+            Arc::make_mut(&mut self.postings[term_id as usize]).remove(doc);
         }
         for (field, length) in lens.iter().enumerate() {
             self.total_len[field] -= u64::from(*length);
@@ -848,7 +856,7 @@ impl<const N: usize> Bm25Index<N> {
         for (slot_idx, term) in distinct.iter().enumerate() {
             let exact_id = self
                 .term_ids
-                .get(term)
+                .get(term.as_str())
                 .copied()
                 .filter(|&id| self.posting_block_admits_any(id, mask));
             if let Some(id) = exact_id {
@@ -861,7 +869,7 @@ impl<const N: usize> Bm25Index<N> {
             if allow_expansion {
                 if stemming {
                     if let Some(sk) = stem::stem_key(term)
-                        && let Some(siblings) = self.stem_to_terms.get(&sk)
+                        && let Some(siblings) = self.stem_to_terms.get(sk.as_str())
                     {
                         let mut taken = 0usize;
                         for &(_, sib_id) in siblings {
@@ -884,7 +892,7 @@ impl<const N: usize> Bm25Index<N> {
                         .filter(|form| !negation::is_negation_token(form))
                         .find_map(|form| {
                             self.term_ids
-                                .get(form)
+                                .get(form.as_str())
                                 .copied()
                                 .filter(|&id| self.posting_block_admits_any(id, mask))
                         })
@@ -1187,12 +1195,22 @@ impl<const N: usize> Bm25Index<N> {
             return term_id;
         }
         let term_id = u32::try_from(self.postings.len()).expect("term id space exhausted");
-        self.term_ids.insert(term.to_owned(), term_id);
-        self.postings.push(PostingBlock::new());
+        let term_arc: Arc<str> = Arc::from(term);
+        self.term_ids.insert(Arc::clone(&term_arc), term_id);
+        self.postings.push(Arc::new(PostingBlock::new()));
         if let Some(sk) = stem::stem_key(term) {
-            let bucket = self.stem_to_terms.entry(sk).or_default();
-            if let Err(pos) = bucket.binary_search_by(|(existing, _)| existing.as_str().cmp(term)) {
-                bucket.insert(pos, (term.to_owned(), term_id));
+            let bucket = if let Some(existing) = self.stem_to_terms.get_mut(sk.as_str()) {
+                existing
+            } else {
+                let stem_arc: Arc<str> = if sk.as_str() == term {
+                    Arc::clone(&term_arc)
+                } else {
+                    Arc::from(sk)
+                };
+                self.stem_to_terms.entry(stem_arc).or_default()
+            };
+            if let Err(pos) = bucket.binary_search_by(|(existing, _)| existing.as_ref().cmp(term)) {
+                bucket.insert(pos, (term_arc, term_id));
             }
         }
         term_id
@@ -1232,7 +1250,12 @@ impl<const N: usize> Bm25Index<N> {
         word_forms(term)
             .iter()
             .filter(|form| !negation::is_negation_token(form))
-            .find_map(|form| self.term_ids.get(form).filter(|&id| live(*id)).copied())
+            .find_map(|form| {
+                self.term_ids
+                    .get(form.as_str())
+                    .filter(|&id| live(*id))
+                    .copied()
+            })
     }
 
     fn average_lengths(&self) -> [f64; N] {
@@ -1870,7 +1893,7 @@ impl SearchIndex {
                 }
             }
             if !buf.is_empty() {
-                visit(term.as_str(), &buf);
+                visit(term.as_ref(), &buf);
             }
         }
     }
@@ -3874,5 +3897,143 @@ mod tests {
             hits[0].score,
             hits[1].score
         );
+    }
+
+    #[test]
+    fn w38_t3_cow_posting_blocks_and_shared_arc_str_vocab() {
+        let loc_a = Locator::new("vault", "a.md").unwrap();
+        let loc_b = Locator::new("vault", "b.md").unwrap();
+        let loc_c = Locator::new("vault", "c.md").unwrap();
+        let idx1 = SearchIndex::build_rich(
+            [
+                SearchDocInput {
+                    locator: loc_a.clone(),
+                    body: "quorum consensus replication protocol",
+                    description: "consensus architecture",
+                    keywords: "raft",
+                    search_questions: "",
+                    freshness: FreshnessMeta::default(),
+                },
+                SearchDocInput {
+                    locator: loc_b.clone(),
+                    body: "snapshot isolation transactions",
+                    description: "mvcc transactions",
+                    keywords: "",
+                    search_questions: "",
+                    freshness: FreshnessMeta::default(),
+                },
+                SearchDocInput {
+                    locator: loc_c.clone(),
+                    body: "compaction bloom filter storage",
+                    description: "lsm engine",
+                    keywords: "",
+                    search_questions: "",
+                    freshness: FreshnessMeta::default(),
+                },
+            ],
+            None,
+        );
+
+        // 1. Vocabulary Arc<str> terms are shared identically between `term_ids` and `stem_to_terms`.
+        let (rep_term_arc, &rep_term_id) = idx1
+            .index
+            .term_ids
+            .get_key_value("replication")
+            .expect("replication interned");
+        let rep_stem = stem::stem_key("replication").expect("replication stems");
+        let bucket = idx1
+            .index
+            .stem_to_terms
+            .get(rep_stem.as_str())
+            .expect("stem bucket exists");
+        let (bucket_arc, bucket_id) = bucket
+            .iter()
+            .find(|(t, _)| t.as_ref() == "replication")
+            .expect("term in stem bucket");
+        assert_eq!(*bucket_id, rep_term_id);
+        assert!(
+            Arc::ptr_eq(rep_term_arc, bucket_arc),
+            "term_ids and stem_to_terms must share the exact same Arc<str> allocation"
+        );
+
+        // 2. Capture baseline query results on idx1 before cloning and mutating idx2.
+        let baseline_quorum = idx1.query("quorum", false, None, None, 5);
+        let baseline_iso = idx1.query("isolation", false, None, None, 5);
+        let baseline_bloom = idx1.query("bloom", false, None, None, 5);
+
+        let mut idx2 = idx1.clone();
+        idx2.upsert_rich_document(SearchDocInput {
+            locator: loc_b.clone(),
+            body: "ephemeral journal checkpointing",
+            description: "wal recovery",
+            keywords: "",
+            search_questions: "",
+            freshness: FreshnessMeta::default(),
+        });
+
+        // 3. Untouched posting blocks & doc_terms share exact Arc pointers across clones.
+        let quorum_id = idx1.index.term_ids["quorum"] as usize;
+        let bloom_id = idx1.index.term_ids["bloom"] as usize;
+        let iso_id = idx1.index.term_ids["isolation"] as usize;
+        assert!(
+            Arc::ptr_eq(
+                &idx1.index.postings[quorum_id],
+                &idx2.index.postings[quorum_id]
+            ),
+            "untouched term posting block must be CoW-shared"
+        );
+        assert!(
+            Arc::ptr_eq(
+                &idx1.index.postings[bloom_id],
+                &idx2.index.postings[bloom_id]
+            ),
+            "untouched term posting block must be CoW-shared"
+        );
+        assert!(
+            !Arc::ptr_eq(&idx1.index.postings[iso_id], &idx2.index.postings[iso_id]),
+            "mutated term posting block must CoW-diverge"
+        );
+        let doc_a = idx1.locator_to_doc[&loc_a];
+        let doc_c = idx1.locator_to_doc[&loc_c];
+        assert!(Arc::ptr_eq(
+            &idx1.index.doc_terms[doc_a],
+            &idx2.index.doc_terms[doc_a]
+        ));
+        assert!(Arc::ptr_eq(
+            &idx1.index.doc_terms[doc_c],
+            &idx2.index.doc_terms[doc_c]
+        ));
+
+        // 4. Original snapshot idx1 is completely untouched while idx2 reflects the edit.
+        // Compare scores within 1e-12 (Miri injects ±1 ULP noise into transcendental `f64::ln()`).
+        let assert_hits_close = |actual: &[SearchHit], expected: &[SearchHit]| {
+            assert_eq!(actual.len(), expected.len());
+            for (a, b) in actual.iter().zip(expected.iter()) {
+                assert_eq!(a.locator, b.locator);
+                assert_eq!(a.matched_terms, b.matched_terms);
+                assert_eq!(a.weak, b.weak);
+                assert!(
+                    (a.score - b.score).abs() < 1e-12,
+                    "score drifted: {} vs {}",
+                    a.score,
+                    b.score
+                );
+            }
+        };
+        assert_hits_close(
+            &idx1.query("quorum", false, None, None, 5),
+            &baseline_quorum,
+        );
+        assert_hits_close(
+            &idx1.query("isolation", false, None, None, 5),
+            &baseline_iso,
+        );
+        assert_hits_close(&idx1.query("bloom", false, None, None, 5), &baseline_bloom);
+        assert!(idx1.query("checkpointing", false, None, None, 5).is_empty());
+
+        assert!(idx2.query("isolation", false, None, None, 5).is_empty());
+        let new_hits = idx2.query("checkpointing", false, None, None, 5);
+        assert_eq!(new_hits.len(), 1);
+        assert_eq!(new_hits[0].locator, loc_b);
     }
 }

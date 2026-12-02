@@ -722,7 +722,7 @@ impl<W: WorkspaceStore + 'static> App<W> {
             if !matching_spans.is_empty() {
                 let rewritten =
                     rewrite_block_id_spans(&other.raw_text, &matching_spans, &old_id, &new_id);
-                if rewritten != other.raw_text {
+                if rewritten.as_str() != &*other.raw_text {
                     inbound_updates.push((
                         other.locator.clone(),
                         other.short_hash.clone(),
@@ -849,7 +849,7 @@ impl<W: WorkspaceStore + 'static> App<W> {
             if f.locator.repo == repo && f.declared_type.as_deref() == Some(old_name.as_str()) {
                 let updated =
                     replace_frontmatter_field_value(&f.raw_text, "type", &old_name, &new_name);
-                if updated != f.raw_text {
+                if updated.as_str() != &*f.raw_text {
                     instance_updates.push((f.locator.clone(), f.short_hash.clone(), updated));
                 }
             }

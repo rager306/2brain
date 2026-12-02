@@ -4405,7 +4405,7 @@ mod tests {
     fn tb_doctor_requires_cognitive_grant_works_via_facade_and_enforces_repo_isolation() {
         let mut snap = VaultSnapshot::empty();
         for repo in ["public", "secret"] {
-            snap.members.insert(
+            Arc::make_mut(&mut snap.members).insert(
                 repo.to_owned(),
                 tb_app::MemberMeta {
                     repo: repo.to_owned(),
@@ -4826,7 +4826,7 @@ mod tests {
         let task_store: Arc<dyn TaskStorePort> = Arc::new(MemTaskStore(std::sync::Mutex::new(map)));
 
         let mut snap = VaultSnapshot::empty();
-        snap.members.insert(
+        Arc::make_mut(&mut snap.members).insert(
             "public".to_owned(),
             tb_app::MemberMeta {
                 repo: "public".to_owned(),
@@ -4944,7 +4944,7 @@ mod tests {
             tb_schema::parse_type_def("revoked", "rev_sub", "extends: base::public\n").unwrap(),
         );
         let mut snap = VaultSnapshot::empty();
-        snap.registry = registry;
+        snap.registry = Arc::new(registry);
         let app = Arc::new(App::new(DummyStore, snap));
         let pol = LaunchPolicy {
             allow_mutations: true,
@@ -5175,7 +5175,7 @@ mod tests {
     fn tb_wakeup_allowed_with_explicit_repo_under_policy_and_blocked_without() {
         let mut snap = VaultSnapshot::empty();
         for repo in ["public", "secret"] {
-            snap.members.insert(
+            Arc::make_mut(&mut snap.members).insert(
                 repo.into(),
                 tb_app::MemberMeta {
                     repo: repo.into(),
@@ -5206,16 +5206,16 @@ mod tests {
                 .insert((loc.repo.clone(), loc.path.clone()), loc.clone());
             snap.files.insert(
                 loc.clone(),
-                tb_app::IndexedFile {
+                Arc::new(tb_app::IndexedFile {
                     locator: loc,
                     sha256: tb_contracts::RevisionDigest::of_bytes(raw.as_bytes()),
                     short_hash: "abcd1234".into(),
                     size_bytes: raw.len(),
-                    raw_text: raw,
+                    raw_text: raw.into_boxed_str(),
                     doc,
                     description: None,
                     declared_type: decl.map(str::to_owned),
-                },
+                }),
             );
         }
 
@@ -5385,7 +5385,7 @@ mod tests {
     #[test]
     fn adr0010_self_healing_validation_visible_hints_and_diagnostics_severity_filter() {
         let mut snap = VaultSnapshot::empty();
-        snap.members.insert(
+        Arc::make_mut(&mut snap.members).insert(
             "vault".to_owned(),
             tb_app::MemberMeta {
                 repo: "vault".to_owned(),
@@ -5394,7 +5394,7 @@ mod tests {
                 deps: vec![],
             },
         );
-        snap.diagnostics = vec![
+        snap.diagnostics = Arc::new(vec![
             tb_schema::Diagnostic {
                 repo: "vault".to_owned(),
                 path: "a.md".to_owned(),
@@ -5427,7 +5427,7 @@ mod tests {
                 severity: tb_schema::Severity::Drift,
                 message: "drift 1".to_owned(),
             },
-        ];
+        ]);
         let app: Arc<dyn AppDispatcher> = Arc::new(App::new(DummyStore, snap));
 
         let mcp = TwoBrainMcp::new(
@@ -5721,7 +5721,7 @@ mod tests {
         }
 
         let mut snap = VaultSnapshot::empty();
-        snap.members.insert(
+        Arc::make_mut(&mut snap.members).insert(
             "public".into(),
             tb_app::MemberMeta {
                 repo: "public".into(),

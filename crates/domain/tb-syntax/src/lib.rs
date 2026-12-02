@@ -149,6 +149,9 @@ pub fn parse_document(bytes: &[u8]) -> Result<ParsedDocument, SyntaxError> {
         None,
     );
 
+    wikilinks.shrink_to_fit();
+    anchors.shrink_to_fit();
+
     Ok(ParsedDocument {
         frontmatter,
         frontmatter_error,

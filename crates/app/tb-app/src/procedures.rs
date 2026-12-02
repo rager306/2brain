@@ -634,11 +634,8 @@ impl<W: WorkspaceStore + 'static> App<W> {
             )
         });
         let refreshed_snap = if needs_snapshot {
-            match self.store.reload_snapshot(self.generation().next()) {
-                Ok(Some(fresh)) => {
-                    self.swap_snapshot(fresh);
-                    Ok(self.snapshot())
-                }
+            match self.reload_full_serialized() {
+                Ok(Some(fresh)) => Ok(fresh),
                 Ok(None) => Err("snapshot reload unsupported by store".to_owned()),
                 Err(e) => Err(format!("snapshot reload failed: {e}")),
             }
@@ -950,7 +947,7 @@ fn finalize_receipt(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     use tb_contracts::{CasVerified, EvidenceReceipt, Generation, WriteGuardHash, WriteIntent};
 
@@ -1108,16 +1105,16 @@ mod tests {
             let mut files = BTreeMap::new();
             files.insert(
                 loc.clone(),
-                IndexedFile {
+                Arc::new(IndexedFile {
                     locator: loc,
                     size_bytes: body.len(),
-                    raw_text: body.to_owned(),
+                    raw_text: body.into(),
                     sha256: sha,
                     short_hash: WriteGuardHash::of_bytes(body.as_bytes()).to_hex(),
                     declared_type: None,
                     description: None,
                     doc,
-                },
+                }),
             );
             let mut members = BTreeMap::new();
             members.insert(
@@ -1131,7 +1128,7 @@ mod tests {
             );
             VaultSnapshot {
                 generation: Generation(1),
-                members,
+                members: Arc::new(members),
                 files,
                 ..VaultSnapshot::empty()
             }
@@ -1291,21 +1288,21 @@ mod tests {
                         .push(loc.clone());
                     files.insert(
                         loc.clone(),
-                        IndexedFile {
+                        Arc::new(IndexedFile {
                             locator: loc.clone(),
                             size_bytes: bytes.len(),
-                            raw_text: raw,
+                            raw_text: raw.into_boxed_str(),
                             sha256: RevisionDigest::of_bytes(bytes),
                             short_hash: WriteGuardHash::of_bytes(bytes).to_hex(),
                             declared_type: None,
                             description: None,
                             doc,
-                        },
+                        }),
                     );
                 }
                 Ok(Some(VaultSnapshot {
                     generation: next_gen,
-                    members: BTreeMap::from([
+                    members: Arc::new(BTreeMap::from([
                         (
                             "public".to_owned(),
                             MemberMeta {
@@ -1324,7 +1321,7 @@ mod tests {
                                 deps: Vec::new(),
                             },
                         ),
-                    ]),
+                    ])),
                     files,
                     path_index,
                     stem_index,
@@ -1490,7 +1487,7 @@ mod tests {
                 let mut snap = VaultSnapshot::empty();
                 snap.generation = next_generation;
                 for repo in ["public", "revoked"] {
-                    snap.members.insert(
+                    Arc::make_mut(&mut snap.members).insert(
                         repo.to_owned(),
                         crate::MemberMeta {
                             repo: repo.to_owned(),
@@ -1514,16 +1511,16 @@ mod tests {
                     let sha = RevisionDigest::of_bytes(bytes);
                     snap.files.insert(
                         loc.clone(),
-                        crate::IndexedFile {
+                        Arc::new(crate::IndexedFile {
                             locator: loc.clone(),
                             sha256: sha,
                             short_hash: sha.to_hex()[..8].to_owned(),
                             size_bytes: bytes.len(),
-                            raw_text: raw,
+                            raw_text: raw.into_boxed_str(),
                             doc,
                             description: None,
                             declared_type: None,
-                        },
+                        }),
                     );
                 }
                 Ok(Some(snap))

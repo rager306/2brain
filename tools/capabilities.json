@@ -192,6 +192,11 @@
         "t4_search_weights_title_precedence_diagnostics_compaction_and_deps_splice",
         "t5_simulated_enriched_index_preserves_title_weight_and_recalls_slug",
         "commit_ingest_batch_handles_1200_notes_with_o1_fds_and_nul_pathspecs_and_rolls_back",
+        "w38_t1_incremental_refresh_shares_untouched_arcs_and_matches_cold_load",
+        "w38_t2_incremental_refresh_content_unchanged_short_circuits_all_arcs",
+        "w38_t3_cow_posting_blocks_and_shared_arc_str_vocab",
+        "w38_t4_app_mutations_use_incremental_reload_and_share_untouched_files",
+        "w38_b1_concurrent_incremental_refresh_serialized_no_lost_updates",
         "AE24"
       ]
     },
@@ -361,7 +366,9 @@
         "Rehearsed on Linux x86_64 with systemd unit and SHA-256 manifest verification; non-Linux host service profiles are not claimed as rehearsed."
       ],
       "paths": [
+        "crates/adapters/tb-ipc/src/lib.rs",
         "crates/bin/two-brain/src/backup.rs",
+        "crates/bin/two-brain/src/ipc_cli.rs",
         "crates/bin/two-brain/src/main.rs",
         "deploy/systemd/2brain-http.service.example"
       ],
@@ -369,6 +376,14 @@
         "backup_and_restore_roundtrip_verifies_sha256_and_loads_workspace",
         "restore_fails_closed_on_tampered_file_and_extra_untracked_file",
         "backup_refuses_symlinks_and_non_empty_output_dir",
+        "w38_t5_ipc_vs_in_process_bit_for_bit_json_schema_parity",
+        "w38_t6_version_protocol_and_unknown_verb_mismatch_fallback",
+        "w38_t7_cross_workspace_isolation_and_symlink_socket_refusal",
+        "w38_t8_flag_semantics_bypass_and_ipc_error_propagation",
+        "w38_t8_cli_debug_assert_and_in_process_flags_no_collision",
+        "w38_b2_four_concurrent_tb_watch_never_starve_watcher_reload",
+        "w38_b3_empty_repo_and_scope_repo_fail_closed_exit_2_ipc_and_in_process",
+        "w38_b4_ipc_cli_refuses_symlink_run_dir_and_world_writable_run_dir",
         "AE25"
       ]
     },

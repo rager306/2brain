@@ -56,6 +56,9 @@ use tb_search::{
 use tb_syntax::{Anchor, FrontmatterValue, ParsedDocument};
 use thiserror::Error;
 
+/// Wire protocol version for transparent read-only CLI-over-IPC `daemon_info` handshake.
+pub const CLI_IPC_PROTOCOL_VERSION: u32 = 1;
+
 /// Error returned by driven `WorkspaceStore` implementations.
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -180,6 +183,22 @@ pub trait WorkspaceStore: Send + Sync {
         _next_generation: Generation,
     ) -> Result<Option<VaultSnapshot>, StoreError> {
         Ok(None)
+    }
+
+    /// Optional incremental live snapshot reload for a bounded set of mutated [`Locator`]s.
+    /// Defaults to a full [`WorkspaceStore::reload_snapshot`] so mock/custom stores stay source-compatible.
+    fn reload_snapshot_incremental(
+        &self,
+        _prev: &VaultSnapshot,
+        _changed: &[Locator],
+        next_generation: Generation,
+    ) -> Result<Option<VaultSnapshot>, StoreError> {
+        self.reload_snapshot(next_generation)
+    }
+
+    /// Optional canonical filesystem root of the workspace (used by daemon `daemon_info` handshake).
+    fn workspace_root(&self) -> Option<&std::path::Path> {
+        None
     }
 
     /// Optional read-only historical snapshot loaded at a Git commit/ref (`tb_diff_graphs`).
@@ -423,7 +442,7 @@ pub struct IndexedFile {
     pub sha256: RevisionDigest,
     pub short_hash: String,
     pub size_bytes: usize,
-    pub raw_text: String,
+    pub raw_text: Box<str>,
     pub doc: ParsedDocument,
     pub description: Option<String>,
     pub declared_type: Option<String>,
@@ -436,16 +455,17 @@ impl IndexedFile {
     }
 }
 
-/// Immutable, lock-free-shareable read snapshot of the workspace.
+/// Immutable, lock-free-shareable read snapshot of the workspace with structural sharing
+/// across incremental reloads (`Arc<IndexedFile>`, `Arc<SchemaRegistry>`, `Arc<SearchIndex>`).
 #[derive(Clone, Debug)]
 pub struct VaultSnapshot {
     pub generation: Generation,
-    pub members: BTreeMap<String, MemberMeta>,
-    pub files: BTreeMap<Locator, IndexedFile>,
-    pub registry: SchemaRegistry,
-    pub graph: TypedLinkGraph,
-    pub search: SearchIndex,
-    pub diagnostics: Vec<Diagnostic>,
+    pub members: Arc<BTreeMap<String, MemberMeta>>,
+    pub files: BTreeMap<Locator, Arc<IndexedFile>>,
+    pub registry: Arc<SchemaRegistry>,
+    pub graph: Arc<TypedLinkGraph>,
+    pub search: Arc<SearchIndex>,
+    pub diagnostics: Arc<Vec<Diagnostic>>,
     pub path_index: BTreeMap<(String, String), Locator>,
     pub stem_index: BTreeMap<(String, String), Vec<Locator>>,
     pub indexed_symlinks: BTreeSet<Locator>,
@@ -456,12 +476,12 @@ impl VaultSnapshot {
     pub fn empty() -> Self {
         Self {
             generation: Generation(0),
-            members: BTreeMap::new(),
+            members: Arc::new(BTreeMap::new()),
             files: BTreeMap::new(),
-            registry: SchemaRegistry::new(),
-            graph: TypedLinkGraph::build(Vec::new(), &[]),
-            search: SearchIndex::build(std::iter::empty()),
-            diagnostics: Vec::new(),
+            registry: Arc::new(SchemaRegistry::new()),
+            graph: Arc::new(TypedLinkGraph::build(Vec::new(), &[])),
+            search: Arc::new(SearchIndex::build(std::iter::empty())),
+            diagnostics: Arc::new(Vec::new()),
             path_index: BTreeMap::new(),
             stem_index: BTreeMap::new(),
             indexed_symlinks: BTreeSet::new(),
@@ -557,6 +577,9 @@ pub struct App<W: WorkspaceStore> {
     #[cfg(feature = "hybrid-rerank")]
     hybrid_runtime: Mutex<Option<hybrid::HybridRerankRuntime>>,
     watch_notify: (Mutex<u64>, Condvar),
+    /// Serializes snapshot reloads and swaps so concurrent mutations and filesystem watcher
+    /// incremental refreshes chain monotonically without lost updates (Rule #2/#14/#22/#45).
+    refresh_lock: Mutex<()>,
 }
 
 impl<W: WorkspaceStore> App<W> {
@@ -578,6 +601,7 @@ impl<W: WorkspaceStore> App<W> {
             #[cfg(feature = "hybrid-rerank")]
             hybrid_runtime: Mutex::new(None),
             watch_notify: (Mutex::new(gen0), Condvar::new()),
+            refresh_lock: Mutex::new(()),
         }
     }
 
@@ -599,6 +623,7 @@ impl<W: WorkspaceStore> App<W> {
             #[cfg(feature = "hybrid-rerank")]
             hybrid_runtime: Mutex::new(None),
             watch_notify: (Mutex::new(gen0), Condvar::new()),
+            refresh_lock: Mutex::new(()),
         }
     }
 
@@ -657,7 +682,50 @@ impl<W: WorkspaceStore> App<W> {
     }
 
     pub fn swap_snapshot(&self, next: VaultSnapshot) {
+        let _guard = self
+            .refresh_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.swap_snapshot_arc(Arc::new(next));
+    }
+
+    /// Execute a snapshot rebuild and atomic swap under `self.refresh_lock` so concurrent
+    /// mutations and filesystem watcher incremental reloads always chain monotonically without
+    /// clobbering each other's updates or colliding on `Generation` (Rule #2/#14/#22/#45).
+    pub fn refresh_snapshot_serialized<F, E>(
+        &self,
+        build: F,
+    ) -> Result<(Arc<VaultSnapshot>, Arc<VaultSnapshot>), E>
+    where
+        F: FnOnce(&VaultSnapshot, Generation) -> Result<VaultSnapshot, E>,
+    {
+        let _guard = self
+            .refresh_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev = self.snapshot();
+        let next_gen = prev.generation.next();
+        let fresh = build(&prev, next_gen)?;
+        let fresh_arc = Arc::new(fresh);
+        self.swap_snapshot_arc(Arc::clone(&fresh_arc));
+        Ok((prev, fresh_arc))
+    }
+
+    /// Run a full `WorkspaceStore::reload_snapshot` under `self.refresh_lock`.
+    pub(crate) fn reload_full_serialized(&self) -> Result<Option<Arc<VaultSnapshot>>, StoreError> {
+        let _guard = self
+            .refresh_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let next_gen = self.snapshot().generation.next();
+        match self.store.reload_snapshot(next_gen)? {
+            Some(fresh) => {
+                let arc = Arc::new(fresh);
+                self.swap_snapshot_arc(Arc::clone(&arc));
+                Ok(Some(arc))
+            }
+            None => Ok(None),
+        }
     }
 
     fn swap_snapshot_arc(&self, next: Arc<VaultSnapshot>) {
@@ -876,6 +944,7 @@ impl<W: WorkspaceStore> App<W> {
         let matched: Vec<&IndexedFile> = snap
             .files
             .values()
+            .map(Arc::as_ref)
             .filter(|f| repo.is_none_or(|r| f.locator.repo == r))
             .filter(|f| prefix.is_none_or(|p| f.locator.path.starts_with(p)))
             .collect();
@@ -1260,6 +1329,7 @@ impl<W: WorkspaceStore> App<W> {
         let matched: Vec<&IndexedFile> = snap
             .files
             .values()
+            .map(Arc::as_ref)
             .filter(|f| f.declared_type.is_some())
             .filter(|f| repo.is_none_or(|r| f.locator.repo == r))
             .collect();
@@ -1338,6 +1408,7 @@ impl<W: WorkspaceStore> App<W> {
         let matched: Vec<&IndexedFile> = snap
             .files
             .values()
+            .map(Arc::as_ref)
             .filter(|f| effective_repo.is_none_or(|r| f.locator.repo == r))
             .filter(|f| {
                 let Some(raw_decl) = f.declared_type.as_deref() else {
@@ -1463,6 +1534,7 @@ impl<W: WorkspaceStore> App<W> {
         let matched: Vec<&IndexedFile> = snap
             .files
             .values()
+            .map(Arc::as_ref)
             .filter(|f| f.locator.repo == repo && f.declared_type.is_none())
             .filter(|f| {
                 let Some(fm) = &f.doc.frontmatter else {
@@ -2487,6 +2559,54 @@ impl<W: WorkspaceStore> App<W> {
         }))
     }
 
+    /// Atomic single-snapshot `2brain analyze` read verb combining `analyze_topology` (with
+    /// exact unclamped CLI `peel_top_k`/`limit`) and `detect_structural_gaps` (without
+    /// Negative Memory suppression) under one `Generation` fence (Rule #9 / Rule #31).
+    pub fn cli_analyze(&self, peel_top_k: usize, limit: usize) -> Result<Value, AppError> {
+        let snap = self.snapshot();
+        let gen_before = snap.generation;
+        let cached_topo = if let Ok(guard) = self.topology_cache.lock()
+            && let Some((g, pk, lim, report)) = guard.as_ref()
+            && *g == gen_before
+            && *pk == peel_top_k
+            && *lim == limit
+        {
+            Some(report.clone())
+        } else {
+            None
+        };
+        let topo = match cached_topo {
+            Some(report) => report,
+            None => {
+                let report = run_topology(&snap.graph, peel_top_k, limit);
+                if let Ok(mut guard) = self.topology_cache.lock()
+                    && self.snapshot.load().generation == gen_before
+                    && !guard
+                        .as_ref()
+                        .is_some_and(|(cached_gen, _, _, _)| *cached_gen > gen_before)
+                {
+                    *guard = Some((gen_before, peel_top_k, limit, report.clone()));
+                }
+                report
+            }
+        };
+        let gaps = tb_cognition::detect_structural_gaps(
+            &snap.graph,
+            &snap.search,
+            snap.files.iter().map(|(loc, f)| (loc, f.body())),
+            &HashSet::new(),
+            limit,
+        );
+        if self.snapshot.load().generation != gen_before {
+            return Err(AppError::SnapshotStale);
+        }
+        Ok(json!({
+            "topology": topo,
+            "gaps": gaps,
+            "generation": gen_before.0,
+        }))
+    }
+
     /// `tb_detect_gaps`: Dual-Layer Link ⊕ Rare-IDF Discrepancy with Anti-Tautology, Negative Memory,
     /// `U7/R11` hypothesis cause envelopes, and `R12/AE12` evidence-fingerprint reopening.
     pub fn detect_gaps(
@@ -2949,8 +3069,25 @@ impl<W: WorkspaceStore> App<W> {
     /// Returns `Some(fresh)` only when the workspace store actually reloaded and swapped a
     /// new snapshot; returns `None` when reload is unsupported or fails (`KTD9` honesty).
     fn refresh_after_mutation(&self) -> Option<Arc<VaultSnapshot>> {
-        let next_gen = self.generation().next();
-        if let Ok(Some(fresh)) = self.store.reload_snapshot(next_gen) {
+        self.reload_full_serialized().ok().flatten()
+    }
+
+    /// Incrementally refresh the snapshot synchronously after a bounded single-/two-file mutation.
+    ///
+    /// Delegates to [`WorkspaceStore::reload_snapshot_incremental`] under `self.refresh_lock` so
+    /// untouched notes, schema registries, and posting blocks are shared via `Arc` without racing
+    /// concurrent mutations or watcher reloads (Rule #2/#14/#22/#45).
+    fn refresh_after_mutation_for(&self, changed: &[Locator]) -> Option<Arc<VaultSnapshot>> {
+        let _guard = self
+            .refresh_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev = self.snapshot();
+        let next_gen = prev.generation.next();
+        if let Ok(Some(fresh)) = self
+            .store
+            .reload_snapshot_incremental(&prev, changed, next_gen)
+        {
             let arc = Arc::new(fresh);
             self.swap_snapshot_arc(Arc::clone(&arc));
             return Some(arc);
@@ -2982,7 +3119,7 @@ impl<W: WorkspaceStore> App<W> {
             let mut payload = json!({ "create_file": receipt });
             attach_post_write_diagnostics(
                 &mut payload,
-                self.refresh_after_mutation(),
+                self.refresh_after_mutation_for(std::slice::from_ref(locator)),
                 locator,
                 scope_repo,
             );
@@ -3035,7 +3172,7 @@ impl<W: WorkspaceStore> App<W> {
             let mut payload = json!({ "write_file": receipt });
             attach_post_write_diagnostics(
                 &mut payload,
-                self.refresh_after_mutation(),
+                self.refresh_after_mutation_for(std::slice::from_ref(locator)),
                 locator,
                 scope_repo,
             );
@@ -3090,7 +3227,7 @@ impl<W: WorkspaceStore> App<W> {
             let mut payload = json!({ "edit_file": receipt });
             attach_post_write_diagnostics(
                 &mut payload,
-                self.refresh_after_mutation(),
+                self.refresh_after_mutation_for(std::slice::from_ref(locator)),
                 locator,
                 scope_repo,
             );
@@ -3132,7 +3269,7 @@ impl<W: WorkspaceStore> App<W> {
             let commit = self
                 .store
                 .delete_file_cas(locator, expected_hash, &commit_msg)?;
-            self.refresh_after_mutation();
+            self.refresh_after_mutation_for(std::slice::from_ref(locator));
             Ok(json!({
                 "delete_file": {
                     "repo": locator.repo,
@@ -3174,7 +3311,7 @@ impl<W: WorkspaceStore> App<W> {
             let receipt = self
                 .store
                 .rename_file_cas(from, to, expected_hash, &commit_msg)?;
-            self.refresh_after_mutation();
+            self.refresh_after_mutation_for(&[from.clone(), to.clone()]);
             Ok(json!({ "rename": receipt }))
         };
         if let Some(req_id) = request_id {
@@ -3774,6 +3911,138 @@ impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
                     }
                 }
                 self.record_feedback(query, &selected, &skipped)
+            }
+            "daemon_info" => {
+                let snap = self.snapshot();
+                let workspace_root = self
+                    .store
+                    .workspace_root()
+                    .map(|p| p.to_string_lossy().into_owned());
+                Ok(json!({
+                    "daemon_info": {
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "ipc_protocol": CLI_IPC_PROTOCOL_VERSION,
+                        "workspace_root": workspace_root,
+                        "generation": snap.generation.0,
+                    }
+                }))
+            }
+            "unlinked_mentions" => {
+                let repo = match args.get("repo") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) if !s.trim().is_empty() => Some(s.as_str()),
+                    Some(Value::String(_)) => {
+                        return Err(AppError::InvalidArguments(
+                            "'repo' must not be empty".into(),
+                        ));
+                    }
+                    Some(_) => {
+                        return Err(AppError::InvalidArguments("'repo' must be a string".into()));
+                    }
+                };
+                if let Some(r) = repo
+                    && !self.snapshot().members.contains_key(r)
+                {
+                    return Err(AppError::InvalidArguments(format!("unknown repo '{r}'")));
+                }
+                let max_df = match args.get("max_df") {
+                    None | Some(Value::Null) => tb_cognition::DEFAULT_MAX_DF,
+                    Some(v) => v.as_u64().map(|n| n as usize).ok_or_else(|| {
+                        AppError::InvalidArguments("'max_df' must be an integer >= 1".into())
+                    })?,
+                };
+                let min_distance = match args.get("min_distance") {
+                    None | Some(Value::Null) => tb_cognition::DEFAULT_MIN_GRAPH_DISTANCE,
+                    Some(v) => v.as_u64().map(|n| n as usize).ok_or_else(|| {
+                        AppError::InvalidArguments("'min_distance' must be an integer >= 1".into())
+                    })?,
+                };
+                let limit = match args.get("limit") {
+                    None | Some(Value::Null) => 20,
+                    Some(v) => v.as_u64().map(|n| n as usize).ok_or_else(|| {
+                        AppError::InvalidArguments("'limit' must be an integer >= 1".into())
+                    })?,
+                };
+                if limit == 0 {
+                    return Err(AppError::InvalidArguments("'limit' must be >= 1".into()));
+                }
+                let exclude_prefixes = match args.get("exclude_prefixes") {
+                    None | Some(Value::Null) => tb_cognition::DEFAULT_MENTION_EXCLUDE_PREFIXES
+                        .iter()
+                        .filter_map(|p| tb_cognition::normalize_mention_exclude_prefix(p))
+                        .collect(),
+                    Some(Value::Array(arr)) => {
+                        let mut out = Vec::with_capacity(arr.len());
+                        let mut seen = BTreeSet::new();
+                        for item in arr {
+                            let Some(raw) = item.as_str() else {
+                                return Err(AppError::InvalidArguments(
+                                    "'exclude_prefixes' entries must be strings".into(),
+                                ));
+                            };
+                            let Some(norm) = tb_cognition::normalize_mention_exclude_prefix(raw)
+                            else {
+                                return Err(AppError::InvalidArguments(format!(
+                                    "invalid exclude prefix '{raw}': must contain at least one path segment"
+                                )));
+                            };
+                            if seen.insert(norm.clone()) {
+                                out.push(norm);
+                            }
+                        }
+                        out
+                    }
+                    Some(_) => {
+                        return Err(AppError::InvalidArguments(
+                            "'exclude_prefixes' must be an array of strings".into(),
+                        ));
+                    }
+                };
+                let cfg = tb_cognition::UnlinkedMentionConfig {
+                    repo_filter: repo.map(str::to_owned),
+                    max_df,
+                    min_graph_distance: min_distance,
+                    limit: limit.clamp(1, 500),
+                    exclude_prefixes,
+                };
+                self.detect_unlinked_mentions(&cfg, &HashSet::new())
+            }
+            "cli_analyze" => self.cli_analyze(opt_usize("peel_top_k", 5), opt_usize("limit", 5)),
+            "find_duplicates" => {
+                let repo = match args.get("repo") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) if !s.trim().is_empty() => Some(s.as_str()),
+                    Some(Value::String(_)) => {
+                        return Err(AppError::InvalidArguments(
+                            "'repo' must not be empty".into(),
+                        ));
+                    }
+                    Some(_) => {
+                        return Err(AppError::InvalidArguments("'repo' must be a string".into()));
+                    }
+                };
+                let min_jaccard = match args.get("min_jaccard") {
+                    None | Some(Value::Null) => tb_cognition::DEFAULT_MIN_DUPLICATE_JACCARD,
+                    Some(v) => v.as_f64().ok_or_else(|| {
+                        AppError::InvalidArguments(
+                            "'min_jaccard' must be a finite number in [0.05, 1.0]".into(),
+                        )
+                    })?,
+                };
+                let limit = match args.get("limit") {
+                    None | Some(Value::Null) => 50,
+                    Some(v) => v.as_u64().map(|n| n as usize).ok_or_else(|| {
+                        AppError::InvalidArguments(format!(
+                            "'limit' must be an integer in 1..={}",
+                            tb_cognition::MAX_DUPLICATE_PAIRS_LIMIT
+                        ))
+                    })?,
+                };
+                let (report, gen_before) = self.find_duplicates(repo, min_jaccard, limit)?;
+                Ok(json!({
+                    "duplicates": report,
+                    "generation": gen_before.0,
+                }))
             }
             other => Err(AppError::InvalidArguments(format!(
                 "unknown read verb '{other}'"
@@ -4927,7 +5196,7 @@ mod wave12_tests {
     fn app_blast_radius_health_grade_and_preview_mutation_enforce_repo_scope() {
         let mut snap = VaultSnapshot::empty();
         for repo in ["own", "secret"] {
-            snap.members.insert(
+            Arc::make_mut(&mut snap.members).insert(
                 repo.to_owned(),
                 MemberMeta {
                     repo: repo.to_owned(),
@@ -4963,19 +5232,19 @@ mod wave12_tests {
                 .push(loc.clone());
             snap.files.insert(
                 loc.clone(),
-                IndexedFile {
+                Arc::new(IndexedFile {
                     locator: loc,
                     sha256: RevisionDigest::of_bytes(raw.as_bytes()),
                     short_hash: "abcd1234".into(),
                     size_bytes: raw.len(),
-                    raw_text: raw.to_owned(),
+                    raw_text: raw.into(),
                     doc,
                     description: None,
                     declared_type: None,
-                },
+                }),
             );
         }
-        snap.graph = TypedLinkGraph::build(
+        snap.graph = Arc::new(TypedLinkGraph::build(
             vec![own_core.clone(), own_dep.clone(), rev_dep.clone()],
             &[
                 (
@@ -4989,7 +5258,7 @@ mod wave12_tests {
                     tb_syntax::EdgeKind::Navigational,
                 ),
             ],
-        );
+        ));
 
         let app = App::new(NoopStore, snap);
 
@@ -5102,7 +5371,7 @@ mod wave12_tests {
 
         let mut snap = VaultSnapshot::empty();
         snap.generation = Generation(1);
-        snap.members.insert(
+        Arc::make_mut(&mut snap.members).insert(
             "own".into(),
             MemberMeta {
                 repo: "own".into(),
@@ -5111,7 +5380,7 @@ mod wave12_tests {
                 deps: vec![],
             },
         );
-        snap.members.insert(
+        Arc::make_mut(&mut snap.members).insert(
             "secret".into(),
             MemberMeta {
                 repo: "secret".into(),
@@ -5179,20 +5448,20 @@ mod wave12_tests {
             raw_map.insert(loc.clone(), raw.as_bytes().to_vec());
             snap.files.insert(
                 loc.clone(),
-                IndexedFile {
+                Arc::new(IndexedFile {
                     locator: loc.clone(),
                     sha256: RevisionDigest::of_bytes(raw.as_bytes()),
                     short_hash: tb_contracts::WriteGuardHash::of_bytes(raw.as_bytes()).to_hex(),
                     size_bytes: raw.len(),
-                    raw_text: (*raw).to_owned(),
+                    raw_text: (*raw).into(),
                     doc,
                     description,
                     declared_type: dtype.map(str::to_owned),
-                },
+                }),
             );
         }
 
-        snap.graph = TypedLinkGraph::build(
+        snap.graph = Arc::new(TypedLinkGraph::build(
             vec![
                 loc_core.clone(),
                 loc_dep.clone(),
@@ -5217,12 +5486,11 @@ mod wave12_tests {
                     tb_syntax::EdgeKind::Navigational,
                 ),
             ],
-        );
-        snap.search = SearchIndex::build(
-            snap.files
-                .iter()
-                .map(|(l, f)| (l.clone(), f.body(), f.description.as_deref().unwrap_or(""))),
-        );
+        ));
+        snap.search =
+            Arc::new(SearchIndex::build(snap.files.iter().map(|(l, f)| {
+                (l.clone(), f.body(), f.description.as_deref().unwrap_or(""))
+            })));
 
         let store = Wave13Store {
             files: raw_map,
@@ -5502,20 +5770,20 @@ mod wave12_tests {
         let raw_f = "---\ntype: finding.open\ntldr: Drift\n---\nBody\n";
         files.insert(
             loc_f.clone(),
-            IndexedFile {
+            Arc::new(IndexedFile {
                 locator: loc_f,
                 size_bytes: raw_f.len(),
-                raw_text: raw_f.to_owned(),
+                raw_text: raw_f.into(),
                 sha256: RevisionDigest::of_bytes(raw_f.as_bytes()),
                 short_hash: tb_contracts::WriteGuardHash::of_bytes(raw_f.as_bytes()).to_hex(),
                 declared_type: Some("finding.open".to_owned()),
                 description: Some("Drift".to_owned()),
                 doc: tb_syntax::parse_document(raw_f.as_bytes()).unwrap(),
-            },
+            }),
         );
         let snap = VaultSnapshot {
             generation: Generation(1),
-            members: BTreeMap::from([
+            members: Arc::new(BTreeMap::from([
                 (
                     "vault".to_owned(),
                     MemberMeta {
@@ -5552,9 +5820,9 @@ mod wave12_tests {
                         deps: Vec::new(),
                     },
                 ),
-            ]),
+            ])),
             files,
-            registry,
+            registry: Arc::new(registry),
             ..VaultSnapshot::empty()
         };
         let app = App::new(NoopStore, snap);
@@ -5637,7 +5905,7 @@ mod wave12_tests {
         let app_b2 = App::new(
             NoopStore,
             VaultSnapshot {
-                registry: reg_b2,
+                registry: Arc::new(reg_b2),
                 ..VaultSnapshot::empty()
             },
         );
@@ -5703,23 +5971,23 @@ mod wave12_tests {
                 .push(loc.clone());
             snap.files.insert(
                 loc.clone(),
-                IndexedFile {
+                Arc::new(IndexedFile {
                     locator: loc.clone(),
                     sha256: RevisionDigest::of_bytes(raw.as_bytes()),
                     short_hash: "abcd1234".into(),
                     size_bytes: raw.len(),
-                    raw_text: raw.to_owned(),
+                    raw_text: raw.into(),
                     doc,
                     description: None,
                     declared_type: decl_type.map(str::to_owned),
-                },
+                }),
             );
             loc
         };
 
         // (a) Clean vault: zero governance lines or JSON keys.
         let mut clean = VaultSnapshot::empty();
-        clean.members.insert(
+        Arc::make_mut(&mut clean.members).insert(
             "public".into(),
             MemberMeta {
                 repo: "public".into(),
@@ -5729,7 +5997,7 @@ mod wave12_tests {
             },
         );
         let p_base = insert_note(&mut clean, "public", "index.md", "# Index\n", None);
-        clean.graph = TypedLinkGraph::build(vec![p_base.clone()], &[]);
+        clean.graph = Arc::new(TypedLinkGraph::build(vec![p_base.clone()], &[]));
         let clean_app = App::new(NoopStore, clean);
         let clean_res = clean_app.wakeup(500).unwrap();
         let clean_wk = &clean_res["wakeup"];
@@ -5744,7 +6012,7 @@ mod wave12_tests {
         // (b) 5 correction.open + 2 finding.open in `public` plus secret governance/hubs/diags in `secret`.
         let mut snap = VaultSnapshot::empty();
         for repo in ["public", "secret"] {
-            snap.members.insert(
+            Arc::make_mut(&mut snap.members).insert(
                 repo.into(),
                 MemberMeta {
                     repo: repo.into(),
@@ -5829,7 +6097,7 @@ mod wave12_tests {
             Some("finding.open::tb-govern"),
         );
 
-        snap.diagnostics.push(Diagnostic {
+        Arc::make_mut(&mut snap.diagnostics).push(Diagnostic {
             repo: "secret".into(),
             path: "secret-diag.md".into(),
             byte_start: 0,
@@ -5838,7 +6106,7 @@ mod wave12_tests {
             message: "CLASSIFIED_SECRET_DIAG".into(),
         });
 
-        snap.graph = TypedLinkGraph::build(
+        snap.graph = Arc::new(TypedLinkGraph::build(
             vec![
                 pub_hub.clone(),
                 sec_hub.clone(),
@@ -5858,7 +6126,7 @@ mod wave12_tests {
                 (c2, pub_hub.clone(), tb_syntax::EdgeKind::Navigational),
                 (sec_leaf, sec_hub, tb_syntax::EdgeKind::Navigational),
             ],
-        );
+        ));
 
         let app = App::new(ReviewDecisionStore, snap);
 
@@ -5931,7 +6199,7 @@ mod wave12_tests {
             fn build_snapshot(&self, generation: Generation) -> VaultSnapshot {
                 let mut snap = VaultSnapshot::empty();
                 snap.generation = generation;
-                snap.members = self.members.clone();
+                snap.members = Arc::new(self.members.clone());
                 let files = self.files.lock().unwrap();
                 let mut locs = Vec::new();
                 for (loc, raw) in files.iter() {
@@ -5946,21 +6214,21 @@ mod wave12_tests {
                     let digest = RevisionDigest::of_bytes(raw.as_bytes());
                     snap.files.insert(
                         loc.clone(),
-                        IndexedFile {
+                        Arc::new(IndexedFile {
                             locator: loc.clone(),
                             sha256: digest,
                             short_hash: digest.to_hex()[..8].to_owned(),
                             size_bytes: raw.len(),
-                            raw_text: raw.clone(),
+                            raw_text: raw.as_str().into(),
                             doc,
                             description: None,
                             declared_type: None,
-                        },
+                        }),
                     );
                     locs.push(loc.clone());
                 }
-                snap.graph = TypedLinkGraph::build(locs, &[]);
-                snap.diagnostics = self.extra_diags.lock().unwrap().clone();
+                snap.graph = Arc::new(TypedLinkGraph::build(locs, &[]));
+                snap.diagnostics = Arc::new(self.extra_diags.lock().unwrap().clone());
                 snap
             }
         }
@@ -6309,7 +6577,7 @@ mod wave12_tests {
     #[test]
     fn t9_detect_gaps_include_mentions_opt_in_and_default_bit_identical() {
         let mut snap = VaultSnapshot::empty();
-        snap.members.insert(
+        Arc::make_mut(&mut snap.members).insert(
             "v".into(),
             MemberMeta {
                 repo: "v".into(),
@@ -6324,16 +6592,16 @@ mod wave12_tests {
             let digest = RevisionDigest::of_bytes(raw.as_bytes());
             snap.files.insert(
                 loc.clone(),
-                IndexedFile {
+                Arc::new(IndexedFile {
                     locator: loc.clone(),
                     sha256: digest,
                     short_hash: digest.to_hex()[..8].to_owned(),
                     size_bytes: raw.len(),
-                    raw_text: raw.to_owned(),
+                    raw_text: raw.into(),
                     doc,
                     description: None,
                     declared_type: None,
-                },
+                }),
             );
             loc
         };
@@ -6354,7 +6622,10 @@ mod wave12_tests {
             "b/notes.md",
             "# Field Notes\n\nWe inspected the photon router latency and secret code comment carefully.\n",
         );
-        snap.graph = TypedLinkGraph::build(vec![l1.clone(), l_code.clone(), l2.clone()], &[]);
+        snap.graph = Arc::new(TypedLinkGraph::build(
+            vec![l1.clone(), l_code.clone(), l2.clone()],
+            &[],
+        ));
         let app = App::new(NoopStore, snap);
 
         // Default `detect_gaps` (include_mentions=false) has exact legacy keys only.
@@ -6413,12 +6684,14 @@ mod wave12_tests {
 
         let snap = VaultSnapshot {
             generation: Generation(1),
-            members: BTreeMap::new(),
+            members: Arc::new(BTreeMap::new()),
             files: BTreeMap::new(),
-            registry: SchemaRegistry::default(),
-            graph: TypedLinkGraph::build(Vec::new(), &[]),
-            search: SearchIndex::build(std::iter::empty::<(Locator, &str, &str)>()),
-            diagnostics: Vec::new(),
+            registry: Arc::new(SchemaRegistry::default()),
+            graph: Arc::new(TypedLinkGraph::build(Vec::new(), &[])),
+            search: Arc::new(SearchIndex::build(
+                std::iter::empty::<(Locator, &str, &str)>(),
+            )),
+            diagnostics: Arc::new(Vec::new()),
             path_index: BTreeMap::new(),
             stem_index: BTreeMap::new(),
             indexed_symlinks: BTreeSet::new(),
@@ -6521,12 +6794,14 @@ mod wave12_tests {
             );
             let mut snap = VaultSnapshot {
                 generation,
-                members,
+                members: Arc::new(members),
                 files: BTreeMap::new(),
-                registry: SchemaRegistry::default(),
-                graph: TypedLinkGraph::build(Vec::new(), &[]),
-                search: SearchIndex::build(std::iter::empty::<(Locator, &str, &str)>()),
-                diagnostics: Vec::new(),
+                registry: Arc::new(SchemaRegistry::default()),
+                graph: Arc::new(TypedLinkGraph::build(Vec::new(), &[])),
+                search: Arc::new(SearchIndex::build(
+                    std::iter::empty::<(Locator, &str, &str)>(),
+                )),
+                diagnostics: Arc::new(Vec::new()),
                 path_index: BTreeMap::new(),
                 stem_index: BTreeMap::new(),
                 indexed_symlinks: BTreeSet::new(),
@@ -6544,16 +6819,16 @@ mod wave12_tests {
                     .insert((loc.repo.clone(), loc.path.clone()), loc.clone());
                 snap.files.insert(
                     loc.clone(),
-                    IndexedFile {
+                    Arc::new(IndexedFile {
                         locator: loc,
                         sha256,
                         short_hash,
                         size_bytes: raw.len(),
-                        raw_text: raw,
+                        raw_text: raw.into_boxed_str(),
                         doc,
                         description: Some("desc".into()),
                         declared_type: Some("note".into()),
-                    },
+                    }),
                 );
             };
             add("own", "socket-a.md", dup_a);
@@ -6563,11 +6838,10 @@ mod wave12_tests {
             if extra_secret {
                 add("secret", "secret-socket-2.md", dup_b);
             }
-            snap.search = SearchIndex::build(
-                snap.files
-                    .iter()
-                    .map(|(l, f)| (l.clone(), f.body(), f.description.as_deref().unwrap_or(""))),
-            );
+            snap.search =
+                Arc::new(SearchIndex::build(snap.files.iter().map(|(l, f)| {
+                    (l.clone(), f.body(), f.description.as_deref().unwrap_or(""))
+                })));
             snap
         };
 

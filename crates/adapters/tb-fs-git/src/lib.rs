@@ -330,6 +330,43 @@ impl WorkspaceStore for FsWorkspaceStore {
         Ok(Some(snap))
     }
 
+    fn reload_snapshot_incremental(
+        &self,
+        prev: &VaultSnapshot,
+        changed: &[Locator],
+        next_generation: Generation,
+    ) -> Result<Option<VaultSnapshot>, StoreError> {
+        if changed.is_empty() || changed.len() > 16 {
+            return self.reload_snapshot(next_generation);
+        }
+        let mut paths = Vec::with_capacity(changed.len());
+        for loc in changed {
+            let fname = Path::new(&loc.path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            if fname == "workspace.yaml"
+                || fname == "repo.yaml"
+                || fname == "ignore"
+                || fname.ends_with(".type.yaml")
+            {
+                return self.reload_snapshot(next_generation);
+            }
+            let Ok(mroot) = self.root_for(&loc.repo) else {
+                return self.reload_snapshot(next_generation);
+            };
+            paths.push(mroot.join(&loc.path));
+        }
+        let snap =
+            refresh_snapshot_incremental(&self.workspace_root, prev, &paths, next_generation)
+                .map_err(|e| StoreError::Io(e.to_string()))?;
+        Ok(Some(snap))
+    }
+
+    fn workspace_root(&self) -> Option<&Path> {
+        Some(&self.workspace_root)
+    }
+
     fn load_snapshot_at_git_ref(
         &self,
         repo: &str,
@@ -1587,41 +1624,25 @@ pub fn refresh_snapshot_incremental(
         return Ok(unchanged);
     }
 
-    let mut files = prev.files.clone();
-    let mut path_index = prev.path_index.clone();
-    let mut stem_index = prev.stem_index.clone();
-    let mut all_diags = prev.diagnostics.clone();
-    let mut indexed_symlinks = prev.indexed_symlinks.clone();
-    let mut search = prev.search.clone();
+    enum TargetDiskState {
+        Absent,
+        Present {
+            bytes: Vec<u8>,
+            sha256: RevisionDigest,
+            is_symlink: bool,
+        },
+    }
 
-    // Load ignore matchers per touched member only.
+    // Load ignore matchers per touched member and inspect live disk state ONCE so unchanged
+    // watcher bursts (e.g. 60 ms after an MCP mutation) return an O(1) shared-Arc clone.
     let mut ignore_by_repo: HashMap<String, Gitignore> = HashMap::new();
     let mut utf8_errors = 0usize;
+    let mut changed_entries: Vec<(String, String, Locator, TargetDiskState)> = Vec::new();
 
     for (repo, member_root, rel_posix) in &targets {
         let Ok(loc) = Locator::new(repo, rel_posix) else {
             continue;
         };
-
-        // Remove stale entries for this locator before re-reading.
-        files.remove(&loc);
-        indexed_symlinks.remove(&loc);
-        search.remove_document(&loc);
-        path_index.remove(&(repo.clone(), rel_posix.clone()));
-        if let Some(no_ext) = rel_posix.strip_suffix(".md") {
-            path_index.remove(&(repo.clone(), no_ext.to_owned()));
-        }
-        let file_name = rel_posix.rsplit('/').next().unwrap_or(rel_posix);
-        if let Some(stem) = file_name.strip_suffix(".md")
-            && let Some(vec) = stem_index.get_mut(&(repo.clone(), stem.to_owned()))
-        {
-            vec.retain(|l| l != &loc);
-            if vec.is_empty() {
-                stem_index.remove(&(repo.clone(), stem.to_owned()));
-            }
-        }
-        all_diags.retain(|d| !(d.repo == *repo && d.path == *rel_posix));
-
         let gitignore = if let Some(ig) = ignore_by_repo.get(repo) {
             ig
         } else {
@@ -1632,31 +1653,101 @@ pub fn refresh_snapshot_incremental(
         };
 
         let full_path = member_root.join(rel_posix);
-        if gitignore
+        let disk_state = if gitignore
             .matched_path_or_any_parents(&full_path, false)
             .is_ignore()
         {
-            continue;
-        }
-        let bytes = match confined_read_bytes(member_root, &full_path) {
-            Ok(Some(b)) => b,
-            Ok(None) | Err(FsError::SymlinkEscape(_)) => continue,
-            Err(err) => return Err(err),
+            TargetDiskState::Absent
+        } else {
+            match confined_read_bytes_with_symlink(member_root, &full_path) {
+                Ok(Some((bytes, is_symlink))) if !bytes.iter().take(8192).any(|&b| b == 0) => {
+                    let sha256 = RevisionDigest::of_bytes(&bytes);
+                    TargetDiskState::Present {
+                        bytes,
+                        sha256,
+                        is_symlink,
+                    }
+                }
+                Ok(_) | Err(FsError::SymlinkEscape(_)) => TargetDiskState::Absent,
+                Err(err) => return Err(err),
+            }
         };
-        if bytes.iter().take(8192).any(|&b| b == 0) {
-            continue;
+
+        let is_unchanged = match &disk_state {
+            TargetDiskState::Present {
+                sha256, is_symlink, ..
+            } => {
+                prev.files.get(&loc).is_some_and(|f| f.sha256 == *sha256)
+                    && prev.indexed_symlinks.contains(&loc) == *is_symlink
+            }
+            TargetDiskState::Absent => {
+                !prev.files.contains_key(&loc)
+                    && !prev.indexed_symlinks.contains(&loc)
+                    && !prev
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.repo == *repo && d.path == *rel_posix)
+            }
+        };
+        if !is_unchanged {
+            changed_entries.push((repo.clone(), rel_posix.clone(), loc, disk_state));
         }
-        if fs::symlink_metadata(&full_path).is_ok_and(|m| m.file_type().is_symlink()) {
+    }
+
+    if changed_entries.is_empty() {
+        let mut unchanged = prev.clone();
+        unchanged.generation = generation;
+        return Ok(unchanged);
+    }
+
+    let mut files = prev.files.clone();
+    let mut path_index = prev.path_index.clone();
+    let mut stem_index = prev.stem_index.clone();
+    let mut all_diags = (*prev.diagnostics).clone();
+    let mut indexed_symlinks = prev.indexed_symlinks.clone();
+    let mut search_arc = Arc::clone(&prev.search);
+    let search = Arc::make_mut(&mut search_arc);
+
+    for (repo, rel_posix, loc, disk_state) in changed_entries {
+        // Remove stale entries for this locator before applying the updated disk state.
+        files.remove(&loc);
+        indexed_symlinks.remove(&loc);
+        search.remove_document(&loc);
+        path_index.remove(&(repo.clone(), rel_posix.clone()));
+        if let Some(no_ext) = rel_posix.strip_suffix(".md") {
+            path_index.remove(&(repo.clone(), no_ext.to_owned()));
+        }
+        let file_name = rel_posix.rsplit('/').next().unwrap_or(&rel_posix);
+        if let Some(stem) = file_name.strip_suffix(".md")
+            && let Some(vec) = stem_index.get_mut(&(repo.clone(), stem.to_owned()))
+        {
+            vec.retain(|l| l != &loc);
+            if vec.is_empty() {
+                stem_index.remove(&(repo.clone(), stem.to_owned()));
+            }
+        }
+        all_diags.retain(|d| !(d.repo == repo && d.path == rel_posix));
+
+        let TargetDiskState::Present {
+            bytes,
+            sha256,
+            is_symlink,
+        } = disk_state
+        else {
+            continue;
+        };
+        if is_symlink {
             indexed_symlinks.insert(loc.clone());
         }
 
-        let sha256 = RevisionDigest::of_bytes(&bytes);
         let short_hash = WriteGuardHash::of_bytes(&bytes).to_hex();
         match parse_document(&bytes) {
             Ok(doc) => {
-                let diags = prev.registry.validate_document(repo, rel_posix, &doc);
+                let diags = prev.registry.validate_document(&repo, &rel_posix, &doc);
                 all_diags.extend(diags);
-                let raw_text = String::from_utf8(bytes).unwrap_or_default();
+                let raw_text = String::from_utf8(bytes)
+                    .unwrap_or_default()
+                    .into_boxed_str();
                 let description =
                     doc.frontmatter
                         .as_ref()
@@ -1683,7 +1774,7 @@ pub fn refresh_snapshot_incremental(
                 if let Some(no_ext) = rel_posix.strip_suffix(".md") {
                     path_index.insert((repo.clone(), no_ext.to_owned()), loc.clone());
                 }
-                let indexed = IndexedFile {
+                let indexed = Arc::new(IndexedFile {
                     locator: loc.clone(),
                     sha256,
                     short_hash,
@@ -1692,7 +1783,7 @@ pub fn refresh_snapshot_incremental(
                     doc,
                     description,
                     declared_type,
-                };
+                });
                 let (kw, sq) = extract_enrichment_fields(&indexed);
                 let fresh = extract_freshness_meta(&indexed);
                 search.upsert_rich_document(SearchDocInput {
@@ -1707,8 +1798,8 @@ pub fn refresh_snapshot_incremental(
             }
             Err(_) => {
                 all_diags.push(Diagnostic {
-                    repo: repo.clone(),
-                    path: rel_posix.clone(),
+                    repo,
+                    path: rel_posix,
                     byte_start: 0,
                     code: "invalid-utf8".to_owned(),
                     severity: Severity::Error,
@@ -1741,21 +1832,25 @@ pub fn refresh_snapshot_incremental(
 
     let today_days = current_utc_epoch_days();
     if search.needs_compaction() {
-        search = build_rich_search_index(&files, today_days, prev.search.config());
+        search_arc = Arc::new(build_rich_search_index(
+            &files,
+            today_days,
+            prev.search.config(),
+        ));
     } else {
         search.set_default_reference_days(today_days);
     }
 
-    let graph = TypedLinkGraph::build(locators, &edges);
+    let graph = Arc::new(TypedLinkGraph::build(locators, &edges));
 
     Ok(VaultSnapshot {
         generation,
-        members: prev.members.clone(),
+        members: Arc::clone(&prev.members),
         files,
-        registry: prev.registry.clone(),
+        registry: Arc::clone(&prev.registry),
         graph,
-        search,
-        diagnostics: all_diags,
+        search: search_arc,
+        diagnostics: Arc::new(all_diags),
         path_index,
         stem_index,
         indexed_symlinks,
@@ -1992,7 +2087,7 @@ fn load_snapshot_inner(
     }
 
     let mut registry = SchemaRegistry::new();
-    let mut files: BTreeMap<Locator, IndexedFile> = BTreeMap::new();
+    let mut files: BTreeMap<Locator, Arc<IndexedFile>> = BTreeMap::new();
     let mut path_index: BTreeMap<(String, String), Locator> = BTreeMap::new();
     let mut stem_index: BTreeMap<(String, String), Vec<Locator>> = BTreeMap::new();
     let mut indexed_symlinks: std::collections::BTreeSet<Locator> =
@@ -2150,7 +2245,9 @@ fn load_snapshot_inner(
                         Ok(doc) => {
                             let diags = registry.validate_document(&repo_name, &rel_posix, &doc);
                             all_diags.extend(diags);
-                            let raw_text = String::from_utf8(bytes).unwrap_or_default();
+                            let raw_text = String::from_utf8(bytes)
+                                .unwrap_or_default()
+                                .into_boxed_str();
                             let description = doc.frontmatter.as_ref().and_then(|fm| {
                                 match fm.get("description") {
                                     Some(FrontmatterValue::String(s)) => Some(s.clone()),
@@ -2177,7 +2274,7 @@ fn load_snapshot_inner(
                             }
                             files.insert(
                                 loc.clone(),
-                                IndexedFile {
+                                Arc::new(IndexedFile {
                                     locator: loc,
                                     sha256,
                                     short_hash,
@@ -2186,7 +2283,7 @@ fn load_snapshot_inner(
                                     doc,
                                     description,
                                     declared_type,
-                                },
+                                }),
                             );
                         }
                         Err(_) => {
@@ -2259,12 +2356,12 @@ fn load_snapshot_inner(
     let store = FsWorkspaceStore::multi(canonical_root, store_members);
     let snapshot = VaultSnapshot {
         generation,
-        members,
+        members: Arc::new(members),
         files,
-        registry,
-        graph,
-        search,
-        diagnostics: all_diags,
+        registry: Arc::new(registry),
+        graph: Arc::new(graph),
+        search: Arc::new(search),
+        diagnostics: Arc::new(all_diags),
         path_index,
         stem_index,
         indexed_symlinks,
@@ -2519,7 +2616,7 @@ pub fn load_snapshot_at_git_ref(root: &Path, git_ref: &str) -> Result<VaultSnaps
         }
     }
 
-    let mut files: BTreeMap<Locator, IndexedFile> = BTreeMap::new();
+    let mut files: BTreeMap<Locator, Arc<IndexedFile>> = BTreeMap::new();
     let mut path_index: BTreeMap<(String, String), Locator> = BTreeMap::new();
     let mut stem_index: BTreeMap<(String, String), Vec<Locator>> = BTreeMap::new();
 
@@ -2538,7 +2635,9 @@ pub fn load_snapshot_at_git_ref(root: &Path, git_ref: &str) -> Result<VaultSnaps
         match parse_document(bytes) {
             Ok(doc) => {
                 all_diags.extend(registry.validate_document(&repo_name, rel_posix, &doc));
-                let raw_text = String::from_utf8(bytes.clone()).unwrap_or_default();
+                let raw_text = String::from_utf8(bytes.clone())
+                    .unwrap_or_default()
+                    .into_boxed_str();
                 let description =
                     doc.frontmatter
                         .as_ref()
@@ -2566,7 +2665,7 @@ pub fn load_snapshot_at_git_ref(root: &Path, git_ref: &str) -> Result<VaultSnaps
                 }
                 files.insert(
                     loc.clone(),
-                    IndexedFile {
+                    Arc::new(IndexedFile {
                         locator: loc,
                         sha256,
                         short_hash,
@@ -2575,7 +2674,7 @@ pub fn load_snapshot_at_git_ref(root: &Path, git_ref: &str) -> Result<VaultSnaps
                         doc,
                         description,
                         declared_type,
-                    },
+                    }),
                 );
             }
             Err(_) => {
@@ -2670,12 +2769,12 @@ pub fn load_snapshot_at_git_ref(root: &Path, git_ref: &str) -> Result<VaultSnaps
 
     Ok(VaultSnapshot {
         generation: Generation(0),
-        members,
+        members: Arc::new(members),
         files,
-        registry,
-        graph,
-        search,
-        diagnostics: all_diags,
+        registry: Arc::new(registry),
+        graph: Arc::new(graph),
+        search: Arc::new(search),
+        diagnostics: Arc::new(all_diags),
         path_index,
         stem_index,
         indexed_symlinks: std::collections::BTreeSet::new(),
@@ -3229,6 +3328,15 @@ fn confined_dir(canonical_root: &Path, path: &Path) -> Result<Option<PathBuf>, F
 /// Read a file via dirfd-relative `openat(..., O_NOFOLLOW)` starting from `canonical_root`,
 /// eliminating TOCTOU path-replacement windows between confinement validation and reading.
 fn confined_read_bytes(canonical_root: &Path, path: &Path) -> Result<Option<Vec<u8>>, FsError> {
+    Ok(confined_read_bytes_with_symlink(canonical_root, path)?.map(|(bytes, _)| bytes))
+}
+
+/// Same as [`confined_read_bytes`], also returning `true` iff any symlink hop was traversed during
+/// the confined dirfd walk (zero extra pathname `lstat` syscall or TOCTOU window, Rule #1).
+fn confined_read_bytes_with_symlink(
+    canonical_root: &Path,
+    path: &Path,
+) -> Result<Option<(Vec<u8>, bool)>, FsError> {
     const MAX_SYMLINK_HOPS: usize = 16;
 
     let Ok(rel) = path.strip_prefix(canonical_root) else {
@@ -3337,7 +3445,7 @@ fn confined_read_bytes(canonical_root: &Path, path: &Path) -> Result<Option<Vec<
                         path: path.to_path_buf(),
                         source,
                     })?;
-                    return Ok(Some(buf));
+                    return Ok(Some((buf, hops > 0)));
                 }
                 Err(Errno::NOENT) => return Ok(None),
                 Err(Errno::LOOP) => {
@@ -4071,7 +4179,7 @@ fn resolve_workspace_search_config(
 }
 
 fn build_rich_search_index(
-    files: &BTreeMap<Locator, IndexedFile>,
+    files: &BTreeMap<Locator, Arc<IndexedFile>>,
     reference_days: Option<i64>,
     config: SearchConfig,
 ) -> SearchIndex {
@@ -4079,7 +4187,7 @@ fn build_rich_search_index(
         .values()
         .map(|f| {
             let (kw, sq) = extract_enrichment_fields(f);
-            (f, kw, sq, extract_freshness_meta(f))
+            (f.as_ref(), kw, sq, extract_freshness_meta(f))
         })
         .collect();
     SearchIndex::build_rich_with_config(
@@ -5497,5 +5605,356 @@ mod tests {
         let ks = decs.iter().find(|d| d["id"] == "q_keep_sep").unwrap();
         assert_eq!(ks["decision"], "keep_separate");
         assert_eq!(ks["wording_revision"], 4);
+    }
+
+    #[test]
+    fn w38_t1_incremental_refresh_shares_untouched_arcs_and_matches_cold_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir_all(root.join("type")).unwrap();
+        fs::write(
+            root.join("type/note.type.yaml"),
+            "fields:\n  description: String\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("a.md"),
+            "---\ntype: note\ndescription: Alpha note\n---\n# Alpha\nSee [[b]].\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("b.md"),
+            "---\ntype: note\ndescription: Beta note\n---\n# Beta\nOriginal beta quorum text.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("c.md"),
+            "---\ntype: note\ndescription: Gamma note\n---\n# Gamma\nGamma storage engine.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("d.md"),
+            "---\ntype: note\ndescription: Delta note\n---\n# Delta\nLinks [[a]] and [[c]].\n",
+        )
+        .unwrap();
+
+        let (_, snap1) = load_snapshot(&root).unwrap();
+        let repo = snap1.members.keys().next().unwrap().clone();
+        let loc_a = Locator::new(&repo, "a.md").unwrap();
+        let loc_b = Locator::new(&repo, "b.md").unwrap();
+        let loc_c = Locator::new(&repo, "c.md").unwrap();
+        let loc_d = Locator::new(&repo, "d.md").unwrap();
+
+        fs::write(
+            root.join("b.md"),
+            "---\ntype: note\ndescription: Beta updated\n---\n# Beta\nUpdated beta phoenix text linking [[c]].\n",
+        )
+        .unwrap();
+
+        let snap2 =
+            refresh_snapshot_incremental(&root, &snap1, &[root.join("b.md")], Generation(2))
+                .expect("incremental refresh");
+        let cold = load_snapshot_with_generation(&root, Generation(2)).expect("cold reload");
+
+        assert!(Arc::ptr_eq(&snap1.registry, &snap2.registry));
+        assert!(Arc::ptr_eq(&snap1.members, &snap2.members));
+        assert!(Arc::ptr_eq(&snap1.files[&loc_a], &snap2.files[&loc_a]));
+        assert!(Arc::ptr_eq(&snap1.files[&loc_c], &snap2.files[&loc_c]));
+        assert!(Arc::ptr_eq(&snap1.files[&loc_d], &snap2.files[&loc_d]));
+        assert!(
+            !Arc::ptr_eq(&snap1.files[&loc_b], &snap2.files[&loc_b]),
+            "mutated note must allocate a fresh Arc<IndexedFile>"
+        );
+
+        // Exact parity with full cold reload on files, graph, search, and diagnostics.
+        assert_eq!(snap2.files.len(), cold.files.len());
+        for (loc, f_inc) in &snap2.files {
+            let f_cold = &cold.files[loc];
+            assert_eq!(f_inc.sha256, f_cold.sha256);
+            assert_eq!(f_inc.raw_text, f_cold.raw_text);
+        }
+        assert_eq!(snap2.graph.shape(), cold.graph.shape());
+        assert_eq!(
+            snap2.search.query("phoenix", false, None, None, 10),
+            cold.search.query("phoenix", false, None, None, 10)
+        );
+        assert_eq!(
+            snap2.search.query("quorum", false, None, None, 10),
+            cold.search.query("quorum", false, None, None, 10)
+        );
+        assert_eq!(
+            snap2.search.query("storage", false, None, None, 10),
+            cold.search.query("storage", false, None, None, 10)
+        );
+        assert_eq!(snap2.diagnostics.len(), cold.diagnostics.len());
+    }
+
+    #[test]
+    fn w38_t2_incremental_refresh_content_unchanged_short_circuits_all_arcs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        fs::write(root.join("a.md"), "# Alpha\nStable content.\n").unwrap();
+        fs::write(root.join("b.md"), "# Beta\nMore stable content.\n").unwrap();
+
+        let (_, snap1) = load_snapshot(&root).unwrap();
+        let snap2 =
+            refresh_snapshot_incremental(&root, &snap1, &[root.join("a.md")], Generation(2))
+                .expect("unchanged incremental refresh");
+
+        assert_eq!(snap2.generation, Generation(2));
+        assert!(Arc::ptr_eq(&snap1.members, &snap2.members));
+        assert!(Arc::ptr_eq(&snap1.registry, &snap2.registry));
+        assert!(Arc::ptr_eq(&snap1.graph, &snap2.graph));
+        assert!(Arc::ptr_eq(&snap1.search, &snap2.search));
+        assert!(Arc::ptr_eq(&snap1.diagnostics, &snap2.diagnostics));
+        for (loc, f1) in &snap1.files {
+            assert!(
+                Arc::ptr_eq(f1, &snap2.files[loc]),
+                "unchanged refresh must share Arc<IndexedFile> for {loc:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn w38_t4_app_mutations_use_incremental_reload_and_share_untouched_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        fs::write(root.join("keep.md"), "# Keep\nUntouched baseline anchor.\n").unwrap();
+        fs::write(root.join("target.md"), "# Target\nInitial target body.\n").unwrap();
+        fs::write(root.join("old.md"), "# Old\nNote to be renamed.\n").unwrap();
+
+        let (store, snap0) = load_snapshot(&root).unwrap();
+        let repo = snap0.members.keys().next().unwrap().clone();
+        let loc_keep = Locator::new(&repo, "keep.md").unwrap();
+        let loc_target = Locator::new(&repo, "target.md").unwrap();
+        let loc_created = Locator::new(&repo, "created.md").unwrap();
+        let loc_old = Locator::new(&repo, "old.md").unwrap();
+        let loc_renamed = Locator::new(&repo, "renamed.md").unwrap();
+
+        let app = tb_app::App::new(store, snap0);
+        let baseline_keep = Arc::clone(&app.snapshot().files[&loc_keep]);
+        let baseline_reg = Arc::clone(&app.snapshot().registry);
+
+        // 1. create_file -> shares keep.md & registry, emits post_write_diagnostics for broken link.
+        let created = app
+            .create_file(
+                &loc_created,
+                "# Created\nSee [[nonexistent-target]] and [[keep]].\n",
+                None,
+            )
+            .expect("create_file");
+        assert!(
+            created.payload["post_write_diagnostics_total"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 1
+        );
+        assert!(Arc::ptr_eq(
+            &baseline_keep,
+            &app.snapshot().files[&loc_keep]
+        ));
+        assert!(Arc::ptr_eq(&baseline_reg, &app.snapshot().registry));
+
+        // 2. edit_file -> shares keep.md & updates search index.
+        let h1 = app.snapshot().files[&loc_target].short_hash.clone();
+        app.edit_file(
+            &loc_target,
+            &h1,
+            "Initial target body.",
+            "Edited zephyr body.",
+            None,
+        )
+        .expect("edit_file");
+        assert!(Arc::ptr_eq(
+            &baseline_keep,
+            &app.snapshot().files[&loc_keep]
+        ));
+        assert_eq!(
+            app.snapshot()
+                .search
+                .query("zephyr", false, None, None, 5)
+                .len(),
+            1
+        );
+
+        // 3. write_file -> shares keep.md.
+        let h2 = app.snapshot().files[&loc_target].short_hash.clone();
+        app.write_file(
+            &loc_target,
+            &h2,
+            "# Target\nRewritten nebula body linking [[keep]].\n",
+            None,
+        )
+        .expect("write_file");
+        assert!(Arc::ptr_eq(
+            &baseline_keep,
+            &app.snapshot().files[&loc_keep]
+        ));
+
+        // 4. rename_file -> shares keep.md & moves old.md -> renamed.md.
+        let h_old = app.snapshot().files[&loc_old].short_hash.clone();
+        app.rename_file(&loc_old, &loc_renamed, &h_old, None)
+            .expect("rename_file");
+        assert!(Arc::ptr_eq(
+            &baseline_keep,
+            &app.snapshot().files[&loc_keep]
+        ));
+        assert!(!app.snapshot().files.contains_key(&loc_old));
+        assert!(app.snapshot().files.contains_key(&loc_renamed));
+
+        // 5. delete_file -> shares keep.md & removes created.md.
+        let h_created = app.snapshot().files[&loc_created].short_hash.clone();
+        app.delete_file(&loc_created, &h_created, None)
+            .expect("delete_file");
+        assert!(Arc::ptr_eq(
+            &baseline_keep,
+            &app.snapshot().files[&loc_keep]
+        ));
+        assert!(!app.snapshot().files.contains_key(&loc_created));
+
+        // 6. Final state matches full cold reload identically.
+        let live = app.snapshot();
+        let cold = load_snapshot_with_generation(&root, live.generation).unwrap();
+        assert_eq!(live.files.len(), cold.files.len());
+        assert_eq!(live.graph.shape(), cold.graph.shape());
+        assert_eq!(
+            live.search.query("nebula", false, None, None, 10),
+            cold.search.query("nebula", false, None, None, 10)
+        );
+        assert_eq!(
+            live.search.query("zephyr", false, None, None, 10),
+            cold.search.query("zephyr", false, None, None, 10)
+        );
+    }
+
+    #[test]
+    fn w38_b1_concurrent_incremental_refresh_serialized_no_lost_updates() {
+        use std::sync::Barrier;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        fs::write(root.join("keep.md"), "# Keep\nUntouched anchor note.\n").unwrap();
+        fs::write(root.join("a.md"), "# A\nInitial alpha v0.\n").unwrap();
+        fs::write(root.join("b.md"), "# B\nInitial beta v0.\n").unwrap();
+
+        let (store, snap0) = load_snapshot(&root).unwrap();
+        let repo = snap0.members.keys().next().unwrap().clone();
+        let loc_keep = Locator::new(&repo, "keep.md").unwrap();
+        let loc_a = Locator::new(&repo, "a.md").unwrap();
+        let loc_b = Locator::new(&repo, "b.md").unwrap();
+
+        let app = Arc::new(tb_app::App::new(store, snap0));
+        let baseline_keep = Arc::clone(&app.snapshot().files[&loc_keep]);
+
+        // 1. Concurrent `refresh_snapshot_serialized` on distinct files from two threads:
+        //    generations must stay strictly monotonic and neither thread may revert the other.
+        let barrier = Arc::new(Barrier::new(2));
+        let app_a = Arc::clone(&app);
+        let root_a = root.clone();
+        let bar_a = Arc::clone(&barrier);
+        let t_a = std::thread::spawn(move || {
+            for iter in 1..=4usize {
+                bar_a.wait();
+                fs::write(
+                    root_a.join("a.md"),
+                    format!("# A\nAlpha token alphazephyr{iter}.\n"),
+                )
+                .unwrap();
+                let (prev, fresh) = app_a
+                    .refresh_snapshot_serialized(|p, next_gen| {
+                        refresh_snapshot_incremental(&root_a, p, &[root_a.join("a.md")], next_gen)
+                    })
+                    .expect("serialized refresh A");
+                assert!(fresh.generation.0 > prev.generation.0);
+            }
+        });
+
+        let app_b = Arc::clone(&app);
+        let root_b = root.clone();
+        let bar_b = Arc::clone(&barrier);
+        let t_b = std::thread::spawn(move || {
+            for iter in 1..=4usize {
+                bar_b.wait();
+                fs::write(
+                    root_b.join("b.md"),
+                    format!("# B\nBeta token betaphoenix{iter}.\n"),
+                )
+                .unwrap();
+                let (prev, fresh) = app_b
+                    .refresh_snapshot_serialized(|p, next_gen| {
+                        refresh_snapshot_incremental(&root_b, p, &[root_b.join("b.md")], next_gen)
+                    })
+                    .expect("serialized refresh B");
+                assert!(fresh.generation.0 > prev.generation.0);
+            }
+        });
+
+        t_a.join().unwrap();
+        t_b.join().unwrap();
+
+        let snap_mid = app.snapshot();
+        assert_eq!(snap_mid.generation, Generation(9));
+        assert!(snap_mid.files[&loc_a].raw_text.contains("alphazephyr4"));
+        assert!(snap_mid.files[&loc_b].raw_text.contains("betaphoenix4"));
+        assert_eq!(
+            snap_mid
+                .search
+                .query("alphazephyr4", false, None, None, 5)
+                .len(),
+            1
+        );
+        assert_eq!(
+            snap_mid
+                .search
+                .query("betaphoenix4", false, None, None, 5)
+                .len(),
+            1
+        );
+        assert!(Arc::ptr_eq(&baseline_keep, &snap_mid.files[&loc_keep]));
+
+        // 2. Concurrent `App::edit_file` on distinct files also serializes incremental reloads.
+        let ha = snap_mid.files[&loc_a].short_hash.clone();
+        let hb = snap_mid.files[&loc_b].short_hash.clone();
+        let bar2 = Arc::new(Barrier::new(2));
+        let app_ea = Arc::clone(&app);
+        let la = loc_a.clone();
+        let b2a = Arc::clone(&bar2);
+        let te_a = std::thread::spawn(move || {
+            b2a.wait();
+            app_ea
+                .edit_file(&la, &ha, "alphazephyr4", "alphafinaledit", None)
+                .expect("concurrent edit A");
+        });
+        let app_eb = Arc::clone(&app);
+        let lb = loc_b.clone();
+        let b2b = Arc::clone(&bar2);
+        let te_b = std::thread::spawn(move || {
+            b2b.wait();
+            app_eb
+                .edit_file(&lb, &hb, "betaphoenix4", "betafinaledit", None)
+                .expect("concurrent edit B");
+        });
+        te_a.join().unwrap();
+        te_b.join().unwrap();
+
+        let snap_final = app.snapshot();
+        assert_eq!(snap_final.generation, Generation(11));
+        assert!(snap_final.files[&loc_a].raw_text.contains("alphafinaledit"));
+        assert!(snap_final.files[&loc_b].raw_text.contains("betafinaledit"));
+        assert_eq!(
+            snap_final
+                .search
+                .query("alphafinaledit", false, None, None, 5)
+                .len(),
+            1
+        );
+        assert_eq!(
+            snap_final
+                .search
+                .query("betafinaledit", false, None, None, 5)
+                .len(),
+            1
+        );
+        assert!(Arc::ptr_eq(&baseline_keep, &snap_final.files[&loc_keep]));
     }
 }

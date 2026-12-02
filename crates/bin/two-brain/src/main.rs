@@ -7,6 +7,7 @@ mod enrich;
 mod eval_common;
 mod guide;
 mod ingest;
+mod ipc_cli;
 mod schema_cmd;
 
 use std::net::SocketAddr;
@@ -78,6 +79,9 @@ enum Command {
         /// Emit machine-readable JSON output.
         #[arg(long = "json")]
         json: bool,
+        /// Bypass any running workspace daemon and load the workspace directly in-process.
+        #[arg(long = "in-process")]
+        in_process: bool,
     },
     /// Read-only parse, schema validation, CSR graph health, and description quality check on a workspace.
     Check {
@@ -138,6 +142,9 @@ enum Command {
         /// Emit machine-readable JSON output.
         #[arg(long = "json")]
         json: bool,
+        /// Bypass any running workspace daemon and load the workspace directly in-process.
+        #[arg(long = "in-process")]
+        in_process: bool,
     },
     /// Audit D03 claims, R14 temporal validity, and Polysingularity contradictions.
     AuditClaims {
@@ -152,6 +159,9 @@ enum Command {
         /// Emit machine-readable JSON output.
         #[arg(long = "json")]
         json: bool,
+        /// Bypass any running workspace daemon and load the workspace directly in-process.
+        #[arg(long = "in-process")]
+        in_process: bool,
     },
     /// Analyze Hub Fragility (articulation points & overloaded MOC map+satellite splits).
     Fragility {
@@ -163,6 +173,9 @@ enum Command {
         /// Emit machine-readable JSON output.
         #[arg(long = "json")]
         json: bool,
+        /// Bypass any running workspace daemon and load the workspace directly in-process.
+        #[arg(long = "in-process")]
+        in_process: bool,
     },
     /// Compute transparent multi-axis Vault Health Grade (A-F, Gini degree balance, K-Core depth, HITS authorities).
     Health {
@@ -174,6 +187,9 @@ enum Command {
         /// Emit machine-readable JSON output.
         #[arg(long = "json")]
         json: bool,
+        /// Bypass any running workspace daemon and load the workspace directly in-process.
+        #[arg(long = "in-process")]
+        in_process: bool,
     },
     /// Surface unexpected rare cross-community bridges and low-degree 2-hop mediators (`2brain.surprising/v1`).
     Surprising {
@@ -188,6 +204,9 @@ enum Command {
         /// Emit machine-readable JSON output.
         #[arg(long = "json")]
         json: bool,
+        /// Bypass any running workspace daemon and load the workspace directly in-process.
+        #[arg(long = "in-process")]
+        in_process: bool,
     },
     /// Detect offline hypothesis-only unlinked prose mentions (`2brain.unlinked-mentions/v1`, ADR-0011).
     Mentions {
@@ -214,6 +233,9 @@ enum Command {
         /// Emit machine-readable JSON output (`2brain.unlinked-mentions/v1`).
         #[arg(long = "json")]
         json: bool,
+        /// Bypass any running workspace daemon and load the workspace directly in-process.
+        #[arg(long = "in-process")]
+        in_process: bool,
     },
     /// Detect near-duplicate notes via length-stratified LSH + CMS + 64-slot MinHash (`2brain.near-duplicates/v1`).
     Duplicates {
@@ -231,6 +253,9 @@ enum Command {
         /// Emit machine-readable JSON output (`2brain.near-duplicates/v1`).
         #[arg(long = "json")]
         json: bool,
+        /// Bypass any running workspace daemon and load the workspace directly in-process.
+        #[arg(long = "in-process")]
+        in_process: bool,
     },
     /// Compute reverse-reachability Epistemic Blast Radius for mutating/renaming/deleting a note.
     BlastRadius {
@@ -253,6 +278,9 @@ enum Command {
         /// Emit machine-readable JSON output.
         #[arg(long = "json")]
         json: bool,
+        /// Bypass any running workspace daemon and load the workspace directly in-process.
+        #[arg(long = "in-process")]
+        in_process: bool,
     },
     /// Compute structural & topological Difference Graph (`G(T1) -> G(T2)`) and Change-Driven Decay.
     Diff {
@@ -909,35 +937,8 @@ fn main() {
             repo,
             max_tokens,
             json,
-        } => {
-            let (store, snapshot) = match tb_fs_git::load_snapshot(&path) {
-                Ok(v) => v,
-                Err(err) => {
-                    eprintln!("error loading workspace '{}': {err}", path.display());
-                    std::process::exit(1);
-                }
-            };
-            let app = App::new(store, snapshot);
-            let out = match app.wakeup_scoped(max_tokens.clamp(128, 4_000), repo.as_deref()) {
-                Ok(v) => v,
-                Err(err) => {
-                    eprintln!("error building wakeup digest: {err}");
-                    std::process::exit(1);
-                }
-            };
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&out).expect("json serialization")
-                );
-            } else if let Some(md) = out
-                .get("wakeup")
-                .and_then(|w| w.get("digest"))
-                .and_then(serde_json::Value::as_str)
-            {
-                print!("{md}");
-            }
-        }
+            in_process,
+        } => run_wakeup(&path, repo.as_deref(), max_tokens, json, in_process),
         Command::Check {
             path,
             audit_descriptions,
@@ -977,23 +978,36 @@ fn main() {
             peel_top_k,
             limit,
             json,
-        } => run_analyze(&path, peel_top_k, limit, json),
+            in_process,
+        } => run_analyze(&path, peel_top_k, limit, json, in_process),
         Command::AuditClaims {
             path,
             as_of,
             limit,
             json,
+            in_process,
         } => {
-            run_audit_claims(&path, as_of.as_deref(), limit, json);
+            run_audit_claims(&path, as_of.as_deref(), limit, json, in_process);
         }
-        Command::Fragility { path, limit, json } => run_fragility(&path, limit, json),
-        Command::Health { path, repo, json } => run_health(&path, repo.as_deref(), json),
+        Command::Fragility {
+            path,
+            limit,
+            json,
+            in_process,
+        } => run_fragility(&path, limit, json, in_process),
+        Command::Health {
+            path,
+            repo,
+            json,
+            in_process,
+        } => run_health(&path, repo.as_deref(), json, in_process),
         Command::Surprising {
             path,
             repo,
             limit,
             json,
-        } => run_surprising(&path, repo.as_deref(), limit, json),
+            in_process,
+        } => run_surprising(&path, repo.as_deref(), limit, json, in_process),
         Command::Mentions {
             path,
             repo,
@@ -1003,6 +1017,7 @@ fn main() {
             include_defaults,
             limit,
             json,
+            in_process,
         } => run_mentions(
             &path,
             repo.as_deref(),
@@ -1012,6 +1027,7 @@ fn main() {
             include_defaults,
             limit,
             json,
+            in_process,
         ),
         Command::Duplicates {
             path,
@@ -1019,7 +1035,8 @@ fn main() {
             min_jaccard,
             limit,
             json,
-        } => run_duplicates(&path, repo.as_deref(), min_jaccard, limit, json),
+            in_process,
+        } => run_duplicates(&path, repo.as_deref(), min_jaccard, limit, json, in_process),
         Command::BlastRadius {
             path,
             target_path,
@@ -1028,6 +1045,7 @@ fn main() {
             max_hops,
             limit,
             json,
+            in_process,
         } => run_blast_radius(
             &path,
             &target_path,
@@ -1036,6 +1054,7 @@ fn main() {
             max_hops,
             limit,
             json,
+            in_process,
         ),
         Command::Diff {
             path,
@@ -1356,30 +1375,110 @@ fn main() {
     }
 }
 
-fn run_analyze(path: &std::path::Path, peel_top_k: usize, limit: usize, json_out: bool) {
-    let load_start = Instant::now();
-    let (_, snap) = match tb_fs_git::load_snapshot(path) {
-        Ok(pair) => pair,
-        Err(err) => {
-            eprintln!("error loading workspace: {err}");
-            std::process::exit(1);
+fn reject_empty_repo_flag(flag: &str, value: Option<&str>) {
+    if let Some(raw) = value
+        && raw.trim().is_empty()
+    {
+        eprintln!("error: {flag} must not be empty");
+        std::process::exit(2);
+    }
+}
+
+fn run_wakeup(
+    path: &std::path::Path,
+    repo: Option<&str>,
+    max_tokens: usize,
+    json_out: bool,
+    in_process: bool,
+) {
+    reject_empty_repo_flag("--repo", repo);
+    let clamped_tokens = max_tokens.clamp(128, 4_000);
+    let mut ipc_args = serde_json::Map::new();
+    ipc_args.insert("max_tokens".into(), serde_json::json!(clamped_tokens));
+    if let Some(r) = repo {
+        ipc_args.insert("repo".into(), serde_json::json!(r));
+    }
+    let out = match ipc_cli::call_read_over_ipc(path, in_process, "wakeup", &ipc_args) {
+        ipc_cli::IpcReadOutcome::Ok(val) if val.get("wakeup").is_some() => val,
+        ipc_cli::IpcReadOutcome::ClientError(err) => {
+            eprintln!("error: {err}");
+            std::process::exit(2);
+        }
+        ipc_cli::IpcReadOutcome::Ok(_) | ipc_cli::IpcReadOutcome::Fallback => {
+            let (store, snapshot) = match tb_fs_git::load_snapshot(path) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("error loading workspace '{}': {err}", path.display());
+                    std::process::exit(1);
+                }
+            };
+            let app = App::new(store, snapshot);
+            match app.wakeup_scoped(clamped_tokens, repo) {
+                Ok(v) => v,
+                Err(
+                    err @ (tb_app::AppError::InvalidArguments(_) | tb_app::AppError::NotFound(_)),
+                ) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(2);
+                }
+                Err(err) => {
+                    eprintln!("error building wakeup digest: {err}");
+                    std::process::exit(1);
+                }
+            }
         }
     };
-    let load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).expect("json serialization")
+        );
+    } else if let Some(md) = out
+        .get("wakeup")
+        .and_then(|w| w.get("digest"))
+        .and_then(serde_json::Value::as_str)
+    {
+        print!("{md}");
+    }
+}
 
-    let topo_start = Instant::now();
-    let topo = tb_cognition::analyze_topology(&snap.graph, peel_top_k, limit);
-    let topo_ms = topo_start.elapsed().as_secs_f64() * 1000.0;
-
-    let gap_start = Instant::now();
-    let gaps = tb_cognition::detect_structural_gaps(
-        &snap.graph,
-        &snap.search,
-        snap.files.iter().map(|(loc, f)| (loc, f.body())),
-        &std::collections::HashSet::new(),
-        limit,
-    );
-    let gap_ms = gap_start.elapsed().as_secs_f64() * 1000.0;
+fn run_analyze(
+    path: &std::path::Path,
+    peel_top_k: usize,
+    limit: usize,
+    json_out: bool,
+    in_process: bool,
+) {
+    let started = Instant::now();
+    let mut ipc_args = serde_json::Map::new();
+    ipc_args.insert("peel_top_k".into(), serde_json::json!(peel_top_k));
+    ipc_args.insert("limit".into(), serde_json::json!(limit));
+    let (topo, gaps, elapsed_ms, timing_banner) =
+        match ipc_cli::call_read_over_ipc(path, in_process, "cli_analyze", &ipc_args) {
+            ipc_cli::IpcReadOutcome::ClientError(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(2);
+            }
+            ipc_cli::IpcReadOutcome::Ok(mut val) => {
+                let parsed = val
+                    .as_object_mut()
+                    .and_then(|obj| Some((obj.remove("topology")?, obj.remove("gaps")?)))
+                    .and_then(|(t, g)| {
+                        let topo: tb_cognition::TopologyReport = serde_json::from_value(t).ok()?;
+                        let gaps: tb_cognition::GapReport = serde_json::from_value(g).ok()?;
+                        Some((topo, gaps))
+                    });
+                if let Some((topo, gaps)) = parsed {
+                    let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+                    (topo, gaps, elapsed, format!("ipc={elapsed:.1} ms"))
+                } else {
+                    load_and_run_analyze_in_process(path, peel_top_k, limit)
+                }
+            }
+            ipc_cli::IpcReadOutcome::Fallback => {
+                load_and_run_analyze_in_process(path, peel_top_k, limit)
+            }
+        };
 
     if json_out {
         println!(
@@ -1387,16 +1486,14 @@ fn run_analyze(path: &std::path::Path, peel_top_k: usize, limit: usize, json_out
             serde_json::to_string_pretty(&serde_json::json!({
                 "topology": topo,
                 "gaps": gaps,
-                "elapsed_ms": load_ms + topo_ms + gap_ms,
+                "elapsed_ms": elapsed_ms,
             }))
             .expect("json serialization")
         );
         return;
     }
 
-    println!(
-        "2brain analyze (load={load_ms:.1} ms, topology={topo_ms:.1} ms, gaps={gap_ms:.1} ms)"
-    );
+    println!("2brain analyze ({timing_banner})");
     println!(
         "  graph        nodes={} edges={} communities={} Q={:.4} (null={:.4}±{:.4}, Z={:.2}) NMI={:.3} (min={:.3})",
         topo.node_count,
@@ -1463,7 +1560,55 @@ fn run_analyze(path: &std::path::Path, peel_top_k: usize, limit: usize, json_out
     }
 }
 
-fn run_audit_claims(path: &std::path::Path, as_of: Option<&str>, limit: usize, json_out: bool) {
+fn load_and_run_analyze_in_process(
+    path: &std::path::Path,
+    peel_top_k: usize,
+    limit: usize,
+) -> (
+    tb_cognition::TopologyReport,
+    tb_cognition::GapReport,
+    f64,
+    String,
+) {
+    let load_start = Instant::now();
+    let (_, snap) = match tb_fs_git::load_snapshot(path) {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!("error loading workspace: {err}");
+            std::process::exit(1);
+        }
+    };
+    let load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
+
+    let topo_start = Instant::now();
+    let topo = tb_cognition::analyze_topology(&snap.graph, peel_top_k, limit);
+    let topo_ms = topo_start.elapsed().as_secs_f64() * 1000.0;
+
+    let gap_start = Instant::now();
+    let gaps = tb_cognition::detect_structural_gaps(
+        &snap.graph,
+        &snap.search,
+        snap.files.iter().map(|(loc, f)| (loc, f.body())),
+        &std::collections::HashSet::new(),
+        limit,
+    );
+    let gap_ms = gap_start.elapsed().as_secs_f64() * 1000.0;
+    let total_ms = load_ms + topo_ms + gap_ms;
+    (
+        topo,
+        gaps,
+        total_ms,
+        format!("load={load_ms:.1} ms, topology={topo_ms:.1} ms, gaps={gap_ms:.1} ms"),
+    )
+}
+
+fn run_audit_claims(
+    path: &std::path::Path,
+    as_of: Option<&str>,
+    limit: usize,
+    json_out: bool,
+    in_process: bool,
+) {
     let validated_as_of = match as_of {
         None => None,
         Some(raw) => match tb_cognition::parse_iso_date_prefix(raw) {
@@ -1475,15 +1620,44 @@ fn run_audit_claims(path: &std::path::Path, as_of: Option<&str>, limit: usize, j
         },
     };
     let started = Instant::now();
-    let (_, snap) = match tb_fs_git::load_snapshot(path) {
-        Ok(pair) => pair,
-        Err(err) => {
-            eprintln!("error loading workspace: {err}");
-            std::process::exit(1);
-        }
-    };
-    let claims = tb_app::extract_claims(&snap);
-    let report = tb_cognition::audit_contradictions(&claims, validated_as_of, limit);
+    let mut ipc_args = serde_json::Map::new();
+    ipc_args.insert("limit".into(), serde_json::json!(limit));
+    if let Some(date) = validated_as_of {
+        ipc_args.insert("as_of".into(), serde_json::json!(date));
+    }
+    let report: tb_cognition::ContradictionAuditReport =
+        match ipc_cli::call_read_over_ipc(path, in_process, "audit_contradictions", &ipc_args) {
+            ipc_cli::IpcReadOutcome::ClientError(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(2);
+            }
+            ipc_cli::IpcReadOutcome::Ok(mut val) => val
+                .as_object_mut()
+                .and_then(|obj| obj.remove("audit_contradictions"))
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_else(|| {
+                    let (_, snap) = match tb_fs_git::load_snapshot(path) {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            eprintln!("error loading workspace: {err}");
+                            std::process::exit(1);
+                        }
+                    };
+                    let claims = tb_app::extract_claims(&snap);
+                    tb_cognition::audit_contradictions(&claims, validated_as_of, limit)
+                }),
+            ipc_cli::IpcReadOutcome::Fallback => {
+                let (_, snap) = match tb_fs_git::load_snapshot(path) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        eprintln!("error loading workspace: {err}");
+                        std::process::exit(1);
+                    }
+                };
+                let claims = tb_app::extract_claims(&snap);
+                tb_cognition::audit_contradictions(&claims, validated_as_of, limit)
+            }
+        };
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     if json_out {
         println!(
@@ -1517,21 +1691,51 @@ fn run_audit_claims(path: &std::path::Path, as_of: Option<&str>, limit: usize, j
     }
 }
 
-fn run_fragility(path: &std::path::Path, limit: usize, json_out: bool) {
+fn run_fragility(path: &std::path::Path, limit: usize, json_out: bool, in_process: bool) {
     let started = Instant::now();
-    let (_, snap) = match tb_fs_git::load_snapshot(path) {
-        Ok(pair) => pair,
-        Err(err) => {
-            eprintln!("error loading workspace: {err}");
-            std::process::exit(1);
-        }
-    };
-    let kinds: std::collections::BTreeMap<_, _> = snap
-        .files
-        .iter()
-        .map(|(loc, f)| (loc.clone(), f.declared_type.clone()))
-        .collect();
-    let report = tb_cognition::analyze_fragility(&snap.graph, &kinds, limit);
+    let mut ipc_args = serde_json::Map::new();
+    ipc_args.insert("limit".into(), serde_json::json!(limit));
+    let report: tb_cognition::FragilityReport =
+        match ipc_cli::call_read_over_ipc(path, in_process, "fragility_report", &ipc_args) {
+            ipc_cli::IpcReadOutcome::ClientError(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(2);
+            }
+            ipc_cli::IpcReadOutcome::Ok(mut val) => val
+                .as_object_mut()
+                .and_then(|obj| obj.remove("fragility_report"))
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_else(|| {
+                    let (_, snap) = match tb_fs_git::load_snapshot(path) {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            eprintln!("error loading workspace: {err}");
+                            std::process::exit(1);
+                        }
+                    };
+                    let kinds: std::collections::BTreeMap<_, _> = snap
+                        .files
+                        .iter()
+                        .map(|(loc, f)| (loc.clone(), f.declared_type.clone()))
+                        .collect();
+                    tb_cognition::analyze_fragility(&snap.graph, &kinds, limit)
+                }),
+            ipc_cli::IpcReadOutcome::Fallback => {
+                let (_, snap) = match tb_fs_git::load_snapshot(path) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        eprintln!("error loading workspace: {err}");
+                        std::process::exit(1);
+                    }
+                };
+                let kinds: std::collections::BTreeMap<_, _> = snap
+                    .files
+                    .iter()
+                    .map(|(loc, f)| (loc.clone(), f.declared_type.clone()))
+                    .collect();
+                tb_cognition::analyze_fragility(&snap.graph, &kinds, limit)
+            }
+        };
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     if json_out {
         println!(
@@ -1568,16 +1772,44 @@ fn run_fragility(path: &std::path::Path, limit: usize, json_out: bool) {
     }
 }
 
-fn run_health(path: &std::path::Path, repo: Option<&str>, json_out: bool) {
+fn run_health(path: &std::path::Path, repo: Option<&str>, json_out: bool, in_process: bool) {
+    reject_empty_repo_flag("--repo", repo);
     let started = Instant::now();
-    let (_, snap) = match tb_fs_git::load_snapshot(path) {
-        Ok(pair) => pair,
-        Err(err) => {
-            eprintln!("error loading workspace: {err}");
-            std::process::exit(1);
-        }
-    };
-    let report = tb_app::compute_snapshot_health(&snap, repo);
+    let mut ipc_args = serde_json::Map::new();
+    if let Some(r) = repo {
+        ipc_args.insert("repo".into(), serde_json::json!(r));
+    }
+    let report: tb_cognition::VaultHealthReport =
+        match ipc_cli::call_read_over_ipc(path, in_process, "health_grade", &ipc_args) {
+            ipc_cli::IpcReadOutcome::ClientError(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(2);
+            }
+            ipc_cli::IpcReadOutcome::Ok(mut val) => val
+                .as_object_mut()
+                .and_then(|obj| obj.remove("health_grade"))
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_else(|| {
+                    let (_, snap) = match tb_fs_git::load_snapshot(path) {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            eprintln!("error loading workspace: {err}");
+                            std::process::exit(1);
+                        }
+                    };
+                    tb_app::compute_snapshot_health(&snap, repo)
+                }),
+            ipc_cli::IpcReadOutcome::Fallback => {
+                let (_, snap) = match tb_fs_git::load_snapshot(path) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        eprintln!("error loading workspace: {err}");
+                        std::process::exit(1);
+                    }
+                };
+                tb_app::compute_snapshot_health(&snap, repo)
+            }
+        };
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     if json_out {
         println!(
@@ -1634,22 +1866,64 @@ fn run_health(path: &std::path::Path, repo: Option<&str>, json_out: bool) {
     }
 }
 
-fn run_surprising(path: &std::path::Path, repo: Option<&str>, limit: usize, json_out: bool) {
+fn run_surprising(
+    path: &std::path::Path,
+    repo: Option<&str>,
+    limit: usize,
+    json_out: bool,
+    in_process: bool,
+) {
+    reject_empty_repo_flag("--repo", repo);
     let started = Instant::now();
-    let (_, snap) = match tb_fs_git::load_snapshot(path) {
-        Ok(pair) => pair,
-        Err(err) => {
-            eprintln!("error loading workspace: {err}");
-            std::process::exit(1);
-        }
-    };
-    let comms = tb_cognition::fast_community_map_scoped(&snap.graph, repo);
-    let report = tb_cognition::find_surprising_connections_scoped(
-        &snap.graph,
-        &comms,
-        repo,
-        limit.clamp(1, 200),
-    );
+    let clamped_limit = limit.clamp(1, 200);
+    let mut ipc_args = serde_json::Map::new();
+    ipc_args.insert("limit".into(), serde_json::json!(clamped_limit));
+    if let Some(r) = repo {
+        ipc_args.insert("repo".into(), serde_json::json!(r));
+    }
+    let report: tb_cognition::SurprisingConnectionsReport =
+        match ipc_cli::call_read_over_ipc(path, in_process, "surprising_connections", &ipc_args) {
+            ipc_cli::IpcReadOutcome::ClientError(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(2);
+            }
+            ipc_cli::IpcReadOutcome::Ok(mut val) => val
+                .as_object_mut()
+                .and_then(|obj| obj.remove("surprising_connections"))
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_else(|| {
+                    let (_, snap) = match tb_fs_git::load_snapshot(path) {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            eprintln!("error loading workspace: {err}");
+                            std::process::exit(1);
+                        }
+                    };
+                    let comms = tb_cognition::fast_community_map_scoped(&snap.graph, repo);
+                    tb_cognition::find_surprising_connections_scoped(
+                        &snap.graph,
+                        &comms,
+                        repo,
+                        clamped_limit,
+                    )
+                }),
+            ipc_cli::IpcReadOutcome::Fallback => {
+                let (_, snap) = match tb_fs_git::load_snapshot(path) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        eprintln!("error loading workspace: {err}");
+                        std::process::exit(1);
+                    }
+                };
+                let comms = tb_cognition::fast_community_map_scoped(&snap.graph, repo);
+                tb_cognition::find_surprising_connections_scoped(
+                    &snap.graph,
+                    &comms,
+                    repo,
+                    clamped_limit,
+                )
+            }
+        };
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     if json_out {
         println!(
@@ -1710,7 +1984,9 @@ fn run_mentions(
     include_defaults: bool,
     limit: usize,
     json_out: bool,
+    in_process: bool,
 ) {
+    reject_empty_repo_flag("--repo", repo);
     if max_df < 1 {
         eprintln!("error: --max-df must be >= 1");
         std::process::exit(2);
@@ -1747,34 +2023,59 @@ fn run_mentions(
     }
 
     let started = Instant::now();
-    let (store, snap) = match tb_fs_git::load_snapshot(path) {
-        Ok(pair) => pair,
-        Err(err) => {
-            eprintln!("error loading workspace: {err}");
-            std::process::exit(1);
-        }
-    };
-    if let Some(r) = repo
-        && !snap.members.contains_key(r)
-    {
-        eprintln!("error: unknown --repo '{r}'");
-        std::process::exit(2);
+    let clamped_limit = limit.clamp(1, 500);
+    let mut ipc_args = serde_json::Map::new();
+    if let Some(r) = repo {
+        ipc_args.insert("repo".into(), serde_json::json!(r));
     }
-    let app = App::new(store, snap);
-    let cfg = tb_cognition::UnlinkedMentionConfig {
-        repo_filter: repo.map(str::to_owned),
-        max_df,
-        min_graph_distance: min_distance,
-        limit: limit.clamp(1, 500),
-        exclude_prefixes: excludes,
-    };
-    let (report, _) =
-        match app.detect_unlinked_mentions_report(&cfg, &std::collections::HashSet::new()) {
+    ipc_args.insert("max_df".into(), serde_json::json!(max_df));
+    ipc_args.insert("min_distance".into(), serde_json::json!(min_distance));
+    ipc_args.insert("exclude_prefixes".into(), serde_json::json!(&excludes));
+    ipc_args.insert("limit".into(), serde_json::json!(clamped_limit));
+
+    let load_in_process = || {
+        let (store, snap) = match tb_fs_git::load_snapshot(path) {
             Ok(pair) => pair,
+            Err(err) => {
+                eprintln!("error loading workspace: {err}");
+                std::process::exit(1);
+            }
+        };
+        if let Some(r) = repo
+            && !snap.members.contains_key(r)
+        {
+            eprintln!("error: unknown --repo '{r}'");
+            std::process::exit(2);
+        }
+        let app = App::new(store, snap);
+        let cfg = tb_cognition::UnlinkedMentionConfig {
+            repo_filter: repo.map(str::to_owned),
+            max_df,
+            min_graph_distance: min_distance,
+            limit: clamped_limit,
+            exclude_prefixes: excludes.clone(),
+        };
+        match app.detect_unlinked_mentions_report(&cfg, &std::collections::HashSet::new()) {
+            Ok((rep, _)) => rep,
             Err(err) => {
                 eprintln!("error detecting unlinked mentions: {err}");
                 std::process::exit(1);
             }
+        }
+    };
+
+    let report: tb_cognition::UnlinkedMentionReport =
+        match ipc_cli::call_read_over_ipc(path, in_process, "unlinked_mentions", &ipc_args) {
+            ipc_cli::IpcReadOutcome::ClientError(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(2);
+            }
+            ipc_cli::IpcReadOutcome::Ok(mut val) => val
+                .as_object_mut()
+                .and_then(|obj| obj.remove("unlinked_mentions"))
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_else(load_in_process),
+            ipc_cli::IpcReadOutcome::Fallback => load_in_process(),
         };
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     if json_out {
@@ -1830,7 +2131,9 @@ fn run_duplicates(
     min_jaccard: f64,
     limit: usize,
     json_out: bool,
+    in_process: bool,
 ) {
+    reject_empty_repo_flag("--repo", repo);
     if !min_jaccard.is_finite() || !(0.05..=1.0).contains(&min_jaccard) {
         eprintln!(
             "error: --min-jaccard must be a finite number in [0.05, 1.0] (got {min_jaccard})"
@@ -1846,27 +2149,50 @@ fn run_duplicates(
     }
 
     let started = Instant::now();
-    let (store, snap) = match tb_fs_git::load_snapshot(path) {
-        Ok(pair) => pair,
-        Err(err) => {
-            eprintln!("error loading workspace: {err}");
-            std::process::exit(1);
-        }
-    };
-    if let Some(r) = repo
-        && !snap.members.contains_key(r)
-    {
-        eprintln!("error: unknown --repo '{r}'");
-        std::process::exit(2);
+    let mut ipc_args = serde_json::Map::new();
+    if let Some(r) = repo {
+        ipc_args.insert("repo".into(), serde_json::json!(r));
     }
-    let app = App::new(store, snap);
-    let (report, _) = match app.find_duplicates(repo, min_jaccard, limit) {
-        Ok(pair) => pair,
-        Err(err) => {
-            eprintln!("error finding duplicates: {err}");
-            std::process::exit(1);
+    ipc_args.insert("min_jaccard".into(), serde_json::json!(min_jaccard));
+    ipc_args.insert("limit".into(), serde_json::json!(limit));
+
+    let load_in_process = || {
+        let (store, snap) = match tb_fs_git::load_snapshot(path) {
+            Ok(pair) => pair,
+            Err(err) => {
+                eprintln!("error loading workspace: {err}");
+                std::process::exit(1);
+            }
+        };
+        if let Some(r) = repo
+            && !snap.members.contains_key(r)
+        {
+            eprintln!("error: unknown --repo '{r}'");
+            std::process::exit(2);
+        }
+        let app = App::new(store, snap);
+        match app.find_duplicates(repo, min_jaccard, limit) {
+            Ok((rep, _)) => rep,
+            Err(err) => {
+                eprintln!("error finding duplicates: {err}");
+                std::process::exit(1);
+            }
         }
     };
+
+    let report: tb_cognition::DuplicateAuditReport =
+        match ipc_cli::call_read_over_ipc(path, in_process, "find_duplicates", &ipc_args) {
+            ipc_cli::IpcReadOutcome::ClientError(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(2);
+            }
+            ipc_cli::IpcReadOutcome::Ok(mut val) => val
+                .as_object_mut()
+                .and_then(|obj| obj.remove("duplicates"))
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_else(load_in_process),
+            ipc_cli::IpcReadOutcome::Fallback => load_in_process(),
+        };
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     if json_out {
         println!(
@@ -1903,6 +2229,10 @@ fn run_duplicates(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CLI handler mirrors 2brain blast-radius flags directly"
+)]
 fn run_blast_radius(
     path: &std::path::Path,
     target_path: &str,
@@ -1911,42 +2241,74 @@ fn run_blast_radius(
     max_hops: usize,
     limit: usize,
     json_out: bool,
+    in_process: bool,
 ) {
+    reject_empty_repo_flag("--repo", repo);
+    reject_empty_repo_flag("--scope-repo", scope_repo);
     let started = Instant::now();
-    let (_, snap) = match tb_fs_git::load_snapshot(path) {
-        Ok(pair) => pair,
-        Err(err) => {
-            eprintln!("error loading workspace: {err}");
-            std::process::exit(1);
-        }
-    };
-    let resolved_repo = match repo {
-        Some(r) => r.to_owned(),
-        None => match snap.members.keys().next() {
-            Some(r) => r.clone(),
-            None => {
-                eprintln!("error: workspace has no members");
+    let clamped_limit = limit.clamp(1, 200);
+    let mut ipc_args = serde_json::Map::new();
+    ipc_args.insert("path".into(), serde_json::json!(target_path));
+    if let Some(r) = repo {
+        ipc_args.insert("repo".into(), serde_json::json!(r));
+    }
+    if let Some(sr) = scope_repo {
+        ipc_args.insert("scope_repo".into(), serde_json::json!(sr));
+    }
+    ipc_args.insert("max_hops".into(), serde_json::json!(max_hops));
+    ipc_args.insert("limit".into(), serde_json::json!(clamped_limit));
+
+    let load_in_process = || {
+        let (_, snap) = match tb_fs_git::load_snapshot(path) {
+            Ok(pair) => pair,
+            Err(err) => {
+                eprintln!("error loading workspace: {err}");
                 std::process::exit(1);
             }
-        },
+        };
+        let resolved_repo = match repo {
+            Some(r) => r.to_owned(),
+            None => match snap.members.keys().next() {
+                Some(r) => r.clone(),
+                None => {
+                    eprintln!("error: workspace has no members");
+                    std::process::exit(1);
+                }
+            },
+        };
+        let target = match tb_contracts::Locator::new(&resolved_repo, target_path) {
+            Ok(loc) => loc,
+            Err(err) => {
+                eprintln!("error: invalid target locator: {err}");
+                std::process::exit(2);
+            }
+        };
+        let (broken_refs, ambiguous_stems, _) =
+            tb_app::snapshot_link_health_counts(&snap, scope_repo);
+        tb_cognition::compute_blast_radius(
+            &snap.graph,
+            &target,
+            max_hops,
+            broken_refs,
+            ambiguous_stems,
+            scope_repo,
+            clamped_limit,
+        )
     };
-    let target = match tb_contracts::Locator::new(&resolved_repo, target_path) {
-        Ok(loc) => loc,
-        Err(err) => {
-            eprintln!("error: invalid target locator: {err}");
-            std::process::exit(2);
-        }
-    };
-    let (broken_refs, ambiguous_stems, _) = tb_app::snapshot_link_health_counts(&snap, scope_repo);
-    let report = tb_cognition::compute_blast_radius(
-        &snap.graph,
-        &target,
-        max_hops,
-        broken_refs,
-        ambiguous_stems,
-        scope_repo,
-        limit.clamp(1, 200),
-    );
+
+    let report: tb_cognition::BlastRadiusReport =
+        match ipc_cli::call_read_over_ipc(path, in_process, "blast_radius", &ipc_args) {
+            ipc_cli::IpcReadOutcome::ClientError(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(2);
+            }
+            ipc_cli::IpcReadOutcome::Ok(mut val) => val
+                .as_object_mut()
+                .and_then(|obj| obj.remove("blast_radius"))
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_else(load_in_process),
+            ipc_cli::IpcReadOutcome::Fallback => load_in_process(),
+        };
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     if json_out {
         println!(
@@ -2185,9 +2547,24 @@ fn run_check(path: &std::path::Path, audit_descriptions: bool, limit: usize, as_
     }
 }
 
+type PublishedSnapshotCursor = (
+    tb_contracts::Generation,
+    std::collections::BTreeMap<tb_contracts::Locator, tb_contracts::RevisionDigest>,
+);
+
+fn snapshot_digest_cursor(snap: &tb_app::VaultSnapshot) -> PublishedSnapshotCursor {
+    (
+        snap.generation,
+        snap.files
+            .iter()
+            .map(|(loc, f)| (loc.clone(), f.sha256))
+            .collect(),
+    )
+}
+
 fn publish_snapshot_delta(
     app: &App<tb_fs_git::FsWorkspaceStore>,
-    last_published: &std::sync::Mutex<Arc<tb_app::VaultSnapshot>>,
+    last_published: &std::sync::Mutex<PublishedSnapshotCursor>,
     events: &tb_ipc::IpcEventHub,
 ) {
     let changed = {
@@ -2195,11 +2572,11 @@ fn publish_snapshot_delta(
             return;
         };
         let current = app.snapshot();
-        if current.generation <= guard.generation || Arc::ptr_eq(&guard, &current) {
+        if current.generation <= guard.0 {
             return;
         }
-        let delta = diff_changed_locators(&guard, &current);
-        *guard = current;
+        let delta = diff_changed_locators_from_digests(&guard.1, &current);
+        *guard = snapshot_digest_cursor(&current);
         delta
     };
     if !changed.is_empty() {
@@ -2209,7 +2586,7 @@ fn publish_snapshot_delta(
 
 struct EventNotifyingDispatcher {
     app: Arc<App<tb_fs_git::FsWorkspaceStore>>,
-    last_published: Arc<std::sync::Mutex<Arc<tb_app::VaultSnapshot>>>,
+    last_published: Arc<std::sync::Mutex<PublishedSnapshotCursor>>,
     events: tb_ipc::IpcEventHub,
 }
 
@@ -2877,9 +3254,11 @@ fn run_daemon_start(workspace: &std::path::Path, hybrid: &HybridCliArgs) {
     };
     let sock_path = tb_ipc::socket_path_for(&canonical);
     let event_hub = tb_ipc::IpcEventHub::new();
-    let last_published = Arc::new(std::sync::Mutex::new(app.snapshot()));
+    let last_published = Arc::new(std::sync::Mutex::new(snapshot_digest_cursor(
+        &app.snapshot(),
+    )));
 
-    let runtime = build_runtime();
+    let runtime = build_daemon_runtime();
     let watch_root = canonical.clone();
     let result = runtime.block_on(async move {
         let watch_app = Arc::clone(&app);
@@ -4251,7 +4630,7 @@ fn run_replay_ranker(args: ReplayRankerArgs<'_>) {
         .iter()
         .map(|(loc, file)| {
             let (kw, sq) = tb_app::search_doc::extract_enrichment_fields(file);
-            (loc, file, kw, sq)
+            (loc, file.as_ref(), kw, sq)
         })
         .collect();
     let cand_search_cfg = tb_search::SearchConfig {
@@ -4946,6 +5325,25 @@ fn build_runtime() -> tokio::runtime::Runtime {
     }
 }
 
+/// Bounded Tokio runtime for `2brain daemon start` (`worker_threads = 2`,
+/// `max_blocking_threads = 32`, `thread_keep_alive = 10s`) limiting idle glibc per-thread
+/// arenas while preventing long-polling `tb_watch` clients from starving IPC requests (Rule #45).
+fn build_daemon_runtime() -> tokio::runtime::Runtime {
+    match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(32)
+        .thread_keep_alive(Duration::from_secs(10))
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("error starting daemon runtime: {err}");
+            std::process::exit(1);
+        }
+    }
+}
+
 fn is_mutating_fs_event(kind: &notify::EventKind) -> bool {
     use notify::EventKind;
     use notify::event::{AccessKind, AccessMode, ModifyKind};
@@ -4982,11 +5380,31 @@ fn diff_changed_locators(
     let mut changed = Vec::new();
     for (loc, f_new) in &fresh.files {
         match prev.files.get(loc) {
-            Some(f_old) if f_old.sha256 == f_new.sha256 => {}
+            Some(f_old) if Arc::ptr_eq(f_old, f_new) || f_old.sha256 == f_new.sha256 => {}
             _ => changed.push(loc.clone()),
         }
     }
     for loc in prev.files.keys() {
+        if !fresh.files.contains_key(loc) {
+            changed.push(loc.clone());
+        }
+    }
+    changed.sort();
+    changed
+}
+
+fn diff_changed_locators_from_digests(
+    prev: &std::collections::BTreeMap<tb_contracts::Locator, tb_contracts::RevisionDigest>,
+    fresh: &tb_app::VaultSnapshot,
+) -> Vec<tb_contracts::Locator> {
+    let mut changed = Vec::new();
+    for (loc, f_new) in &fresh.files {
+        match prev.get(loc) {
+            Some(old_sha) if *old_sha == f_new.sha256 => {}
+            _ => changed.push(loc.clone()),
+        }
+    }
+    for loc in prev.keys() {
         if !fresh.files.contains_key(loc) {
             changed.push(loc.clone());
         }
@@ -5051,6 +5469,43 @@ fn spawn_watcher(
         );
         watcher = None;
     }
+    // Dedicated OS reload worker thread isolated from Tokio's blocking pool so concurrent
+    // long-polling `tb_watch` calls can NEVER starve filesystem watcher reloads (Rule #2/#45).
+    type ReloadJob = (bool, Vec<PathBuf>, tokio::sync::oneshot::Sender<()>);
+    let (reload_tx, reload_rx) = std::sync::mpsc::channel::<ReloadJob>();
+    let worker_root = watch_root.clone();
+    let worker_app = Arc::clone(&app);
+    let worker_cb = on_locator_changed;
+    if let Err(err) = std::thread::Builder::new()
+        .name("2brain-watcher".to_owned())
+        .spawn(move || {
+            while let Ok((force_full, changed, done_tx)) = reload_rx.recv() {
+                let res = worker_app.refresh_snapshot_serialized(|prev, next_gen| {
+                    if force_full {
+                        tb_fs_git::load_snapshot_with_generation(&worker_root, next_gen)
+                    } else {
+                        tb_fs_git::refresh_snapshot_incremental(
+                            &worker_root,
+                            prev,
+                            &changed,
+                            next_gen,
+                        )
+                    }
+                });
+                if let Ok((prev, fresh)) = res
+                    && let Some(ref notify_cb) = worker_cb
+                {
+                    for loc in &diff_changed_locators(&prev, &fresh) {
+                        notify_cb(loc);
+                    }
+                }
+                let _ = done_tx.send(());
+            }
+        })
+    {
+        eprintln!("warning: watcher reload worker failed to start: {err}");
+    }
+
     let task = tokio::spawn(async move {
         loop {
             let mut changed: Vec<PathBuf> = tokio::select! {
@@ -5067,31 +5522,11 @@ fn spawn_watcher(
             // Clear overflow BEFORE scanning so any concurrent overflow arriving during the
             // scan sets the flag again and re-notifies `wake` for a follow-up full pass.
             let force_full = overflowed.swap(false, Ordering::SeqCst);
-            let prev = app.snapshot();
-            let prev_for_diff = Arc::clone(&prev);
-            let next_gen = prev.generation.next();
-            let root_clone = watch_root.clone();
-            let res = tokio::task::spawn_blocking(move || {
-                if force_full {
-                    tb_fs_git::load_snapshot_with_generation(&root_clone, next_gen)
-                } else {
-                    tb_fs_git::refresh_snapshot_incremental(&root_clone, &prev, &changed, next_gen)
-                }
-            })
-            .await;
-            if let Ok(Ok(fresh)) = res {
-                let updated_locs = if on_locator_changed.is_some() {
-                    diff_changed_locators(&prev_for_diff, &fresh)
-                } else {
-                    Vec::new()
-                };
-                app.swap_snapshot(fresh);
-                if let Some(ref notify_cb) = on_locator_changed {
-                    for loc in &updated_locs {
-                        notify_cb(loc);
-                    }
-                }
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            if reload_tx.send((force_full, changed, done_tx)).is_err() {
+                break;
             }
+            let _ = done_rx.await;
         }
     });
     (watcher, task)
@@ -5138,16 +5573,16 @@ mod tests {
             let doc = tb_syntax::parse_document(body.as_bytes()).unwrap();
             (
                 loc.clone(),
-                tb_app::IndexedFile {
+                Arc::new(tb_app::IndexedFile {
                     locator: loc,
                     sha256: tb_contracts::RevisionDigest::of_bytes(body.as_bytes()),
                     short_hash: "1111222233334444".to_owned(),
                     size_bytes: body.len(),
-                    raw_text: body.to_owned(),
+                    raw_text: body.into(),
                     doc,
                     description: None,
                     declared_type: None,
-                },
+                }),
             )
         };
         let mut prev = tb_app::VaultSnapshot::empty();
@@ -5184,7 +5619,9 @@ mod tests {
         let (store, snap) = tb_fs_git::load_snapshot(&ws).unwrap();
         let app = Arc::new(App::new(store, snap));
         let event_hub = tb_ipc::IpcEventHub::new();
-        let last_published = Arc::new(std::sync::Mutex::new(app.snapshot()));
+        let last_published = Arc::new(std::sync::Mutex::new(snapshot_digest_cursor(
+            &app.snapshot(),
+        )));
         let disp: Arc<dyn AppDispatcher> = Arc::new(EventNotifyingDispatcher {
             app: Arc::clone(&app),
             last_published,
@@ -5664,5 +6101,103 @@ mod tests {
         let fifo_err = read_regular_file_to_string_nofollow_optional(&fifo, 1024, "test file")
             .expect_err("FIFO must fail closed immediately");
         assert!(fifo_err.contains("regular file"), "err={fifo_err}");
+    }
+
+    #[test]
+    fn w38_t8_cli_debug_assert_and_in_process_flags_no_collision() {
+        // Verifies zero Clap flag collisions between per-subcommand `--in-process` bool flags
+        // and `mcp --in-process <PATH>`.
+        let cmd = Cli::command();
+        cmd.debug_assert();
+
+        // Parse both `mcp --in-process <PATH>` and read-only `--in-process` flags cleanly.
+        let parsed_mcp = Cli::try_parse_from(["2brain", "mcp", "--in-process", "/tmp/ws"])
+            .expect("mcp --in-process <PATH> must parse");
+        assert!(matches!(
+            parsed_mcp.command,
+            Command::Mcp {
+                in_process: Some(_),
+                ..
+            }
+        ));
+
+        for sub in [
+            "wakeup",
+            "mentions",
+            "analyze",
+            "health",
+            "fragility",
+            "surprising",
+            "audit-claims",
+            "duplicates",
+        ] {
+            let parsed = Cli::try_parse_from(["2brain", sub, "/tmp/ws", "--in-process"])
+                .unwrap_or_else(|e| panic!("subcommand '{sub} --in-process' failed to parse: {e}"));
+            assert!(
+                !matches!(parsed.command, Command::Mcp { .. }),
+                "unexpected command variant"
+            );
+        }
+        let parsed_br =
+            Cli::try_parse_from(["2brain", "blast-radius", "/tmp/ws", "a.md", "--in-process"])
+                .expect("blast-radius --in-process must parse");
+        assert!(matches!(
+            parsed_br.command,
+            Command::BlastRadius {
+                in_process: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn w38_b2_four_concurrent_tb_watch_never_starve_watcher_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(ws.join(".2brain")).unwrap();
+        std::fs::write(ws.join(".2brain/repo.yaml"), "name: vault\n").unwrap();
+        std::fs::write(ws.join("note.md"), "# Note\nInitial body.\n").unwrap();
+        let canonical = std::fs::canonicalize(&ws).unwrap();
+
+        let (store, snap) = tb_fs_git::load_snapshot(&canonical).unwrap();
+        let initial_gen = snap.generation.0;
+        let app = Arc::new(App::new(store, snap));
+
+        let rt = build_daemon_runtime();
+        rt.block_on(async move {
+            let (_watcher, refresh_task) = spawn_watcher(canonical.clone(), Arc::clone(&app), None);
+
+            // Park 4 concurrent long-polling `tb_watch` calls on Tokio's blocking pool.
+            let mut watch_handles = Vec::new();
+            for _ in 0..4 {
+                let app_w = Arc::clone(&app);
+                watch_handles.push(tokio::task::spawn_blocking(move || {
+                    app_w.watch(Some(initial_gen), 15_000)
+                }));
+            }
+
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            std::fs::write(canonical.join("note.md"), "# Note\nExternal disk update.\n").unwrap();
+
+            // Dedicated watcher OS thread must reload and unblock ALL 4 watchers promptly.
+            let started = Instant::now();
+            for h in watch_handles {
+                let res = tokio::time::timeout(Duration::from_secs(5), h)
+                    .await
+                    .expect("tb_watch timed out waiting for watcher reload (starvation!)")
+                    .expect("watch task panicked")
+                    .expect("watch returned error");
+                assert_eq!(res["watch"]["changed"], serde_json::json!(true));
+                assert!(
+                    res["watch"]["generation"].as_u64().unwrap() > initial_gen,
+                    "expected generation > {initial_gen}, got {res}"
+                );
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "watchers must unblock immediately, not wait for 15s timeout"
+            );
+            refresh_task.abort();
+        });
     }
 }

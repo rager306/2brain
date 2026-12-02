@@ -1384,7 +1384,7 @@ pub fn build_enrichment_apply_plan_with_options(
         }
         match apply_enrichment_to_note(&file.raw_text, kws, sqs) {
             Ok(updated) => {
-                if updated == file.raw_text {
+                if updated.as_str() == &*file.raw_text {
                     skipped_unchanged += 1;
                 } else {
                     ops_by_repo
@@ -1665,7 +1665,7 @@ mod tests {
 
         // 2. Read-only `dependency` repo is refused by `build_enrichment_apply_plan`.
         let mut snap = VaultSnapshot::empty();
-        snap.members.insert(
+        std::sync::Arc::make_mut(&mut snap.members).insert(
             "dep".to_owned(),
             crate::MemberMeta {
                 repo: "dep".to_owned(),
@@ -1696,7 +1696,7 @@ mod tests {
             sha256,
             short_hash,
             size_bytes: raw_text.len(),
-            raw_text: raw_text.to_owned(),
+            raw_text: raw_text.into(),
             description: doc.description.clone(),
             declared_type: doc.declared_type.clone(),
             doc,
@@ -1743,7 +1743,7 @@ mod tests {
     #[test]
     fn keywords_only_plan_apply_and_sim_parity() {
         let mut snap = VaultSnapshot::empty();
-        snap.members.insert(
+        std::sync::Arc::make_mut(&mut snap.members).insert(
             "vault".to_owned(),
             crate::MemberMeta {
                 repo: "vault".to_owned(),
@@ -1766,7 +1766,7 @@ mod tests {
             ("templates/decision.md", template_note),
         ] {
             let f = make_indexed_file("vault", path, raw);
-            snap.files.insert(f.locator.clone(), f);
+            snap.files.insert(f.locator.clone(), std::sync::Arc::new(f));
         }
 
         let mut cache = EnrichmentCache::new();
@@ -2183,7 +2183,7 @@ mod tests {
         let file = make_indexed_file("vault", "ops/sandbox.md", raw);
         let loc = file.locator.clone();
         let mut files = BTreeMap::new();
-        files.insert(loc.clone(), file);
+        files.insert(loc.clone(), std::sync::Arc::new(file));
         let mut members = BTreeMap::new();
         members.insert(
             "vault".to_owned(),
@@ -2219,12 +2219,12 @@ mod tests {
         );
         let snap = VaultSnapshot {
             generation: tb_contracts::Generation(1),
-            members,
+            members: std::sync::Arc::new(members),
             files,
-            registry: tb_schema::SchemaRegistry::default(),
-            graph: tb_graph::TypedLinkGraph::build(vec![loc], &[]),
-            search,
-            diagnostics: vec![],
+            registry: std::sync::Arc::new(tb_schema::SchemaRegistry::default()),
+            graph: std::sync::Arc::new(tb_graph::TypedLinkGraph::build(vec![loc], &[])),
+            search: std::sync::Arc::new(search),
+            diagnostics: std::sync::Arc::new(vec![]),
             path_index: BTreeMap::new(),
             stem_index: BTreeMap::new(),
             indexed_symlinks: std::collections::BTreeSet::new(),
@@ -2256,7 +2256,7 @@ mod tests {
         let file = make_indexed_file("vault", "notes/rust-memory-kernel.md", raw);
         let loc = file.locator.clone();
         let mut files = BTreeMap::new();
-        files.insert(loc.clone(), file);
+        files.insert(loc.clone(), std::sync::Arc::new(file));
         let mut members = BTreeMap::new();
         members.insert(
             "vault".to_owned(),
@@ -2288,12 +2288,12 @@ mod tests {
         );
         let snap = VaultSnapshot {
             generation: tb_contracts::Generation(1),
-            members,
+            members: std::sync::Arc::new(members),
             files,
-            registry: tb_schema::SchemaRegistry::default(),
-            graph: tb_graph::TypedLinkGraph::build(vec![loc.clone()], &[]),
-            search,
-            diagnostics: vec![],
+            registry: std::sync::Arc::new(tb_schema::SchemaRegistry::default()),
+            graph: std::sync::Arc::new(tb_graph::TypedLinkGraph::build(vec![loc.clone()], &[])),
+            search: std::sync::Arc::new(search),
+            diagnostics: std::sync::Arc::new(vec![]),
             path_index: BTreeMap::new(),
             stem_index: BTreeMap::new(),
             indexed_symlinks: std::collections::BTreeSet::new(),

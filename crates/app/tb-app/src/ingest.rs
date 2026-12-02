@@ -2182,13 +2182,13 @@ mod tests {
             sha256: RevisionDigest::of_bytes(raw.as_bytes()),
             short_hash: "1122334455667788".to_owned(),
             size_bytes: raw.len(),
-            raw_text: raw.to_owned(),
+            raw_text: raw.into(),
             doc,
             description: Some("Quantum lattice architecture overview".to_owned()),
             declared_type: None,
         };
         let mut files = BTreeMap::new();
-        files.insert(existing_loc.clone(), file);
+        files.insert(existing_loc.clone(), std::sync::Arc::new(file));
         let mut path_index = BTreeMap::new();
         path_index.insert(
             ("vault".to_owned(), "notes/existing.md".to_owned()),
@@ -2210,12 +2210,12 @@ mod tests {
         )]);
         VaultSnapshot {
             generation: VaultSnapshot::empty().generation,
-            members,
+            members: std::sync::Arc::new(members),
             files,
-            registry: SchemaRegistry::default(),
-            graph: TypedLinkGraph::build(vec![existing_loc], &[]),
-            search,
-            diagnostics: Vec::new(),
+            registry: std::sync::Arc::new(SchemaRegistry::default()),
+            graph: std::sync::Arc::new(TypedLinkGraph::build(vec![existing_loc], &[])),
+            search: std::sync::Arc::new(search),
+            diagnostics: std::sync::Arc::new(Vec::new()),
             path_index,
             stem_index,
             indexed_symlinks: BTreeSet::new(),
@@ -2409,16 +2409,16 @@ mod tests {
             let doc = parse_document(raw.as_bytes()).unwrap();
             (
                 loc.clone(),
-                IndexedFile {
+                std::sync::Arc::new(IndexedFile {
                     locator: loc,
                     sha256: RevisionDigest::of_bytes(raw.as_bytes()),
                     short_hash: "aaaa1111bbbb2222".to_owned(),
                     size_bytes: raw.len(),
-                    raw_text: raw.to_owned(),
+                    raw_text: raw.into(),
                     doc,
                     description: desc.map(str::to_owned),
                     declared_type: None,
-                },
+                }),
             )
         };
         let (l1, f1) = make_file(
@@ -2521,7 +2521,7 @@ VERIFY: Run startup_race_test and confirm zero EADDRINUSE retries.
         let doc = parse_document(existing_text.as_bytes()).unwrap();
         let sha = tb_contracts::RevisionDigest::of_bytes(existing_text.as_bytes());
         let mut snap = VaultSnapshot::empty();
-        snap.members.insert(
+        std::sync::Arc::make_mut(&mut snap.members).insert(
             "vault".to_owned(),
             crate::MemberMeta {
                 repo: "vault".to_owned(),
@@ -2532,17 +2532,17 @@ VERIFY: Run startup_race_test and confirm zero EADDRINUSE retries.
         );
         snap.files.insert(
             existing_loc.clone(),
-            crate::IndexedFile {
+            std::sync::Arc::new(crate::IndexedFile {
                 locator: existing_loc.clone(),
                 sha256: sha,
                 short_hash: tb_contracts::WriteGuardHash::of_bytes(existing_text.as_bytes())
                     .to_hex(),
                 size_bytes: existing_text.len(),
-                raw_text: existing_text.to_owned(),
+                raw_text: existing_text.into(),
                 doc,
                 description: Some("Socket lock startup guide".to_owned()),
                 declared_type: Some("note".to_owned()),
-            },
+            }),
         );
 
         let clone_draft = IngestDraft {

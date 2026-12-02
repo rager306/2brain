@@ -23,6 +23,8 @@ use tokio_util::sync::CancellationToken;
 
 /// Maximum wire frame size (16 MiB).
 pub const MAX_WIRE_FRAME: usize = 16 * 1024 * 1024;
+/// Wire protocol version required for transparent read-only CLI-over-IPC fast paths.
+pub const CLI_IPC_PROTOCOL_VERSION: u32 = tb_app::CLI_IPC_PROTOCOL_VERSION;
 const IPC_EVENT_BUFFER: usize = 512;
 const MAX_EVENT_SUBSCRIBERS: usize = 64;
 const EVENT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -606,9 +608,14 @@ pub struct IpcClient {
 impl IpcClient {
     #[must_use]
     pub fn new(socket_path: PathBuf) -> Self {
+        Self::with_timeout(socket_path, Duration::from_secs(60))
+    }
+
+    #[must_use]
+    pub fn with_timeout(socket_path: PathBuf, timeout: Duration) -> Self {
         Self {
             socket_path,
-            timeout: Duration::from_secs(60),
+            timeout,
         }
     }
 
@@ -713,6 +720,10 @@ fn decode_ipc_error(reply: &Value) -> AppError {
         _ => {
             if let Some(rest) = msg.strip_prefix("invalid_arguments: ") {
                 AppError::InvalidArguments(rest.to_owned())
+            } else if let Some(rest) = msg.strip_prefix("not found: ") {
+                AppError::NotFound(rest.to_owned())
+            } else if msg.starts_with("snapshot_stale:") {
+                AppError::SnapshotStale
             } else if msg.contains("expected_hash_mismatch") {
                 AppError::CasMismatch(msg)
             } else if msg.contains("symlink") {

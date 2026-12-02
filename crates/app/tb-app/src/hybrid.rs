@@ -400,16 +400,16 @@ mod tests {
             let short_hash = sha.to_hex()[..12].to_owned();
             files.insert(
                 loc.clone(),
-                IndexedFile {
+                Arc::new(IndexedFile {
                     locator: loc.clone(),
                     sha256: sha,
                     short_hash,
                     size_bytes: raw.len(),
-                    raw_text: raw.to_owned(),
+                    raw_text: raw.into(),
                     doc: parsed,
                     description: None,
                     declared_type: None,
-                },
+                }),
             );
             path_index.insert(("vault".to_owned(), path.to_owned()), loc.clone());
             stem_index
@@ -431,12 +431,12 @@ mod tests {
         );
         VaultSnapshot {
             generation: Generation(gen_num),
-            members,
+            members: Arc::new(members),
             files,
-            registry: SchemaRegistry::new(),
-            graph: TypedLinkGraph::build(locators, &[]),
-            search: SearchIndex::build(search_inputs),
-            diagnostics: Vec::new(),
+            registry: Arc::new(SchemaRegistry::new()),
+            graph: Arc::new(TypedLinkGraph::build(locators, &[])),
+            search: Arc::new(SearchIndex::build(search_inputs)),
+            diagnostics: Arc::new(Vec::new()),
             path_index,
             stem_index,
             indexed_symlinks: BTreeSet::new(),
@@ -742,16 +742,16 @@ mod tests {
             let parsed = parse_document(raw.as_bytes()).unwrap();
             let sha = RevisionDigest::of_bytes(raw.as_bytes());
             let short_hash = sha.to_hex()[..12].to_owned();
-            let indexed = IndexedFile {
+            let indexed = Arc::new(IndexedFile {
                 locator: loc.clone(),
                 sha256: sha,
                 short_hash,
                 size_bytes: raw.len(),
-                raw_text: raw.to_owned(),
+                raw_text: raw.into(),
                 doc: parsed,
                 description: desc.map(str::to_owned),
                 declared_type: None,
-            };
+            });
             let body_owned = indexed.body().to_owned();
             files.insert(loc.clone(), indexed);
             path_index.insert((repo.to_owned(), path.to_owned()), loc.clone());
@@ -790,12 +790,12 @@ mod tests {
         );
         let snap = VaultSnapshot {
             generation: Generation(1),
-            members,
+            members: Arc::new(members),
             files,
-            registry: SchemaRegistry::new(),
-            graph: TypedLinkGraph::build(locators, &[]),
-            search,
-            diagnostics: Vec::new(),
+            registry: Arc::new(SchemaRegistry::new()),
+            graph: Arc::new(TypedLinkGraph::build(locators, &[])),
+            search: Arc::new(search),
+            diagnostics: Arc::new(Vec::new()),
             path_index,
             stem_index,
             indexed_symlinks: BTreeSet::new(),

@@ -2,6 +2,21 @@
 
 All notable changes to `2brain` (clean-room MIT single-binary typed knowledge graph and MCP 2.0 server) are documented in this file.
 
+## [v0.7.2] - 2026-12-02
+
+### Highlights
+- **Wave 38 — Physical Optimization: Structural Sharing (`Arc<IndexedFile>` + CoW `SearchIndex`), Bounded Daemon Arenas & Transparent Read-Only CLI-over-IPC (`tb-syntax`, `tb-search`, `tb-app`, `tb-fs-git`, `tb-ipc`, `two-brain`):**
+  - **Slice 38A — Structural Sharing, CoW Incremental Refresh & Bounded Daemon Runtime (0 `unsafe`, Miri-clean, 0 wire breaks):**
+    - Tightened `IndexedFile.raw_text` to `Box<str>` (eliminating `Vec` slack via `.into_boxed_str()`), shrunk `ParsedDocument::{wikilinks, anchors}` at the end of `tb_syntax::parse_document`, and wrapped `VaultSnapshot::{members, registry, graph, search, diagnostics}` plus `VaultSnapshot.files` values (`Arc<IndexedFile>`) in `Arc` so incremental refreshes share untouched notes and registries in O(1).
+    - Interned `Bm25Index` vocabulary terms once as `Arc<str>` shared identically across `term_ids` and `stem_to_terms`, and switched `postings` to `Vec<Arc<PostingBlock<N>>>` (CoW via `Arc::make_mut` on upsert/remove) and `doc_terms` to `Vec<Arc<[u32]>>` so 1-file edits share ~99.7% of posting blocks with the prior snapshot (Miri-clean).
+    - Added default `WorkspaceStore::{reload_snapshot_incremental, workspace_root}` (`FsWorkspaceStore` delegating single-/two-file mutations to `refresh_snapshot_incremental`), serialized all snapshot reloads/swaps behind `App::refresh_lock` (`refresh_snapshot_serialized`, `refresh_after_mutation_for`, `reload_full_serialized`) eliminating concurrent lost-update / `Generation` races, and added a content-unchanged short-circuit in `refresh_snapshot_incremental` using dirfd-derived symlink status (`confined_read_bytes_with_symlink`, zero extra pathname `lstat`) returning an O(1) bumped-generation clone when every targeted `.md` file matches `prev` SHA-256 and symlink status.
+    - Replaced `EventNotifyingDispatcher.last_published`'s pinned `Arc<VaultSnapshot>` with a lightweight `(Generation, BTreeMap<Locator, RevisionDigest>)` cursor (plus `Arc::ptr_eq` fast-path in `diff_changed_locators`), bounded `2brain daemon start` Tokio threads via `build_daemon_runtime()` (`worker_threads(2)`, `max_blocking_threads(32)`, `thread_keep_alive(10s)`), and isolated `spawn_watcher` reloads onto a dedicated OS thread (`"2brain-watcher"`) so long-polling `tb_watch` clients can never starve watcher reloads.
+  - **Slice 38B — Transparent Read-Only CLI-over-IPC (9 Commands, Fail-Closed 3-Way Handshake & Bit-for-Bit JSON Schema Parity):**
+    - Added `CLI_IPC_PROTOCOL_VERSION = 1`, `IpcClient::with_timeout`, and lossless `SnapshotStale`/`NotFound` error decoding in `tb-ipc`, plus 4 new read verbs in `AppDispatcher::call_read` (`daemon_info`, `unlinked_mentions` with fail-closed empty/unknown `repo` check, atomic single-snapshot `cli_analyze` with Rule #31 `topology_cache` reuse, and `find_duplicates`).
+    - Added `crates/bin/two-brain/src/ipc_cli.rs` (`try_verified_ipc_client`, `call_read_over_ipc`) with per-subcommand `--in-process` flags (zero Clap collision with `mcp --in-process <PATH>`) and `TWOBRAIN_IN_PROCESS=1` bypass across all 9 read-only CLI commands (`wakeup`, `mentions`, `analyze`, `health`, `fragility`, `surprising`, `audit-claims`, `blast-radius`, `duplicates`) while keeping `check`/`doctor`/`diff` strictly `--in-process`.
+    - Enforced symlink-safe `run_dir` confinement (`openat(O_DIRECTORY | O_NOFOLLOW)` + `fstat` verifying `st_uid == geteuid()` and non-world-writable) and dirfd-relative socket `statat(..., SYMLINK_NOFOLLOW)` (`FileType::Socket` + `st_uid == geteuid()`) before `connect()`, `250 ms` `"daemon_info"` 3-way match (`version`, `ipc_protocol`, canonical `workspace_root`), fail-closed exit `2` on empty/whitespace `--repo`/`--scope-repo`, 1 retry on `SnapshotStale`, exit-2 propagation on `InvalidArguments`/`NotFound`, silent fallback on transport/version/workspace/confinement mismatch, and bit-for-bit `2brain.cli-schema/v1` JSON parity (Rule #38).
+    - Recorded Wave 38 structural invariants as Rule #45 in `CODING_STANDARDS.md`.
+
 ## [v0.7.1] - 2026-12-02
 
 ### Highlights

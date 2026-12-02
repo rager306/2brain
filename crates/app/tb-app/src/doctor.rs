@@ -641,7 +641,7 @@ fn build_config_check(
     let mut unsafe_fix_count = 0usize;
     let mut manual_issue_count = 0usize;
 
-    for d in &snap.diagnostics {
+    for d in snap.diagnostics.iter() {
         if let Some(allowed) = repo_filter
             && d.repo != allowed
         {
@@ -868,7 +868,7 @@ fn build_schema_check(snap: &VaultSnapshot, repo_filter: Option<&str>, cap: usiz
     let mut error_count = 0usize;
     let mut warn_count = 0usize;
 
-    for d in &snap.diagnostics {
+    for d in snap.diagnostics.iter() {
         if let Some(allowed) = repo_filter
             && d.repo != allowed
         {
@@ -1776,7 +1776,7 @@ pub fn build_doctor_fix_plan(
             continue;
         };
         edits.sort_by_key(|a| std::cmp::Reverse(a.byte_start));
-        let mut updated = file.raw_text.clone();
+        let mut updated = file.raw_text.to_string();
         for edit in &edits {
             if updated.get(edit.byte_start..edit.byte_end) == Some(edit.old_snippet.as_str()) {
                 updated.replace_range(edit.byte_start..edit.byte_end, &edit.new_snippet);
@@ -2038,7 +2038,7 @@ mod tests {
             sha256: RevisionDigest::of_bytes(raw.as_bytes()),
             short_hash: "1234567890abcdef".to_owned(),
             size_bytes: raw.len(),
-            raw_text: raw.to_owned(),
+            raw_text: raw.into(),
             description: doc.description.clone(),
             declared_type: doc.declared_type.clone(),
             doc,
@@ -2074,16 +2074,16 @@ mod tests {
                 .entry((repo.to_owned(), file_stem(path).to_owned()))
                 .or_default()
                 .push(loc.clone());
-            files.insert(loc, f);
+            files.insert(loc, std::sync::Arc::new(f));
         }
         VaultSnapshot {
             generation: Generation(1),
-            members,
+            members: std::sync::Arc::new(members),
             files,
-            registry: SchemaRegistry::new(),
-            graph: TypedLinkGraph::build(nodes, edges),
-            search: SearchIndex::build(std::iter::empty()),
-            diagnostics: Vec::new(),
+            registry: std::sync::Arc::new(SchemaRegistry::new()),
+            graph: std::sync::Arc::new(TypedLinkGraph::build(nodes, edges)),
+            search: std::sync::Arc::new(SearchIndex::build(std::iter::empty())),
+            diagnostics: std::sync::Arc::new(Vec::new()),
             path_index,
             stem_index,
             indexed_symlinks: BTreeSet::new(),
@@ -2275,7 +2275,10 @@ mod tests {
                 (sec_h.clone(), pub_a.clone(), EdgeKind::Navigational),
             ],
         );
-        snap.members.get_mut("public").unwrap().deps = vec!["secret".to_owned()];
+        std::sync::Arc::make_mut(&mut snap.members)
+            .get_mut("public")
+            .unwrap()
+            .deps = vec!["secret".to_owned()];
 
         let store = DummyStore {
             renames: Vec::new(),

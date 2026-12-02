@@ -136,9 +136,7 @@ impl<W: WorkspaceStore> App<W> {
         match self.assemble_context_once(&opts, validated_as_of, started) {
             Ok(v) => Ok(v),
             Err(AppError::SnapshotStale) => {
-                let next_gen = self.generation().next();
-                if let Some(fresh) = self.store.reload_snapshot(next_gen)? {
-                    self.swap_snapshot(fresh);
+                if self.reload_full_serialized()?.is_some() {
                     self.assemble_context_once(&opts, validated_as_of, started)
                 } else {
                     Err(AppError::SnapshotStale)
@@ -1696,7 +1694,7 @@ mod tests {
                         role: "primary".to_owned(),
                         deps: Vec::new(),
                     });
-                let raw_text = String::from_utf8(bytes.clone()).unwrap();
+                let raw_text = String::from_utf8(bytes.clone()).unwrap().into_boxed_str();
                 let doc = parse_document(bytes).unwrap();
                 let sha256 = RevisionDigest::of_bytes(bytes);
                 let short_hash = WriteGuardHash::of_bytes(bytes).to_hex();
@@ -1710,7 +1708,7 @@ mod tests {
                 nodes.push(loc.clone());
                 files.insert(
                     loc.clone(),
-                    IndexedFile {
+                    Arc::new(IndexedFile {
                         locator: loc.clone(),
                         sha256,
                         short_hash,
@@ -1719,7 +1717,7 @@ mod tests {
                         doc,
                         description,
                         declared_type,
-                    },
+                    }),
                 );
             }
             let mut edges = Vec::new();
@@ -1742,12 +1740,12 @@ mod tests {
             );
             VaultSnapshot {
                 generation,
-                members,
+                members: Arc::new(members),
                 files,
-                registry: SchemaRegistry::default(),
-                graph,
-                search,
-                diagnostics: Vec::new(),
+                registry: Arc::new(SchemaRegistry::default()),
+                graph: Arc::new(graph),
+                search: Arc::new(search),
+                diagnostics: Arc::new(Vec::new()),
                 path_index,
                 stem_index,
                 indexed_symlinks: BTreeSet::new(),
