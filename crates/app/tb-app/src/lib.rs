@@ -217,6 +217,18 @@ pub trait WorkspaceStore: Send + Sync {
         ))
     }
 
+    /// Optional read-only historical file blob read directly from Git object storage at `git_ref`
+    /// (`U3`/`R2` `tb_content(at_commit=...)`). Returns `(bytes, receipt, resolved_commit_sha)`.
+    fn read_exact_at_git_ref(
+        &self,
+        _locator: &Locator,
+        _git_ref: &str,
+    ) -> Result<(Vec<u8>, EvidenceReceipt, String), StoreError> {
+        Err(StoreError::Unsupported(
+            "read_exact_at_git_ref unsupported".into(),
+        ))
+    }
+
     fn create_file(
         &self,
         _locator: &Locator,
@@ -533,6 +545,8 @@ pub struct ContentQuery {
     pub offset_chars: usize,
     pub max_chars: Option<usize>,
     pub expected_sha256: Option<String>,
+    /// Optional Git commit SHA / ref for read-only historical blob hydration (`U3`/`R2`).
+    pub at_commit: Option<String>,
 }
 
 /// Result of `tb_content`, carrying exact SHA-256 and truncation flag for SEM-02.

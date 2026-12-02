@@ -95,6 +95,22 @@ impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
             )),
             "content" => {
                 let loc = self.parse_locator_arg(args)?;
+                let at_commit = match args.get("at_commit") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) => {
+                        if s.is_empty() {
+                            return Err(AppError::InvalidArguments(
+                                "'at_commit' must be a non-empty Git commit SHA or ref".into(),
+                            ));
+                        }
+                        Some(s.clone())
+                    }
+                    Some(_) => {
+                        return Err(AppError::InvalidArguments(
+                            "'at_commit' must be a string".into(),
+                        ));
+                    }
+                };
                 let req = ContentQuery {
                     locator: loc,
                     offset_chars: opt_usize("offset_chars", 0),
@@ -108,6 +124,7 @@ impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
                         .and_then(|o| o.get("sha256"))
                         .and_then(Value::as_str)
                         .map(str::to_owned),
+                    at_commit,
                 };
                 Ok(self.content(&req)?.payload)
             }

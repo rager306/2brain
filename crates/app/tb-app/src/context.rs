@@ -455,38 +455,57 @@ impl<W: WorkspaceStore> App<W> {
         // `NotYetKnown` claims relative to `as_of` from companion hydration while recording
         // outgoing targets into `audit_referenced_targets` for Pass 2 `run_contradictions` (B3).
         let mut selected_claim_keys: HashSet<String> = HashSet::new();
+        let mut claim_key_holders: BTreeMap<String, Vec<Locator>> = BTreeMap::new();
         let mut companion_candidates: BTreeSet<Locator> = BTreeSet::new();
+        let mut promote_bridge_poles: BTreeSet<Locator> = BTreeSet::new();
         let mut audit_referenced_targets: BTreeSet<Locator> = BTreeSet::new();
         for claim in &scoped_claims {
             if not_yet_known_locs.contains(&claim.locator) {
                 continue;
             }
-            let touches_selected = selected_locators.contains(&claim.locator)
-                || claim
-                    .conflicts_with
-                    .iter()
-                    .any(|c| selected_locators.contains(c))
+            let claim_selected = selected_locators.contains(&claim.locator);
+            let touches_other_selected = claim
+                .conflicts_with
+                .iter()
+                .any(|c| *c != claim.locator && selected_locators.contains(c))
                 || claim
                     .supersedes
                     .iter()
-                    .any(|s| selected_locators.contains(s));
+                    .any(|s| *s != claim.locator && selected_locators.contains(s));
+            let touches_selected = claim_selected || touches_other_selected;
             if touches_selected {
                 if let Some(ref k) = claim.claim_key {
                     selected_claim_keys.insert(k.clone());
+                    // Record ALL `touches_selected` claims (including unselected companion
+                    // candidates) so a selected `graph_bridge` sharing `claim_key` with an
+                    // unselected companion is also promoted to `exception_or_pole` at `L0`.
+                    claim_key_holders
+                        .entry(k.clone())
+                        .or_default()
+                        .push(claim.locator.clone());
                 }
-                if !selected_locators.contains(&claim.locator) {
+                if !claim_selected {
                     companion_candidates.insert(claim.locator.clone());
+                } else if touches_other_selected {
+                    // Wave 40 (Slice 40A): `conflicts_with`/`supersedes` are now structural CSR
+                    // edges, so PPR may pull a contradicting/superseding pole in as a
+                    // `graph_bridge` before Pass 1; promote it honestly to `exception_or_pole`.
+                    promote_bridge_poles.insert(claim.locator.clone());
                 }
                 for c in &claim.conflicts_with {
                     audit_referenced_targets.insert(c.clone());
                     if !selected_locators.contains(c) && !not_yet_known_locs.contains(c) {
                         companion_candidates.insert(c.clone());
+                    } else if *c != claim.locator && selected_locators.contains(c) {
+                        promote_bridge_poles.insert(c.clone());
                     }
                 }
                 for s in &claim.supersedes {
                     audit_referenced_targets.insert(s.clone());
                     if !selected_locators.contains(s) && !not_yet_known_locs.contains(s) {
                         companion_candidates.insert(s.clone());
+                    } else if *s != claim.locator && selected_locators.contains(s) {
+                        promote_bridge_poles.insert(s.clone());
                     }
                 }
                 for amb in &claim.ambiguous_references {
@@ -501,13 +520,70 @@ impl<W: WorkspaceStore> App<W> {
                 if not_yet_known_locs.contains(&claim.locator) {
                     continue;
                 }
-                if claim
-                    .claim_key
-                    .as_deref()
-                    .is_some_and(|k| selected_claim_keys.contains(k))
-                    && !selected_locators.contains(&claim.locator)
+                if let Some(k) = claim.claim_key.as_deref()
+                    && selected_claim_keys.contains(k)
                 {
-                    companion_candidates.insert(claim.locator.clone());
+                    if !selected_locators.contains(&claim.locator) {
+                        companion_candidates.insert(claim.locator.clone());
+                    } else if claim_key_holders
+                        .get(k)
+                        .is_some_and(|holders| holders.iter().any(|h| *h != claim.locator))
+                    {
+                        promote_bridge_poles.insert(claim.locator.clone());
+                    }
+                }
+            }
+        }
+        if !promote_bridge_poles.is_empty() {
+            for (idx, loc) in frag_locs.iter().enumerate() {
+                if promote_bridge_poles.contains(loc)
+                    && fragments[idx].get("role").and_then(Value::as_str) == Some("graph_bridge")
+                {
+                    if let Some(obj) = fragments[idx].as_object_mut() {
+                        obj.insert("role".to_owned(), json!("exception_or_pole"));
+                    }
+                    etag_frags[idx].4 = "exception_or_pole";
+
+                    // Rule #26 / Rule #47: if PPR packed this contradicting/superseding pole at
+                    // `L1`/`L2` as a `graph_bridge`, re-pack `file.body()` at `L0` so decisive
+                    // exception/supersession prose is preserved for both answerers and `evaluate_criterion`.
+                    if etag_frags[idx].3 != "L0"
+                        && let Some(file) = snap.files.get(loc)
+                    {
+                        let remaining_for_slot = total_char_budget
+                            .saturating_sub(used_chars.saturating_sub(frag_chars[idx]));
+                        let cap = if max_tokens_clamped.is_some() {
+                            max_chars.min(remaining_for_slot)
+                        } else {
+                            max_chars
+                        };
+                        let body = file.body();
+                        let window = if body.chars().count() <= cap {
+                            body.to_owned()
+                        } else {
+                            any_note_truncated = true;
+                            let mut ex = excerpt(body, &terms, cap);
+                            if ex.chars().count() > cap {
+                                ex = ex.chars().take(cap).collect();
+                            }
+                            ex
+                        };
+                        let wlen = window.chars().count();
+                        let wbytes = window.len();
+                        used_chars = used_chars
+                            .saturating_sub(frag_chars[idx])
+                            .saturating_add(wlen);
+                        used_utf8_bytes = used_utf8_bytes
+                            .saturating_sub(frag_bytes[idx])
+                            .saturating_add(wbytes);
+                        frag_chars[idx] = wlen;
+                        frag_bytes[idx] = wbytes;
+                        etag_frags[idx].3 = "L0";
+                        if let Some(obj) = fragments[idx].as_object_mut() {
+                            obj.insert("fidelity_tier".to_owned(), json!("L0"));
+                            obj.insert("text".to_owned(), json!(window));
+                        }
+                    }
                 }
             }
         }
@@ -2692,5 +2768,209 @@ mod tests {
             ctx_six["context"]["why"]["rationale_decisions"]["status"],
             json!("incomplete")
         );
+    }
+
+    #[test]
+    fn w40_b4_promoted_graph_bridge_poles_upgrade_to_l0_and_cover_unselected_claim_key() {
+        // Part 1: 5 strong lexical primaries (`p0..p4`, occupying slots 0..4 in distinct
+        //         communities) + 1 contradicting companion `exc-l2.md` linked ONLY from `p4`
+        //         (alongside sibling filler links) so PPR pulls `exc-l2.md` into `slot_idx == 5`
+        //         (where `pack_fragment_graded` packs a `graph_bridge` at body-less `L2`!).
+        //         B4 MUST promote `exc-l2.md` to `role = "exception_or_pole"` AND `fidelity_tier = "L0"`
+        //         with full decisive body prose preserved and consistent ETag / budget char counts.
+        let mut entries = Vec::new();
+        for i in 0..5 {
+            let extra_links = if i == 4 {
+                "conflicts_with: [\"[[exc-l2]]\"]\n"
+            } else {
+                ""
+            };
+            entries.push((
+                Locator::new("vault", format!("p{i}.md")).unwrap(),
+                format!(
+                    "---\ntype: claim\ndescription: \"Primary rule {i}\"\n{extra_links}---\n# Primary {i}\nQuasar mutex lock protocol quasar mutex lock protocol rule {i}.\n"
+                ),
+            ));
+        }
+        let decisive_l2_phrase = "DECISIVE_L2_EXCEPTION_PROSE_MUST_SURVIVE_PROMOTION";
+        entries.push((
+            Locator::new("vault", "exc-l2.md").unwrap(),
+            format!(
+                "---\ntype: claim\ndescription: \"Contradicting exception\"\nconflicts_with: [\"[[p4]]\"]\n---\n# Exception Details\n{decisive_l2_phrase}: never apply rule during cold recovery.\n"
+            ),
+        ));
+        let store_l2 = MemStore::new(entries);
+        let snap_l2 = store_l2.build_snapshot(Generation(1));
+        let app_l2 = App::new(store_l2, snap_l2);
+        let ctx_l2 = app_l2
+            .context_with_options(ContextOptions {
+                query: "quasar mutex lock protocol",
+                repo: Some("vault"),
+                max_notes: 6,
+                max_chars_per_note: 1200,
+                max_tokens: None,
+                if_none_match: None,
+                strategy: ContextStrategy::V2,
+                criterion: None,
+                as_of: None,
+            })
+            .expect("context V2 slot>=5");
+        let frags_l2 = ctx_l2["context"]["fragments"].as_array().unwrap();
+        let exc_l2_pos = frags_l2
+            .iter()
+            .position(|f| f["path"] == "exc-l2.md")
+            .expect("exc-l2.md must be present");
+        let exc_l2 = &frags_l2[exc_l2_pos];
+        assert!(
+            exc_l2_pos >= 5,
+            "exc-l2.md must land at slot>=5 (L2 tier) before promotion, landed at {exc_l2_pos}"
+        );
+        assert_eq!(exc_l2["origin"], json!("ppr_bridge"));
+        assert_eq!(exc_l2["role"], json!("exception_or_pole"));
+        assert_eq!(
+            exc_l2["fidelity_tier"],
+            json!("L0"),
+            "slot>=5 promoted bridge must upgrade from L2 to L0: {exc_l2}"
+        );
+        assert!(
+            exc_l2["text"]
+                .as_str()
+                .unwrap()
+                .contains(decisive_l2_phrase),
+            "promoted L2 pole lost decisive body prose: {exc_l2}"
+        );
+        // ETag round-trip must be consistent (`not_modified: true`).
+        let etag_l2 = ctx_l2["context"]["etag"].as_str().unwrap().to_owned();
+        let recheck_l2 = app_l2
+            .context_with_options(ContextOptions {
+                query: "quasar mutex lock protocol",
+                repo: Some("vault"),
+                max_notes: 6,
+                max_chars_per_note: 1200,
+                max_tokens: None,
+                if_none_match: Some(&etag_l2),
+                strategy: ContextStrategy::V2,
+                criterion: None,
+                as_of: None,
+            })
+            .expect("etag recheck");
+        assert_eq!(recheck_l2["context"]["not_modified"], json!(true));
+
+        // Part 2: 2 lexical primaries (`a0..a1`, slots 0..1) + 1 superseding pole `exc-l1.md` at
+        //         `slot_idx == 2` (would be L1 truncated excerpt when body > 480 chars) -> must
+        //         upgrade to `L0` with full body up to `max_chars_per_note` (1200).
+        let long_tail = "DECISIVE_L1_TAIL_MARKER_PAST_480_CHARS";
+        let padding = "Detailed operational context paragraph. ".repeat(15); // ~600 chars
+        let entries_l1 = vec![
+            (
+                Locator::new("vault", "a0.md").unwrap(),
+                "---\ntype: claim\ndescription: \"Rule A0\"\n---\n# Rule A0\nCobalt shard fence invariant cobalt shard fence invariant alpha.\n".to_owned(),
+            ),
+            (
+                Locator::new("vault", "a1.md").unwrap(),
+                "---\ntype: claim\ndescription: \"Rule A1\"\nsupersedes: [\"[[exc-l1]]\"]\n---\n# Rule A1\nCobalt shard fence invariant cobalt shard fence invariant beta.\n".to_owned(),
+            ),
+            (
+                Locator::new("vault", "exc-l1.md").unwrap(),
+                format!(
+                    "---\ntype: claim\ndescription: \"Superseded long pole\"\n---\n# Superseded Spec\n{padding}\n{long_tail}\n"
+                ),
+            ),
+        ];
+        let store_l1 = MemStore::new(entries_l1);
+        let snap_l1 = store_l1.build_snapshot(Generation(1));
+        let app_l1 = App::new(store_l1, snap_l1);
+        let ctx_l1 = app_l1
+            .context_with_options(ContextOptions {
+                query: "cobalt shard fence invariant",
+                repo: Some("vault"),
+                max_notes: 3,
+                max_chars_per_note: 1200,
+                max_tokens: None,
+                if_none_match: None,
+                strategy: ContextStrategy::V2,
+                criterion: None,
+                as_of: None,
+            })
+            .expect("context V2 slot>=2");
+        let frags_l1 = ctx_l1["context"]["fragments"].as_array().unwrap();
+        let exc_l1_pos = frags_l1
+            .iter()
+            .position(|f| f["path"] == "exc-l1.md")
+            .expect("exc-l1.md must be present");
+        let exc_l1 = &frags_l1[exc_l1_pos];
+        assert!(
+            exc_l1_pos >= 2,
+            "exc-l1.md must land at slot>=2 (L1 tier) before promotion, landed at {exc_l1_pos}"
+        );
+        assert_eq!(exc_l1["origin"], json!("ppr_bridge"));
+        assert_eq!(exc_l1["role"], json!("exception_or_pole"));
+        assert_eq!(exc_l1["fidelity_tier"], json!("L0"));
+        assert!(
+            exc_l1["text"].as_str().unwrap().contains(long_tail),
+            "slot>=2 promoted bridge must upgrade from L1 to L0 full body: {exc_l1}"
+        );
+
+        // Part 3: Unselected companion `unselected-comp.md` (with `claim_key: "shared_k"`)
+        //         touches selected primary `prim0.md` via `conflicts_with`, while PPR pulls
+        //         `bridge-peer.md` (also `claim_key: "shared_k"`, no direct conflict edge to
+        //         `prim0`/`prim1`) into `slot_idx >= 2` via navigational links.
+        //         Recording ALL `touches_selected` claims into `claim_key_holders` MUST promote
+        //         `bridge-peer.md` to `role = "exception_or_pole"` at `fidelity_tier = "L0"`.
+        let peer_marker = "UNSELECTED_CLAIM_KEY_PEER_FULL_BODY";
+        let entries_ck = vec![
+            (
+                Locator::new("vault", "prim0.md").unwrap(),
+                "---\ntype: note\ntopics: [\"[[bridge-peer]]\"]\ndescription: \"Primary 0\"\n---\n# Primary 0\nNebula ledger checkpoint protocol nebula ledger checkpoint protocol [[bridge-peer]].\n".to_owned(),
+            ),
+            (
+                Locator::new("vault", "prim1.md").unwrap(),
+                "---\ntype: note\ntopics: [\"[[bridge-peer]]\"]\ndescription: \"Primary 1\"\n---\n# Primary 1\nNebula ledger checkpoint protocol nebula ledger checkpoint protocol [[bridge-peer]].\n".to_owned(),
+            ),
+            (
+                Locator::new("vault", "bridge-peer.md").unwrap(),
+                format!(
+                    "---\ntype: claim\nclaim_key: \"shared_k\"\ndescription: \"Bridge peer\"\n---\n# Bridge Peer\n{padding}\n{peer_marker}\n"
+                ),
+            ),
+            (
+                Locator::new("vault", "unselected-comp.md").unwrap(),
+                "---\ntype: claim\nclaim_key: \"shared_k\"\nconflicts_with: [\"[[prim0]]\"]\ndescription: \"Unselected companion\"\n---\n# Unselected Companion\nContradicts primary zero.\n".to_owned(),
+            ),
+        ];
+        let store_ck = MemStore::new(entries_ck);
+        let snap_ck = store_ck.build_snapshot(Generation(1));
+        let app_ck = App::new(store_ck, snap_ck);
+        let ctx_ck = app_ck
+            .context_with_options(ContextOptions {
+                query: "nebula ledger checkpoint protocol",
+                repo: Some("vault"),
+                max_notes: 3,
+                max_chars_per_note: 1200,
+                max_tokens: None,
+                if_none_match: None,
+                strategy: ContextStrategy::V2,
+                criterion: None,
+                as_of: None,
+            })
+            .expect("context V2 unselected claim_key");
+        let frags_ck = ctx_ck["context"]["fragments"].as_array().unwrap();
+        let peer_pos = frags_ck
+            .iter()
+            .position(|f| f["path"] == "bridge-peer.md")
+            .expect("bridge-peer.md must be present");
+        let peer = &frags_ck[peer_pos];
+        assert!(
+            peer_pos >= 2,
+            "bridge-peer.md must land at slot>=2 (L1 tier) before promotion, landed at {peer_pos}"
+        );
+        assert_eq!(peer["origin"], json!("ppr_bridge"));
+        assert_eq!(
+            peer["role"],
+            json!("exception_or_pole"),
+            "bridge sharing claim_key with unselected touches_selected companion must promote: {peer}"
+        );
+        assert_eq!(peer["fidelity_tier"], json!("L0"));
+        assert!(peer["text"].as_str().unwrap().contains(peer_marker));
     }
 }

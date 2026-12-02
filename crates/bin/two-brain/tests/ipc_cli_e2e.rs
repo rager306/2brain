@@ -785,3 +785,61 @@ fn t5_daemon_persists_run_receipt_and_serves_procedure_history_over_ipc() {
     assert_eq!(val_ipc["total"], 1);
     assert_eq!(val_ipc["receipts"][0], *receipt);
 }
+
+#[test]
+fn w40_t3_fragility_f18_in_process_ipc_and_schema_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    build_fixture_workspace(&ws);
+    let canonical = fs::canonicalize(&ws).unwrap();
+    let ws_s = canonical.to_str().unwrap();
+    let home = dir.path().join("home");
+
+    let (_daemon, sock) = spawn_test_daemon(&canonical, &home);
+
+    // 1. NB3: verify raw daemon `fragility_report` RPC directly over the socket so an IPC fallback
+    //    can never mask a missing/broken daemon response.
+    let client = tb_ipc::IpcClient::new(sock);
+    let mut rpc_args = serde_json::Map::new();
+    rpc_args.insert("limit".to_owned(), json!(10));
+    let raw_daemon = client
+        .call_read("fragility_report", &rpc_args)
+        .expect("raw daemon fragility_report RPC");
+    let daemon_frag = &raw_daemon["fragility_report"];
+    let daemon_hubs = daemon_frag["fragile_hubs"]
+        .as_array()
+        .expect("daemon fragile_hubs array");
+    assert!(!daemon_hubs.is_empty(), "fixture must have fragile hubs");
+    for h in daemon_hubs {
+        assert!(
+            h.get("components_created")
+                .and_then(Value::as_u64)
+                .is_some(),
+            "daemon response missing components_created on {h:?}"
+        );
+        assert!(
+            h.get("inter_community_bridges_severed")
+                .and_then(Value::as_u64)
+                .is_some(),
+            "daemon response missing inter_community_bridges_severed on {h:?}"
+        );
+    }
+
+    // 2. Both IPC CLI and `--in-process` CLI match the raw daemon payload bit-for-bit.
+    let (code_ipc, val_ipc, err_ipc) = run_cli_json(&home, &["fragility", ws_s, "--json"], &[]);
+    assert_eq!(code_ipc, 0, "stderr={err_ipc}");
+
+    let (code_inproc, val_inproc, err_inproc) =
+        run_cli_json(&home, &["fragility", ws_s, "--in-process", "--json"], &[]);
+    assert_eq!(code_inproc, 0, "stderr={err_inproc}");
+
+    assert_eq!(&val_ipc["fragility"], daemon_frag);
+    assert_eq!(val_ipc["fragility"], val_inproc["fragility"]);
+
+    // 2. `2brain schema fragility --json` still succeeds and stays backward-compatible.
+    let (code_schema, val_schema, err_schema) =
+        run_cli_json(&home, &["schema", "fragility", "--json"], &[]);
+    assert_eq!(code_schema, 0, "stderr={err_schema}");
+    assert_eq!(val_schema["command"], "fragility");
+}

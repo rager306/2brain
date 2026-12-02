@@ -309,6 +309,7 @@ fn explicit_schema_for(name: &str) -> Option<Value> {
                 "offset_chars": { "type": "integer", "minimum": 0 },
                 "max_chars": { "type": "integer", "minimum": 1, "description": "Omit to perform a complete write-arming read (SEM-02)" },
                 "dedup": { "type": "boolean", "default": false, "description": "If true and this session already received this exact live-verified SHA-256 in ResponseRing, omit duplicate body text while still issuing a fresh read_receipt" },
+                "at_commit": { "type": "string", "description": "Optional Git commit SHA or ref for read-only historical blob hydration (retention.retained=true; never issues read_receipt or arms SEM-02)" },
                 "expected": {
                     "type": "object",
                     "properties": {

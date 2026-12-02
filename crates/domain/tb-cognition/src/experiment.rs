@@ -805,7 +805,10 @@ pub fn kernel_weights_iqr(scores: &[f64]) -> (Vec<f64>, f64) {
 #[must_use]
 pub const fn edge_provenance_weight(kind: EdgeKind) -> f64 {
     match kind {
-        EdgeKind::Field | EdgeKind::Contributing => 1.0,
+        EdgeKind::Field
+        | EdgeKind::Contributing
+        | EdgeKind::Supersedes
+        | EdgeKind::ConflictsWith => 1.0,
         EdgeKind::Navigational => 0.7,
     }
 }

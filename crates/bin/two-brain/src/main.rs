@@ -1777,10 +1777,12 @@ fn run_fragility(path: &std::path::Path, limit: usize, json_out: bool, in_proces
     for h in &report.fragile_hubs {
         let hints: Vec<&str> = h.satellite_hints.iter().map(|l| l.path.as_str()).collect();
         println!(
-            "    {} deg={} fragments={} detached={} largest_island={} action={} hints=[{}]",
+            "    {} deg={} fragments={} components_created={} bridges_severed={} detached={} largest_island={} action={} hints=[{}]",
             h.locator.path,
             h.degree,
             h.fragmentation_components,
+            h.components_created,
+            h.inter_community_bridges_severed,
             h.detached_nodes,
             h.largest_detached_island,
             h.recommended_action,

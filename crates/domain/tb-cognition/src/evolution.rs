@@ -346,6 +346,15 @@ fn collect_edges(graph: &TypedLinkGraph) -> BTreeSet<(Locator, Locator)> {
 
 // === Hub Fragility & Overloaded MOC Split Analysis ===
 
+/// Minimum undirected degree for a fragile articulation hub to be classified as overloaded
+/// (`split_into_map_and_satellites`), shared across [`analyze_fragility_scoped`],
+/// `2brain doctor`, and post-write hub-overload diagnostics.
+pub const OVERLOADED_HUB_DEGREE: usize = 6;
+
+/// Minimum detached node count for a fragile articulation hub to be classified as overloaded
+/// (`split_into_map_and_satellites`).
+pub const OVERLOADED_HUB_DETACHED: usize = 2;
+
 /// One fragile articulation hub and its exact disconnection impact.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HubFragilityEntry {
@@ -355,6 +364,14 @@ pub struct HubFragilityEntry {
     pub betweenness: f64,
     /// Number of connected sub-fragments created within this hub's component if removed.
     pub fragmentation_components: usize,
+    /// Exact additional connected components created upon removing this hub
+    /// (`components(G \ {u}) - components(G) = fragmentation_components.saturating_sub(1)`).
+    #[serde(default)]
+    pub components_created: usize,
+    /// Number of unordered Leiden community pairs among this hub's unmasked neighbors whose
+    /// post-removal neighbor sets fall into completely disjoint fragments in `G \ {u}`.
+    #[serde(default)]
+    pub inter_community_bridges_severed: usize,
     /// Total nodes separated from the main branch if this hub is removed.
     pub detached_nodes: usize,
     /// Size of the largest detached island (excluding the largest remaining main branch).
@@ -362,6 +379,89 @@ pub struct HubFragilityEntry {
     pub recommended_action: String,
     /// Representative anchor notes from detached islands (candidate satellites).
     pub satellite_hints: Vec<Locator>,
+}
+
+/// Check whether a single node `locator` is an overloaded fragile hub under `repo_filter`
+/// (exact parity with [`analyze_fragility_scoped`] and `2brain doctor`'s `overloaded-hub` check).
+///
+/// Returns `Some((degree, detached_nodes))` strictly when:
+/// - `locator` exists in `graph` and belongs to `repo_filter` (when `Some`),
+/// - its unmasked undirected `degree >= OVERLOADED_HUB_DEGREE`, and
+/// - removing it splits its unmasked neighborhood into `>= 2` fragments with
+///   `detached_nodes >= OVERLOADED_HUB_DETACHED`.
+///
+/// Performs an O(1) fast-skip whenever `degree < OVERLOADED_HUB_DEGREE` without allocating.
+#[must_use]
+pub fn check_hub_overloaded_scoped(
+    graph: &TypedLinkGraph,
+    locator: &Locator,
+    repo_filter: Option<&str>,
+) -> Option<(usize, usize)> {
+    if let Some(allowed) = repo_filter
+        && locator.repo != allowed
+    {
+        return None;
+    }
+    let nid = graph.node_id(locator)?;
+    let u = nid.0 as usize;
+    let in_scope = |id: NodeId| match repo_filter {
+        Some(allowed) => graph.locator(id).is_some_and(|loc| loc.repo == allowed),
+        None => true,
+    };
+    let neighbors = graph.undirected_neighbors(nid);
+    let degree = neighbors
+        .iter()
+        .filter(|&&nb| nb != nid && in_scope(nb))
+        .count();
+    if degree < OVERLOADED_HUB_DEGREE {
+        return None;
+    }
+
+    let n = graph.node_count();
+    let mut visited = vec![false; n];
+    visited[u] = true;
+    let mut queue = VecDeque::new();
+    let mut total_reach = 0usize;
+    let mut max_fragment = 0usize;
+    let mut fragment_count = 0usize;
+
+    for &nb in neighbors {
+        let nb_i = nb.0 as usize;
+        if visited[nb_i] || !in_scope(nb) {
+            continue;
+        }
+        visited[nb_i] = true;
+        queue.clear();
+        queue.push_back(nb_i);
+        let mut size = 0usize;
+        while let Some(cur) = queue.pop_front() {
+            size += 1;
+            #[expect(clippy::cast_possible_truncation, reason = "node index fits u32")]
+            let cur_id = NodeId(cur as u32);
+            for &nxt in graph.undirected_neighbors(cur_id) {
+                let nxt_i = nxt.0 as usize;
+                if !visited[nxt_i] && in_scope(nxt) {
+                    visited[nxt_i] = true;
+                    queue.push_back(nxt_i);
+                }
+            }
+        }
+        fragment_count += 1;
+        total_reach += size;
+        if size > max_fragment {
+            max_fragment = size;
+        }
+    }
+
+    if fragment_count < 2 {
+        return None;
+    }
+    let detached_nodes = total_reach.saturating_sub(max_fragment);
+    if detached_nodes >= OVERLOADED_HUB_DETACHED {
+        Some((degree, detached_nodes))
+    } else {
+        None
+    }
 }
 
 /// Complete Hub Fragility report over articulation points and bridge edges.
@@ -531,13 +631,14 @@ pub fn analyze_fragility_scoped(
             })
             .collect();
 
-        let recommended_action = if degree >= 6 && detached_nodes >= 2 {
-            "split_into_map_and_satellites"
-        } else if detached_nodes >= 2 {
-            "add_redundant_cross_links"
-        } else {
-            "monitor_single_point_of_failure"
-        };
+        let recommended_action =
+            if degree >= OVERLOADED_HUB_DEGREE && detached_nodes >= OVERLOADED_HUB_DETACHED {
+                "split_into_map_and_satellites"
+            } else if detached_nodes >= OVERLOADED_HUB_DETACHED {
+                "add_redundant_cross_links"
+            } else {
+                "monitor_single_point_of_failure"
+            };
 
         hubs.push(HubFragilityEntry {
             locator: art_loc.clone(),
@@ -545,6 +646,8 @@ pub fn analyze_fragility_scoped(
             degree,
             betweenness: bc.get(u).copied().unwrap_or(0.0),
             fragmentation_components: fragments.len(),
+            components_created: fragments.len().saturating_sub(1),
+            inter_community_bridges_severed: 0,
             detached_nodes,
             largest_detached_island,
             recommended_action: recommended_action.to_owned(),
@@ -565,6 +668,77 @@ pub fn analyze_fragility_scoped(
         .filter(|h| h.recommended_action == "split_into_map_and_satellites")
         .count();
     hubs.truncate(limit);
+
+    // F18 Counterfactual Hub-Impact: run ONE compacted single-seed Leiden pass (Rule #18) and
+    // measure inter-community bridges completely severed in `G \ {u}` for the top-`limit` hubs.
+    if !hubs.is_empty() {
+        let (adj, orig_nodes) = crate::build_compacted_adj(graph, repo_filter);
+        let (labels, _) = crate::detect_connected_communities(&adj, 0x51a7_c0de);
+        let mut orig_comm: Vec<Option<usize>> = vec![None; n];
+        for (cu, &orig_u) in orig_nodes.iter().enumerate() {
+            if let Some(&cid) = labels.get(cu) {
+                orig_comm[orig_u] = Some(cid);
+            }
+        }
+        let mut frag_id = vec![0usize; n];
+        for hub in &mut hubs {
+            let Some(art_id) = graph.node_id(&hub.locator) else {
+                continue;
+            };
+            let u = art_id.0 as usize;
+            epoch = epoch.wrapping_add(1);
+            if epoch == 0 {
+                visited.fill(0);
+                epoch = 1;
+            }
+            visited[u] = epoch;
+            let mut next_frag = 0usize;
+            for &nb in graph.undirected_neighbors(art_id) {
+                let nb_i = nb.0 as usize;
+                if nb_i == u || masked[nb_i] || visited[nb_i] == epoch {
+                    continue;
+                }
+                visited[nb_i] = epoch;
+                frag_id[nb_i] = next_frag;
+                queue.clear();
+                queue.push_back(nb_i);
+                while let Some(cur) = queue.pop_front() {
+                    #[expect(clippy::cast_possible_truncation, reason = "node index fits u32")]
+                    let cur_id = NodeId(cur as u32);
+                    for &nxt in graph.undirected_neighbors(cur_id) {
+                        let nxt_i = nxt.0 as usize;
+                        if !masked[nxt_i] && visited[nxt_i] != epoch {
+                            visited[nxt_i] = epoch;
+                            frag_id[nxt_i] = next_frag;
+                            queue.push_back(nxt_i);
+                        }
+                    }
+                }
+                next_frag += 1;
+            }
+
+            let mut comm_frags: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+            for &nb in graph.undirected_neighbors(art_id) {
+                let nb_i = nb.0 as usize;
+                if nb_i == u || masked[nb_i] {
+                    continue;
+                }
+                if let Some(cid) = orig_comm[nb_i] {
+                    comm_frags.entry(cid).or_default().insert(frag_id[nb_i]);
+                }
+            }
+            let sets: Vec<&BTreeSet<usize>> = comm_frags.values().collect();
+            let mut severed = 0usize;
+            for i in 0..sets.len() {
+                for j in (i + 1)..sets.len() {
+                    if sets[i].is_disjoint(sets[j]) {
+                        severed += 1;
+                    }
+                }
+            }
+            hub.inter_community_bridges_severed = severed;
+        }
+    }
 
     FragilityReport {
         total_nodes,
@@ -754,11 +928,148 @@ mod tests {
         assert_eq!(rep.overloaded_hub_count, 1);
         assert_eq!(rep.fragile_hubs[0].locator.path, "moc/hub.md");
         assert_eq!(rep.fragile_hubs[0].fragmentation_components, 3);
+        assert_eq!(rep.fragile_hubs[0].components_created, 2);
+        assert_eq!(rep.fragile_hubs[0].inter_community_bridges_severed, 3);
         assert_eq!(rep.fragile_hubs[0].detached_nodes, 4);
         assert_eq!(
             rep.fragile_hubs[0].recommended_action,
             "split_into_map_and_satellites"
         );
         assert_eq!(rep.fragile_hubs[0].satellite_hints.len(), 2);
+    }
+
+    #[test]
+    fn w40_t2_f18_counterfactual_hub_impact_backup_bridge_repo_isolation_and_overload_parity() {
+        // 1. 3-triangle star + Semantic edge weights (T1 cognition weights).
+        assert!((crate::edge_provenance_weight(EdgeKind::Supersedes) - 1.0).abs() < 1e-12);
+        assert!((crate::edge_provenance_weight(EdgeKind::ConflictsWith) - 1.0).abs() < 1e-12);
+
+        let hub = loc("moc/hub.md");
+        let mut nodes = vec![hub.clone()];
+        let mut edges = Vec::new();
+        for cluster in 0..3 {
+            let a = loc(&format!("c{cluster}/a.md"));
+            let b = loc(&format!("c{cluster}/b.md"));
+            nodes.push(a.clone());
+            nodes.push(b.clone());
+            edges.push((hub.clone(), a.clone(), EdgeKind::Supersedes));
+            edges.push((hub.clone(), b.clone(), EdgeKind::ConflictsWith));
+            edges.push((a, b, EdgeKind::Navigational));
+        }
+        let g_star = TypedLinkGraph::build(nodes.clone(), &edges);
+        let kinds = BTreeMap::new();
+        let rep_star = analyze_fragility_scoped(&g_star, &kinds, Some("vault"), 10);
+        assert_eq!(rep_star.fragile_hubs.len(), 1);
+        assert_eq!(rep_star.fragile_hubs[0].components_created, 2);
+        assert_eq!(rep_star.fragile_hubs[0].inter_community_bridges_severed, 3);
+        assert_eq!(
+            check_hub_overloaded_scoped(&g_star, &hub, Some("vault")),
+            Some((6, 4))
+        );
+
+        // 2. Rule #18 repo_filter isolation: adding an earlier-alphabetical revoked repo
+        //    connected to `hub` must NOT alter `components_created`, `inter_community_bridges_severed`,
+        //    or `check_hub_overloaded_scoped` under `repo_filter = Some("vault")`.
+        let mut nodes_with_revoked = nodes;
+        let mut edges_with_revoked = edges;
+        for i in 0..4 {
+            let sec = Locator::new("aaa_secret", format!("s{i}.md")).unwrap();
+            nodes_with_revoked.push(sec.clone());
+            edges_with_revoked.push((hub.clone(), sec, EdgeKind::Navigational));
+        }
+        let g_rev = TypedLinkGraph::build(nodes_with_revoked, &edges_with_revoked);
+        let rep_scoped = analyze_fragility_scoped(&g_rev, &kinds, Some("vault"), 10);
+        assert_eq!(rep_scoped.fragile_hubs[0].degree, 6);
+        assert_eq!(rep_scoped.fragile_hubs[0].components_created, 2);
+        assert_eq!(
+            rep_scoped.fragile_hubs[0].inter_community_bridges_severed,
+            3
+        );
+        assert_eq!(
+            check_hub_overloaded_scoped(&g_rev, &hub, Some("vault")),
+            Some((6, 4))
+        );
+
+        // 3. Backup-bridge non-severance: two K4 cliques joined by `hub` AND a backup edge
+        //    `(c0/n1, c1/n1)` + one dangling leaf off `hub` (which Leiden folds into one clique's
+        //    community or if `hub` connects only to the two cliques via a backup bridge and a
+        //    single leaf attached to `hub` only, verify backup-bridged communities are NOT severed).
+        let bhub = loc("bridge/hub.md");
+        let leaf0 = loc("bridge/leaf0.md");
+        let mut bnodes = vec![bhub.clone(), leaf0.clone()];
+        let mut clique_nodes: [Vec<Locator>; 2] = [Vec::new(), Vec::new()];
+        let mut base_edges = Vec::new();
+        for (ci, slot) in clique_nodes.iter_mut().enumerate() {
+            for k in 0..5 {
+                let n = loc(&format!("k{ci}/n{k}.md"));
+                bnodes.push(n.clone());
+                slot.push(n);
+            }
+            for i in 0..5 {
+                for j in (i + 1)..5 {
+                    base_edges.push((slot[i].clone(), slot[j].clone(), EdgeKind::Navigational));
+                }
+            }
+        }
+        for target in clique_nodes[0].iter().take(4) {
+            base_edges.push((bhub.clone(), target.clone(), EdgeKind::Navigational));
+        }
+        base_edges.push((
+            bhub.clone(),
+            clique_nodes[1][0].clone(),
+            EdgeKind::Navigational,
+        ));
+        base_edges.push((bhub.clone(), leaf0, EdgeKind::Navigational));
+
+        // WITH a backup bridge `(k0/n4, k1/n4)`, both K5 cliques stay in the same post-removal
+        // fragment while `leaf0` sits in `bhub`'s own community (`C0`) -> `inter_community_bridges_severed == 0`.
+        let mut edges_with_backup = base_edges.clone();
+        edges_with_backup.push((
+            clique_nodes[0][4].clone(),
+            clique_nodes[1][4].clone(),
+            EdgeKind::Navigational,
+        ));
+        let g_with_backup = TypedLinkGraph::build(bnodes.clone(), &edges_with_backup);
+        let rep_with_backup = analyze_fragility(&g_with_backup, &kinds, 10);
+        let e_backup = rep_with_backup
+            .fragile_hubs
+            .iter()
+            .find(|h| h.locator == bhub)
+            .expect("bhub is articulation point");
+        assert_eq!(e_backup.components_created, 1);
+        assert_eq!(e_backup.inter_community_bridges_severed, 0);
+
+        // WITHOUT the backup bridge, removing `bhub` completely separates `C0` and `C1`.
+        let g_no_backup = TypedLinkGraph::build(bnodes, &base_edges);
+        let rep_no_backup = analyze_fragility(&g_no_backup, &kinds, 10);
+        let e_no_backup = rep_no_backup
+            .fragile_hubs
+            .iter()
+            .find(|h| h.locator == bhub)
+            .expect("bhub is articulation point without backup");
+        assert_eq!(e_no_backup.components_created, 2);
+        assert_eq!(e_no_backup.inter_community_bridges_severed, 1);
+
+        // 4. Non-fragile well-connected MOC (degree = 6, ring of 6 neighbors -> 0 detached):
+        //    `check_hub_overloaded_scoped` MUST return `None` (exact parity with `2brain doctor`!).
+        let moc = loc("moc/well-connected.md");
+        let mut mnodes = vec![moc.clone()];
+        let mut medges = Vec::new();
+        let ring_n: Vec<Locator> = (0..6).map(|i| loc(&format!("r/n{i}.md"))).collect();
+        for i in 0..6 {
+            mnodes.push(ring_n[i].clone());
+            medges.push((moc.clone(), ring_n[i].clone(), EdgeKind::Navigational));
+            medges.push((
+                ring_n[i].clone(),
+                ring_n[(i + 1) % 6].clone(),
+                EdgeKind::Navigational,
+            ));
+        }
+        let g_moc = TypedLinkGraph::build(mnodes, &medges);
+        assert_eq!(check_hub_overloaded_scoped(&g_moc, &moc, None), None);
+        assert_eq!(
+            analyze_fragility(&g_moc, &kinds, 10).overloaded_hub_count,
+            0
+        );
     }
 }

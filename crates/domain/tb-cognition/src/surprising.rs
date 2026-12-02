@@ -62,7 +62,7 @@ pub struct SurprisingConnectionsReport {
 
 fn edge_kind_strength(kind: EdgeKind) -> f64 {
     match kind {
-        EdgeKind::Field => 1.0,
+        EdgeKind::Field | EdgeKind::Supersedes | EdgeKind::ConflictsWith => 1.0,
         EdgeKind::Contributing => 0.92,
         EdgeKind::Navigational => 0.78,
     }

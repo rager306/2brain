@@ -1,12 +1,13 @@
 //! Driven adapter: read-only workspace scanner with member confinement (SEM-18),
 //! strict UTF-8 decode reporting (SEM-04), and `.2brain/ignore` filtering.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -40,6 +41,9 @@ use tb_syntax::{EdgeKind, FrontmatterValue, ParsedDocument, parse_document};
 use thiserror::Error;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Maximum single-note blob size (8 MiB) hydrated from Git object storage (`tb_content(at_commit=...)`).
+pub const MAX_NOTE_BYTES: usize = 8 * 1024 * 1024;
 
 pub use tb_app::ingest::IngestWriteOp;
 
@@ -215,11 +219,15 @@ impl FsWorkspaceStore {
     }
 
     fn root_for(&self, repo: &str) -> Result<PathBuf, StoreError> {
+        self.root_for_dirfd(repo).map(|(p, _)| p)
+    }
+
+    fn root_for_dirfd(&self, repo: &str) -> Result<(PathBuf, OwnedFd), StoreError> {
         let stored = self
             .member_root(repo)
             .ok_or_else(|| StoreError::NotFound(format!("unknown member '{repo}'")))?;
         // Revalidate every component from `workspace_root` to `stored` with `O_NOFOLLOW`
-        // so a post-load member-dir symlink swap can never redirect writes outside the workspace.
+        // so a post-load member-dir symlink swap can never redirect reads/writes outside the workspace.
         let rel = stored.strip_prefix(&self.workspace_root).map_err(|_| {
             StoreError::SymlinkEscape(format!("member '{repo}' root escapes workspace boundary"))
         })?;
@@ -260,7 +268,7 @@ impl FsWorkspaceStore {
                 }
             }
         }
-        Ok(stored)
+        Ok((stored, dir_fd))
     }
 }
 
@@ -378,6 +386,254 @@ impl WorkspaceStore for FsWorkspaceStore {
             FsError::SymlinkEscape(p) => StoreError::SymlinkEscape(p.display().to_string()),
             FsError::Io { path, source } => StoreError::Io(format!("{}: {source}", path.display())),
         })
+    }
+
+    fn read_exact_at_git_ref(
+        &self,
+        locator: &Locator,
+        git_ref: &str,
+    ) -> Result<(Vec<u8>, EvidenceReceipt, String), StoreError> {
+        let (canonical_root, member_dir_fd) = self.root_for_dirfd(&locator.repo)?;
+        validate_git_ref(git_ref).map_err(|e| StoreError::InvalidEdit(e.to_string()))?;
+        if locator.path == ".git"
+            || locator.path.starts_with(".git/")
+            || locator.path == ".2brain/engine"
+            || locator.path.starts_with(".2brain/engine/")
+        {
+            return Err(StoreError::NotFound(format!(
+                "{}/{}",
+                locator.repo, locator.path
+            )));
+        }
+
+        // Step 1 (B2): resolve enclosing Git dir + member-relative prefix strictly from the
+        // `O_NOFOLLOW`-validated `member_dir_fd` with `GIT_CEILING_DIRECTORIES` stopping Git from
+        // walking above `workspace_root`, then pin `git_dir_fd` once for Steps 2-4.
+        let mut discover_cmd = git_readonly_cmd_in_dirfd(&member_dir_fd, false);
+        if let Some(ceiling) = self.workspace_root.parent() {
+            discover_cmd.env("GIT_CEILING_DIRECTORIES", ceiling);
+        }
+        let discover_out = discover_cmd
+            .args(["rev-parse", "--absolute-git-dir", "--show-prefix"])
+            .output()
+            .map_err(|e| StoreError::Io(format!("{}: {e}", canonical_root.display())))?;
+        if !discover_out.status.success() {
+            let stderr = String::from_utf8_lossy(&discover_out.stderr)
+                .trim()
+                .to_owned();
+            return Err(StoreError::InvalidEdit(format!(
+                "cannot resolve git ref '{git_ref}': {stderr}"
+            )));
+        }
+        let discover_stdout = std::str::from_utf8(&discover_out.stdout).map_err(|e| {
+            StoreError::Io(format!("invalid UTF-8 from git rev-parse discovery: {e}"))
+        })?;
+        let trimmed_tail = discover_stdout
+            .strip_suffix('\n')
+            .unwrap_or(discover_stdout);
+        let (git_dir_raw, prefix_raw) = trimmed_tail.split_once('\n').ok_or_else(|| {
+            StoreError::Io("malformed git rev-parse --absolute-git-dir --show-prefix output".into())
+        })?;
+        let git_dir = git_dir_raw.trim_end_matches('\r');
+        let prefix = prefix_raw.trim_end_matches('\r');
+        if git_dir.is_empty() {
+            return Err(StoreError::Io("empty git_dir from git rev-parse".into()));
+        }
+        if prefix.starts_with('/')
+            || (!prefix.is_empty() && !prefix.ends_with('/'))
+            || prefix.split('/').any(|seg| seg == "..")
+        {
+            return Err(StoreError::SymlinkEscape(format!(
+                "disallowed git member prefix '{prefix}'"
+            )));
+        }
+        let git_dir_fd = open(
+            git_dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| StoreError::Io(format!("open git dir '{git_dir}': {e}")))?;
+
+        let expected_ignore_path = format!("{prefix}.2brain/ignore");
+        let expected_target_path = format!("{prefix}{}", locator.path);
+
+        // Step 2: resolve `<git_ref>^{commit}` against the pinned `git_dir_fd` (`GIT_DIR=.`).
+        let rev_spec = format!("{git_ref}^{{commit}}");
+        let rev_out = git_readonly_cmd_in_dirfd(&git_dir_fd, true)
+            .args(["rev-parse", "--verify", "--end-of-options", &rev_spec])
+            .output()
+            .map_err(|e| StoreError::Io(format!("{}: {e}", canonical_root.display())))?;
+        if !rev_out.status.success() {
+            let stderr = String::from_utf8_lossy(&rev_out.stderr).trim().to_owned();
+            return Err(StoreError::InvalidEdit(format!(
+                "cannot resolve git ref '{git_ref}': {stderr}"
+            )));
+        }
+        let commit_sha = String::from_utf8_lossy(&rev_out.stdout)
+            .trim()
+            .to_ascii_lowercase();
+        if commit_sha.len() < 40 || !commit_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(StoreError::InvalidEdit(format!(
+                "unexpected commit sha '{commit_sha}'"
+            )));
+        }
+
+        // Step 3 (B1/NB1): inspect ONLY the member-prefixed `.2brain/ignore` and target entry
+        // without `-r` (no directory subtree dumps) or `--full-tree` (strict member confinement).
+        let ls_out = git_readonly_cmd_in_dirfd(&git_dir_fd, true)
+            .args([
+                "--literal-pathspecs",
+                "ls-tree",
+                "-z",
+                &commit_sha,
+                "--",
+                &expected_ignore_path,
+                &expected_target_path,
+            ])
+            .output()
+            .map_err(|e| StoreError::Io(format!("{}: {e}", canonical_root.display())))?;
+        if !ls_out.status.success() {
+            let stderr = String::from_utf8_lossy(&ls_out.stderr).trim().to_owned();
+            return Err(StoreError::Io(format!("git ls-tree failed: {stderr}")));
+        }
+        if !ls_out.stdout.is_empty() && !ls_out.stdout.ends_with(&[0]) {
+            return Err(StoreError::Io(
+                "git ls-tree output was not NUL-terminated".into(),
+            ));
+        }
+
+        let mut ignore_entry: Option<(String, String, String)> = None;
+        let mut target_entry: Option<(String, String, String)> = None;
+        let raw_entries = ls_out.stdout.strip_suffix(&[0]).unwrap_or(&ls_out.stdout);
+        if !raw_entries.is_empty() {
+            for entry in raw_entries.split(|&b| b == 0) {
+                let Some(tab_pos) = entry.iter().position(|&b| b == b'\t') else {
+                    return Err(StoreError::Io(
+                        "malformed git ls-tree record: missing tab delimiter".into(),
+                    ));
+                };
+                let header = std::str::from_utf8(&entry[..tab_pos])
+                    .map_err(|e| StoreError::Io(format!("invalid git ls-tree header: {e}")))?;
+                let Ok(rel_path) = std::str::from_utf8(&entry[tab_pos + 1..]) else {
+                    continue;
+                };
+                let mut parts = header.split_ascii_whitespace();
+                let (Some(mode), Some(kind), Some(oid), None) =
+                    (parts.next(), parts.next(), parts.next(), parts.next())
+                else {
+                    return Err(StoreError::Io(format!(
+                        "malformed git ls-tree header: '{header}'"
+                    )));
+                };
+                if oid.len() < 40 || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(StoreError::Io(format!(
+                        "malformed git ls-tree oid: '{oid}'"
+                    )));
+                }
+                if rel_path == expected_ignore_path {
+                    ignore_entry = Some((mode.to_owned(), kind.to_owned(), oid.to_owned()));
+                }
+                if rel_path == expected_target_path {
+                    target_entry = Some((mode.to_owned(), kind.to_owned(), oid.to_owned()));
+                }
+            }
+        }
+
+        // Rule #10: honor member-scoped `.2brain/ignore` at `commit_sha` fail-closed.
+        if let Some((mode, kind, oid)) = ignore_entry {
+            if mode == "120000" {
+                return Err(StoreError::SymlinkEscape(format!(
+                    "{}/.2brain/ignore@{commit_sha}",
+                    locator.repo
+                )));
+            }
+            if kind != "blob" || mode == "160000" {
+                return Err(StoreError::Io(format!(
+                    "unexpected git object for '.2brain/ignore': mode={mode} kind={kind}"
+                )));
+            }
+            let ignore_blobs = read_git_blobs_batch_with_cmd(
+                git_readonly_cmd_in_dirfd(&git_dir_fd, true),
+                &canonical_root,
+                &[(".2brain/ignore".to_owned(), oid)],
+                Some(MAX_NOTE_BYTES),
+            )
+            .map_err(map_git_blob_err)?;
+            let ignore_bytes = ignore_blobs.get(".2brain/ignore").ok_or_else(|| {
+                StoreError::Io("git cat-file missing '.2brain/ignore' blob".into())
+            })?;
+            let ignore_text = std::str::from_utf8(ignore_bytes)
+                .map_err(|_| StoreError::InvalidUtf8(format!("{}/.2brain/ignore", locator.repo)))?;
+            let mut ignore_builder = GitignoreBuilder::new(&canonical_root);
+            for line in ignore_text.lines() {
+                ignore_builder
+                    .add_line(None, line)
+                    .map_err(|e| StoreError::Io(format!("invalid .2brain/ignore rule: {e}")))?;
+            }
+            let gitignore = ignore_builder
+                .build()
+                .map_err(|e| StoreError::Io(format!("failed building .2brain/ignore: {e}")))?;
+            if gitignore
+                .matched_path_or_any_parents(canonical_root.join(&locator.path), false)
+                .is_ignore()
+            {
+                return Err(StoreError::NotFound(format!(
+                    "{}/{}",
+                    locator.repo, locator.path
+                )));
+            }
+        }
+
+        let Some((mode, kind, oid)) = target_entry else {
+            return Err(StoreError::NotFound(format!(
+                "{}/{}",
+                locator.repo, locator.path
+            )));
+        };
+        if mode == "120000" {
+            return Err(StoreError::SymlinkEscape(format!(
+                "{}/{}@{commit_sha}",
+                locator.repo, locator.path
+            )));
+        }
+        if kind != "blob" || mode == "160000" {
+            return Err(StoreError::NotFound(format!(
+                "{}/{}",
+                locator.repo, locator.path
+            )));
+        }
+
+        // Step 4: bounded blob fetch from the exact same pinned `git_dir_fd`.
+        let mut blobs = read_git_blobs_batch_with_cmd(
+            git_readonly_cmd_in_dirfd(&git_dir_fd, true),
+            &canonical_root,
+            &[(locator.path.clone(), oid)],
+            Some(MAX_NOTE_BYTES),
+        )
+        .map_err(map_git_blob_err)?;
+        let bytes = blobs
+            .remove(&locator.path)
+            .ok_or_else(|| StoreError::NotFound(format!("{}/{}", locator.repo, locator.path)))?;
+        if std::str::from_utf8(&bytes).is_err() {
+            return Err(StoreError::InvalidUtf8(format!(
+                "{}/{}",
+                locator.repo, locator.path
+            )));
+        }
+        let sha256 = RevisionDigest::of_bytes(&bytes);
+        let write_guard = WriteGuardHash::of_bytes(&bytes);
+        let total_bytes = bytes.len();
+        let receipt = EvidenceReceipt {
+            locator: locator.clone(),
+            sha256,
+            write_guard,
+            total_bytes,
+            byte_start: 0,
+            byte_end: total_bytes,
+            truncated: false,
+            generation: Generation(0),
+        };
+        Ok((bytes, receipt, commit_sha))
     }
 
     fn create_file(
@@ -1813,21 +2069,19 @@ pub fn refresh_snapshot_incremental(
     let mut edges: Vec<(Locator, Locator, EdgeKind)> = Vec::new();
     for (loc, file) in &files {
         locators.push(loc.clone());
-        for link in &file.doc.wikilinks {
-            let target_repo = link.repo.as_deref().unwrap_or(&loc.repo);
-            if !prev.members.contains_key(target_repo) {
-                continue;
-            }
-            if let Some(target_loc) = path_index.get(&(target_repo.to_owned(), link.target.clone()))
-            {
-                edges.push((loc.clone(), target_loc.clone(), link.kind));
-            } else if let Some(matches) =
-                stem_index.get(&(target_repo.to_owned(), link.target.clone()))
-                && matches.len() == 1
-            {
-                edges.push((loc.clone(), matches[0].clone(), link.kind));
-            }
-        }
+        collect_note_edges(
+            loc,
+            &file.doc,
+            |repo| prev.members.contains_key(repo),
+            |repo, target| path_index.get(&(repo.to_owned(), target.to_owned())),
+            |repo, target| {
+                stem_index
+                    .get(&(repo.to_owned(), target.to_owned()))
+                    .map(Vec::as_slice)
+            },
+            &mut edges,
+            None,
+        );
     }
 
     let today_days = current_utc_epoch_days();
@@ -2327,21 +2581,19 @@ fn load_snapshot_inner(
     let mut edges: Vec<(Locator, Locator, EdgeKind)> = Vec::new();
     for (loc, file) in &files {
         locators.push(loc.clone());
-        for link in &file.doc.wikilinks {
-            let target_repo = link.repo.as_deref().unwrap_or(&loc.repo);
-            if !members.contains_key(target_repo) {
-                continue;
-            }
-            if let Some(target_loc) = path_index.get(&(target_repo.to_owned(), link.target.clone()))
-            {
-                edges.push((loc.clone(), target_loc.clone(), link.kind));
-            } else if let Some(matches) =
-                stem_index.get(&(target_repo.to_owned(), link.target.clone()))
-                && matches.len() == 1
-            {
-                edges.push((loc.clone(), matches[0].clone(), link.kind));
-            }
-        }
+        collect_note_edges(
+            loc,
+            &file.doc,
+            |repo| members.contains_key(repo),
+            |repo, target| path_index.get(&(repo.to_owned(), target.to_owned())),
+            |repo, target| {
+                stem_index
+                    .get(&(repo.to_owned(), target.to_owned()))
+                    .map(Vec::as_slice)
+            },
+            &mut edges,
+            None,
+        );
     }
 
     let graph = TypedLinkGraph::build(locators, &edges);
@@ -2425,7 +2677,7 @@ pub fn load_snapshot_at_git_ref(root: &Path, git_ref: &str) -> Result<VaultSnaps
     })?;
 
     let rev_spec = format!("{git_ref}^{{commit}}");
-    let rev_out = Command::new("git")
+    let rev_out = git_readonly_cmd()
         .arg("-C")
         .arg(&canonical_root)
         .args(["rev-parse", "--verify", "--end-of-options", &rev_spec])
@@ -2447,7 +2699,7 @@ pub fn load_snapshot_at_git_ref(root: &Path, git_ref: &str) -> Result<VaultSnaps
         )));
     }
 
-    let ls_out = Command::new("git")
+    let ls_out = git_readonly_cmd()
         .arg("-C")
         .arg(&canonical_root)
         .args(["ls-tree", "-r", "-z", "--full-tree", &commit_sha])
@@ -2698,20 +2950,19 @@ pub fn load_snapshot_at_git_ref(root: &Path, git_ref: &str) -> Result<VaultSnaps
     let mut edges: Vec<(Locator, Locator, EdgeKind)> = Vec::new();
     for (loc, file) in &files {
         locators.push(loc.clone());
-        for link in &file.doc.wikilinks {
-            if let Some(target_repo) = &link.repo
-                && target_repo != &repo_name
-            {
-                continue;
-            }
-            if let Some(target_loc) = path_index.get(&(repo_name.clone(), link.target.clone())) {
-                edges.push((loc.clone(), target_loc.clone(), link.kind));
-            } else if let Some(matches) = stem_index.get(&(repo_name.clone(), link.target.clone()))
-                && matches.len() == 1
-            {
-                edges.push((loc.clone(), matches[0].clone(), link.kind));
-            }
-        }
+        collect_note_edges(
+            loc,
+            &file.doc,
+            |repo| repo == repo_name,
+            |repo, target| path_index.get(&(repo.to_owned(), target.to_owned())),
+            |repo, target| {
+                stem_index
+                    .get(&(repo.to_owned(), target.to_owned()))
+                    .map(Vec::as_slice)
+            },
+            &mut edges,
+            None,
+        );
     }
 
     let graph = TypedLinkGraph::build(locators, &edges);
@@ -2781,18 +3032,230 @@ pub fn load_snapshot_at_git_ref(root: &Path, git_ref: &str) -> Result<VaultSnaps
     })
 }
 
+fn map_git_blob_err(err: FsError) -> StoreError {
+    match err {
+        FsError::InvalidGitRef(msg) => StoreError::InvalidEdit(msg),
+        FsError::SymlinkEscape(p) => StoreError::SymlinkEscape(p.display().to_string()),
+        FsError::Io { path, source } => {
+            if source.kind() == std::io::ErrorKind::InvalidInput {
+                StoreError::InvalidEdit(source.to_string())
+            } else {
+                StoreError::Io(format!("{}: {source}", path.display()))
+            }
+        }
+    }
+}
+
+struct CheckLinkDiagSink<'a> {
+    repo_name: &'a str,
+    broken_links: &'a mut usize,
+    ambiguous_links: &'a mut usize,
+    unresolved_qualified_links: &'a mut usize,
+    all_diags: &'a mut Vec<Diagnostic>,
+}
+
+/// Shared edge collector across all 4 graph builders (`load_snapshot_inner`,
+/// `refresh_snapshot_incremental`, `load_snapshot_at_git_ref`, `check_workspace_inner`).
+///
+/// 1. Resolves `doc.wikilinks` (which already classify top-level `supersedes`/`conflicts_with`
+///    `[[...]]` frontmatter links as `EdgeKind::Supersedes` / `EdgeKind::ConflictsWith`).
+/// 2. Scans bare-string top-level `supersedes` / `conflicts_with` frontmatter entries (without
+///    `[[`) under Rules #4/#18/#28 (in-scope repo, unambiguous single stem match, deduplicated
+///    against step 1).
+fn collect_note_edges<'a, FRepo, FPath, FStem>(
+    loc: &Locator,
+    doc: &ParsedDocument,
+    mut has_repo: FRepo,
+    mut lookup_path: FPath,
+    mut lookup_stem: FStem,
+    edges: &mut Vec<(Locator, Locator, EdgeKind)>,
+    mut diag_sink: Option<&mut CheckLinkDiagSink<'_>>,
+) where
+    FRepo: FnMut(&str) -> bool,
+    FPath: FnMut(&str, &str) -> Option<&'a Locator>,
+    FStem: FnMut(&str, &str) -> Option<&'a [Locator]>,
+{
+    let mut emitted_semantic: BTreeSet<(Locator, EdgeKind)> = BTreeSet::new();
+
+    for link in &doc.wikilinks {
+        let target_repo = link.repo.as_deref().unwrap_or(&loc.repo);
+        if !has_repo(target_repo) {
+            if let Some(sink) = diag_sink.as_deref_mut()
+                && let Some(explicit) = &link.repo
+            {
+                *sink.unresolved_qualified_links += 1;
+                sink.all_diags.push(Diagnostic {
+                    repo: sink.repo_name.to_owned(),
+                    path: loc.path.clone(),
+                    byte_start: link.byte_start,
+                    code: "unresolved-qualified-link".to_owned(),
+                    severity: Severity::Warning,
+                    message: format!(
+                        "qualified wikilink '[[{}::{}]]' references repository '{}' outside single-member scope",
+                        link.target, explicit, explicit
+                    ),
+                });
+            }
+            continue;
+        }
+        if let Some(target_loc) = lookup_path(target_repo, &link.target) {
+            if !matches!(link.kind, EdgeKind::Supersedes | EdgeKind::ConflictsWith)
+                || emitted_semantic.insert((target_loc.clone(), link.kind))
+            {
+                edges.push((loc.clone(), target_loc.clone(), link.kind));
+            }
+        } else if let Some(matches) = lookup_stem(target_repo, &link.target) {
+            if matches.len() == 1 {
+                if !matches!(link.kind, EdgeKind::Supersedes | EdgeKind::ConflictsWith)
+                    || emitted_semantic.insert((matches[0].clone(), link.kind))
+                {
+                    edges.push((loc.clone(), matches[0].clone(), link.kind));
+                }
+            } else if let Some(sink) = diag_sink.as_deref_mut() {
+                *sink.ambiguous_links += 1;
+                sink.all_diags.push(Diagnostic {
+                    repo: sink.repo_name.to_owned(),
+                    path: loc.path.clone(),
+                    byte_start: link.byte_start,
+                    code: "ambiguous-link".to_owned(),
+                    severity: Severity::Warning,
+                    message: format!(
+                        "wikilink '[[{}]]' matches {} files; qualify with relative path",
+                        link.target,
+                        matches.len()
+                    ),
+                });
+            }
+        } else if let Some(sink) = diag_sink.as_deref_mut() {
+            *sink.broken_links += 1;
+        }
+    }
+
+    let Some(fm) = doc.frontmatter.as_ref() else {
+        return;
+    };
+    for (field, kind) in [
+        ("supersedes", EdgeKind::Supersedes),
+        ("conflicts_with", EdgeKind::ConflictsWith),
+    ] {
+        let Some(val) = fm.get(field) else {
+            continue;
+        };
+        let mut raw_strings: Vec<&str> = Vec::new();
+        match val {
+            FrontmatterValue::String(s) => raw_strings.push(s.as_str()),
+            FrontmatterValue::Seq(items) => {
+                for item in items {
+                    if let FrontmatterValue::String(s) = item {
+                        raw_strings.push(s.as_str());
+                    }
+                }
+            }
+            _ => {}
+        }
+        for raw in raw_strings {
+            if raw.contains("[[") {
+                continue;
+            }
+            let cleaned = raw
+                .trim()
+                .split('|')
+                .next()
+                .unwrap_or("")
+                .split('#')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if cleaned.is_empty() {
+                continue;
+            }
+            let (target_str, target_repo) = match cleaned.split_once("::") {
+                Some((t, r)) => {
+                    let r_trimmed = r.trim();
+                    let repo = if r_trimmed.is_empty() {
+                        loc.repo.as_str()
+                    } else {
+                        r_trimmed
+                    };
+                    (t.trim(), repo)
+                }
+                None => (cleaned, loc.repo.as_str()),
+            };
+            if target_str.is_empty() || !has_repo(target_repo) {
+                continue;
+            }
+            let resolved = if let Some(target_loc) = lookup_path(target_repo, target_str) {
+                Some(target_loc)
+            } else if let Some(matches) = lookup_stem(target_repo, target_str)
+                && matches.len() == 1
+            {
+                Some(&matches[0])
+            } else {
+                None
+            };
+            if let Some(target_loc) = resolved
+                && emitted_semantic.insert((target_loc.clone(), kind))
+            {
+                edges.push((loc.clone(), target_loc.clone(), kind));
+            }
+        }
+    }
+}
+
+/// Local-only, strictly read-only `git` command helper (B3: disables promisor lazy fetches,
+/// remote protocols, interactive prompts, and background auto-gc/maintenance).
+fn git_readonly_cmd() -> Command {
+    let mut cmd = Command::new("git");
+    cmd.env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(["-c", "gc.auto=0", "-c", "maintenance.auto=false"]);
+    cmd
+}
+
+/// Pin a read-only `git` invocation strictly to an already-opened directory descriptor via
+/// async-signal-safe `fchdir` in `pre_exec` (zero `-C <path>` TOCTOU re-resolution).
+fn git_readonly_cmd_in_dirfd(dir_fd: &OwnedFd, git_dir_dot: bool) -> Command {
+    let mut cmd = git_readonly_cmd();
+    if git_dir_dot {
+        cmd.env("GIT_DIR", ".");
+    }
+    let raw_fd = dir_fd.as_raw_fd();
+    let pre_exec_cb = move || {
+        // SAFETY: `raw_fd` is an open directory descriptor owned by the parent across
+        // `Command::spawn`/`output` and still valid in the forked child prior to `execve`
+        // (`O_CLOEXEC` closes it automatically on `execve`).
+        let borrowed = unsafe { BorrowedFd::borrow_raw(raw_fd) };
+        rustix::process::fchdir(borrowed).map_err(std::io::Error::from)
+    };
+    // SAFETY: `pre_exec_cb` performs only async-signal-safe `fchdir` before `execve`.
+    unsafe {
+        cmd.pre_exec(pre_exec_cb);
+    }
+    cmd
+}
+
 fn read_git_blobs_batch(
     canonical_root: &Path,
     selected: &[(String, String)],
+) -> Result<BTreeMap<String, Vec<u8>>, FsError> {
+    let mut cmd = git_readonly_cmd();
+    cmd.arg("-C").arg(canonical_root);
+    read_git_blobs_batch_with_cmd(cmd, canonical_root, selected, None)
+}
+
+fn read_git_blobs_batch_with_cmd(
+    mut cmd: Command,
+    canonical_root: &Path,
+    selected: &[(String, String)],
+    max_blob_bytes: Option<usize>,
 ) -> Result<BTreeMap<String, Vec<u8>>, FsError> {
     let mut out = BTreeMap::new();
     if selected.is_empty() {
         return Ok(out);
     }
 
-    let mut child = Command::new("git")
-        .arg("-C")
-        .arg(canonical_root)
+    let mut child = cmd
         .args(["cat-file", "--batch"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2861,6 +3324,14 @@ fn read_git_blobs_batch(
             let size: usize = size_str
                 .parse()
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            if let Some(cap) = max_blob_bytes
+                && size > cap
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("git blob '{rel_path}' exceeds max size ({size} > {cap} bytes)"),
+                ));
+            }
             let mut buf = vec![0u8; size];
             reader.read_exact(&mut buf)?;
             // Consume exact trailing LF emitted by `git cat-file --batch`.
@@ -2892,6 +3363,9 @@ fn read_git_blobs_batch(
         Ok(out)
     });
 
+    if read_res.is_err() {
+        let _ = child.kill();
+    }
     let status = child.wait().map_err(|source| FsError::Io {
         path: canonical_root.to_path_buf(),
         source,
@@ -3203,48 +3677,22 @@ fn check_workspace_inner(
 
     for (loc, doc, _) in &parsed_files {
         locators.push(loc.clone());
-        for link in &doc.wikilinks {
-            if let Some(target_repo) = &link.repo
-                && target_repo != &repo_name
-            {
-                unresolved_qualified_links += 1;
-                all_diags.push(Diagnostic {
-                    repo: repo_name.clone(),
-                    path: loc.path.clone(),
-                    byte_start: link.byte_start,
-                    code: "unresolved-qualified-link".to_owned(),
-                    severity: Severity::Warning,
-                    message: format!(
-                        "qualified wikilink '[[{}::{}]]' references repository '{}' outside single-member scope",
-                        link.target, target_repo, target_repo
-                    ),
-                });
-                continue;
-            }
-            if let Some(target_loc) = path_index.get(&link.target) {
-                edges.push((loc.clone(), target_loc.clone(), link.kind));
-            } else if let Some(matches) = stem_index.get(&link.target) {
-                if matches.len() == 1 {
-                    edges.push((loc.clone(), matches[0].clone(), link.kind));
-                } else {
-                    ambiguous_links += 1;
-                    all_diags.push(Diagnostic {
-                        repo: repo_name.clone(),
-                        path: loc.path.clone(),
-                        byte_start: link.byte_start,
-                        code: "ambiguous-link".to_owned(),
-                        severity: Severity::Warning,
-                        message: format!(
-                            "wikilink '[[{}]]' matches {} files; qualify with relative path",
-                            link.target,
-                            matches.len()
-                        ),
-                    });
-                }
-            } else {
-                broken_links += 1;
-            }
-        }
+        let mut sink = CheckLinkDiagSink {
+            repo_name: &repo_name,
+            broken_links: &mut broken_links,
+            ambiguous_links: &mut ambiguous_links,
+            unresolved_qualified_links: &mut unresolved_qualified_links,
+            all_diags: &mut all_diags,
+        };
+        collect_note_edges(
+            loc,
+            doc,
+            |repo| repo == repo_name,
+            |_repo, target| path_index.get(target),
+            |_repo, target| stem_index.get(target).map(Vec::as_slice),
+            &mut edges,
+            Some(&mut sink),
+        );
     }
 
     let graph = TypedLinkGraph::build(locators, &edges);
@@ -5956,5 +6404,480 @@ mod tests {
             1
         );
         assert!(Arc::ptr_eq(&baseline_keep, &snap_final.files[&loc_keep]));
+    }
+
+    #[test]
+    fn w40_t1_semantic_claim_edges_parity_across_all_four_graph_builders() {
+        assert_eq!(
+            serde_json::to_string(&EdgeKind::Supersedes).unwrap(),
+            "\"supersedes\""
+        );
+        assert_eq!(
+            serde_json::to_string(&EdgeKind::ConflictsWith).unwrap(),
+            "\"conflicts_with\""
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join(".2brain")).unwrap();
+        fs::write(root.join(".2brain/repo.yaml"), "name: vault\n").unwrap();
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::create_dir_all(root.join("b")).unwrap();
+
+        fs::write(root.join("old.md"), "---\ntype: claim\n---\nOld claim.\n").unwrap();
+        fs::write(
+            root.join("extra.md"),
+            "---\ntype: claim\n---\nExtra claim.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("rival.md"),
+            "---\ntype: claim\n---\nRival claim.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("bare-rival.md"),
+            "---\ntype: claim\n---\nBare rival.\n",
+        )
+        .unwrap();
+        // Duplicate stem `dup.md` in two directories -> ambiguous -> MUST NOT emit edge (Rule #4/#10).
+        fs::write(root.join("a/dup.md"), "# Dup A\n").unwrap();
+        fs::write(root.join("b/dup.md"), "# Dup B\n").unwrap();
+        fs::write(
+            root.join("new.md"),
+            concat!(
+                "---\n",
+                "type: claim\n",
+                "supersedes:\n",
+                "  - \"[[old]]\"\n",
+                "  - \"[[old.md]]\"\n",
+                "  - \"old\"\n",
+                "  - \"dup\"\n",
+                "  - \"missing::other-repo\"\n",
+                "conflicts_with:\n",
+                "  - \"[[rival]]\"\n",
+                "  - \"[[rival.md]]\"\n",
+                "  - \"bare-rival#sec|alias\"\n",
+                "  - \"bare-rival\"\n",
+                "---\n",
+                "# New Claim\n"
+            ),
+        )
+        .unwrap();
+
+        // Commit in git so we can test `load_snapshot_at_git_ref` parity too.
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["config", "user.email", "test@example.com"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["config", "user.name", "Test"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["add", "-A"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["commit", "-q", "-m", "init"])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let (_, full_snap) = load_snapshot(root).expect("full load");
+        let git_snap = load_snapshot_at_git_ref(root, "HEAD").expect("git ref load");
+        let check_sum = check_workspace(root).expect("check_workspace");
+
+        let new_loc = Locator::new("vault", "new.md").unwrap();
+        let collect_out = |snap: &VaultSnapshot| -> Vec<(String, EdgeKind)> {
+            let nid = snap.graph.node_id(&new_loc).unwrap();
+            let (tgts, kinds) = snap.graph.out_neighbors(nid);
+            let mut out: Vec<(String, EdgeKind)> = tgts
+                .iter()
+                .zip(kinds.iter())
+                .map(|(&t, &k)| (snap.graph.locator(t).unwrap().path.clone(), k))
+                .collect();
+            out.sort();
+            out
+        };
+
+        // NB1: duplicate explicit wikilink spellings (`[[old]]` + `[[old.md]]`,
+        // `[[rival]]` + `[[rival.md]]`) AND bare strings deduplicate to 1 edge per `(target, kind)`.
+        let expected = vec![
+            ("bare-rival.md".to_owned(), EdgeKind::ConflictsWith),
+            ("old.md".to_owned(), EdgeKind::Supersedes),
+            ("rival.md".to_owned(), EdgeKind::ConflictsWith),
+        ];
+        assert_eq!(collect_out(&full_snap), expected);
+        assert_eq!(collect_out(&git_snap), expected);
+
+        assert_eq!(full_snap.graph.shape().edges_structural, 3);
+        assert_eq!(git_snap.graph.shape().edges_structural, 3);
+        assert_eq!(check_sum.shape.edges_structural, 3);
+        assert_eq!(check_sum.shape.edge_count, 3);
+
+        // NB2: mutate `new.md` on disk between `load_snapshot` and `refresh_snapshot_incremental`
+        // so the unchanged-digest short-circuit is NOT taken; verify `inc_snap` differs from
+        // `full_snap` AND matches a fresh `load_snapshot`.
+        fs::write(
+            root.join("new.md"),
+            concat!(
+                "---\n",
+                "type: claim\n",
+                "supersedes:\n",
+                "  - \"[[old]]\"\n",
+                "  - \"extra\"\n",
+                "conflicts_with: \"bare-rival\"\n",
+                "---\n",
+                "# Updated Claim\n"
+            ),
+        )
+        .unwrap();
+        let inc_snap =
+            refresh_snapshot_incremental(root, &full_snap, &[root.join("new.md")], Generation(2))
+                .expect("mutated incremental load");
+        let (_, fresh_snap) = load_snapshot(root).expect("fresh load after mutation");
+        let expected_after = vec![
+            ("bare-rival.md".to_owned(), EdgeKind::ConflictsWith),
+            ("extra.md".to_owned(), EdgeKind::Supersedes),
+            ("old.md".to_owned(), EdgeKind::Supersedes),
+        ];
+        assert_ne!(collect_out(&inc_snap), expected);
+        assert_eq!(collect_out(&inc_snap), expected_after);
+        assert_eq!(collect_out(&fresh_snap), expected_after);
+        assert_eq!(inc_snap.graph.shape().edges_structural, 3);
+        assert_eq!(fresh_snap.graph.shape().edges_structural, 3);
+    }
+
+    #[test]
+    fn w40_t4_read_exact_at_git_ref_hydration_ignore_symlink_utf8_size_cap_and_glob_literal() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join(".2brain")).unwrap();
+        fs::write(root.join(".2brain/repo.yaml"), "name: vault\n").unwrap();
+        fs::create_dir_all(root.join("notes")).unwrap();
+        fs::create_dir_all(root.join("secret")).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(args)
+                .output()
+                .expect("git cmd");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+
+        // Commit 1: v1 note, deleted-later note, glob-char filename `[v1].md`, ignored file,
+        //           symlink (120000), invalid UTF-8 file, and > MAX_NOTE_BYTES oversized file.
+        fs::write(root.join(".2brain/ignore"), "secret/\n").unwrap();
+        fs::write(root.join("notes/alpha.md"), "# Alpha v1\nOriginal bytes.\n").unwrap();
+        fs::write(root.join("notes/gone.md"), "# Gone v1\nWill be deleted.\n").unwrap();
+        fs::write(root.join("notes/[v1].md"), "# Literal Glob Name\n").unwrap();
+        fs::write(root.join("secret/hidden.md"), "# Secret at v1\n").unwrap();
+        std::os::unix::fs::symlink("/etc/hosts", root.join("notes/link.md")).unwrap();
+        fs::write(root.join("notes/bad-utf8.md"), [0xffu8, 0xfe, 0x00, 0x41]).unwrap();
+        let oversized = vec![b'x'; MAX_NOTE_BYTES + 16];
+        fs::write(root.join("notes/huge.md"), &oversized).unwrap();
+
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-q", "-m", "v1"]);
+        let sha_v1 = run_git(&["rev-parse", "HEAD"]);
+        assert_eq!(sha_v1.len(), 40);
+
+        // Commit 2: modify alpha.md, delete gone.md, remove huge.md & bad-utf8.md & link.md so live load succeeds.
+        fs::write(root.join("notes/alpha.md"), "# Alpha v2\nUpdated live.\n").unwrap();
+        fs::remove_file(root.join("notes/gone.md")).unwrap();
+        fs::remove_file(root.join("notes/link.md")).unwrap();
+        fs::remove_file(root.join("notes/bad-utf8.md")).unwrap();
+        fs::remove_file(root.join("notes/huge.md")).unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-q", "-m", "v2"]);
+
+        let (store, _snap) = load_snapshot(root).expect("load live snapshot");
+
+        // 1. Happy path v1 blob + exact 40-hex commit SHA + receipt.
+        let alpha_loc = Locator::new("vault", "notes/alpha.md").unwrap();
+        let (bytes, receipt, got_sha) = store
+            .read_exact_at_git_ref(&alpha_loc, "HEAD~1")
+            .expect("read v1");
+        assert_eq!(bytes, b"# Alpha v1\nOriginal bytes.\n");
+        assert_eq!(got_sha, sha_v1);
+        assert_eq!(receipt.sha256, RevisionDigest::of_bytes(&bytes));
+
+        // 2. Deleted file still readable at v1 commit.
+        let gone_loc = Locator::new("vault", "notes/gone.md").unwrap();
+        let (gone_bytes, _, _) = store
+            .read_exact_at_git_ref(&gone_loc, &sha_v1)
+            .expect("read deleted historical file");
+        assert_eq!(gone_bytes, b"# Gone v1\nWill be deleted.\n");
+        assert!(matches!(
+            store.read_exact_at_git_ref(&gone_loc, "HEAD"),
+            Err(StoreError::NotFound(_))
+        ));
+
+        // 3. Literal glob-char filename `[v1].md` resolves accurately.
+        let glob_loc = Locator::new("vault", "notes/[v1].md").unwrap();
+        let (glob_bytes, _, _) = store
+            .read_exact_at_git_ref(&glob_loc, &sha_v1)
+            .expect("literal glob filename");
+        assert_eq!(glob_bytes, b"# Literal Glob Name\n");
+
+        // 4. Rule #10 `.2brain/ignore` at commit -> NotFound.
+        let hidden_loc = Locator::new("vault", "secret/hidden.md").unwrap();
+        assert!(matches!(
+            store.read_exact_at_git_ref(&hidden_loc, &sha_v1),
+            Err(StoreError::NotFound(_))
+        ));
+
+        // 5. Symlink mode 120000 -> SymlinkEscape.
+        let link_loc = Locator::new("vault", "notes/link.md").unwrap();
+        assert!(matches!(
+            store.read_exact_at_git_ref(&link_loc, &sha_v1),
+            Err(StoreError::SymlinkEscape(_))
+        ));
+
+        // 6. Non-UTF-8 -> InvalidUtf8.
+        let utf8_loc = Locator::new("vault", "notes/bad-utf8.md").unwrap();
+        assert!(matches!(
+            store.read_exact_at_git_ref(&utf8_loc, &sha_v1),
+            Err(StoreError::InvalidUtf8(_))
+        ));
+
+        // 7. Oversized > MAX_NOTE_BYTES -> fail closed before allocation (InvalidEdit).
+        let huge_loc = Locator::new("vault", "notes/huge.md").unwrap();
+        assert!(matches!(
+            store.read_exact_at_git_ref(&huge_loc, &sha_v1),
+            Err(StoreError::InvalidEdit(_))
+        ));
+
+        // 8. Option-injection / invalid refs -> InvalidEdit.
+        for bad_ref in [
+            "",
+            "--help",
+            "-x",
+            "HEAD..HEAD~1",
+            "HEAD@{0}",
+            "nonexistent_ref_xyz",
+        ] {
+            assert!(
+                matches!(
+                    store.read_exact_at_git_ref(&alpha_loc, bad_ref),
+                    Err(StoreError::InvalidEdit(_))
+                ),
+                "expected InvalidEdit for bad ref '{bad_ref}'"
+            );
+        }
+
+        // 9. Internal `.git/` and `.2brain/engine/` paths -> NotFound.
+        let git_internal = Locator::new("vault", ".git/HEAD").unwrap();
+        assert!(matches!(
+            store.read_exact_at_git_ref(&git_internal, &sha_v1),
+            Err(StoreError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn w40_b1_b2_b3_historical_member_confinement_worktree_dir_and_no_lazy_fetch() {
+        fn run_git_at(dir: &Path, args: &[&str]) -> String {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .expect("git cmd");
+            assert!(
+                out.status.success(),
+                "git -C {} {:?} failed: {}",
+                dir.display(),
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        }
+
+        fn count_files_recursive(dir: &Path) -> usize {
+            let mut count = 0usize;
+            if let Ok(rd) = fs::read_dir(dir) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        count += count_files_recursive(&p);
+                    } else {
+                        count += 1;
+                    }
+                }
+            }
+            count
+        }
+
+        // 1. B1 + B2(b): shared-`.git` two-member monorepo workspace (`public` + `secret`).
+        let mono_dir = tempfile::tempdir().unwrap();
+        let ws = mono_dir.path().join("ws");
+        fs::create_dir_all(ws.join("public/.2brain")).unwrap();
+        fs::create_dir_all(ws.join("public/notes")).unwrap();
+        fs::create_dir_all(ws.join("public/private")).unwrap();
+        fs::create_dir_all(ws.join("secret/.2brain")).unwrap();
+        fs::write(
+            ws.join("workspace.yaml"),
+            "members:\n  - name: public\n    path: public\n    role: own\n  - name: secret\n    path: secret\n    role: own\n",
+        )
+        .unwrap();
+        fs::write(ws.join("public/.2brain/repo.yaml"), "name: public\n").unwrap();
+        fs::write(ws.join("public/.2brain/ignore"), "private/\n").unwrap();
+        fs::write(ws.join("public/notes/a.md"), "# Public v1\n").unwrap();
+        fs::write(ws.join("public/private/hidden.md"), "# Public ignored\n").unwrap();
+        fs::write(ws.join("secret/.2brain/repo.yaml"), "name: secret\n").unwrap();
+        fs::write(ws.join("secret/classified.md"), "# Top Secret\n").unwrap();
+
+        run_git_at(&ws, &["init", "-q"]);
+        run_git_at(&ws, &["config", "user.email", "test@example.com"]);
+        run_git_at(&ws, &["config", "user.name", "Test"]);
+        run_git_at(&ws, &["add", "-A"]);
+        run_git_at(&ws, &["commit", "-q", "-m", "v1"]);
+        let mono_v1 = run_git_at(&ws, &["rev-parse", "HEAD"]);
+
+        fs::write(ws.join("public/notes/a.md"), "# Public v2\n").unwrap();
+        run_git_at(&ws, &["add", "-A"]);
+        run_git_at(&ws, &["commit", "-q", "-m", "v2"]);
+
+        let (mono_store, _) = load_snapshot(&ws).expect("load monorepo workspace");
+        // Member `public` reads its own historical `notes/a.md` at v1.
+        let pub_a = Locator::new("public", "notes/a.md").unwrap();
+        let (bytes, _, sha) = mono_store
+            .read_exact_at_git_ref(&pub_a, "HEAD~1")
+            .expect("public reads its own historical note");
+        assert_eq!(bytes, b"# Public v1\n");
+        assert_eq!(sha, mono_v1);
+        // Member `public` honors `public/.2brain/ignore`.
+        let pub_hidden = Locator::new("public", "private/hidden.md").unwrap();
+        assert!(matches!(
+            mono_store.read_exact_at_git_ref(&pub_hidden, "HEAD~1"),
+            Err(StoreError::NotFound(_))
+        ));
+        // Member `public` CANNOT escape member prefix to read `secret/classified.md`.
+        let escape_secret = Locator::new("public", "secret/classified.md").unwrap();
+        assert!(matches!(
+            mono_store.read_exact_at_git_ref(&escape_secret, "HEAD"),
+            Err(StoreError::NotFound(_))
+        ));
+        // Directory path `notes` returns NotFound cleanly (no `-r` subtree dump).
+        let dir_path = Locator::new("public", "notes").unwrap();
+        assert!(matches!(
+            mono_store.read_exact_at_git_ref(&dir_path, "HEAD"),
+            Err(StoreError::NotFound(_))
+        ));
+
+        // 2. B2(c): detached `git worktree` checkout (where `.git` is a gitfile).
+        let wt_path = mono_dir.path().join("detached-wt");
+        run_git_at(
+            &ws,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                wt_path.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        let (wt_store, _) = load_snapshot(&wt_path).expect("load detached worktree");
+        let (wt_bytes, _, wt_sha) = wt_store
+            .read_exact_at_git_ref(&pub_a, "HEAD~1")
+            .expect("read historical note inside detached git worktree");
+        assert_eq!(wt_bytes, b"# Public v1\n");
+        assert_eq!(wt_sha, mono_v1);
+        assert!(matches!(
+            wt_store.read_exact_at_git_ref(&escape_secret, "HEAD"),
+            Err(StoreError::NotFound(_))
+        ));
+
+        // 3. B3: local partial clone (`--filter=blob:none`) MUST fail closed without lazy-fetching
+        //    from the remote or writing any new objects to `.git/objects`.
+        let partial_dir = tempfile::tempdir().unwrap();
+        let origin = partial_dir.path().join("origin");
+        fs::create_dir_all(origin.join(".2brain")).unwrap();
+        fs::create_dir_all(origin.join("notes")).unwrap();
+        fs::write(origin.join(".2brain/repo.yaml"), "name: vault\n").unwrap();
+        fs::write(origin.join("notes/a.md"), "# Origin v1\n").unwrap();
+        run_git_at(&origin, &["init", "-q"]);
+        run_git_at(&origin, &["config", "user.email", "test@example.com"]);
+        run_git_at(&origin, &["config", "user.name", "Test"]);
+        run_git_at(&origin, &["config", "uploadpack.allowFilter", "true"]);
+        run_git_at(&origin, &["add", "-A"]);
+        run_git_at(&origin, &["commit", "-q", "-m", "v1"]);
+        let origin_v1 = run_git_at(&origin, &["rev-parse", "HEAD"]);
+        fs::write(origin.join("notes/a.md"), "# Origin v2\n").unwrap();
+        run_git_at(&origin, &["add", "-A"]);
+        run_git_at(&origin, &["commit", "-q", "-m", "v2"]);
+
+        let clone_path = partial_dir.path().join("clone");
+        let clone_url = format!("file://{}", origin.display());
+        let clone_out = Command::new("git")
+            .args([
+                "clone",
+                "-q",
+                "--filter=blob:none",
+                &clone_url,
+                clone_path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("git partial clone");
+        assert!(
+            clone_out.status.success(),
+            "partial clone failed: {}",
+            String::from_utf8_lossy(&clone_out.stderr)
+        );
+        let (clone_store, _) = load_snapshot(&clone_path).expect("load partial clone");
+        let obj_dir = clone_path.join(".git/objects");
+        let objs_before = count_files_recursive(&obj_dir);
+        let note_loc = Locator::new("vault", "notes/a.md").unwrap();
+        let partial_res = clone_store.read_exact_at_git_ref(&note_loc, &origin_v1);
+        assert!(
+            partial_res.is_err(),
+            "B3: missing promisor blob must fail closed without lazy fetch, got {partial_res:?}"
+        );
+        let objs_after = count_files_recursive(&obj_dir);
+        assert_eq!(
+            objs_before, objs_after,
+            "B3: read_exact_at_git_ref must never write new objects to .git/objects"
+        );
     }
 }

@@ -89,8 +89,9 @@ pub use criterion::{
 };
 pub use evolution::{
     BetweennessMover, DecayCandidate, EdgeDiffEntry, FragilityReport, HubFragilityEntry,
-    SnapshotDiffReport, SnapshotNodeMeta, TopologyDelta, analyze_fragility,
-    analyze_fragility_scoped, diff_snapshots,
+    OVERLOADED_HUB_DEGREE, OVERLOADED_HUB_DETACHED, SnapshotDiffReport, SnapshotNodeMeta,
+    TopologyDelta, analyze_fragility, analyze_fragility_scoped, check_hub_overloaded_scoped,
+    diff_snapshots,
 };
 pub use experience::{
     EpisodeObservation, ExperienceArm, LessonCandidate, PROMOTION_SCHEMA_VERSION,
@@ -1378,7 +1379,7 @@ impl XorShift64 {
 
 /// Greedy modularity optimization + Leiden connectivity refinement step (every community is
 /// guaranteed to be a connected subgraph). Returns `(labels, modularity)`.
-fn detect_connected_communities(adj: &SimpleAdj, seed: u64) -> (Vec<usize>, f64) {
+pub(crate) fn detect_connected_communities(adj: &SimpleAdj, seed: u64) -> (Vec<usize>, f64) {
     let n = adj.neighbors.len();
     if n == 0 || adj.total_edges == 0 {
         return ((0..n).collect(), 0.0);

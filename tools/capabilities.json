@@ -66,14 +66,26 @@
         "enabled": true
       },
       "limits": [
-        "Serves current working-tree bytes with expected.sha256 CAS enforcement; historical byte retention (git-object hydration) is explicitly reported as retention.retained=false."
+        "Serves live working-tree bytes (retention.retained=false) with expected.sha256 CAS enforcement, and supports read-only historical Git-object hydration via tb_content(at_commit=...) (retention.retained=true, source=\"git_object\", git_commit=<40-hex>) bounded at 8 MiB (MAX_NOTE_BYTES) while never emitting read_receipt, arming SEM-02 ReadLedger, or touching ResponseRing/SavingsLedger; historical retention relies on commits reachable in the local member Git repository."
       ],
       "paths": [
         "crates/domain/tb-contracts/src/lib.rs",
         "crates/app/tb-app/src/lib.rs",
+        "crates/app/tb-app/src/read_core.rs",
+        "crates/adapters/tb-fs-git/src/lib.rs",
+        "crates/adapters/tb-mcp/src/handlers_read.rs",
         "crates/adapters/tb-mcp/src/lib.rs"
       ],
-      "tests": ["SEM-01", "SEM-02", "SEM-03", "SEM-04"]
+      "tests": [
+        "w40_t4_read_exact_at_git_ref_hydration_ignore_symlink_utf8_size_cap_and_glob_literal",
+        "w40_b1_b2_b3_historical_member_confinement_worktree_dir_and_no_lazy_fetch",
+        "w40_t5_content_historical_git_hydration_cas_and_fail_closed_args",
+        "w40_t6_t8_historical_tb_content_sem02_ring_policy_isolation_and_schema_parity",
+        "SEM-01",
+        "SEM-02",
+        "SEM-03",
+        "SEM-04"
+      ]
     },
     {
       "id": "U4",
@@ -102,6 +114,7 @@
         "t1_context_as_of_isolates_not_yet_known_companions_canonicalizes_etag_and_fails_closed",
         "t3_context_ae8_corrupt_review_decisions_degrades_why_without_aborting_or_coercing",
         "wave37_review_regressions_b2_b3_b4_nb3_nb4",
+        "w40_b4_promoted_graph_bridge_poles_upgrade_to_l0_and_cover_unselected_claim_key",
         "AE04-08",
         "AE07-26"
       ]
@@ -145,6 +158,8 @@
         "t2_context_emits_non_etag_cost_elapsed_ms_on_full_and_not_modified",
         "t2_ipc_context_roundtrip_preserves_as_of_and_cost_elapsed_ms",
         "t8_wave37_mcp_catalog_invariant_context_as_of_and_record_decision_keep_separate",
+        "w40_t6_t8_historical_tb_content_sem02_ring_policy_isolation_and_schema_parity",
+        "w40_t7_live_hub_overload_reflex_parity_dedup_scope_sorting_and_replay",
         "SEM-09",
         "AE24"
       ]
@@ -232,6 +247,10 @@
         "t5_minhash_find_all_pairs_detects_strata_dups_ignores_boilerplate_and_handles_edge_cases",
         "t6_dedup_cache_generation_fence_repo_isolation_ingest_reuse_and_find_duplicates",
         "t7_duplicates_cli_end_to_end_schema_and_fail_closed",
+        "w40_t1_supersedes_and_conflicts_with_edge_kinds_and_nesting",
+        "w40_t1_semantic_claim_edges_parity_across_all_four_graph_builders",
+        "w40_t2_f18_counterfactual_hub_impact_backup_bridge_repo_isolation_and_overload_parity",
+        "w40_t3_fragility_f18_in_process_ipc_and_schema_parity",
         "AE07-26"
       ]
     },

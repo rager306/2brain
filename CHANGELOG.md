@@ -2,6 +2,23 @@
 
 All notable changes to `2brain` (clean-room MIT single-binary typed knowledge graph and MCP 2.0 server) are documented in this file.
 
+## [v0.8.0] - 2026-12-02
+
+### Highlights
+- **Wave 40 — Semantic Claim CSR Edges (`Supersedes`/`ConflictsWith`), Counterfactual Hub-Impact (`F18`), Historical Git-Blob Hydration (`Issue #7 U3/R2`), Live Hub-Overload Reflex, and `tb-mcp` Modularization (`tb-syntax`, `tb-cognition`, `tb-fs-git`, `tb-app`, `tb-mcp`, `two-brain`):**
+  - **Slice 40A — Typed Semantic Claim Edges & Counterfactual Hub-Impact (`F18`):**
+    - Added `EdgeKind::Supersedes` and `EdgeKind::ConflictsWith` (`is_structural() == true`, serde `"supersedes"` / `"conflicts_with"`) in `tb-syntax`, mapping top-level frontmatter `supersedes` / `conflicts_with` `[[...]]` links directly to those kinds (keeping nested maps as `EdgeKind::Field`, eliminating duplicate `(Field + Supersedes/ConflictsWith)` edges).
+    - Updated `tb-cognition` exhaustive matches (`experiment::edge_provenance_weight = 1.0`, `surprising::edge_kind_strength = 1.0`, distinct Merkle PPR `cache::edge_kind_tag` bytes `4`/`5`), added ONE shared `collect_note_edges` helper across all 4 `tb-fs-git` graph builders (`load_snapshot_inner`, `refresh_snapshot_incremental`, `load_snapshot_at_git_ref`, `check_workspace_inner`) emitting deduplicated `supersedes`/`conflicts_with` edges under Rules #4/#18/#28, and upgraded PPR `graph_bridge` companion poles in `tb_context` to `role = "exception_or_pole"` at `fidelity_tier = "L0"` full body (preserving ETag & budget parity).
+    - Extended `HubFragilityEntry` additively (`#[serde(default)]`) with `components_created` (`fragments - 1`) and `inter_community_bridges_severed` computed over the truncated top-`limit` hubs using ONE compacted single-seed Leiden pass (Rule #18/#31, pure-domain, Miri-clean, surfaced in `2brain fragility` stdout and JSON).
+  - **Slice 40B — Read-Only Historical Git-Blob Hydration (`Issue #7 U3/R2` `retention.retained = true`):**
+    - Added default `WorkspaceStore::read_exact_at_git_ref` and `ContentQuery.at_commit: Option<String>` in `tb-app`; implemented `FsWorkspaceStore::read_exact_at_git_ref` with `MAX_NOTE_BYTES = 8 MiB`, `root_for_dirfd` + `fchdir(git_dir_fd)` (`GIT_DIR=.`, zero `-C <path>` TOCTOU across standalone repos, shared-`.git` monorepo subdirs, and detached worktrees), local-only `git_readonly_cmd` (`GIT_NO_LAZY_FETCH=1`, `GIT_ALLOW_PROTOCOL=""`, `GIT_TERMINAL_PROMPT=0`, `-c gc.auto=0`, `-c maintenance.auto=false`), `validate_git_ref`, `rev-parse --verify --end-of-options <ref>^{commit}`, `--literal-pathspecs ls-tree -z` (no `-r`, no `--full-tree`), Rule #10 member-scoped `.2brain/ignore` at `commit_sha`, `mode 120000 -> SymlinkEscape`, bounded pre-allocation `cat-file --batch` with clean child reaping, and strict UTF-8 (`SEM-04`).
+    - Wired strict non-empty `at_commit` parsing in `AppDispatcher::call_read("content")` and `App::content` (emitting `retention: { retained: true, source: "git_object", git_commit }` on both CAS `match` and `stale`, keeping live reads bit-identical `retention: { retained: false }`), added optional `at_commit: string` to `tb_content` schema, and enforced complete write-arming/cache isolation in `tb-mcp` (historical reads NEVER emit `read_receipt`, NEVER arm `ReadLedger`, NEVER touch `ResponseRing`/`SavingsLedger` even with `dedup: true`, and enforce Rule #18 `--policy` repo allowlists BEFORE touching Git).
+  - **Slice 40C — Live Hub-Overload Reflex (100% Parity with `2brain doctor`):**
+    - Exported SSOT constants `OVERLOADED_HUB_DEGREE = 6`, `OVERLOADED_HUB_DETACHED = 2`, and pure-domain Miri-clean `check_hub_overloaded_scoped` in `tb-cognition`, and wired `collect_post_write_diagnostics` (`tb-app`) to emit `code: "hub-overloaded"` (`Severity::Warning`) for both the mutated note and deduplicated same-repo resolved targets strictly when `degree >= 6 && detached_nodes >= 2` (exact parity with `2brain doctor`'s `overloaded-hub` check; well-connected non-fragile MOCs stay silent; O(1) fast-skip when `degree < 6`; Rule #18 `scope_repo` isolation and `Severity::Error`-first sorting + caps intact).
+  - **Slice 40D — `tb-mcp/src/lib.rs` Modularization (`6,060` LOC → `1,232` LOC):**
+    - Split `crates/adapters/tb-mcp/src/lib.rs` cleanly into sibling modules `policy.rs`, `subscriptions.rs`, `handlers_read.rs`, `handlers_write.rs`, `handlers_workflow.rs`, and `mcp_tests.rs` with 100% preserved public re-exports and exact `38` RO / `54` core / `15` cognitive / `5` workflow MCP catalog parity.
+    - Recorded Wave 40 structural invariants as Rule #47 in `CODING_STANDARDS.md` and updated `tools/capabilities.json` (`U3`, `U5`, `U7`).
+
 ## [v0.7.3] - 2026-12-02
 
 ### Highlights

@@ -33,6 +33,8 @@ fn edge_kind_tag(kind: EdgeKind) -> u8 {
         EdgeKind::Field => 1,
         EdgeKind::Contributing => 2,
         EdgeKind::Navigational => 3,
+        EdgeKind::Supersedes => 4,
+        EdgeKind::ConflictsWith => 5,
     }
 }
 

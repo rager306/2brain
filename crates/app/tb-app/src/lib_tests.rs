@@ -1729,3 +1729,368 @@ fn t6_dedup_cache_generation_fence_repo_isolation_ingest_reuse_and_find_duplicat
         Err(AppError::InvalidArguments(_))
     ));
 }
+
+#[test]
+fn w40_t5_content_historical_git_hydration_cas_and_fail_closed_args() {
+    use tb_contracts::WriteGuardHash;
+
+    struct HistStore {
+        live: BTreeMap<Locator, Vec<u8>>,
+        hist: BTreeMap<(Locator, String), (Vec<u8>, String)>,
+    }
+
+    impl WorkspaceStore for HistStore {
+        fn read_exact(&self, locator: &Locator) -> Result<(Vec<u8>, EvidenceReceipt), StoreError> {
+            let bytes = self
+                .live
+                .get(locator)
+                .ok_or_else(|| StoreError::NotFound(locator.path.clone()))?
+                .clone();
+            let receipt = EvidenceReceipt {
+                locator: locator.clone(),
+                sha256: RevisionDigest::of_bytes(&bytes),
+                write_guard: WriteGuardHash::of_bytes(&bytes),
+                total_bytes: bytes.len(),
+                byte_start: 0,
+                byte_end: bytes.len(),
+                truncated: false,
+                generation: Generation(1),
+            };
+            Ok((bytes, receipt))
+        }
+
+        fn read_exact_at_git_ref(
+            &self,
+            locator: &Locator,
+            git_ref: &str,
+        ) -> Result<(Vec<u8>, EvidenceReceipt, String), StoreError> {
+            let (bytes, sha) = self
+                .hist
+                .get(&(locator.clone(), git_ref.to_owned()))
+                .ok_or_else(|| StoreError::NotFound(format!("{}@{git_ref}", locator.path)))?
+                .clone();
+            let receipt = EvidenceReceipt {
+                locator: locator.clone(),
+                sha256: RevisionDigest::of_bytes(&bytes),
+                write_guard: WriteGuardHash::of_bytes(&bytes),
+                total_bytes: bytes.len(),
+                byte_start: 0,
+                byte_end: bytes.len(),
+                truncated: false,
+                generation: Generation(0),
+            };
+            Ok((bytes, receipt, sha))
+        }
+
+        fn commit_verified(&self, _intent: WriteIntent<CasVerified>) -> Result<String, StoreError> {
+            Err(StoreError::Unsupported("hist".into()))
+        }
+    }
+
+    let loc = Locator::new("vault", "notes/a.md").unwrap();
+    let v1_bytes = b"# Version 1\nOld content.\n".to_vec();
+    let v2_bytes = b"# Version 2\nLive content.\n".to_vec();
+    let v1_sha256 = RevisionDigest::of_bytes(&v1_bytes).to_hex();
+    let commit_sha = "0123456789abcdef0123456789abcdef01234567".to_owned();
+
+    let mut live = BTreeMap::new();
+    live.insert(loc.clone(), v2_bytes);
+    let mut hist = BTreeMap::new();
+    hist.insert(
+        (loc.clone(), "HEAD~1".to_owned()),
+        (v1_bytes, commit_sha.clone()),
+    );
+
+    let mut snap = VaultSnapshot::empty();
+    Arc::make_mut(&mut snap.members).insert(
+        "vault".to_owned(),
+        MemberMeta {
+            repo: "vault".to_owned(),
+            root: "/vault".to_owned(),
+            role: "own".to_owned(),
+            deps: Vec::new(),
+        },
+    );
+    let app = App::new(HistStore { live, hist }, snap);
+
+    // 1. Live read keeps bit-identical `retention: { "retained": false }`.
+    let live_res = app
+        .content(&ContentQuery {
+            locator: loc.clone(),
+            offset_chars: 0,
+            max_chars: None,
+            expected_sha256: None,
+            at_commit: None,
+        })
+        .expect("live content");
+    assert_eq!(
+        live_res.payload["content"]["retention"],
+        json!({ "retained": false })
+    );
+    assert!(
+        live_res.payload["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Version 2")
+    );
+
+    // 2. Historical read returns `retention: { retained: true, source: "git_object", git_commit }`.
+    let hist_res = app
+        .content(&ContentQuery {
+            locator: loc.clone(),
+            offset_chars: 0,
+            max_chars: None,
+            expected_sha256: Some(v1_sha256.clone()),
+            at_commit: Some("HEAD~1".to_owned()),
+        })
+        .expect("historical CAS match");
+    assert_eq!(
+        hist_res.payload["content"]["retention"],
+        json!({
+            "retained": true,
+            "source": "git_object",
+            "git_commit": commit_sha,
+        })
+    );
+    assert_eq!(
+        hist_res.payload["content"]["revision"]["status"],
+        json!("match")
+    );
+    assert!(
+        hist_res.payload["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Version 1")
+    );
+
+    // 3. Historical CAS stale STILL returns `retention.retained == true` + commit SHA.
+    let stale_res = app
+        .content(&ContentQuery {
+            locator: loc.clone(),
+            offset_chars: 0,
+            max_chars: None,
+            expected_sha256: Some("0000000000000000".to_owned()),
+            at_commit: Some("HEAD~1".to_owned()),
+        })
+        .expect("historical CAS stale");
+    assert_eq!(
+        stale_res.payload["content"]["revision"]["status"],
+        json!("stale")
+    );
+    assert_eq!(stale_res.payload["content"]["text"], Value::Null);
+    assert_eq!(
+        stale_res.payload["content"]["retention"],
+        json!({
+            "retained": true,
+            "source": "git_object",
+            "git_commit": commit_sha,
+        })
+    );
+
+    // 4. `dispatch("content")` fails closed on empty string `""` or non-string `at_commit`.
+    let mut bad_empty = serde_json::Map::new();
+    bad_empty.insert("repo".into(), json!("vault"));
+    bad_empty.insert("path".into(), json!("notes/a.md"));
+    bad_empty.insert("at_commit".into(), json!(""));
+    assert!(matches!(
+        app.call_read("content", &bad_empty),
+        Err(AppError::InvalidArguments(_))
+    ));
+
+    let mut bad_type = serde_json::Map::new();
+    bad_type.insert("repo".into(), json!("vault"));
+    bad_type.insert("path".into(), json!("notes/a.md"));
+    bad_type.insert("at_commit".into(), json!(42));
+    assert!(matches!(
+        app.call_read("content", &bad_type),
+        Err(AppError::InvalidArguments(_))
+    ));
+
+    let mut good_disp = serde_json::Map::new();
+    good_disp.insert("repo".into(), json!("vault"));
+    good_disp.insert("path".into(), json!("notes/a.md"));
+    good_disp.insert("at_commit".into(), json!("HEAD~1"));
+    let disp_val = app.call_read("content", &good_disp).expect("dispatch hist");
+    assert_eq!(disp_val["content"]["retention"]["retained"], json!(true));
+    assert_eq!(
+        disp_val["content"]["retention"]["git_commit"],
+        json!(commit_sha)
+    );
+}
+
+#[test]
+fn w40_t7_live_hub_overload_reflex_parity_dedup_scope_sorting_and_replay() {
+    let mut snap = VaultSnapshot::empty();
+    for repo in ["own", "secret"] {
+        Arc::make_mut(&mut snap.members).insert(
+            repo.to_owned(),
+            MemberMeta {
+                repo: repo.to_owned(),
+                root: format!("/{repo}"),
+                role: "own".into(),
+                deps: Vec::new(),
+            },
+        );
+    }
+
+    let add_file = |snap: &mut VaultSnapshot, repo: &str, path: &str, raw: &str| -> Locator {
+        let loc = Locator::new(repo, path).unwrap();
+        let doc = tb_syntax::parse_document(raw.as_bytes()).unwrap();
+        let stem = file_stem(&loc.path).to_owned();
+        snap.path_index
+            .insert((loc.repo.clone(), loc.path.clone()), loc.clone());
+        if let Some(no_ext) = loc.path.strip_suffix(".md") {
+            snap.path_index
+                .insert((loc.repo.clone(), no_ext.to_owned()), loc.clone());
+        }
+        snap.stem_index
+            .entry((loc.repo.clone(), stem))
+            .or_default()
+            .push(loc.clone());
+        snap.files.insert(
+            loc.clone(),
+            Arc::new(IndexedFile {
+                locator: loc.clone(),
+                sha256: RevisionDigest::of_bytes(raw.as_bytes()),
+                short_hash: "1234abcd".into(),
+                size_bytes: raw.len(),
+                raw_text: raw.into(),
+                doc,
+                description: None,
+                declared_type: None,
+            }),
+        );
+        loc
+    };
+
+    // 1. Overloaded fragile hub `own/hub6.md`: 3 triangles (degree=6, detached=4).
+    let hub6 = add_file(
+        &mut snap,
+        "own",
+        "hub6.md",
+        "# Hub 6\n[[c0a]] [[c0b]] [[c1a]] [[c1b]] [[c2a]] [[c2b]]\n",
+    );
+    let mut nodes = vec![hub6.clone()];
+    let mut edges = Vec::new();
+    for c in 0..3 {
+        let a = add_file(&mut snap, "own", &format!("c{c}a.md"), "# A\n");
+        let b = add_file(&mut snap, "own", &format!("c{c}b.md"), "# B\n");
+        nodes.push(a.clone());
+        nodes.push(b.clone());
+        edges.push((hub6.clone(), a.clone(), tb_syntax::EdgeKind::Navigational));
+        edges.push((hub6.clone(), b.clone(), tb_syntax::EdgeKind::Navigational));
+        edges.push((a, b, tb_syntax::EdgeKind::Navigational));
+    }
+
+    // 2. Fragile hub with degree=5 (below OVERLOADED_HUB_DEGREE=6) + 1 neighbor in `secret` repo
+    //    (unscoped degree=6, detached=3; scoped to `own` degree=5 -> MUST stay silent under scope!).
+    let hub5 = add_file(
+        &mut snap,
+        "own",
+        "hub5.md",
+        "# Hub 5\n[[d0]] [[d1]] [[d2]] [[d3]] [[d4]] [[sec0::secret]]\n",
+    );
+    nodes.push(hub5.clone());
+    for i in 0..5 {
+        let d = add_file(&mut snap, "own", &format!("d{i}.md"), "# D\n");
+        nodes.push(d.clone());
+        edges.push((hub5.clone(), d, tb_syntax::EdgeKind::Navigational));
+    }
+    let sec0 = add_file(&mut snap, "secret", "sec0.md", "# Secret\n");
+    nodes.push(sec0.clone());
+    edges.push((
+        hub5.clone(),
+        sec0.clone(),
+        tb_syntax::EdgeKind::Navigational,
+    ));
+
+    // 3. Well-connected non-fragile MOC (`own/moc6.md`, degree=6, ring of 6 neighbors -> detached=0).
+    let moc6 = add_file(
+        &mut snap,
+        "own",
+        "moc6.md",
+        "# MOC\n[[r0]] [[r1]] [[r2]] [[r3]] [[r4]] [[r5]]\n",
+    );
+    nodes.push(moc6.clone());
+    let ring: Vec<Locator> = (0..6)
+        .map(|i| add_file(&mut snap, "own", &format!("r{i}.md"), "# R\n"))
+        .collect();
+    for i in 0..6 {
+        nodes.push(ring[i].clone());
+        edges.push((
+            moc6.clone(),
+            ring[i].clone(),
+            tb_syntax::EdgeKind::Navigational,
+        ));
+        edges.push((
+            ring[i].clone(),
+            ring[(i + 1) % 6].clone(),
+            tb_syntax::EdgeKind::Navigational,
+        ));
+    }
+
+    // 4. Leaf linking `hub6` TWICE (must deduplicate to 1 diagnostic with earliest byte_start)
+    //    plus an out-of-scope `[[hub_sec::secret]]` and a schema `Error` diagnostic.
+    let leaf = add_file(
+        &mut snap,
+        "own",
+        "leaf.md",
+        "First [[hub6]] then second [[hub6]] and [[sec0::secret]].\n",
+    );
+    nodes.push(leaf.clone());
+    edges.push((
+        leaf.clone(),
+        hub6.clone(),
+        tb_syntax::EdgeKind::Navigational,
+    ));
+    edges.push((leaf.clone(), sec0, tb_syntax::EdgeKind::Navigational));
+
+    Arc::make_mut(&mut snap.diagnostics).push(Diagnostic {
+        repo: "own".to_owned(),
+        path: "leaf.md".to_owned(),
+        byte_start: 100,
+        code: "schema-error".to_owned(),
+        severity: tb_schema::Severity::Error,
+        message: "mandatory field missing".to_owned(),
+    });
+
+    snap.graph = Arc::new(TypedLinkGraph::build(nodes, &edges));
+
+    // A. Fragile hub6 triggers `hub-overloaded` Warning on itself.
+    let (d_hub6, _, _) = collect_post_write_diagnostics(&snap, &hub6, Some("own"));
+    assert_eq!(d_hub6.len(), 1);
+    assert_eq!(d_hub6[0].code, "hub-overloaded");
+    assert_eq!(d_hub6[0].severity, tb_schema::Severity::Warning);
+    assert_eq!(d_hub6[0].byte_start, 0);
+
+    // B. Non-fragile well-connected MOC (degree=6, detached=0) stays 100% SILENT (doctor parity!).
+    let (d_moc6, _, _) = collect_post_write_diagnostics(&snap, &moc6, Some("own"));
+    assert!(
+        d_moc6.iter().all(|d| d.code != "hub-overloaded"),
+        "well-connected non-fragile MOC must not trigger hub-overloaded: {d_moc6:?}"
+    );
+
+    // C. Rule #18 masking: `hub5` is overloaded unscoped (degree=6 via secret/sec0),
+    //    but SILENT under `scope_repo = Some("own")` (scoped degree=5 < 6).
+    let (d_hub5_unscoped, _, _) = collect_post_write_diagnostics(&snap, &hub5, None);
+    assert!(d_hub5_unscoped.iter().any(|d| d.code == "hub-overloaded"));
+    let (d_hub5_scoped, _, _) = collect_post_write_diagnostics(&snap, &hub5, Some("own"));
+    assert!(
+        d_hub5_scoped.iter().all(|d| d.code != "hub-overloaded"),
+        "revoked-repo neighbor must be masked under scope_repo: {d_hub5_scoped:?}"
+    );
+
+    // D. Leaf linking `hub6` twice: deduplicated to ONCE with earliest byte_start (6),
+    //    and `Severity::Error` sorts strictly ahead of `hub-overloaded` Warning!
+    let (d_leaf, _, _) = collect_post_write_diagnostics(&snap, &leaf, Some("own"));
+    assert_eq!(
+        d_leaf.len(),
+        2,
+        "expected 1 error + 1 deduped hub-overloaded: {d_leaf:?}"
+    );
+    assert_eq!(d_leaf[0].severity, tb_schema::Severity::Error);
+    assert_eq!(d_leaf[0].code, "schema-error");
+    assert_eq!(d_leaf[1].code, "hub-overloaded");
+    assert_eq!(d_leaf[1].severity, tb_schema::Severity::Warning);
+    assert_eq!(d_leaf[1].byte_start, 6);
+}

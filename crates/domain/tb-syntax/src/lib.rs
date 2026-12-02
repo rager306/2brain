@@ -17,6 +17,10 @@ pub enum EdgeKind {
     Field,
     /// Body wikilink carrying `:field` (`[[target:grounds]]`).
     Contributing,
+    /// Frontmatter `supersedes` claim evolution edge.
+    Supersedes,
+    /// Frontmatter `conflicts_with` claim contradiction edge.
+    ConflictsWith,
     /// Plain prose wikilink in the markdown body.
     Navigational,
 }
@@ -24,7 +28,10 @@ pub enum EdgeKind {
 impl EdgeKind {
     #[must_use]
     pub const fn is_structural(self) -> bool {
-        matches!(self, Self::Field | Self::Contributing)
+        matches!(
+            self,
+            Self::Field | Self::Contributing | Self::Supersedes | Self::ConflictsWith
+        )
     }
 }
 
@@ -341,6 +348,24 @@ fn convert_yaml_value(val: Yaml<'_>) -> FrontmatterValue {
 }
 
 fn collect_frontmatter_links(field_name: &str, value: &FrontmatterValue, out: &mut Vec<WikiLink>) {
+    collect_frontmatter_links_inner(field_name, value, true, out);
+}
+
+fn collect_frontmatter_links_inner(
+    field_name: &str,
+    value: &FrontmatterValue,
+    is_top_level: bool,
+    out: &mut Vec<WikiLink>,
+) {
+    let default_kind = if is_top_level {
+        match field_name {
+            "supersedes" => EdgeKind::Supersedes,
+            "conflicts_with" => EdgeKind::ConflictsWith,
+            _ => EdgeKind::Field,
+        }
+    } else {
+        EdgeKind::Field
+    };
     match value {
         FrontmatterValue::String(s) => {
             let finder = memmem::Finder::new(b"[[");
@@ -350,7 +375,7 @@ fn collect_frontmatter_links(field_name: &str, value: &FrontmatterValue, out: &m
                 if let Some(close_rel) = memmem::find(&s.as_bytes()[start + 2..], b"]]") {
                     let end = start + 2 + close_rel + 2;
                     let inner = &s[start + 2..start + 2 + close_rel];
-                    if let Some(mut link) = parse_wikilink_inner(inner, EdgeKind::Field, 0, 0, 1) {
+                    if let Some(mut link) = parse_wikilink_inner(inner, default_kind, 0, 0, 1) {
                         link.raw = s[start..end].to_owned();
                         if link.field.is_none() {
                             link.field = Some(field_name.to_owned());
@@ -365,12 +390,12 @@ fn collect_frontmatter_links(field_name: &str, value: &FrontmatterValue, out: &m
         }
         FrontmatterValue::Seq(items) => {
             for item in items {
-                collect_frontmatter_links(field_name, item, out);
+                collect_frontmatter_links_inner(field_name, item, is_top_level, out);
             }
         }
         FrontmatterValue::Map(map) => {
             for (k, v) in map {
-                collect_frontmatter_links(k, v, out);
+                collect_frontmatter_links_inner(k, v, false, out);
             }
         }
         FrontmatterValue::Null
@@ -856,5 +881,54 @@ mod tests {
                 "syntax-masked prose leaked '{forbidden}' in:\n{joined}"
             );
         }
+    }
+
+    #[test]
+    fn w40_t1_supersedes_and_conflicts_with_edge_kinds_and_nesting() {
+        assert!(EdgeKind::Supersedes.is_structural());
+        assert!(EdgeKind::ConflictsWith.is_structural());
+
+        let doc = concat!(
+            "---\n",
+            "type: claim\n",
+            "supersedes: \"[[old-claim]]\"\n",
+            "conflicts_with:\n",
+            "  - \"[[rival-a]]\"\n",
+            "  - \"[[rival-b::other]]\"\n",
+            "nested:\n",
+            "  supersedes: \"[[nested-target]]\"\n",
+            "  conflicts_with: \"[[nested-conflict]]\"\n",
+            "topics:\n",
+            "  - \"[[topic-note]]\"\n",
+            "---\n",
+            "Body [[prose-note]].\n"
+        );
+        let parsed = parse_document(doc.as_bytes()).unwrap();
+        let kinds: Vec<(&str, EdgeKind)> = parsed
+            .wikilinks
+            .iter()
+            .map(|w| (w.target.as_str(), w.kind))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ("rival-a", EdgeKind::ConflictsWith),
+                ("rival-b", EdgeKind::ConflictsWith),
+                ("nested-conflict", EdgeKind::Field),
+                ("nested-target", EdgeKind::Field),
+                ("old-claim", EdgeKind::Supersedes),
+                ("topic-note", EdgeKind::Field),
+                ("prose-note", EdgeKind::Navigational),
+            ]
+        );
+        // No duplicate Field + Supersedes/ConflictsWith for top-level [[...]] links.
+        assert_eq!(
+            parsed
+                .wikilinks
+                .iter()
+                .filter(|w| w.target == "old-claim")
+                .count(),
+            1
+        );
     }
 }

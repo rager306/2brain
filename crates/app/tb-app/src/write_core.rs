@@ -382,6 +382,23 @@ pub fn collect_post_write_diagnostics(
     if let Some(file) = snap.files.get(locator)
         && scope_repo.is_none_or(|sr| locator.repo == sr)
     {
+        if let Some((degree, detached_nodes)) =
+            tb_cognition::check_hub_overloaded_scoped(&snap.graph, locator, scope_repo)
+        {
+            items.push(Diagnostic {
+                repo: locator.repo.clone(),
+                path: locator.path.clone(),
+                byte_start: 0,
+                code: "hub-overloaded".to_owned(),
+                severity: tb_schema::Severity::Warning,
+                message: format!(
+                    "overloaded hub '{}' (degree={degree}, detached={detached_nodes}): split into map + satellites",
+                    locator.path
+                ),
+            });
+        }
+
+        let mut same_repo_targets: BTreeMap<Locator, usize> = BTreeMap::new();
         for wl in &file.doc.wikilinks {
             let explicit_repo = wl.repo.as_deref().map(str::trim).filter(|s| !s.is_empty());
             if let (Some(sr), Some(target_repo)) = (scope_repo, explicit_repo)
@@ -391,7 +408,18 @@ pub fn collect_post_write_diagnostics(
                 continue;
             }
             match snap.resolve_link(&locator.repo, &wl.target, explicit_repo) {
-                LinkResolution::Resolved(_) => {}
+                LinkResolution::Resolved(target_loc) => {
+                    if target_loc.repo == locator.repo && target_loc != *locator {
+                        same_repo_targets
+                            .entry(target_loc)
+                            .and_modify(|pos| {
+                                if wl.byte_start < *pos {
+                                    *pos = wl.byte_start;
+                                }
+                            })
+                            .or_insert(wl.byte_start);
+                    }
+                }
                 LinkResolution::Unresolved => {
                     items.push(Diagnostic {
                         repo: locator.repo.clone(),
@@ -421,6 +449,34 @@ pub fn collect_post_write_diagnostics(
                         ),
                     });
                 }
+            }
+        }
+        // Include resolved same-repo targets linked via bare `supersedes`/`conflicts_with` edges.
+        if let Some(nid) = snap.graph.node_id(locator) {
+            for &dst_id in snap.graph.out_neighbors(nid).0 {
+                if let Some(target_loc) = snap.graph.locator(dst_id)
+                    && target_loc.repo == locator.repo
+                    && target_loc != locator
+                {
+                    same_repo_targets.entry(target_loc.clone()).or_insert(0);
+                }
+            }
+        }
+        for (target_loc, first_byte_start) in same_repo_targets {
+            if let Some((degree, detached_nodes)) =
+                tb_cognition::check_hub_overloaded_scoped(&snap.graph, &target_loc, scope_repo)
+            {
+                items.push(Diagnostic {
+                    repo: locator.repo.clone(),
+                    path: locator.path.clone(),
+                    byte_start: first_byte_start,
+                    code: "hub-overloaded".to_owned(),
+                    severity: tb_schema::Severity::Warning,
+                    message: format!(
+                        "linked hub '{}' is overloaded (degree={degree}, detached={detached_nodes}): split into map + satellites",
+                        target_loc.path
+                    ),
+                });
             }
         }
     }

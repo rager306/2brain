@@ -163,10 +163,28 @@ impl<W: WorkspaceStore> App<W> {
         })
     }
 
-    /// `tb_content`: exact disk read with SEM-04 (strict UTF-8), SEM-18 (symlink confinement),
-    /// D02 exact SHA-256 + conditional `expected.sha256`, and `retention: { retained: false }`.
+    /// `tb_content`: exact disk read (or read-only Git-object historical read when `at_commit` is
+    /// set) with SEM-04 (strict UTF-8), SEM-18 (symlink confinement), D02 exact SHA-256 +
+    /// conditional `expected.sha256`, and `retention` metadata.
     pub fn content(&self, req: &ContentQuery) -> Result<ContentResult, AppError> {
-        let (bytes, receipt) = self.store.read_exact(&req.locator)?;
+        let (bytes, receipt, retention_obj) = match req.at_commit.as_deref() {
+            None => {
+                let (b, r) = self.store.read_exact(&req.locator)?;
+                (b, r, json!({ "retained": false }))
+            }
+            Some(git_ref) => {
+                let (b, r, commit_sha) = self.store.read_exact_at_git_ref(&req.locator, git_ref)?;
+                (
+                    b,
+                    r,
+                    json!({
+                        "retained": true,
+                        "source": "git_object",
+                        "git_commit": commit_sha,
+                    }),
+                )
+            }
+        };
         let sha256_hex = receipt.sha256.to_hex();
         let short_hash = receipt.write_guard.to_hex();
 
@@ -195,7 +213,7 @@ impl<W: WorkspaceStore> App<W> {
                             "expected_sha256": expected_norm,
                             "actual_sha256": sha256_hex,
                         },
-                        "retention": { "retained": false },
+                        "retention": retention_obj,
                     }
                 });
                 return Ok(ContentResult {
@@ -230,7 +248,7 @@ impl<W: WorkspaceStore> App<W> {
                 json!({ "status": "match", "actual_sha256": sha256_hex }),
             );
         }
-        content_obj.insert("retention".into(), json!({ "retained": false }));
+        content_obj.insert("retention".into(), retention_obj);
 
         Ok(ContentResult {
             sha256: sha256_hex,
