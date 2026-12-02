@@ -3131,7 +3131,7 @@ fn build_review_decision_elicitation(id_label: &str) -> Result<InputRequest, Str
         "properties": {
             "decision": {
                 "type": "string",
-                "enum": ["accept", "dismiss", "defer"],
+                "enum": ["accept", "dismiss", "defer", "keep_separate"],
                 "description": "Resolution for this ResearchQuestion or Contradiction"
             },
             "rationale": {
@@ -5906,6 +5906,61 @@ mod tests {
                 .unwrap()
                 .get("unlinked_mentions")
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn t8_wave37_mcp_catalog_invariant_context_as_of_and_record_decision_keep_separate() {
+        // 1. MCP tool catalog counts remain bit-identical at 38 RO / 54 core / 15 cognitive / 5 workflow.
+        let summary = catalog_summary();
+        assert_eq!(summary.readonly, 38);
+        assert_eq!(summary.core_total, 54);
+        assert_eq!(summary.cognitive, 15);
+        assert_eq!(summary.workflows, 5);
+
+        // 2. `tb_context` schema advertises `as_of` string and validates cleanly.
+        let ctx_schema = schemas::full_schema_for("tb_context");
+        assert_eq!(ctx_schema["properties"]["as_of"]["type"], json!("string"));
+        let ok_ctx = json!({ "query": "tls", "as_of": "2026-03-01" });
+        assert!(schemas::validate_tool_args("tb_context", ok_ctx.as_object().unwrap()).is_ok());
+        let bad_ctx = json!({ "query": "tls", "as_of": 20260301 });
+        assert!(schemas::validate_tool_args("tb_context", bad_ctx.as_object().unwrap()).is_err());
+
+        // 3. `tb_record_decision` schema advertises `keep_separate` + `wording_revision` integer,
+        //    and SEP-2663 elicitation advertises `keep_separate`.
+        let rd_schema = schemas::full_schema_for("tb_record_decision");
+        let dec_enum = rd_schema["properties"]["decision"]["enum"]
+            .as_array()
+            .unwrap();
+        assert!(dec_enum.contains(&json!("keep_separate")));
+        assert_eq!(
+            rd_schema["properties"]["wording_revision"]["type"],
+            json!("integer")
+        );
+        let ok_rd = json!({
+            "target_id": "q_1234",
+            "target_kind": "question",
+            "decision": "keep_separate",
+            "wording_revision": 2
+        });
+        assert!(
+            schemas::validate_tool_args("tb_record_decision", ok_rd.as_object().unwrap()).is_ok()
+        );
+        let bad_rd = json!({
+            "target_id": "q_1234",
+            "target_kind": "question",
+            "decision": "keep_separate",
+            "wording_revision": "two"
+        });
+        assert!(
+            schemas::validate_tool_args("tb_record_decision", bad_rd.as_object().unwrap()).is_err()
+        );
+
+        let elicit = build_review_decision_elicitation("q_1234").expect("elicitation");
+        let elicit_json = serde_json::to_value(&elicit).expect("serialize elicitation");
+        assert!(
+            elicit_json.to_string().contains("keep_separate"),
+            "SEP-2663 elicitation must advertise keep_separate: {elicit_json}"
         );
     }
 }

@@ -43,7 +43,10 @@ pub use cache::{
     update_communities_incremental,
 };
 pub use cochange::{CochangeConfig, CochangeEdge, compute_cochange_edges};
-pub use dedup::{MINHASH_SLOTS, MinHashDedupIndex, MinHashSignature, NearDupMatch};
+pub use dedup::{
+    DEFAULT_MIN_DUPLICATE_JACCARD, DUPLICATES_SCHEMA_VERSION, DuplicateAuditReport, DuplicatePair,
+    MAX_DUPLICATE_PAIRS_LIMIT, MINHASH_SLOTS, MinHashDedupIndex, MinHashSignature, NearDupMatch,
+};
 pub use doctor::{
     AnchorDriftFinding, BrokenLinkCause, BrokenLinkFinding, CheckCategory, CheckStatus,
     DOCTOR_SCHEMA_VERSION, DoctorCheck, DoctorFinding, DoctorReport, DoctorSummary,
@@ -672,10 +675,20 @@ pub fn detect_structural_gaps<'a>(
     )
 }
 
+/// Shared `R12` helper classifying Negative Memory decisions that suppress resurfacing until
+/// an endpoint note edit changes the recorded `evidence_fingerprint`.
+#[must_use]
+pub(crate) fn is_suppressive_decision(dec: &str) -> bool {
+    let trimmed = dec.trim();
+    trimmed.eq_ignore_ascii_case("dismiss")
+        || trimmed.eq_ignore_ascii_case("defer")
+        || trimmed.eq_ignore_ascii_case("keep_separate")
+}
+
 /// Dual-Layer Discrepancy with content-bound `evidence_fingerprint` and `R12`/`AE12` reopening:
-/// if a previously `dismiss`ed or `defer`red question carries a recorded `evidence_fingerprint`
-/// that no longer matches the current `(from, to)` content revisions, it is surfaced with
-/// `reopened = true` and `prior_decision = Some(...)` instead of staying suppressed.
+/// if a previously `dismiss`ed, `defer`red, or `keep_separate` question carries a recorded
+/// `evidence_fingerprint` that no longer matches the current `(from, to)` content revisions, it
+/// is surfaced with `reopened = true` and `prior_decision = Some(...)` instead of staying suppressed.
 #[must_use]
 pub fn detect_structural_gaps_with_evidence<'a>(
     graph: &TypedLinkGraph,
@@ -909,7 +922,7 @@ pub fn detect_structural_gaps_with_evidence<'a>(
         let mut reopened = false;
         let mut prior_decision = None;
         if let Some((dec, recorded_fp)) = prior_decisions.get(&qid) {
-            let is_suppressive = matches!(dec.as_str(), "dismiss" | "defer");
+            let is_suppressive = is_suppressive_decision(dec);
             let norm_recorded = recorded_fp
                 .as_deref()
                 .map(|s| s.trim().to_ascii_lowercase());
@@ -1967,5 +1980,86 @@ mod tests {
             max_idx, bridge_idx,
             "sampled Brandes must identify the highest-betweenness bridge node"
         );
+    }
+
+    #[test]
+    fn t4_keep_separate_suppresses_and_reopens_structural_gaps_on_endpoint_edit() {
+        let a = loc("alpha.md");
+        let b = loc("beta.md");
+        let body_a = "Distributed consensus protocol deterministic leader election raft quorum state machine replication";
+        let body_b = "Distributed consensus protocol deterministic leader election raft quorum log replication";
+
+        let graph = TypedLinkGraph::build(vec![a.clone(), b.clone()], &[]);
+        let search = SearchIndex::build(vec![(a.clone(), body_a, ""), (b.clone(), body_b, "")]);
+        let docs = [(a.clone(), body_a), (b.clone(), body_b)];
+        let digests_v1 = BTreeMap::from([
+            (a.clone(), "sha-a-v1".to_owned()),
+            (b.clone(), "sha-b-v1".to_owned()),
+        ]);
+
+        let r1 = detect_structural_gaps_with_evidence(
+            &graph,
+            &search,
+            docs.iter().map(|(l, t)| (l, *t)),
+            &digests_v1,
+            &HashSet::new(),
+            &BTreeMap::new(),
+            10,
+        );
+        assert_eq!(r1.gaps.len(), 1);
+        let qid = r1.gaps[0].question_id.clone();
+        let fp1 = r1.gaps[0].evidence_fingerprint.clone();
+
+        // `keep_separate` with matching fingerprint suppresses gap.
+        let prior =
+            BTreeMap::from([(qid.clone(), ("keep_separate".to_owned(), Some(fp1.clone())))]);
+        let r2 = detect_structural_gaps_with_evidence(
+            &graph,
+            &search,
+            docs.iter().map(|(l, t)| (l, *t)),
+            &digests_v1,
+            &HashSet::new(),
+            &prior,
+            10,
+        );
+        assert!(
+            r2.gaps.is_empty(),
+            "keep_separate must suppress matching fp"
+        );
+        assert_eq!(r2.suppressed_by_negative_memory, 1);
+
+        // Legacy `keep_separate` with None fingerprint also suppresses.
+        let prior_legacy = BTreeMap::from([(qid.clone(), ("keep_separate".to_owned(), None))]);
+        let r2_legacy = detect_structural_gaps_with_evidence(
+            &graph,
+            &search,
+            docs.iter().map(|(l, t)| (l, *t)),
+            &digests_v1,
+            &HashSet::new(),
+            &prior_legacy,
+            10,
+        );
+        assert!(r2_legacy.gaps.is_empty());
+        assert_eq!(r2_legacy.suppressed_by_negative_memory, 1);
+
+        // Editing endpoint changes fingerprint -> reopens with prior_decision = Some("keep_separate").
+        let digests_v2 = BTreeMap::from([
+            (a.clone(), "sha-a-v2".to_owned()),
+            (b.clone(), "sha-b-v1".to_owned()),
+        ]);
+        let r3 = detect_structural_gaps_with_evidence(
+            &graph,
+            &search,
+            docs.iter().map(|(l, t)| (l, *t)),
+            &digests_v2,
+            &HashSet::new(),
+            &prior,
+            10,
+        );
+        assert_eq!(r3.gaps.len(), 1);
+        assert_eq!(r3.reopened_questions, 1);
+        assert!(r3.gaps[0].reopened);
+        assert_eq!(r3.gaps[0].prior_decision.as_deref(), Some("keep_separate"));
+        assert_ne!(r3.gaps[0].evidence_fingerprint, fp1);
     }
 }

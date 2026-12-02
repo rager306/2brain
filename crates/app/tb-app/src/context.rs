@@ -56,6 +56,8 @@ impl ContextStrategy {
     }
 }
 
+type RationaleProjection = (Vec<Value>, Vec<String>, Assessment<usize>);
+
 /// Parameters for [`App::context_with_options`].
 #[derive(Clone, Debug)]
 pub struct ContextOptions<'a> {
@@ -67,6 +69,7 @@ pub struct ContextOptions<'a> {
     pub if_none_match: Option<&'a str>,
     pub strategy: ContextStrategy,
     pub criterion: Option<&'a CriterionSpec>,
+    pub as_of: Option<&'a str>,
 }
 
 struct SelectedCandidate {
@@ -106,23 +109,37 @@ impl<W: WorkspaceStore> App<W> {
             if_none_match: None,
             strategy: ContextStrategy::V2,
             criterion: None,
+            as_of: None,
         })
     }
 
     /// `tb_context` with full v2 controls (`max_tokens`, `if_none_match` ETag delta, `strategy`,
-    /// and optional caller-supplied `criterion`).
+    /// optional caller-supplied `criterion`, and optional `as_of` ISO-8601 date for `R14`).
     pub fn context_with_options(&self, opts: ContextOptions<'_>) -> Result<Value, AppError> {
+        let started = std::time::Instant::now();
         // Fail closed on invalid caller-supplied criterion BEFORE touching snapshots or disk (U4/R7).
         if let Some(spec) = opts.criterion {
             spec.validate().map_err(AppError::InvalidArguments)?;
         }
-        match self.assemble_context_once(&opts) {
+        // Fail closed on malformed `as_of` date BEFORE touching snapshots or disk (R14 / Rule #34).
+        let validated_as_of = match opts.as_of {
+            None => None,
+            Some(raw) => match tb_cognition::parse_iso_date_prefix(raw) {
+                Some(valid) => Some(valid),
+                None => {
+                    return Err(AppError::InvalidArguments(format!(
+                        "invalid 'as_of' date '{raw}': expected ISO-8601 YYYY-MM-DD"
+                    )));
+                }
+            },
+        };
+        match self.assemble_context_once(&opts, validated_as_of, started) {
             Ok(v) => Ok(v),
             Err(AppError::SnapshotStale) => {
                 let next_gen = self.generation().next();
                 if let Some(fresh) = self.store.reload_snapshot(next_gen)? {
                     self.swap_snapshot(fresh);
-                    self.assemble_context_once(&opts)
+                    self.assemble_context_once(&opts, validated_as_of, started)
                 } else {
                     Err(AppError::SnapshotStale)
                 }
@@ -213,11 +230,17 @@ impl<W: WorkspaceStore> App<W> {
         computed
     }
 
-    fn assemble_context_once(&self, opts: &ContextOptions<'_>) -> Result<Value, AppError> {
+    fn assemble_context_once(
+        &self,
+        opts: &ContextOptions<'_>,
+        validated_as_of: Option<&str>,
+        started: std::time::Instant,
+    ) -> Result<Value, AppError> {
         let snap = self.snapshot();
         let gen_before = snap.generation;
         let query = opts.query;
         let repo = opts.repo;
+        let as_of_days = validated_as_of.and_then(tb_search::parse_iso_date_exact);
         let max_notes = opts.max_notes.clamp(1, 20);
         let max_chars = opts.max_chars_per_note.clamp(100, 4000);
         let max_tokens_clamped = opts.max_tokens.map(|t| t.clamp(128, 32_000));
@@ -238,10 +261,40 @@ impl<W: WorkspaceStore> App<W> {
             }
         }
 
+        // Issue #7 D03/D04/R14 + Rule #18 / Rule #30 / Rule #34: scope claim extraction strictly
+        // to authorized `repo` and identify retrospective `NotYetKnown` claims (`observed_at > as_of`)
+        // BEFORE candidate selection so future claims cannot leak into lexical hits, PPR bridges,
+        // `related_neighbors`, Pass 1 claim companions, or `supersession_summaries`, while still
+        // preserving `relevant_claims` for `run_contradictions` `temporal_summary`.
+        let scoped_claims: Vec<ClaimRecord> = extract_claims_scoped(&snap, repo);
+        let not_yet_known_locs: BTreeSet<Locator> = match validated_as_of {
+            Some(as_of) => scoped_claims
+                .iter()
+                .filter(|c| {
+                    c.observed_at
+                        .as_deref()
+                        .and_then(tb_cognition::parse_iso_date_prefix)
+                        .is_some_and(|obs| obs > as_of)
+                })
+                .map(|c| c.locator.clone())
+                .collect(),
+            None => BTreeSet::new(),
+        };
+
         let (selected, truncated_by_limit, ratio12, low_confidence, ppr_info, feedback_rev) =
             match opts.strategy {
                 ContextStrategy::Baseline => {
-                    let all_hits = snap.search.query(query, false, None, repo, max_notes + 1);
+                    let fetch_limit = if not_yet_known_locs.is_empty() {
+                        max_notes + 1
+                    } else {
+                        (max_notes + not_yet_known_locs.len() + 1).min(snap.files.len().max(1))
+                    };
+                    let all_hits: Vec<SearchHit> = snap
+                        .search
+                        .query_with_options(query, false, None, repo, as_of_days, true, fetch_limit)
+                        .into_iter()
+                        .filter(|h| !not_yet_known_locs.contains(&h.locator))
+                        .collect();
                     let trunc = all_hits.len() > max_notes;
                     let (r12, low_conf) = compute_confidence(&all_hits);
                     let picks: Vec<SelectedCandidate> = all_hits
@@ -272,12 +325,26 @@ impl<W: WorkspaceStore> App<W> {
                         0u64,
                     )
                 }
-                ContextStrategy::V2 => {
-                    self.select_context_v2(&snap, query, repo, max_notes, profile, false)
-                }
-                ContextStrategy::V2Cochange => {
-                    self.select_context_v2(&snap, query, repo, max_notes, profile, true)
-                }
+                ContextStrategy::V2 => self.select_context_v2(
+                    &snap,
+                    query,
+                    repo,
+                    as_of_days,
+                    &not_yet_known_locs,
+                    max_notes,
+                    profile,
+                    false,
+                ),
+                ContextStrategy::V2Cochange => self.select_context_v2(
+                    &snap,
+                    query,
+                    repo,
+                    as_of_days,
+                    &not_yet_known_locs,
+                    max_notes,
+                    profile,
+                    true,
+                ),
             };
 
         let mut any_note_truncated = truncated_by_limit;
@@ -346,7 +413,11 @@ impl<W: WorkspaceStore> App<W> {
                     for loc in sub
                         .nodes
                         .into_iter()
-                        .filter(|loc| loc != &cand.locator && repo.is_none_or(|r| loc.repo == r))
+                        .filter(|loc| {
+                            loc != &cand.locator
+                                && repo.is_none_or(|r| loc.repo == r)
+                                && !not_yet_known_locs.contains(loc)
+                        })
                         .take(6)
                     {
                         neighbor_set.insert(loc);
@@ -381,15 +452,17 @@ impl<W: WorkspaceStore> App<W> {
             }
         }
 
-        // Issue #7 D03/D04/R14 + Rule #18 / Rule #30: scope claim extraction strictly to
-        // authorized `repo` BEFORE resolving `conflicts_with`/`supersedes` and `is_claim_relevant`.
-        let scoped_claims: Vec<ClaimRecord> = extract_claims_scoped(&snap, repo);
-
         // Pass 1: discover claim keys and both ends of conflict/supersession relations touching
-        // selected fragments (plus opposite-polarity peers sharing a claim_key).
+        // selected fragments (plus opposite-polarity peers sharing a claim_key), excluding
+        // `NotYetKnown` claims relative to `as_of` from companion hydration while recording
+        // outgoing targets into `audit_referenced_targets` for Pass 2 `run_contradictions` (B3).
         let mut selected_claim_keys: HashSet<String> = HashSet::new();
         let mut companion_candidates: BTreeSet<Locator> = BTreeSet::new();
+        let mut audit_referenced_targets: BTreeSet<Locator> = BTreeSet::new();
         for claim in &scoped_claims {
+            if not_yet_known_locs.contains(&claim.locator) {
+                continue;
+            }
             let touches_selected = selected_locators.contains(&claim.locator)
                 || claim
                     .conflicts_with
@@ -407,19 +480,29 @@ impl<W: WorkspaceStore> App<W> {
                     companion_candidates.insert(claim.locator.clone());
                 }
                 for c in &claim.conflicts_with {
-                    if !selected_locators.contains(c) {
+                    audit_referenced_targets.insert(c.clone());
+                    if !selected_locators.contains(c) && !not_yet_known_locs.contains(c) {
                         companion_candidates.insert(c.clone());
                     }
                 }
                 for s in &claim.supersedes {
-                    if !selected_locators.contains(s) {
+                    audit_referenced_targets.insert(s.clone());
+                    if !selected_locators.contains(s) && !not_yet_known_locs.contains(s) {
                         companion_candidates.insert(s.clone());
+                    }
+                }
+                for amb in &claim.ambiguous_references {
+                    for cand in &amb.candidates {
+                        audit_referenced_targets.insert(cand.clone());
                     }
                 }
             }
         }
         if !selected_claim_keys.is_empty() {
             for claim in &scoped_claims {
+                if not_yet_known_locs.contains(&claim.locator) {
+                    continue;
+                }
                 if claim
                     .claim_key
                     .as_deref()
@@ -519,19 +602,25 @@ impl<W: WorkspaceStore> App<W> {
         }
 
         // Pass 2: assemble complete relevant claims from BOTH ends of resolved relations and
-        // matching claim_keys before running contradiction audit.
+        // matching claim_keys (including retrospective `NotYetKnown` claims touching selected
+        // locators) before running contradiction audit so `temporal_summary.not_yet_known` is exact.
         let relevant_claims: Vec<ClaimRecord> = scoped_claims
             .into_iter()
             .filter(|c| {
                 selected_locators.contains(&c.locator)
                     || companion_candidates.contains(&c.locator)
+                    || audit_referenced_targets.contains(&c.locator)
                     || c.claim_key
                         .as_deref()
                         .is_some_and(|k| selected_claim_keys.contains(k))
+                    || c.conflicts_with
+                        .iter()
+                        .any(|x| selected_locators.contains(x))
+                    || c.supersedes.iter().any(|x| selected_locators.contains(x))
             })
             .collect();
 
-        let contradiction_report = run_contradictions(&relevant_claims, None, 25);
+        let contradiction_report = run_contradictions(&relevant_claims, validated_as_of, 25);
         let conflict_summaries: Vec<String> = contradiction_report
             .conflicts
             .iter()
@@ -539,18 +628,32 @@ impl<W: WorkspaceStore> App<W> {
             .collect();
         let supersession_summaries: Vec<String> = relevant_claims
             .iter()
-            .filter(|c| !c.supersedes.is_empty())
-            .map(|c| {
-                let targets: Vec<&str> = c.supersedes.iter().map(|l| l.path.as_str()).collect();
-                format!("{} supersedes [{}]", c.locator.path, targets.join(", "))
+            .filter(|c| !not_yet_known_locs.contains(&c.locator))
+            .filter_map(|c| {
+                let targets: Vec<&str> = c
+                    .supersedes
+                    .iter()
+                    .filter(|l| !not_yet_known_locs.contains(*l))
+                    .map(|l| l.path.as_str())
+                    .collect();
+                if targets.is_empty() {
+                    None
+                } else {
+                    Some(format!(
+                        "{} supersedes [{}]",
+                        c.locator.path,
+                        targets.join(", ")
+                    ))
+                }
             })
             .collect();
 
         // Rationale Projection: surface concise same-repo linked `error-fix`/`decision`/`adr`
         // notes (live-disk SHA-256 verified, Rule #2) plus (when unrestricted) persisted
-        // `review-decisions.jsonl` rationales (fail-closed on corrupt JSONL, Rule #13).
-        let (rationale_hints, rationale_etag_keys) =
-            self.project_rationale_hints(&snap, &selected_locators, repo)?;
+        // `review-decisions.jsonl` rationales (AE8 typed `why.rationale_decisions` on corrupt
+        // JSONL without coercing to `[]` or aborting primary context retrieval).
+        let (rationale_hints, rationale_etag_keys, rationale_decisions_assessment) =
+            self.project_rationale_hints(&snap, &selected_locators, repo, &not_yet_known_locs)?;
 
         let estimated_tokens = used_utf8_bytes.div_ceil(4);
         let criterion_sha256 = opts.criterion.map(CriterionSpec::canonical_sha256);
@@ -564,6 +667,7 @@ impl<W: WorkspaceStore> App<W> {
             max_chars,
             max_tokens_clamped,
             criterion_sha256.as_deref(),
+            validated_as_of,
             &etag_frags,
             &conflict_summaries,
             &supersession_summaries,
@@ -576,6 +680,9 @@ impl<W: WorkspaceStore> App<W> {
             return Err(AppError::SnapshotStale);
         }
 
+        // R9: measure elapsed wall time AFTER ETag computation and release fence (never in ETag).
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+
         if opts
             .if_none_match
             .is_some_and(|want| want.trim() == etag.as_str())
@@ -587,6 +694,7 @@ impl<W: WorkspaceStore> App<W> {
             return Ok(json!({
                 "context": {
                     "query": query,
+                    "as_of": validated_as_of,
                     "generation": gen_before.0,
                     "etag": etag,
                     "not_modified": true,
@@ -595,6 +703,9 @@ impl<W: WorkspaceStore> App<W> {
                     "alpha": profile.alpha,
                     "low_confidence": low_confidence,
                     "ratio12": ratio12,
+                    "cost": {
+                        "elapsed_ms": elapsed_ms,
+                    },
                     "budget": {
                         "max_notes": max_notes,
                         "used_notes": 0,
@@ -742,6 +853,7 @@ impl<W: WorkspaceStore> App<W> {
         Ok(json!({
             "context": {
                 "query": query,
+                "as_of": validated_as_of,
                 "generation": gen_before.0,
                 "etag": etag,
                 "not_modified": false,
@@ -750,6 +862,9 @@ impl<W: WorkspaceStore> App<W> {
                 "alpha": profile.alpha,
                 "low_confidence": low_confidence,
                 "ratio12": ratio12,
+                "cost": {
+                    "elapsed_ms": elapsed_ms,
+                },
                 "ppr": {
                     "used": ppr_info.used,
                     "tau_iqr": ppr_info.tau_iqr,
@@ -777,6 +892,7 @@ impl<W: WorkspaceStore> App<W> {
                     "full_task": "unavailable",
                 },
                 "criterion": criterion_payload,
+                "temporal_summary": contradiction_report.temporal_summary,
                 "fragments": fragments,
                 "related_neighbors": neighbor_set.into_iter().take(10).collect::<Vec<_>>(),
                 "rationale_hints": rationale_hints,
@@ -785,6 +901,7 @@ impl<W: WorkspaceStore> App<W> {
                     "missingness": missingness_assessment,
                     "conflicts": conflicts_assessment,
                     "supersession": supersession_assessment,
+                    "rationale_decisions": rationale_decisions_assessment,
                 },
                 "retention": { "retained": false },
             }
@@ -796,9 +913,10 @@ impl<W: WorkspaceStore> App<W> {
         snap: &VaultSnapshot,
         selected: &BTreeSet<Locator>,
         repo: Option<&str>,
-    ) -> Result<(Vec<Value>, Vec<String>), AppError> {
+        not_yet_known_locs: &BTreeSet<Locator>,
+    ) -> Result<RationaleProjection, AppError> {
         if selected.is_empty() {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok((Vec::new(), Vec::new(), Assessment::Unassessed));
         }
         let mut hints: Vec<Value> = Vec::new();
         let mut etag_keys: Vec<String> = Vec::new();
@@ -822,6 +940,7 @@ impl<W: WorkspaceStore> App<W> {
                 if let Some(loc) = snap.graph.locator(v)
                     && loc != sel
                     && !selected.contains(loc)
+                    && !not_yet_known_locs.contains(loc)
                     && repo.is_none_or(|r| loc.repo == r)
                 {
                     scoped_neighbors.insert(loc.clone());
@@ -894,61 +1013,104 @@ impl<W: WorkspaceStore> App<W> {
         }
 
         // 2. When unrestricted (Rule #18), also project persisted `review-decisions.jsonl`
-        //    rationales mentioning any selected note path or stem (fail closed on corrupt JSONL, Rule #13).
-        if repo.is_none() && hints.len() < 5 {
-            let all_decisions = self.store.load_review_decisions()?;
-            if !all_decisions.is_empty() {
-                let mut latest: BTreeMap<(String, String), crate::ReviewDecision> = BTreeMap::new();
-                for d in all_decisions {
-                    latest.insert((d.target_kind.clone(), d.id.clone()), d);
-                }
-                let needles: Vec<String> = selected
-                    .iter()
-                    .flat_map(|loc| {
-                        let mut out = vec![loc.path.to_ascii_lowercase()];
-                        let stem = file_stem(&loc.path).to_ascii_lowercase();
-                        if stem.chars().count() >= 4 {
-                            out.push(stem);
+        //    rationales mentioning any selected note path or stem. Under `AE8`, corrupt or
+        //    unreadable `review-decisions.jsonl` degrades `why.rationale_decisions` to
+        //    `Assessment::Unavailable` (never silently coerced to `AssessedEmpty`, and hashing
+        //    the error digest into ETag so corruption and repair always bust cache), while
+        //    keeping `parse_review_decisions_strict` fail-closed everywhere else (Rule #13).
+        let rationale_decisions_assessment = if repo.is_some() {
+            Assessment::Unassessed
+        } else {
+            match self.store.load_review_decisions() {
+                Ok(all_decisions) => {
+                    if all_decisions.is_empty() {
+                        Assessment::AssessedEmpty
+                    } else {
+                        let mut latest: BTreeMap<(String, String), crate::ReviewDecision> =
+                            BTreeMap::new();
+                        for d in all_decisions {
+                            latest.insert((d.target_kind.clone(), d.id.clone()), d);
                         }
-                        out
-                    })
-                    .collect();
-                for d in latest.into_values() {
-                    if hints.len() >= 5 {
-                        break;
+                        let needles: Vec<String> = selected
+                            .iter()
+                            .flat_map(|loc| {
+                                let mut out = vec![loc.path.to_ascii_lowercase()];
+                                let stem = file_stem(&loc.path).to_ascii_lowercase();
+                                if stem.chars().count() >= 4 {
+                                    out.push(stem);
+                                }
+                                out
+                            })
+                            .collect();
+                        let mut added = 0usize;
+                        let mut omitted_more = false;
+                        for d in latest.into_values() {
+                            if d.rationale.trim().is_empty() {
+                                continue;
+                            }
+                            let hay = format!("{} {}", d.id, d.rationale).to_ascii_lowercase();
+                            if !needles.iter().any(|n| hay.contains(n.as_str())) {
+                                continue;
+                            }
+                            if hints.len() >= 5 {
+                                omitted_more = true;
+                                break;
+                            }
+                            let summary: String = d.rationale.chars().take(160).collect();
+                            let rationale_digest =
+                                RevisionDigest::of_bytes(d.rationale.as_bytes()).to_hex();
+                            etag_keys.push(format!(
+                                "decision:{}:{}:{}:{}:{}",
+                                d.target_kind, d.id, d.decision, d.decided_at, rationale_digest
+                            ));
+                            hints.push(json!({
+                                "source": "review_decision",
+                                "kind": d.target_kind,
+                                "id": d.id,
+                                "decision": d.decision,
+                                "summary": summary,
+                            }));
+                            added += 1;
+                        }
+                        if omitted_more {
+                            etag_keys.push("decision_truncated".to_owned());
+                            Assessment::Incomplete {
+                                partial: added,
+                                reason: "matching review decisions exceeded rationale hint cap (5)"
+                                    .to_owned(),
+                            }
+                        } else if added > 0 {
+                            Assessment::Available { items: added }
+                        } else {
+                            Assessment::AssessedEmpty
+                        }
                     }
-                    if d.rationale.trim().is_empty() {
-                        continue;
-                    }
-                    let hay = format!("{} {}", d.id, d.rationale).to_ascii_lowercase();
-                    if needles.iter().any(|n| hay.contains(n.as_str())) {
-                        let summary: String = d.rationale.chars().take(160).collect();
-                        let rationale_digest =
-                            RevisionDigest::of_bytes(d.rationale.as_bytes()).to_hex();
-                        etag_keys.push(format!(
-                            "decision:{}:{}:{}:{}:{}",
-                            d.target_kind, d.id, d.decision, d.decided_at, rationale_digest
-                        ));
-                        hints.push(json!({
-                            "source": "review_decision",
-                            "kind": d.target_kind,
-                            "id": d.id,
-                            "decision": d.decision,
-                            "summary": summary,
-                        }));
+                }
+                Err(err) => {
+                    let err_s = err.to_string();
+                    let err_digest = RevisionDigest::of_bytes(err_s.as_bytes()).to_hex();
+                    etag_keys.push(format!("decision_error:{err_digest}"));
+                    Assessment::Unavailable {
+                        reason: format!("review-decisions.jsonl unreadable or malformed: {err_s}"),
                     }
                 }
             }
-        }
+        };
 
-        Ok((hints, etag_keys))
+        Ok((hints, etag_keys, rationale_decisions_assessment))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "context v2 selection passes scoped search/date/budget/channel parameters explicitly"
+    )]
     fn select_context_v2(
         &self,
         snap: &VaultSnapshot,
         query: &str,
         repo: Option<&str>,
+        as_of_days: Option<i64>,
+        not_yet_known_locs: &BTreeSet<Locator>,
         max_notes: usize,
         profile: tb_search::QueryChannelProfile,
         use_cochange: bool,
@@ -961,7 +1123,20 @@ impl<W: WorkspaceStore> App<W> {
         u64,
     ) {
         let pool_limit = (max_notes.saturating_mul(4)).clamp(16, 48);
-        let lexical_hits = snap.search.query(query, false, None, repo, pool_limit);
+        let lex_fetch_limit = if not_yet_known_locs.is_empty() {
+            pool_limit
+        } else {
+            pool_limit
+                .saturating_add(not_yet_known_locs.len())
+                .min(snap.files.len().max(1))
+        };
+        let lexical_hits: Vec<SearchHit> = snap
+            .search
+            .query_with_options(query, false, None, repo, as_of_days, true, lex_fetch_limit)
+            .into_iter()
+            .filter(|h| !not_yet_known_locs.contains(&h.locator))
+            .take(pool_limit)
+            .collect();
         let (ratio12, low_confidence) = compute_confidence(&lexical_hits);
 
         let fb_snapshot = self.feedback.lock().ok().and_then(|fb| {
@@ -980,7 +1155,7 @@ impl<W: WorkspaceStore> App<W> {
                 fb.force_inject_candidates(query, repo, tb_search::MAX_FORCE_INJECT)
                     .into_iter()
                     .map(|(loc, _)| loc)
-                    .filter(|loc| snap.files.contains_key(loc))
+                    .filter(|loc| snap.files.contains_key(loc) && !not_yet_known_locs.contains(loc))
                     .collect()
             })
             .unwrap_or_default();
@@ -1041,11 +1216,38 @@ impl<W: WorkspaceStore> App<W> {
                 tolerance: 1e-5,
                 max_iterations: 40,
                 deduplicate_origins: true,
-                top_k: pool_limit,
+                top_k: pool_limit.saturating_add(not_yet_known_locs.len()),
             };
             let cochange_arc = if use_cochange {
-                let edges = self.cochange_edges_cached(snap, repo);
-                cochange_edges_used = edges
+                Some(self.cochange_edges_cached(snap, repo))
+            } else {
+                None
+            };
+            let cochange_filtered: Option<Vec<CochangeEdge>> = match cochange_arc.as_deref() {
+                Some(edges) if !not_yet_known_locs.is_empty() => Some(
+                    edges
+                        .iter()
+                        .filter(|e| {
+                            !not_yet_known_locs.contains(&e.a) && !not_yet_known_locs.contains(&e.b)
+                        })
+                        .cloned()
+                        .collect(),
+                ),
+                _ => None,
+            };
+            let (cochange_slice, cochange_scale) =
+                match (&cochange_filtered, cochange_arc.as_deref()) {
+                    (Some(filtered), _) => (
+                        filtered.as_slice(),
+                        CochangeConfig::default().provenance_scale,
+                    ),
+                    (None, Some(edges)) => {
+                        (edges.as_slice(), CochangeConfig::default().provenance_scale)
+                    }
+                    (None, None) => (&[][..], 0.0),
+                };
+            if use_cochange {
+                cochange_edges_used = cochange_slice
                     .iter()
                     .filter(|e| {
                         repo.is_none_or(|r| e.a.repo == r && e.b.repo == r)
@@ -1053,14 +1255,7 @@ impl<W: WorkspaceStore> App<W> {
                             && snap.graph.node_id(&e.b).is_some()
                     })
                     .count();
-                Some(edges)
-            } else {
-                None
-            };
-            let (cochange_slice, cochange_scale) = match cochange_arc.as_deref() {
-                Some(edges) => (edges.as_slice(), CochangeConfig::default().provenance_scale),
-                None => (&[][..], 0.0),
-            };
+            }
             // Wave 14B: Merkle-keyed PPR Walk Cache with LazyCull across unrelated Generations.
             let merkle_key = tb_cognition::compute_ppr_merkle_key(
                 &snap.graph,
@@ -1102,15 +1297,27 @@ impl<W: WorkspaceStore> App<W> {
                 ppr_used = true;
                 ppr_tau = Some(tau);
                 ppr_iters = report.iterations_run;
-                let max_ppr = report
+                // B2: compute `max_ppr` strictly over repo-allowed, non-`NotYetKnown` entries
+                // so high-scoring future nodes cannot shrink or evict valid known bridges.
+                let allowed_ranked: Vec<(Locator, f64)> = report
                     .ranked
+                    .into_iter()
+                    .filter(|r| {
+                        repo.is_none_or(|allowed| r.locator.repo == allowed)
+                            && !not_yet_known_locs.contains(&r.locator)
+                            && r.score.is_finite()
+                    })
+                    .take(pool_limit)
+                    .map(|r| (r.locator, r.score))
+                    .collect();
+                let max_ppr = allowed_ranked
                     .iter()
-                    .map(|r| if r.score.is_finite() { r.score } else { 0.0 })
+                    .map(|(_, s)| *s)
                     .fold(0.0f64, f64::max)
                     .max(1e-12);
-                for entry in report.ranked {
-                    if repo.is_none_or(|r| entry.locator.repo == r) && entry.score > 1e-6 {
-                        ppr_scores.insert(entry.locator, (entry.score / max_ppr).clamp(0.0, 1.0));
+                for (locator, score) in allowed_ranked {
+                    if score > 1e-6 {
+                        ppr_scores.insert(locator, (score / max_ppr).clamp(0.0, 1.0));
                     }
                 }
             }
@@ -1369,6 +1576,7 @@ fn compute_context_etag(
     max_chars: usize,
     max_tokens: Option<usize>,
     criterion_sha256: Option<&str>,
+    as_of: Option<&str>,
     frags: &[(String, String, String, &str, &str)],
     conflicts: &[String],
     supersessions: &[String],
@@ -1404,6 +1612,13 @@ fn compute_context_etag(
         Some(sha) => {
             buf.push(1);
             push_lp(&mut buf, sha);
+        }
+        None => buf.push(0),
+    }
+    match as_of {
+        Some(d) => {
+            buf.push(1);
+            push_lp(&mut buf, d);
         }
         None => buf.push(0),
     }
@@ -1446,6 +1661,9 @@ mod tests {
 
     struct MemStore {
         files: Mutex<BTreeMap<Locator, Vec<u8>>>,
+        decisions: Mutex<Result<Vec<crate::ReviewDecision>, String>>,
+        commits: Mutex<Vec<Vec<Locator>>>,
+        read_calls: Mutex<usize>,
     }
 
     impl MemStore {
@@ -1456,6 +1674,9 @@ mod tests {
                 .collect();
             Self {
                 files: Mutex::new(map),
+                decisions: Mutex::new(Ok(Vec::new())),
+                commits: Mutex::new(Vec::new()),
+                read_calls: Mutex::new(0),
             }
         }
 
@@ -1536,6 +1757,7 @@ mod tests {
 
     impl WorkspaceStore for MemStore {
         fn read_exact(&self, locator: &Locator) -> Result<(Vec<u8>, EvidenceReceipt), StoreError> {
+            *self.read_calls.lock().unwrap() += 1;
             let guard = self.files.lock().unwrap();
             let bytes = guard
                 .get(locator)
@@ -1564,6 +1786,35 @@ mod tests {
             next_generation: Generation,
         ) -> Result<Option<VaultSnapshot>, StoreError> {
             Ok(Some(self.build_snapshot(next_generation)))
+        }
+
+        fn load_review_decisions(&self) -> Result<Vec<crate::ReviewDecision>, StoreError> {
+            match self.decisions.lock().unwrap().as_ref() {
+                Ok(v) => Ok(v.clone()),
+                Err(msg) => Err(StoreError::Io(msg.clone())),
+            }
+        }
+
+        fn record_review_decision(
+            &self,
+            decision: crate::ReviewDecision,
+        ) -> Result<crate::ReviewDecision, StoreError> {
+            let mut guard = self.decisions.lock().unwrap();
+            match guard.as_mut() {
+                Ok(v) => {
+                    v.push(decision.clone());
+                    Ok(decision)
+                }
+                Err(msg) => Err(StoreError::Io(msg.clone())),
+            }
+        }
+
+        fn load_cochange_commits(
+            &self,
+            _repo: Option<&str>,
+            _max_commits: usize,
+        ) -> Result<Vec<Vec<Locator>>, StoreError> {
+            Ok(self.commits.lock().unwrap().clone())
         }
     }
 
@@ -1623,6 +1874,7 @@ mod tests {
                 if_none_match: None,
                 strategy: ContextStrategy::Baseline,
                 criterion: None,
+                as_of: None,
             })
             .unwrap();
         let base_paths: Vec<&str> = base["context"]["fragments"]
@@ -1648,6 +1900,7 @@ mod tests {
                 if_none_match: None,
                 strategy: ContextStrategy::V2,
                 criterion: None,
+                as_of: None,
             })
             .unwrap();
         let frags = v2["context"]["fragments"].as_array().unwrap();
@@ -1688,6 +1941,7 @@ mod tests {
                 if_none_match: Some(&etag),
                 strategy: ContextStrategy::V2,
                 criterion: None,
+                as_of: None,
             })
             .unwrap();
         assert_eq!(delta["context"]["not_modified"], json!(true));
@@ -1709,6 +1963,7 @@ mod tests {
                 if_none_match: Some(&etag),
                 strategy: ContextStrategy::V2,
                 criterion: None,
+                as_of: None,
             })
             .unwrap();
         assert_eq!(refreshed["context"]["not_modified"], json!(false));
@@ -1777,6 +2032,7 @@ mod tests {
                 if_none_match: None,
                 strategy: ContextStrategy::V2,
                 criterion: None,
+                as_of: None,
             })
             .unwrap();
         let c_frags = claim_ctx["context"]["fragments"].as_array().unwrap();
@@ -1799,6 +2055,7 @@ mod tests {
                 if_none_match: None,
                 strategy: ContextStrategy::V2,
                 criterion: None,
+                as_of: None,
             })
             .unwrap();
         assert_eq!(
@@ -1830,6 +2087,7 @@ mod tests {
                 if_none_match: Some(&etag_before_fb),
                 strategy: ContextStrategy::V2,
                 criterion: None,
+                as_of: None,
             })
             .unwrap();
         assert_eq!(after_fb["context"]["not_modified"], json!(false));
@@ -1891,6 +2149,7 @@ mod tests {
                 if_none_match: None,
                 strategy: ContextStrategy::V2,
                 criterion: Some(&spec),
+                as_of: None,
             })
             .unwrap();
         assert_eq!(
@@ -1919,8 +2178,521 @@ mod tests {
                     if_none_match: None,
                     strategy: ContextStrategy::V2,
                     criterion: Some(&bad_spec),
+                    as_of: None,
                 })
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn t1_context_as_of_isolates_not_yet_known_companions_canonicalizes_etag_and_fails_closed() {
+        let loc_v1 = Locator::new("vault", "policy-v1.md").unwrap();
+        let loc_v2 = Locator::new("vault", "policy-v2.md").unwrap();
+        let loc_secret = Locator::new("secret", "policy-secret.md").unwrap();
+
+        let store = MemStore::new(vec![
+            (
+                loc_v1.clone(),
+                "---\ntype: claim\nclaim_key: auth-timeout\npolarity: assert\nobserved_at: \"2026-01-10\"\ndescription: \"Legacy authentication timeout rule\"\n---\n# Policy v1\nLegacy authentication timeout rule sets 30s default.\n".to_owned(),
+            ),
+            (
+                loc_v2.clone(),
+                "---\ntype: claim\nclaim_key: auth-timeout\npolarity: negate\nobserved_at: \"2026-06-01\"\nsupersedes: \"[[policy-v1]]\"\nconflicts_with: \"[[policy-v1]]\"\ndescription: \"Future override discovered in June\"\n---\n# Policy v2\nRetrospective June override lowers timeout to 5s.\n".to_owned(),
+            ),
+            (
+                loc_secret.clone(),
+                "---\ntype: claim\nclaim_key: auth-timeout\npolarity: negate\nobserved_at: \"2026-01-15\"\nconflicts_with: \"[[policy-v1::vault]]\"\ndescription: \"Revoked secret claim\"\n---\n# Secret\nConfidential override.\n".to_owned(),
+            ),
+        ]);
+        let snap = store.build_snapshot(Generation(1));
+        let app = App::new(store, snap);
+
+        // 1. Malformed `as_of` fails closed BEFORE touching disk (`read_calls == 0`).
+        let bad = app.context_with_options(ContextOptions {
+            query: "legacy authentication timeout",
+            repo: Some("vault"),
+            max_notes: 5,
+            max_chars_per_note: 1200,
+            max_tokens: None,
+            if_none_match: None,
+            strategy: ContextStrategy::V2,
+            criterion: None,
+            as_of: Some("2026-03-01garbage"),
+        });
+        assert!(matches!(bad, Err(AppError::InvalidArguments(_))));
+        assert_eq!(
+            *app.store.read_calls.lock().unwrap(),
+            0,
+            "malformed as_of must fail closed before reading disk"
+        );
+
+        // 2. `as_of = 2026-03-01` excludes NotYetKnown `policy-v2.md` (observed 2026-06-01) from
+        //    Pass 1 companion fragments and `supersession_summaries`, while counting it in
+        //    `temporal_summary.not_yet_known` and isolating `secret` repo (Rule #18).
+        let early = app
+            .context_with_options(ContextOptions {
+                query: "legacy authentication timeout",
+                repo: Some("vault"),
+                max_notes: 5,
+                max_chars_per_note: 1200,
+                max_tokens: None,
+                if_none_match: None,
+                strategy: ContextStrategy::V2,
+                criterion: None,
+                as_of: Some("2026-03-01"),
+            })
+            .expect("as_of early");
+        assert_eq!(early["context"]["as_of"], json!("2026-03-01"));
+        let early_frags = early["context"]["fragments"].as_array().unwrap();
+        assert!(
+            early_frags.iter().all(|f| f["repo"] == "vault"),
+            "Rule #18: secret repo must never leak"
+        );
+        assert!(
+            early_frags.iter().any(|f| f["path"] == "policy-v1.md"),
+            "expected policy-v1.md in early fragments: {early_frags:?}"
+        );
+        assert!(
+            early_frags.iter().all(|f| f["path"] != "policy-v2.md"),
+            "NotYetKnown policy-v2.md must NOT be pulled as companion at as_of=2026-03-01: {early_frags:?}"
+        );
+        assert_eq!(
+            early["context"]["why"]["supersession"]["status"],
+            json!("assessed_empty"),
+            "NotYetKnown supersession must be excluded at as_of=2026-03-01"
+        );
+        assert_eq!(
+            early["context"]["temporal_summary"]["not_yet_known"],
+            json!(1),
+            "relevant_claims must remain intact for contradiction audit temporal_summary"
+        );
+
+        // 3. Canonical 10-byte ETag parity: `"2026-03-01"` == `"2026-03-01T12:00:00Z"`.
+        let early_etag = early["context"]["etag"].as_str().unwrap().to_owned();
+        let early_ts = app
+            .context_with_options(ContextOptions {
+                query: "legacy authentication timeout",
+                repo: Some("vault"),
+                max_notes: 5,
+                max_chars_per_note: 1200,
+                max_tokens: None,
+                if_none_match: Some(&early_etag),
+                strategy: ContextStrategy::V2,
+                criterion: None,
+                as_of: Some("2026-03-01T12:00:00Z"),
+            })
+            .expect("as_of timestamp delta");
+        assert_eq!(early_ts["context"]["not_modified"], json!(true));
+        assert_eq!(early_ts["context"]["as_of"], json!("2026-03-01"));
+        assert_eq!(early_ts["context"]["etag"], json!(early_etag));
+
+        // 4. Distinct `as_of = 2026-07-01` busts `if_none_match` and surfaces `policy-v2.md`
+        //    companion + supersession summary.
+        let late = app
+            .context_with_options(ContextOptions {
+                query: "legacy authentication timeout",
+                repo: Some("vault"),
+                max_notes: 5,
+                max_chars_per_note: 1200,
+                max_tokens: None,
+                if_none_match: Some(&early_etag),
+                strategy: ContextStrategy::V2,
+                criterion: None,
+                as_of: Some("2026-07-01"),
+            })
+            .expect("as_of late");
+        assert_eq!(late["context"]["not_modified"], json!(false));
+        assert_eq!(late["context"]["as_of"], json!("2026-07-01"));
+        assert_ne!(late["context"]["etag"], json!(early_etag));
+        assert!(
+            late["context"]["fragments"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["path"] == "policy-v2.md"),
+            "policy-v2.md must be hydrated once observed_at <= as_of"
+        );
+        assert_eq!(
+            late["context"]["why"]["supersession"]["status"],
+            json!("available")
+        );
+        assert_eq!(
+            late["context"]["temporal_summary"]["not_yet_known"],
+            json!(0)
+        );
+    }
+
+    #[test]
+    fn t2_context_emits_non_etag_cost_elapsed_ms_on_full_and_not_modified() {
+        let loc_a = Locator::new("vault", "latency-note.md").unwrap();
+        let store = MemStore::new(vec![(
+            loc_a,
+            "---\ntype: note\ndescription: \"Latency probe note\"\n---\nLatency measurement probe.\n"
+                .to_owned(),
+        )]);
+        let snap = store.build_snapshot(Generation(1));
+        let app = App::new(store, snap);
+
+        let r1 = app
+            .context_with_options(ContextOptions {
+                query: "latency probe",
+                repo: Some("vault"),
+                max_notes: 3,
+                max_chars_per_note: 1200,
+                max_tokens: None,
+                if_none_match: None,
+                strategy: ContextStrategy::V2,
+                criterion: None,
+                as_of: None,
+            })
+            .unwrap();
+        let ms1 = r1["context"]["cost"]["elapsed_ms"]
+            .as_f64()
+            .expect("full context must emit finite cost.elapsed_ms");
+        assert!(ms1.is_finite() && ms1 >= 0.0, "got {ms1}");
+        let etag1 = r1["context"]["etag"].as_str().unwrap().to_owned();
+
+        // Repeated call produces bit-identical ETag despite different elapsed_ms.
+        let r2 = app
+            .context_with_options(ContextOptions {
+                query: "latency probe",
+                repo: Some("vault"),
+                max_notes: 3,
+                max_chars_per_note: 1200,
+                max_tokens: None,
+                if_none_match: None,
+                strategy: ContextStrategy::V2,
+                criterion: None,
+                as_of: None,
+            })
+            .unwrap();
+        assert_eq!(r2["context"]["etag"], json!(etag1));
+        let ms2 = r2["context"]["cost"]["elapsed_ms"].as_f64().unwrap();
+        assert!(ms2.is_finite() && ms2 >= 0.0);
+
+        // `not_modified: true` delta also carries `cost.elapsed_ms`.
+        let delta = app
+            .context_with_options(ContextOptions {
+                query: "latency probe",
+                repo: Some("vault"),
+                max_notes: 3,
+                max_chars_per_note: 1200,
+                max_tokens: None,
+                if_none_match: Some(&etag1),
+                strategy: ContextStrategy::V2,
+                criterion: None,
+                as_of: None,
+            })
+            .unwrap();
+        assert_eq!(delta["context"]["not_modified"], json!(true));
+        let ms_delta = delta["context"]["cost"]["elapsed_ms"]
+            .as_f64()
+            .expect("not_modified context must emit finite cost.elapsed_ms");
+        assert!(ms_delta.is_finite() && ms_delta >= 0.0);
+    }
+
+    #[test]
+    fn t3_context_ae8_corrupt_review_decisions_degrades_why_without_aborting_or_coercing() {
+        let loc_core = Locator::new("vault", "lock-core.md").unwrap();
+        let loc_adr = Locator::new("vault", "decisions/lock-adr.md").unwrap();
+        let store = MemStore::new(vec![
+            (
+                loc_core.clone(),
+                "---\ntype: concept\ndescription: \"Core lock ordering\"\n---\nCore lock ordering protocol links [[lock-adr]].\n".to_owned(),
+            ),
+            (
+                loc_adr,
+                "---\ntype: adr\ndescription: \"ADR lock rationale\"\n---\nAlways acquire write.lock before git commit.\n".to_owned(),
+            ),
+        ]);
+        *store.decisions.lock().unwrap() =
+            Err("malformed JSON in review-decisions.jsonl line 2".into());
+        let snap = store.build_snapshot(Generation(1));
+        let app = App::new(store, snap);
+
+        // 1. Unrestricted `tb_context` succeeds with healthy fragments + note-based rationale hints,
+        //    and explicitly marks `why.rationale_decisions = unavailable` (never `assessed_empty`).
+        let degraded = app
+            .context_with_options(ContextOptions {
+                query: "core lock ordering",
+                repo: None,
+                max_notes: 1,
+                max_chars_per_note: 1200,
+                max_tokens: None,
+                if_none_match: None,
+                strategy: ContextStrategy::V2,
+                criterion: None,
+                as_of: None,
+            })
+            .expect("AE8: corrupt review-decisions.jsonl must degrade why, not abort context");
+        assert!(
+            degraded["context"]["fragments"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["path"] == "lock-core.md")
+        );
+        assert!(
+            degraded["context"]["rationale_hints"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|h| h["source"] == "note" && h["path"] == "decisions/lock-adr.md"),
+            "healthy note-based rationale hints must survive corrupt JSONL"
+        );
+        let rd = &degraded["context"]["why"]["rationale_decisions"];
+        assert_eq!(rd["status"], json!("unavailable"));
+        assert!(
+            rd["reason"]
+                .as_str()
+                .unwrap()
+                .contains("review-decisions.jsonl"),
+            "got {rd}"
+        );
+        let degraded_etag = degraded["context"]["etag"].as_str().unwrap().to_owned();
+
+        // 2. Repo-scoped `tb_context` sets `why.rationale_decisions = unassessed` (Rule #18).
+        let scoped = app
+            .context_with_options(ContextOptions {
+                query: "core lock ordering",
+                repo: Some("vault"),
+                max_notes: 3,
+                max_chars_per_note: 1200,
+                max_tokens: None,
+                if_none_match: None,
+                strategy: ContextStrategy::V2,
+                criterion: None,
+                as_of: None,
+            })
+            .expect("repo-scoped context");
+        assert_eq!(
+            scoped["context"]["why"]["rationale_decisions"]["status"],
+            json!("unassessed")
+        );
+
+        // 3. Rule #13 remains 100% fail-closed on `list_decisions`, `record_decision`, `detect_gaps`.
+        assert!(app.list_decisions(None).is_err());
+        assert!(
+            app.record_decision("q_test", "question", "dismiss", "bad", None)
+                .is_err()
+        );
+        assert!(app.detect_gaps(&HashSet::new(), 5).is_err());
+
+        // 4. Repairing `review-decisions.jsonl` busts ETag and transitions to `available`.
+        *app.store.decisions.lock().unwrap() = Ok(vec![crate::ReviewDecision {
+            id: "c_lock_core".into(),
+            target_kind: "conflict".into(),
+            decision: "keep_separate".into(),
+            rationale: "Keep lock-core.md separate from secondary queue spec.".into(),
+            decided_at: "unix:1700000001".into(),
+            principal: Some("architect".into()),
+            evidence_fingerprint: None,
+            wording_revision: Some(2),
+        }]);
+        let repaired = app
+            .context_with_options(ContextOptions {
+                query: "core lock ordering",
+                repo: None,
+                max_notes: 1,
+                max_chars_per_note: 1200,
+                max_tokens: None,
+                if_none_match: Some(&degraded_etag),
+                strategy: ContextStrategy::V2,
+                criterion: None,
+                as_of: None,
+            })
+            .expect("repaired context");
+        assert_eq!(repaired["context"]["not_modified"], json!(false));
+        assert_ne!(repaired["context"]["etag"], json!(degraded_etag));
+        assert_eq!(
+            repaired["context"]["why"]["rationale_decisions"]["status"],
+            json!("available")
+        );
+        assert_eq!(
+            repaired["context"]["why"]["rationale_decisions"]["items"],
+            json!(1)
+        );
+    }
+
+    #[test]
+    fn wave37_review_regressions_b2_b3_b4_nb3_nb4() {
+        // B4: signed non-digit date strings (`2026-+1-+1`) must fail closed BEFORE reading disk.
+        let loc_k = Locator::new("vault", "known-base.md").unwrap();
+        let loc_bridge = Locator::new("vault", "known-bridge.md").unwrap();
+        let loc_future_target = Locator::new("vault", "future-target.md").unwrap();
+
+        let mut entries = vec![
+            (
+                loc_k.clone(),
+                "---\ntype: claim\nobserved_at: \"2026-01-10\"\nsupersedes: \"[[future-target]]\"\ndescription: \"Known base note\"\n---\n# Known Base\nRare zephyr protocol links [[known-bridge]].\n".to_owned(),
+            ),
+            (
+                loc_bridge.clone(),
+                "---\ntype: note\ndescription: \"Known companion bridge\"\n---\n# Known Bridge\nCompanion graph bridge for base.\n".to_owned(),
+            ),
+            (
+                loc_future_target.clone(),
+                "---\ntype: claim\nobserved_at: \"2026-06-15\"\ndescription: \"Future target note\"\n---\n# Future Target\nRetrospective claim observed in June.\n".to_owned(),
+            ),
+        ];
+        // B2: add 20 high-scoring future claims (`observed_at > as_of`) exceeding `pool_limit` (16)
+        //     to verify `V2` / `V2Cochange` expand lexical fetch + `ppr_cfg.top_k` instead of starving.
+        for i in 0..20 {
+            entries.push((
+                Locator::new("vault", format!("future-flood-{i:02}.md")).unwrap(),
+                format!(
+                    "---\ntype: claim\nobserved_at: \"2026-06-20\"\ndescription: \"Rare zephyr protocol flood {i}\"\n---\nRare zephyr protocol rare zephyr protocol flood {i}.\n"
+                ),
+            ));
+        }
+
+        let store = MemStore::new(entries);
+        // NB4: co-change edge between known base and NotYetKnown future-target.
+        *store.commits.lock().unwrap() = vec![
+            vec![loc_k.clone(), loc_future_target.clone()],
+            vec![loc_k.clone(), loc_future_target.clone()],
+            vec![loc_k.clone(), loc_future_target.clone()],
+        ];
+        let snap = store.build_snapshot(Generation(1));
+        let app = App::new(store, snap);
+
+        // B4 check: `2026-+1-+1` fails closed before disk reads.
+        let bad_signed = app.context_with_options(ContextOptions {
+            query: "rare zephyr protocol",
+            repo: Some("vault"),
+            max_notes: 4,
+            max_chars_per_note: 1200,
+            max_tokens: None,
+            if_none_match: None,
+            strategy: ContextStrategy::V2,
+            criterion: None,
+            as_of: Some("2026-+1-+1"),
+        });
+        assert!(matches!(bad_signed, Err(AppError::InvalidArguments(_))));
+        assert_eq!(*app.store.read_calls.lock().unwrap(), 0);
+
+        // B2 + B3 + NB4 at `as_of = "2026-03-01"` under `V2Cochange`:
+        let early = app
+            .context_with_options(ContextOptions {
+                query: "rare zephyr protocol",
+                repo: Some("vault"),
+                max_notes: 4,
+                max_chars_per_note: 1200,
+                max_tokens: None,
+                if_none_match: None,
+                strategy: ContextStrategy::V2Cochange,
+                criterion: None,
+                as_of: Some("2026-03-01"),
+            })
+            .expect("V2Cochange as_of=2026-03-01");
+        let early_paths: Vec<&str> = early["context"]["fragments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f["path"].as_str())
+            .collect();
+        // B2: known-base.md AND known-bridge.md survive despite 20 future flood docs > pool_limit=16!
+        assert!(
+            early_paths.contains(&"known-base.md"),
+            "B2: V2Cochange must not starve known note under >=pool_limit future docs: {early_paths:?}"
+        );
+        assert!(
+            early_paths.contains(&"known-bridge.md"),
+            "B2: valid known PPR bridge must not be evicted by future nodes: {early_paths:?}"
+        );
+        assert!(
+            early_paths.iter().all(|p| !p.starts_with("future-")),
+            "no future NotYetKnown note may appear in fragments: {early_paths:?}"
+        );
+        // B3: outgoing `supersedes: [[future-target]]` must NOT produce spurious `missing_target`
+        //     conflict leaking `future-target.md`, and `temporal_summary.not_yet_known` must be 1!
+        assert_eq!(
+            early["context"]["why"]["conflicts"]["status"],
+            json!("assessed_empty"),
+            "B3: outgoing ref to NotYetKnown target must not emit spurious missing_target conflict: {}",
+            early["context"]["why"]["conflicts"]
+        );
+        assert_eq!(
+            early["context"]["temporal_summary"]["not_yet_known"],
+            json!(1),
+            "B3: Pass 2 audit_referenced_targets must count NotYetKnown target"
+        );
+        // NB4: co-change edge touching NotYetKnown `future-target.md` must be excluded at as_of=2026-03-01,
+        //      and included at as_of=2026-07-01.
+        assert_eq!(
+            early["context"]["ppr"]["cochange_edges_used"],
+            json!(0),
+            "NB4: co-change edges touching NotYetKnown endpoints must be filtered out"
+        );
+        let late = app
+            .context_with_options(ContextOptions {
+                query: "rare zephyr protocol",
+                repo: Some("vault"),
+                max_notes: 4,
+                max_chars_per_note: 1200,
+                max_tokens: None,
+                if_none_match: None,
+                strategy: ContextStrategy::V2Cochange,
+                criterion: None,
+                as_of: Some("2026-07-01"),
+            })
+            .expect("V2Cochange as_of=2026-07-01");
+        assert_eq!(late["context"]["ppr"]["cochange_edges_used"], json!(1));
+
+        // NB3: transitioning review decisions from 5 (Available) to 6 (Incomplete) busts ETag.
+        let mk_dec = |idx: usize| crate::ReviewDecision {
+            id: format!("q_known_base_{idx:02}"),
+            target_kind: "question".into(),
+            decision: "keep_separate".into(),
+            rationale: format!("Rationale #{idx} for known-base.md"),
+            decided_at: "unix:1700000000".into(),
+            principal: Some("architect".into()),
+            evidence_fingerprint: None,
+            wording_revision: Some(1),
+        };
+        *app.store.decisions.lock().unwrap() = Ok((0..5).map(mk_dec).collect());
+        let ctx_five = app
+            .context_with_options(ContextOptions {
+                query: "rare zephyr protocol",
+                repo: None,
+                max_notes: 1,
+                max_chars_per_note: 1200,
+                max_tokens: None,
+                if_none_match: None,
+                strategy: ContextStrategy::V2,
+                criterion: None,
+                as_of: Some("2026-03-01"),
+            })
+            .expect("5 decisions");
+        assert_eq!(
+            ctx_five["context"]["why"]["rationale_decisions"]["status"],
+            json!("available")
+        );
+        let etag_five = ctx_five["context"]["etag"].as_str().unwrap().to_owned();
+
+        *app.store.decisions.lock().unwrap() = Ok((0..6).map(mk_dec).collect());
+        let ctx_six = app
+            .context_with_options(ContextOptions {
+                query: "rare zephyr protocol",
+                repo: None,
+                max_notes: 1,
+                max_chars_per_note: 1200,
+                max_tokens: None,
+                if_none_match: Some(&etag_five),
+                strategy: ContextStrategy::V2,
+                criterion: None,
+                as_of: Some("2026-03-01"),
+            })
+            .expect("6 decisions");
+        assert_eq!(
+            ctx_six["context"]["not_modified"],
+            json!(false),
+            "NB3: Available -> Incomplete truncation transition must bust ETag"
+        );
+        assert_ne!(ctx_six["context"]["etag"], json!(etag_five));
+        assert_eq!(
+            ctx_six["context"]["why"]["rationale_decisions"]["status"],
+            json!("incomplete")
         );
     }
 }

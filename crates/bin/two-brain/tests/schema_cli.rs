@@ -290,6 +290,10 @@ fn schema_lists_all_commands_and_matches_live_json_outputs() {
         &run_json(&["mentions", ws_s, "--json"]),
     );
     assert_matches_schema(
+        &by_cmd["duplicates"],
+        &run_json(&["duplicates", ws_s, "--json"]),
+    );
+    assert_matches_schema(
         &by_cmd["blast-radius"],
         &run_json(&["blast-radius", ws_s, "alpha.md", "--json"]),
     );
@@ -1048,6 +1052,325 @@ fn t10_mentions_cli_end_to_end_and_symmetric_suite_tasks_aliases() {
             out.status.code(),
             Some(2),
             "expected exit 2 for {bad_args:?}, got {:?}: stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn t7_duplicates_cli_end_to_end_schema_and_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    init_git_workspace(&ws);
+
+    let orig = "Acquire an exclusive flock on socket lock before unlinking any stale Unix domain socket path. Set directory permissions to 0700 and bound socket mode to 0600 so concurrent startups never clobber a live listener.\n";
+    let dup = "Acquire an exclusive flock on socket lock before unlinking any stale Unix domain socket path. Set directory permissions to 0700 and bound socket mode to 0600 so concurrent daemon startups never clobber a live listener.\n";
+    fs::write(
+        ws.join("socket-a.md"),
+        format!("---\ntype: note\ndescription: \"Socket lock A\"\n---\n{orig}"),
+    )
+    .unwrap();
+    fs::write(
+        ws.join("socket-b.md"),
+        format!("---\ntype: note\ndescription: \"Socket lock B\"\n---\n{dup}"),
+    )
+    .unwrap();
+
+    let ws_s = ws.to_str().unwrap();
+
+    // 1. Schema (`--json` & `--fields`) matches live `2brain duplicates --json`.
+    let d_schema = run_json(&["schema", "duplicates", "--json"]);
+    let fields_out = bin()
+        .args(["schema", "duplicates", "--fields"])
+        .output()
+        .unwrap();
+    assert!(fields_out.status.success());
+    let fields_txt = String::from_utf8_lossy(&fields_out.stdout);
+    for expected in [
+        "duplicates.schema_version (string)",
+        "duplicates.repo_filter (string|null)",
+        "duplicates.notes_indexed (integer)",
+        "duplicates.min_jaccard (number)",
+        "duplicates.total_pairs_above_threshold (integer)",
+        "duplicates.truncated (boolean)",
+        "duplicates.pairs (array)",
+        "elapsed_ms (number)",
+    ] {
+        assert!(
+            fields_txt.lines().any(|l| l == expected),
+            "duplicates --fields missing '{expected}'; got:\n{fields_txt}"
+        );
+    }
+
+    let live = run_json(&[
+        "duplicates",
+        ws_s,
+        "--repo",
+        "primary",
+        "--min-jaccard",
+        "0.65",
+        "--limit",
+        "20",
+        "--json",
+    ]);
+    assert_matches_schema(&d_schema, &live);
+    let rep = &live["duplicates"];
+    assert_eq!(rep["schema_version"], "2brain.near-duplicates/v1");
+    assert_eq!(rep["repo_filter"], "primary");
+    assert_eq!(rep["truncated"], false);
+    let pairs = rep["pairs"].as_array().unwrap();
+    assert!(
+        pairs
+            .iter()
+            .any(|p| p["a"]["path"] == "socket-a.md" && p["b"]["path"] == "socket-b.md"),
+        "expected socket-a.md <-> socket-b.md near-duplicate pair, got: {rep}"
+    );
+
+    // 2. Fail-closed exit 2 on invalid bounds and unknown `--repo`.
+    for bad_args in [
+        vec!["duplicates", ws_s, "--min-jaccard", "0.01"],
+        vec!["duplicates", ws_s, "--min-jaccard", "1.5"],
+        vec!["duplicates", ws_s, "--min-jaccard", "NaN"],
+        vec!["duplicates", ws_s, "--limit", "0"],
+        vec!["duplicates", ws_s, "--limit", "501"],
+        vec!["duplicates", ws_s, "--repo", "nonexistent"],
+    ] {
+        let out = bin().args(&bad_args).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {bad_args:?}, got {:?}: stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn t9_eval_cli_k_and_top_k_alias_symmetry_in_schema_and_live_runs() {
+    // 1. Clap-derived `2brain schema` exposes `--k` / `--top-k` aliases on all 4 eval commands.
+    let checks: &[(&[&str], &str, &[&str])] = &[
+        (
+            &["schema", "experiment", "replay-ranker", "--json"],
+            "--k",
+            &["--top-k"],
+        ),
+        (
+            &["schema", "experiment", "hybrid-eval", "--json"],
+            "--top-k",
+            &["--k"],
+        ),
+        (
+            &["schema", "experiment", "context-eval", "--json"],
+            "--max-notes",
+            &["--k", "--top-k"],
+        ),
+        (
+            &["schema", "enrich", "evaluate", "--json"],
+            "--top-k",
+            &["--k"],
+        ),
+    ];
+    for (schema_cmd, primary_long, expected_aliases) in checks {
+        let sch = run_json(schema_cmd);
+        let flag = sch["flags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["long"].as_str() == Some(*primary_long))
+            .unwrap_or_else(|| panic!("missing flag {primary_long} in {schema_cmd:?}"));
+        let aliases: Vec<&str> = flag["aliases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        for want in *expected_aliases {
+            assert!(
+                aliases.contains(want),
+                "{schema_cmd:?} flag {primary_long} missing alias {want}; got {aliases:?}"
+            );
+        }
+    }
+
+    // 2. Live CLI execution using alias flags on a real workspace + minimal eval suite.
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    init_git_workspace(&ws);
+    let ws_s = ws.to_str().unwrap();
+
+    let suite_path = dir.path().join("suite.json");
+    fs::write(
+        &suite_path,
+        serde_json::to_string_pretty(&json!({
+            "experiment_id": "exp-alias-symmetry",
+            "rollback_ref": "git:HEAD",
+            "min_tasks": 1,
+            "min_families": 1,
+            "min_utility_gain": 0.0,
+            "max_token_overhead_ratio": 2.0,
+            "tasks": [
+                {
+                    "task_id": "t1",
+                    "family": "fam-a",
+                    "query": "alpha",
+                    "expected_paths": ["alpha.md"],
+                    "forbidden_top1_paths": []
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let suite_s = suite_path.to_str().unwrap();
+
+    // `replay-ranker --top-k`
+    let rr = run_json(&[
+        "experiment",
+        "replay-ranker",
+        ws_s,
+        "--suite",
+        suite_s,
+        "--top-k",
+        "3",
+        "--json",
+    ]);
+    assert_eq!(rr["schema_version"], "2brain.ranker-replay/v1");
+
+    // `context-eval --k` and `--top-k`
+    let ce_k = run_json(&[
+        "experiment",
+        "context-eval",
+        ws_s,
+        "--suite",
+        suite_s,
+        "--k",
+        "3",
+        "--skip-null-z",
+        "--json",
+    ]);
+    let ce_tk = run_json(&[
+        "experiment",
+        "context-eval",
+        ws_s,
+        "--suite",
+        suite_s,
+        "--top-k",
+        "3",
+        "--skip-null-z",
+        "--json",
+    ]);
+    assert_eq!(
+        ce_k["evaluation"]["verdict"],
+        ce_tk["evaluation"]["verdict"]
+    );
+
+    // `enrich evaluate --k` (using a generated heuristic cache)
+    let cache_path = dir.path().join("enrich-cache.json");
+    let cache_s = cache_path.to_str().unwrap();
+    let _ = run_json(&["enrich", "heuristic", ws_s, "--cache", cache_s, "--json"]);
+    let ee = run_json(&[
+        "enrich", "evaluate", ws_s, "--cache", cache_s, "--suite", suite_s, "--k", "3", "--json",
+    ]);
+    assert!(ee.get("evaluation").is_some());
+
+    // `hybrid-eval --k`: passes clap parsing cleanly (no clap unknown-flag error).
+    let he_out = bin()
+        .args([
+            "experiment",
+            "hybrid-eval",
+            ws_s,
+            "--suite",
+            suite_s,
+            "--k",
+            "3",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let he_stderr = String::from_utf8_lossy(&he_out.stderr);
+    assert!(
+        !he_stderr.contains("unexpected argument '--k'"),
+        "hybrid-eval must accept --k alias; stderr={he_stderr}"
+    );
+    #[cfg(feature = "hybrid-rerank")]
+    assert!(
+        he_out.status.success(),
+        "hybrid-eval --k must succeed under --features hybrid-rerank: stderr={he_stderr}"
+    );
+}
+
+#[test]
+fn t10_eval_cli_zero_cutoff_fails_closed_exit_2_via_aliases() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    init_git_workspace(&ws);
+    let ws_s = ws.to_str().unwrap();
+
+    let suite_path = dir.path().join("suite.json");
+    fs::write(
+        &suite_path,
+        serde_json::to_string(&json!({
+            "experiment_id": "exp-zero-cutoff",
+            "rollback_ref": "git:HEAD",
+            "tasks": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let suite_s = suite_path.to_str().unwrap();
+
+    let cache_path = dir.path().join("enrich-cache.json");
+    fs::write(&cache_path, "{}").unwrap();
+    let cache_s = cache_path.to_str().unwrap();
+
+    for bad_args in [
+        vec![
+            "experiment",
+            "replay-ranker",
+            ws_s,
+            "--suite",
+            suite_s,
+            "--top-k",
+            "0",
+        ],
+        vec![
+            "experiment",
+            "hybrid-eval",
+            ws_s,
+            "--suite",
+            suite_s,
+            "--k",
+            "0",
+        ],
+        vec![
+            "experiment",
+            "context-eval",
+            ws_s,
+            "--suite",
+            suite_s,
+            "--k",
+            "0",
+        ],
+        vec![
+            "experiment",
+            "context-eval",
+            ws_s,
+            "--suite",
+            suite_s,
+            "--top-k",
+            "0",
+        ],
+        vec![
+            "enrich", "evaluate", ws_s, "--cache", cache_s, "--suite", suite_s, "--k", "0",
+        ],
+    ] {
+        let out = bin().args(&bad_args).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected fail-closed exit 2 for {bad_args:?}, got {:?}: stderr={}",
             out.status.code(),
             String::from_utf8_lossy(&out.stderr)
         );

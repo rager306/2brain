@@ -2,6 +2,25 @@
 
 All notable changes to `2brain` (clean-room MIT single-binary typed knowledge graph and MCP 2.0 server) are documented in this file.
 
+## [v0.7.1] - 2026-12-02
+
+### Highlights
+- **Wave 37 — Issue #7 Contract Precision (`R8`/`R9`/`R12`/`R14`), Generation-Fenced `MinHashDedupIndex` Cache & `2brain duplicates`, Eval CLI `--k`/`--top-k` Symmetry, and U13 Bundle Builder Fixes (`tb-cognition`, `tb-app`, `tb-fs-git`, `tb-ipc`, `tb-mcp`, `two-brain`, `tools/`):**
+  - **Slice 37A — Issue #7 Contract Precision (`tb-cognition`, `tb-app`, `tb-ipc`, `tb-mcp`):**
+    - **`tb_context` `as_of` (`R14`):** Added `ContextOptions.as_of` validated fail-closed via `tb_cognition::parse_iso_date_prefix` BEFORE snapshot/disk access (Rule #34), wired canonical 10-byte `as_of` into search freshness decay (`tb_search::parse_iso_date_exact`), excluded retrospective `NotYetKnown` claims (`observed_at > as_of`) from candidate selection (lexical/PPR bridges/feedback), `related_neighbors`, note rationale hints, Pass 1 companion hydration, and `supersession_summaries` while preserving full `relevant_claims` for `run_contradictions` `temporal_summary`, hashed canonical 10-byte `as_of` into `compute_context_etag`, and exposed `"as_of"` + `"temporal_summary"` on `context` across `AppDispatcher`, `tb-mcp` (`schemas.rs`), and `tb-ipc`.
+    - **`tb_context` `cost.elapsed_ms` (`R9`):** Measured wall-clock latency from `App::context_with_options` entry AFTER ETag computation and the Rule #18 `Generation` release fence, emitting `"cost": { "elapsed_ms": ... }` on both full (`not_modified: false`) and delta (`not_modified: true`) envelopes without ever entering `compute_context_etag`.
+    - **`AE8` Partial `why` Degradation for Corrupt `review-decisions.jsonl`:** Updated `project_rationale_hints` to return `Result<(Vec<Value>, Vec<String>, Assessment<usize>), AppError>` with typed `why.rationale_decisions` (`Available` / `Incomplete` / `AssessedEmpty` / `Unassessed` / `Unavailable`), surfacing corrupt/unreadable JSONL explicitly and hashing the error digest into ETag so corruption and repair always bust cache while preserving healthy fragments/note hints and keeping `parse_review_decisions_strict` 100% fail-closed everywhere else (Rule #13; Rule #29 amended).
+    - **`R12` `ReviewDecision` (`keep_separate` + `wording_revision`):** Added `"keep_separate"` and optional `wording_revision: Option<u32>` (`#[serde(default, skip_serializing_if = "Option::is_none")]`, backward-compatible with legacy JSONL), shared `tb_cognition::is_suppressive_decision` across both `detect_structural_gaps_with_evidence` (covering `tb_orient`) and `detect_unlinked_mentions_with_caps`, enforced strict `u32` parsing in `AppDispatcher::call_read("record_decision")`, and advertised `"keep_separate"` + `"wording_revision"` across `tb-mcp` `schemas.rs`, `catalog.rs`, and SEP-2663 `build_review_decision_elicitation`.
+  - **Slice 37B — Cached `MinHashDedupIndex` & Vault Near-Duplicate Audit (`tb-cognition`, `tb-app`, `two-brain`):**
+    - Added pure-domain Miri-clean `MinHashDedupIndex::find_all_pairs` / `find_all_pairs_with_total`, `DuplicatePair`, and `DuplicateAuditReport` (`2brain.near-duplicates/v1`) in `tb-cognition/src/dedup.rs` (zero $O(N^2)$ scan via length-stratified LSH probes, canonical `a < b`, deterministic `jaccard DESC, a ASC, b ASC`).
+    - Added `Generation`-fenced, repo-scoped `App::dedup_cache` (Rule #18 repo-filtered before `MinHashDedupIndex::build`, Rule #31 monotonic lock-inside fence, cleared immediately in `swap_snapshot_arc`), reused across `ingest_payload` (dry-run & commit) and `App::find_duplicates`.
+    - Added CLI `2brain duplicates <workspace> [--repo <slug>] [--min-jaccard 0.65] [--limit 50] [--json]` with fail-closed exit `2` on invalid bounds or unknown `--repo` and full `2brain.cli-schema/v1` clap bijection while preserving bit-identical MCP tool catalog counts (`38` RO / `54` core / `15` cognitive / `5` workflow).
+  - **Slice 37C — Eval CLI `--k` / `--top-k` Symmetry (`two-brain`):**
+    - Added symmetric clap-visible `--k` / `--top-k` aliases across `experiment replay-ranker`, `experiment hybrid-eval`, `experiment context-eval`, and `enrich evaluate` (reflected live in `2brain schema`), plus fail-closed exit `2` on zero cutoff across all 4 commands in both default and `--features hybrid-rerank` builds.
+  - **Slice 37D — U13 Lesson Bundle Builder Fixes (`tools/build_u13_lesson_bundle.py`):**
+    - Fixed AGY transcript ID derivation (`.../<conv-id>/.system_generated/logs/transcript.jsonl` now walks past `logs` and `.system_generated` to derive `<conv-id>` without `"logs"` collisions), accepted vault `type: error` alongside `correction.open::tb-govern` and `error-fix` without `--allow-any-note`, added per-transcript `<arm>=<path>` syntax on `--transcript` (100% backward compatible with plain `<path>` + `--transcript-arm`), and extended `--selftest` coverage for all three fixes.
+    - Amended Rule #29 and added Rule #44 in `CODING_STANDARDS.md`.
+
 ## [v0.7.0] - 2026-12-01
 
 ### Highlights

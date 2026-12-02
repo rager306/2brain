@@ -340,19 +340,19 @@ def parse_lesson_from_note(
     if not isinstance(raw_type, str) or not raw_type.strip():
         if not allow_any_note:
             raise BundleValidationError(
-                f"note '{note_path}' is missing frontmatter 'type' (expected correction.open::tb-govern or error-fix)"
+                f"note '{note_path}' is missing frontmatter 'type' (expected correction.open::tb-govern, error-fix, or error)"
             )
         base_type, type_repo = ("note", None)
     else:
         base_type, type_repo = _normalize_note_type(raw_type)
         supported = (
             (base_type == "correction.open" and type_repo in (None, "tb-govern"))
-            or base_type == "error-fix"
+            or base_type in ("error-fix", "error")
         )
         if not supported and not allow_any_note:
             raise BundleValidationError(
                 f"unsupported note type '{raw_type}' in '{note_path}' "
-                "(expected correction.open::tb-govern or error-fix; pass --allow-any-note to override)"
+                "(expected correction.open::tb-govern, error-fix, or error; pass --allow-any-note to override)"
             )
 
     fm_lesson_id = fm.get("lesson_id") if isinstance(fm.get("lesson_id"), str) else ""
@@ -529,6 +529,66 @@ def load_health_audit_file(path: Path) -> list[dict[str, object]]:
     return out
 
 
+_GENERIC_TRANSCRIPT_DIRS = frozenset({"logs", ".system_generated"})
+
+
+def _derive_transcript_label(fpath: Path, root: Path | None = None) -> str:
+    if fpath.name in ("transcript.jsonl", "transcript_full.jsonl"):
+        # NB2: when `root is None`, use purely lexical `os.path.abspath` (never resolving symlinks)
+        # so relative paths like `.system_generated/logs/transcript.jsonl` still walk up cleanly
+        # past `logs` and `.system_generated` to the enclosing conversation directory.
+        cur = fpath.parent if root is not None else Path(os.path.abspath(str(fpath))).parent
+        while cur.name in _GENERIC_TRANSCRIPT_DIRS and cur != cur.parent:
+            if root is not None and cur == root:
+                break
+            cur = cur.parent
+        if (
+            cur.name
+            and cur.name not in _GENERIC_TRANSCRIPT_DIRS
+            and (root is None or cur != root)
+        ):
+            return cur.name
+        if root is not None:
+            return fpath.relative_to(root).as_posix()
+        return fpath.parent.name or fpath.stem
+    if root is not None:
+        return fpath.relative_to(root).as_posix()
+    return fpath.stem
+
+
+def _lstat_exists(raw: str) -> bool:
+    try:
+        os.lstat(raw)
+        return True
+    except OSError:
+        return False
+
+
+def _parse_transcript_spec(raw: str, default_arm: str) -> tuple[str, Path]:
+    if default_arm not in VALID_ARMS:
+        raise BundleValidationError(
+            f"invalid --transcript-arm '{default_arm}' (expected one of {sorted(VALID_ARMS)})"
+        )
+    if "=" in raw:
+        prefix, rest = raw.split("=", 1)
+        if "/" not in prefix and "\\" not in prefix:
+            arm_candidate = prefix.strip()
+            if arm_candidate in VALID_ARMS:
+                if not rest.strip():
+                    raise BundleValidationError(
+                        f"missing transcript path after '{arm_candidate}=' in --transcript"
+                    )
+                return arm_candidate, Path(rest)
+            # NB1 / Rule #40: use `lstat` (never `stat`/`exists()`) so dangling symlinks like
+            # `foo=bar.jsonl` reach `_collect_transcript_files_nofollow`'s fail-closed symlink refusal.
+            if not _lstat_exists(raw):
+                raise BundleValidationError(
+                    f"invalid arm '{arm_candidate}' in --transcript '{raw}' "
+                    f"(expected one of {sorted(VALID_ARMS)})"
+                )
+    return default_arm, Path(raw)
+
+
 def _collect_transcript_files_nofollow(path: Path) -> list[tuple[str, Path]]:
     try:
         st = os.lstat(path)
@@ -537,11 +597,11 @@ def _collect_transcript_files_nofollow(path: Path) -> list[tuple[str, Path]]:
     if stat.S_ISLNK(st.st_mode):
         raise BundleValidationError(f"refusing symlink transcript path: {path}")
     if stat.S_ISREG(st.st_mode):
-        return [(path.stem if path.name != "transcript.jsonl" else path.parent.name or path.stem, path)]
+        return [(_derive_transcript_label(path), path)]
     if not stat.S_ISDIR(st.st_mode):
         raise BundleValidationError(f"transcript path is neither file nor directory: {path}")
 
-    found: list[tuple[str, Path]] = []
+    raw_found: list[tuple[str, Path]] = []
     for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
         dp = Path(dirpath)
         # Do not descend into symlinked subdirectories
@@ -552,17 +612,33 @@ def _collect_transcript_files_nofollow(path: Path) -> list[tuple[str, Path]]:
                 raise BundleValidationError(f"refusing symlink directory inside transcript tree: {cand}")
             kept_dirs.append(d)
         dirnames[:] = kept_dirs
+        # B1: AGY directories contain BOTH `transcript.jsonl` and `transcript_full.jsonl`.
+        # Skip `transcript_full.jsonl` when sibling `transcript.jsonl` exists in the same dir
+        # so directory walks never emit duplicate `episode_id` / `(task_id, arm)` rows.
+        has_compact_sibling = "transcript.jsonl" in filenames
         for fname in sorted(filenames):
             if not fname.endswith(".jsonl"):
+                continue
+            if fname == "transcript_full.jsonl" and has_compact_sibling:
                 continue
             fpath = dp / fname
             if fpath.is_symlink():
                 raise BundleValidationError(f"refusing symlink transcript file: {fpath}")
-            rel = fpath.relative_to(path).as_posix()
-            label = fpath.parent.name if fname == "transcript.jsonl" and fpath.parent != path else rel
-            found.append((label, fpath))
-    if not found:
+            label = _derive_transcript_label(fpath, root=path)
+            raw_found.append((label, fpath))
+    if not raw_found:
         raise BundleValidationError(f"no .jsonl transcript files found under '{path}'")
+
+    # B1: disambiguate any remaining duplicate derived labels across subdirs with relative POSIX path.
+    counts: dict[str, int] = {}
+    for label, _ in raw_found:
+        counts[label] = counts.get(label, 0) + 1
+    found: list[tuple[str, Path]] = []
+    for label, fpath in raw_found:
+        if counts[label] > 1:
+            found.append((fpath.relative_to(path).as_posix(), fpath))
+        else:
+            found.append((label, fpath))
     return found
 
 
@@ -827,7 +903,7 @@ def _run_selftest(bin_path: str | None = None) -> int:
             "session-train-02",
         ], f"unexpected source_episode_ids: {lesson['source_episode_ids']}"
 
-        # 2. Parse `error-fix` note.
+        # 2. Parse `error-fix` and vault `type: error` notes without `--allow-any-note`.
         ef_note = tmp / "ef-rustc-borrow.md"
         ef_note.write_text(
             "---\n"
@@ -841,6 +917,18 @@ def _run_selftest(bin_path: str | None = None) -> int:
         ef_lesson = parse_lesson_from_note(ef_note)
         assert ef_lesson["scope_label"] == "rustc"
         assert ef_lesson["rollback_ref"] == "git:HEAD~1"
+
+        err_note = tmp / "hybrid-search-fusion-tuning-risk.md"
+        err_note.write_text(
+            "---\n"
+            "type: error\n"
+            'description: "Vault error template note"\n'
+            "---\n\n# Error Note\n",
+            encoding="utf-8",
+        )
+        err_lesson = parse_lesson_from_note(err_note)
+        assert err_lesson["lesson_id"] == "lesson-hybrid-search-fusion-tuning-risk"
+        assert err_lesson["scope_label"] == "workspace"
 
         # 3. Unsupported note type rejected unless `--allow-any-note`.
         plain_note = tmp / "plain.md"
@@ -933,6 +1021,110 @@ def _run_selftest(bin_path: str | None = None) -> int:
         assert len(det_rows) == 1
         assert det_rows[0]["critical_violation"] is True
         assert det_rows[0]["fulfilled"] is False
+
+        # 4b. AGY nested transcript paths `.../<conv-id>/.system_generated/logs/transcript.jsonl`
+        #     derive `<conv-id>` (never colliding on `"logs"`) + `<arm>=<path>` per-transcript arm syntax.
+        agy_root = tmp / "agy-brain"
+        conv_a = agy_root / "conv-alpha-1111" / ".system_generated" / "logs" / "transcript.jsonl"
+        conv_b = agy_root / "conv-beta-2222" / ".system_generated" / "logs" / "transcript.jsonl"
+        conv_c = agy_root / "conv-gamma-3333" / ".system_generated" / "logs" / "transcript.jsonl"
+        for p in (conv_a, conv_b, conv_c):
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(
+                json.dumps({"step_index": 0, "status": "ok", "content": "all green"}) + "\n",
+                encoding="utf-8",
+            )
+        dir_rows = load_transcript_observations(agy_root, default_arm="no_memory")
+        assert [r["episode_id"] for r in dir_rows] == [
+            "transcript:conv-alpha-1111",
+            "transcript:conv-beta-2222",
+            "transcript:conv-gamma-3333",
+        ], f"unexpected AGY directory labels: {dir_rows}"
+        assert [r["task_id"] for r in dir_rows] == [
+            "conv-alpha-1111",
+            "conv-beta-2222",
+            "conv-gamma-3333",
+        ]
+
+        arm_bundle_out = tmp / "arm-bundle.json"
+        rc_arm = main(
+            [
+                "--note",
+                str(err_note),
+                "--transcript",
+                f"no_memory={conv_a}",
+                "--transcript",
+                f"raw_episode={conv_b}",
+                "--transcript",
+                str(conv_c),
+                "--transcript-arm",
+                "candidate_lesson",
+                "--out",
+                str(arm_bundle_out),
+            ]
+        )
+        assert rc_arm == 0, f"expected exit 0 on <arm>=<path> + plain path, got {rc_arm}"
+        arm_bundle = json.loads(arm_bundle_out.read_text(encoding="utf-8"))
+        assert [(o["episode_id"], o["arm"]) for o in arm_bundle["observations"]] == [
+            ("transcript:conv-alpha-1111", "no_memory"),
+            ("transcript:conv-beta-2222", "raw_episode"),
+            ("transcript:conv-gamma-3333", "candidate_lesson"),
+        ], f"unexpected per-transcript arm mapping: {arm_bundle['observations']}"
+
+        for bad_spec in [f"bogus_arm={conv_a}", "no_memory="]:
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                rc_bad_tr = main(["--note", str(err_note), "--transcript", bad_spec])
+            assert rc_bad_tr == 2, f"expected exit 2 for --transcript {bad_spec!r}, got {rc_bad_tr}"
+
+        # B1: directory walk skips sibling `transcript_full.jsonl` when `transcript.jsonl` exists
+        #     (preserving explicit single-file `transcript_full.jsonl`) AND disambiguates duplicate leaf conv-ids.
+        sibling_full = conv_a.parent / "transcript_full.jsonl"
+        sibling_full.write_text(
+            json.dumps({"step_index": 0, "status": "ok", "content": "full log"}) + "\n",
+            encoding="utf-8",
+        )
+        dir_rows_with_full = load_transcript_observations(agy_root, default_arm="no_memory")
+        assert len(dir_rows_with_full) == 3, f"sibling transcript_full.jsonl must be skipped: {dir_rows_with_full}"
+        single_full_rows = load_transcript_observations(sibling_full, default_arm="raw_episode")
+        assert len(single_full_rows) == 1 and single_full_rows[0]["episode_id"] == "transcript:conv-alpha-1111"
+
+        dup_root = tmp / "dup-leaf-root"
+        dup1 = dup_root / "team-a" / "shared-conv" / ".system_generated" / "logs" / "transcript.jsonl"
+        dup2 = dup_root / "team-b" / "shared-conv" / ".system_generated" / "logs" / "transcript.jsonl"
+        for p in (dup1, dup2):
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps({"step_index": 0, "status": "ok"}) + "\n", encoding="utf-8")
+        dup_rows = load_transcript_observations(dup_root, default_arm="no_memory")
+        dup_ep_ids = [r["episode_id"] for r in dup_rows]
+        assert len(dup_ep_ids) == 2 and len(set(dup_ep_ids)) == 2, (
+            f"duplicate leaf conv-ids must be disambiguated: {dup_ep_ids}"
+        )
+
+        # NB1: dangling symlink named `foo=bar.jsonl` must fail as symlink refusal (via lstat), not "invalid arm".
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(tmp)
+            dangling_eq = Path("foo=bar.jsonl")
+            dangling_eq.symlink_to(tmp / "nonexistent-target.jsonl")
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                rc_eq_sym = main(["--note", str(err_note), "--transcript", "foo=bar.jsonl"])
+            assert rc_eq_sym == 2
+            assert "symlink" in err_buf.getvalue().lower(), (
+                f"expected symlink refusal for dangling foo=bar.jsonl, got: {err_buf.getvalue()}"
+            )
+
+            # NB2: relative single-file path `.system_generated/logs/transcript.jsonl` walks lexically past cwd.
+            os.chdir(conv_a.parent.parent.parent)
+            rel_rows = load_transcript_observations(
+                Path(".system_generated/logs/transcript.jsonl"), default_arm="no_memory"
+            )
+            assert rel_rows[0]["episode_id"] == "transcript:conv-alpha-1111", (
+                f"relative AGY transcript path must derive conv-id: {rel_rows}"
+            )
+        finally:
+            os.chdir(old_cwd)
 
         # 5. Fail-closed checks: symlink, dangling symlink, malformed JSONL, invalid arm, bool-as-int tokens_used.
         sym_obs = tmp / "sym-obs.json"
@@ -1149,8 +1341,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Build a U13 `2brain experiment evaluate-lesson` JSON bundle from vault notes and episode observations."
     )
-    p.add_argument("--note", type=Path, help="Path to a correction.open::tb-govern or error-fix Markdown note.")
-    p.add_argument("--allow-any-note", action="store_true", help="Allow note types other than correction.open::tb-govern and error-fix.")
+    p.add_argument("--note", type=Path, help="Path to a correction.open::tb-govern, error-fix, or error Markdown note.")
+    p.add_argument("--allow-any-note", action="store_true", help="Allow note types other than correction.open::tb-govern, error-fix, and error.")
     p.add_argument("--lesson-id", help="Override derived lesson_id.")
     p.add_argument("--scope", help="Override derived scope_label.")
     p.add_argument("--rollback-ref", help="Override derived rollback_ref.")
@@ -1160,7 +1352,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     p.add_argument("--observations", type=Path, action="append", default=[], help="Canonical EpisodeObservation JSON or JSONL file (repeatable).")
     p.add_argument("--health-audit", type=Path, action="append", default=[], help="health-audit.jsonl observation file (repeatable).")
-    p.add_argument("--transcript", type=Path, action="append", default=[], help="Transcript JSONL file or directory (repeatable).")
+    p.add_argument(
+        "--transcript",
+        type=str,
+        action="append",
+        default=[],
+        help="Transcript JSONL file or directory, optionally prefixed with <arm>=<path> (repeatable).",
+    )
     p.add_argument("--transcript-arm", default="candidate_lesson", help="Default arm for transcript-derived observations.")
     p.add_argument("--transcript-family", default="transcript", help="Default family for transcript-derived observations.")
     p.add_argument("--transcript-task-id", help="Default task_id for transcript-derived observations.")
@@ -1216,11 +1414,12 @@ def main(argv: list[str] | None = None) -> int:
             observations.extend(load_observations_file(obs_path))
         for ha_path in args.health_audit:
             observations.extend(load_health_audit_file(ha_path))
-        for tr_path in args.transcript:
+        for tr_spec in args.transcript:
+            tr_arm, tr_path = _parse_transcript_spec(tr_spec, args.transcript_arm)
             observations.extend(
                 load_transcript_observations(
                     tr_path,
-                    default_arm=args.transcript_arm,
+                    default_arm=tr_arm,
                     default_family=args.transcript_family,
                     default_task_id=args.transcript_task_id,
                 )

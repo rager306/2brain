@@ -5452,4 +5452,50 @@ mod tests {
             "expected SymlinkEscape for escaping .2brain/repo.yaml, got {err:?}"
         );
     }
+
+    #[test]
+    fn t4_fs_review_decisions_keep_separate_and_legacy_jsonl_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        fs::write(
+            root.join("alpha.md"),
+            "Alpha distributed consensus quorum.\n",
+        )
+        .unwrap();
+        fs::write(root.join("beta.md"), "Beta distributed consensus quorum.\n").unwrap();
+
+        // Seed legacy JSONL line without `wording_revision`.
+        let log_dir = root.join(".2brain/engine");
+        fs::create_dir_all(&log_dir).unwrap();
+        let log_path = log_dir.join("review-decisions.jsonl");
+        fs::write(
+            &log_path,
+            "{\"id\":\"q_legacy\",\"target_kind\":\"question\",\"decision\":\"dismiss\",\"rationale\":\"old\",\"decided_at\":\"unix:1\",\"principal\":null}\n",
+        )
+        .unwrap();
+
+        let (store, snap) = load_snapshot(&root).unwrap();
+        let app = tb_app::App::new(store, snap);
+        app.record_decision_full(
+            "q_keep_sep",
+            "question",
+            "keep_separate",
+            "Distinct concepts",
+            Some("architect"),
+            None,
+            Some(4),
+        )
+        .expect("record keep_separate with wording_revision");
+
+        let (store2, snap2) = load_snapshot(&root).unwrap();
+        let app2 = tb_app::App::new(store2, snap2);
+        let listed = app2.list_decisions(Some("question")).unwrap();
+        let decs = listed["list_decisions"]["decisions"].as_array().unwrap();
+        assert_eq!(decs.len(), 2);
+        let legacy = decs.iter().find(|d| d["id"] == "q_legacy").unwrap();
+        assert!(legacy.get("wording_revision").is_none());
+        let ks = decs.iter().find(|d| d["id"] == "q_keep_sep").unwrap();
+        assert_eq!(ks["decision"], "keep_separate");
+        assert_eq!(ks["wording_revision"], 4);
+    }
 }

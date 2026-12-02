@@ -668,7 +668,7 @@ pub const TOOL_CATALOG: &[ToolSpec] = &[
         ..cog(
             "tb_record_decision",
             "record_decision",
-            "Persist a D07/D11 review decision (accept/dismiss/defer) into workspace Negative Memory (supports SEP-2663 elicitation).",
+            "Persist a D07/D11 review decision (accept/dismiss/defer/keep_separate) into workspace Negative Memory (supports SEP-2663 elicitation).",
         )
     },
     ToolSpec {

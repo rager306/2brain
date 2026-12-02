@@ -1373,4 +1373,80 @@ mod tests {
         srv.abort();
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn t2_ipc_context_roundtrip_preserves_as_of_and_cost_elapsed_ms() {
+        struct Wave37ContextDispatcher;
+        impl AppDispatcher for Wave37ContextDispatcher {
+            fn call_read(&self, verb: &str, args: &Map<String, Value>) -> Result<Value, AppError> {
+                if verb == "context" {
+                    let as_of = args.get("as_of").and_then(Value::as_str);
+                    if as_of == Some("not-a-date") {
+                        return Err(AppError::InvalidArguments(
+                            "invalid 'as_of' date 'not-a-date': expected ISO-8601 YYYY-MM-DD"
+                                .into(),
+                        ));
+                    }
+                    return Ok(json!({
+                        "context": {
+                            "query": args.get("query").and_then(Value::as_str).unwrap_or(""),
+                            "as_of": as_of,
+                            "not_modified": false,
+                            "cost": { "elapsed_ms": 1.25 },
+                            "fragments": []
+                        }
+                    }));
+                }
+                Ok(json!({}))
+            }
+            fn call_mutation(
+                &self,
+                verb: &str,
+                _args: &Map<String, Value>,
+            ) -> Result<IdempotentOutcome, AppError> {
+                Err(AppError::Unsupported(verb.to_owned()))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("tb-ipc-w37-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("w37.sock");
+        let disp: Arc<dyn AppDispatcher> = Arc::new(Wave37ContextDispatcher);
+        let sock_c = sock.clone();
+        let srv = tokio::spawn(async move {
+            let _ = serve_unix_socket(&sock_c, disp).await;
+        });
+        for _ in 0..40 {
+            if sock.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let client = IpcClient::new(sock.clone());
+        let args = json!({ "query": "tls", "as_of": "2026-03-01" });
+        let ok = tokio::task::spawn_blocking({
+            let c = client.clone();
+            let a = args.as_object().unwrap().clone();
+            move || c.call_read("context", &a)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(ok["context"]["as_of"], json!("2026-03-01"));
+        assert_eq!(ok["context"]["cost"]["elapsed_ms"], json!(1.25));
+
+        let bad_args = json!({ "query": "tls", "as_of": "not-a-date" });
+        let err = tokio::task::spawn_blocking(move || {
+            client.call_read("context", bad_args.as_object().unwrap())
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(matches!(err, AppError::InvalidArguments(_)));
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

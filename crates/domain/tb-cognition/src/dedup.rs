@@ -16,6 +16,9 @@ use tb_contracts::{FxHashMap, Locator, fx_hash_map};
 use tb_syntax::tokenize;
 
 pub const MINHASH_SLOTS: usize = 64;
+pub const DUPLICATES_SCHEMA_VERSION: &str = "2brain.near-duplicates/v1";
+pub const DEFAULT_MIN_DUPLICATE_JACCARD: f64 = 0.65;
+pub const MAX_DUPLICATE_PAIRS_LIMIT: usize = 500;
 const LSH_BANDS: usize = 16;
 const LSH_ROWS_PER_BAND: usize = 4;
 const CMS_ROWS: usize = 4;
@@ -61,6 +64,28 @@ pub struct NearDupMatch {
     pub locator: Locator,
     pub jaccard: f64,
     pub shingle_count: usize,
+}
+
+/// Canonical near-duplicate note pair (`a < b`) returned by [`MinHashDedupIndex::find_all_pairs`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DuplicatePair {
+    pub a: Locator,
+    pub b: Locator,
+    pub jaccard: f64,
+    pub a_shingles: usize,
+    pub b_shingles: usize,
+}
+
+/// Deterministic vault-wide or repo-scoped near-duplicate audit report (`2brain.near-duplicates/v1`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DuplicateAuditReport {
+    pub schema_version: String,
+    pub repo_filter: Option<String>,
+    pub notes_indexed: usize,
+    pub min_jaccard: f64,
+    pub total_pairs_above_threshold: usize,
+    pub truncated: bool,
+    pub pairs: Vec<DuplicatePair>,
 }
 
 /// Compact Count-Min Sketch (64 KiB) for corpus-wide boilerplate shingle filtering.
@@ -234,6 +259,88 @@ impl MinHashDedupIndex {
         matches.truncate(limit);
         matches
     }
+
+    /// Discover all canonical near-duplicate pairs (`a < b`) with estimated Jaccard similarity
+    /// `>= min_jaccard` via length-stratified LSH band probes (zero $O(N^2)$ scan), returning
+    /// `(pairs, total_pairs_above_threshold)` deterministically sorted by
+    /// `jaccard desc, a asc, b asc` and truncated to `limit`.
+    #[must_use]
+    pub fn find_all_pairs_with_total(
+        &self,
+        min_jaccard: f64,
+        limit: usize,
+    ) -> (Vec<DuplicatePair>, usize) {
+        if limit == 0
+            || self.signatures.len() < 2
+            || !min_jaccard.is_finite()
+            || !(0.0..=1.0).contains(&min_jaccard)
+        {
+            return (Vec::new(), 0);
+        }
+
+        // `self.signatures` is a `BTreeMap`, so `entries` is strictly ordered by `Locator`
+        // and any canonical pair `(lo, hi)` with `lo < hi` satisfies `entries[lo].0 < entries[hi].0`.
+        let entries: Vec<(&Locator, &MinHashSignature)> = self.signatures.iter().collect();
+        let loc_to_idx: BTreeMap<&Locator, usize> = entries
+            .iter()
+            .enumerate()
+            .map(|(i, (loc, _))| (*loc, i))
+            .collect();
+
+        let mut seen: BTreeSet<(usize, usize)> = BTreeSet::new();
+        let mut pairs: Vec<DuplicatePair> = Vec::new();
+
+        for (idx_a, (_, sig_a)) in entries.iter().enumerate() {
+            let lo_s = sig_a.stratum.saturating_sub(1);
+            let hi_s = (sig_a.stratum + 1).min(LENGTH_STRATA - 1);
+            for stratum_bands in &self.buckets[lo_s..=hi_s] {
+                for (band, band_map) in stratum_bands.iter().enumerate() {
+                    let bh = band_hash(&sig_a.slots, band);
+                    if let Some(locs) = band_map.get(&bh) {
+                        for loc_b in locs {
+                            let Some(&idx_b) = loc_to_idx.get(loc_b) else {
+                                continue;
+                            };
+                            if idx_b == idx_a {
+                                continue;
+                            }
+                            let (lo, hi) = (idx_a.min(idx_b), idx_a.max(idx_b));
+                            if !seen.insert((lo, hi)) {
+                                continue;
+                            }
+                            let sim = entries[lo].1.jaccard(entries[hi].1);
+                            if sim >= min_jaccard {
+                                pairs.push(DuplicatePair {
+                                    a: entries[lo].0.clone(),
+                                    b: entries[hi].0.clone(),
+                                    jaccard: sim,
+                                    a_shingles: entries[lo].1.shingle_count,
+                                    b_shingles: entries[hi].1.shingle_count,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        pairs.sort_by(|x, y| {
+            y.jaccard
+                .total_cmp(&x.jaccard)
+                .then_with(|| x.a.cmp(&y.a))
+                .then_with(|| x.b.cmp(&y.b))
+        });
+        let total = pairs.len();
+        pairs.truncate(limit);
+        (pairs, total)
+    }
+
+    /// Discover up to `limit` canonical near-duplicate pairs (`a < b`) with estimated Jaccard
+    /// similarity `>= min_jaccard`.
+    #[must_use]
+    pub fn find_all_pairs(&self, min_jaccard: f64, limit: usize) -> Vec<DuplicatePair> {
+        self.find_all_pairs_with_total(min_jaccard, limit).0
+    }
 }
 
 fn length_stratum(shingle_count: usize) -> usize {
@@ -385,5 +492,88 @@ mod tests {
         // Exclude self locator during refresh.
         let self_excl = idx.query(orig, 0.50, Some(&loc("socket-lock")), 5);
         assert!(self_excl.iter().all(|m| m.locator != loc("socket-lock")));
+    }
+
+    #[test]
+    fn t5_minhash_find_all_pairs_detects_strata_dups_ignores_boilerplate_and_handles_edge_cases() {
+        // Pair 1 (same stratum, very high similarity ~1.0):
+        let p1_a = "Acquire an exclusive flock on socket lock before unlinking any stale Unix domain socket path. Set directory permissions to 0700 and bound socket mode to 0600 so concurrent startups never clobber a live listener.";
+        let p1_b = "Acquire an exclusive flock on socket lock before unlinking any stale Unix domain socket path. Set directory permissions to 0700 and bound socket mode to 0600 so concurrent daemon startups never clobber a live listener.";
+
+        // Pair 2 (adjacent length strata: stratum 0 <= 15 shingles vs stratum 1 >= 16 shingles):
+        // 15 unique 3-shingles (17 words) vs 18 unique 3-shingles (20 words) sharing 15/18 = 0.833 Jaccard.
+        let p2_short = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec";
+        let p2_long = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango";
+
+        let unrelated = "Quantum phase estimation uses inverse Fourier transforms over ancilla qubits to estimate eigenvalues of unitary operators.";
+
+        let boilerplate = "standard vault template footer license mit all rights reserved";
+        let filler_bodies: Vec<String> = (0..24)
+            .map(|i| {
+                format!(
+                    "Unique topic number {i} covering subsystem module alpha_{i} beta_{i} gamma_{i} delta_{i}. {boilerplate}"
+                )
+            })
+            .collect();
+
+        let mut docs = vec![
+            (loc("z-socket-b"), p1_b),
+            (loc("a-socket-a"), p1_a),
+            (loc("m-strata-long"), p2_long),
+            (loc("b-strata-short"), p2_short),
+            (loc("quantum"), unrelated),
+        ];
+        for (i, body) in filler_bodies.iter().enumerate() {
+            docs.push((loc(&format!("filler-{i:02}")), body.as_str()));
+        }
+
+        let idx = MinHashDedupIndex::build(docs);
+        // Verify pair 2 actually spans adjacent strata (0 and 1).
+        assert_eq!(idx.signatures[&loc("b-strata-short")].stratum, 0);
+        assert_eq!(idx.signatures[&loc("m-strata-long")].stratum, 1);
+
+        let (pairs, total) = idx.find_all_pairs_with_total(0.60, 50);
+        assert_eq!(total, pairs.len());
+        assert_eq!(
+            pairs.len(),
+            2,
+            "expected exactly 2 near-duplicate pairs (no CMS boilerplate false positives): {pairs:?}"
+        );
+
+        // Verify canonical ordering a < b and deterministic sort: jaccard DESC, a ASC, b ASC.
+        for pair in &pairs {
+            assert!(pair.a < pair.b, "pair must be canonical a < b: {pair:?}");
+            assert!(pair.jaccard >= 0.60);
+            assert!(pair.a_shingles > 0 && pair.b_shingles > 0);
+        }
+        assert!(pairs[0].jaccard >= pairs[1].jaccard);
+
+        let pair_locs: BTreeSet<(Locator, Locator)> =
+            pairs.iter().map(|p| (p.a.clone(), p.b.clone())).collect();
+        assert!(pair_locs.contains(&(loc("a-socket-a"), loc("z-socket-b"))));
+        assert!(pair_locs.contains(&(loc("b-strata-short"), loc("m-strata-long"))));
+
+        // Truncation reports exact total while limiting returned slice.
+        let (trunc_pairs, trunc_total) = idx.find_all_pairs_with_total(0.60, 1);
+        assert_eq!(trunc_pairs.len(), 1);
+        assert_eq!(trunc_total, 2);
+        assert_eq!(trunc_pairs[0], pairs[0]);
+        assert_eq!(idx.find_all_pairs(0.60, 1), trunc_pairs);
+
+        // Edge cases: limit == 0, NaN / out-of-range thresholds, 0-note and 1-note indexes.
+        assert_eq!(idx.find_all_pairs_with_total(0.60, 0), (Vec::new(), 0));
+        assert_eq!(idx.find_all_pairs_with_total(f64::NAN, 10), (Vec::new(), 0));
+        assert_eq!(
+            idx.find_all_pairs_with_total(f64::INFINITY, 10),
+            (Vec::new(), 0)
+        );
+        assert_eq!(idx.find_all_pairs_with_total(-0.1, 10), (Vec::new(), 0));
+        assert_eq!(idx.find_all_pairs_with_total(1.1, 10), (Vec::new(), 0));
+
+        let empty = MinHashDedupIndex::build(std::iter::empty::<(Locator, &str)>());
+        assert_eq!(empty.find_all_pairs_with_total(0.5, 10), (Vec::new(), 0));
+
+        let single = MinHashDedupIndex::build(vec![(loc("only"), p1_a)]);
+        assert_eq!(single.find_all_pairs_with_total(0.5, 10), (Vec::new(), 0));
     }
 }

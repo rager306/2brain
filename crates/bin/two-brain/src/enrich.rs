@@ -149,7 +149,7 @@ pub enum EnrichCommand {
         #[arg(long = "suite", visible_alias = "tasks")]
         suite: PathBuf,
         /// Top-k cutoff for retrieval evaluation (default: 5).
-        #[arg(long = "top-k", default_value_t = 5)]
+        #[arg(long = "top-k", visible_alias = "k", default_value_t = 5)]
         top_k: usize,
         /// Simulate overwriting existing `keywords`/`search_questions` frontmatter fields.
         #[arg(long = "overwrite")]

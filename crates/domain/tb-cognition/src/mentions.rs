@@ -524,7 +524,7 @@ fn detect_unlinked_mentions_with_caps<'a>(
         let mut reopened = false;
         let mut prior_decision = None;
         if let Some((dec, recorded_fp)) = prior_decisions.get(&cand.question_id) {
-            let is_suppressive = matches!(dec.as_str(), "dismiss" | "defer");
+            let is_suppressive = crate::is_suppressive_decision(dec);
             let norm_recorded = recorded_fp
                 .as_deref()
                 .map(|s| s.trim().to_ascii_lowercase());
@@ -1364,5 +1364,82 @@ Prose mentions quantum mesh override, direct peer, moc sibling, far bridge, and 
             ..Default::default()
         };
         assert!(bad_prefix.validate().is_err());
+    }
+
+    #[test]
+    fn t4_keep_separate_suppresses_and_reopens_unlinked_mentions() {
+        let a = loc("vault", "quantum-router.md");
+        let b = loc("vault", "observer.md");
+        let graph = TypedLinkGraph::build(vec![a.clone(), b.clone()], &[]);
+        let cfg = UnlinkedMentionConfig::default();
+
+        let empty: Vec<String> = Vec::new();
+        let notes_v1 = [
+            note(&a, Some("Quantum Router"), &empty, "Design.\n", "rev-a-1"),
+            note(
+                &b,
+                Some("Observer"),
+                &empty,
+                "Observed quantum router behavior.\n",
+                "rev-b-1",
+            ),
+        ];
+        let r1 = detect_unlinked_mentions(
+            &graph,
+            notes_v1.iter().copied(),
+            &cfg,
+            &HashSet::new(),
+            &BTreeMap::new(),
+        )
+        .expect("initial");
+        assert_eq!(r1.mentions.len(), 1);
+        let qid = r1.mentions[0].question_id.clone();
+        let fp1 = r1.mentions[0].evidence_fingerprint.clone();
+
+        let mut prior = BTreeMap::new();
+        prior.insert(qid.clone(), ("keep_separate".to_owned(), Some(fp1.clone())));
+        let r2 = detect_unlinked_mentions(
+            &graph,
+            notes_v1.iter().copied(),
+            &cfg,
+            &HashSet::new(),
+            &prior,
+        )
+        .expect("suppressed");
+        assert!(r2.mentions.is_empty());
+        assert_eq!(r2.suppressed_by_negative_memory, 1);
+
+        let notes_v2 = [
+            note(
+                &a,
+                Some("Quantum Router"),
+                &empty,
+                "Updated design.\n",
+                "rev-a-2",
+            ),
+            note(
+                &b,
+                Some("Observer"),
+                &empty,
+                "Observed quantum router behavior.\n",
+                "rev-b-1",
+            ),
+        ];
+        let r3 = detect_unlinked_mentions(
+            &graph,
+            notes_v2.iter().copied(),
+            &cfg,
+            &HashSet::new(),
+            &prior,
+        )
+        .expect("reopened");
+        assert_eq!(r3.mentions.len(), 1);
+        assert_eq!(r3.reopened_questions, 1);
+        assert!(r3.mentions[0].reopened);
+        assert_eq!(
+            r3.mentions[0].prior_decision.as_deref(),
+            Some("keep_separate")
+        );
+        assert_ne!(r3.mentions[0].evidence_fingerprint, fp1);
     }
 }

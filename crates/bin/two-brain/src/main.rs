@@ -215,6 +215,23 @@ enum Command {
         #[arg(long = "json")]
         json: bool,
     },
+    /// Detect near-duplicate notes via length-stratified LSH + CMS + 64-slot MinHash (`2brain.near-duplicates/v1`).
+    Duplicates {
+        /// Path to the workspace directory.
+        path: PathBuf,
+        /// Optional repository slug to scope near-duplicate scanning (Rule #18).
+        #[arg(long = "repo")]
+        repo: Option<String>,
+        /// Minimum estimated Jaccard similarity in `[0.05, 1.0]` (default: 0.65).
+        #[arg(long = "min-jaccard", default_value_t = tb_cognition::DEFAULT_MIN_DUPLICATE_JACCARD)]
+        min_jaccard: f64,
+        /// Maximum near-duplicate pairs to return in `1..=500` (default: 50).
+        #[arg(long = "limit", default_value_t = 50)]
+        limit: usize,
+        /// Emit machine-readable JSON output (`2brain.near-duplicates/v1`).
+        #[arg(long = "json")]
+        json: bool,
+    },
     /// Compute reverse-reachability Epistemic Blast Radius for mutating/renaming/deleting a note.
     BlastRadius {
         /// Path to the workspace directory.
@@ -727,7 +744,7 @@ enum ExperimentCommand {
         #[arg(long = "pool", default_value_t = 32)]
         pool: usize,
         /// Top-k cutoff.
-        #[arg(long = "top-k", default_value_t = 5)]
+        #[arg(long = "top-k", visible_alias = "k", default_value_t = 5)]
         top_k: usize,
         /// Optional explicit BM25 `min_should_match` applied symmetrically to both arms (e.g. `1` for relaxed paraphrase recall).
         #[arg(long = "min-should-match")]
@@ -763,7 +780,7 @@ enum ExperimentCommand {
         #[arg(long = "suite", visible_alias = "tasks")]
         suite: PathBuf,
         /// Maximum notes per context pack.
-        #[arg(long = "max-notes", default_value_t = 6)]
+        #[arg(long = "max-notes", visible_aliases = ["k", "top-k"], default_value_t = 6)]
         max_notes: usize,
         /// Maximum characters per note.
         #[arg(long = "max-chars-per-note", default_value_t = 1200)]
@@ -815,7 +832,7 @@ enum ExperimentCommand {
         #[arg(long = "as-of")]
         as_of: Option<String>,
         /// Top-K cutoff for Kendall tau_b, NDCG@K, and MRR@K.
-        #[arg(long = "k", default_value_t = 10)]
+        #[arg(long = "k", visible_alias = "top-k", default_value_t = 10)]
         k: usize,
         /// Optional explicit BM25 `min_should_match` applied symmetrically to both arms.
         #[arg(long = "min-should-match")]
@@ -996,6 +1013,13 @@ fn main() {
             limit,
             json,
         ),
+        Command::Duplicates {
+            path,
+            repo,
+            min_jaccard,
+            limit,
+            json,
+        } => run_duplicates(&path, repo.as_deref(), min_jaccard, limit, json),
         Command::BlastRadius {
             path,
             target_path,
@@ -1796,6 +1820,85 @@ fn run_mentions(
             dist_label,
             m.question_id,
             reopened_tag,
+        );
+    }
+}
+
+fn run_duplicates(
+    path: &std::path::Path,
+    repo: Option<&str>,
+    min_jaccard: f64,
+    limit: usize,
+    json_out: bool,
+) {
+    if !min_jaccard.is_finite() || !(0.05..=1.0).contains(&min_jaccard) {
+        eprintln!(
+            "error: --min-jaccard must be a finite number in [0.05, 1.0] (got {min_jaccard})"
+        );
+        std::process::exit(2);
+    }
+    if limit == 0 || limit > tb_cognition::MAX_DUPLICATE_PAIRS_LIMIT {
+        eprintln!(
+            "error: --limit must be in 1..={} (got {limit})",
+            tb_cognition::MAX_DUPLICATE_PAIRS_LIMIT
+        );
+        std::process::exit(2);
+    }
+
+    let started = Instant::now();
+    let (store, snap) = match tb_fs_git::load_snapshot(path) {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!("error loading workspace: {err}");
+            std::process::exit(1);
+        }
+    };
+    if let Some(r) = repo
+        && !snap.members.contains_key(r)
+    {
+        eprintln!("error: unknown --repo '{r}'");
+        std::process::exit(2);
+    }
+    let app = App::new(store, snap);
+    let (report, _) = match app.find_duplicates(repo, min_jaccard, limit) {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!("error finding duplicates: {err}");
+            std::process::exit(1);
+        }
+    };
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "duplicates": report,
+                "elapsed_ms": elapsed_ms,
+            }))
+            .expect("json serialization")
+        );
+        return;
+    }
+    println!(
+        "2brain duplicates: {} pair(s) shown (total_above_threshold={} truncated={} notes_indexed={} min_jaccard={:.2} {:.1} ms)",
+        report.pairs.len(),
+        report.total_pairs_above_threshold,
+        report.truncated,
+        report.notes_indexed,
+        report.min_jaccard,
+        elapsed_ms
+    );
+    for (idx, p) in report.pairs.iter().enumerate() {
+        println!(
+            "  {:>2}. [{:.3}] {}::{} <-> {}::{}  (shingles={}/{})",
+            idx + 1,
+            p.jaccard,
+            p.a.repo,
+            p.a.path,
+            p.b.repo,
+            p.b.path,
+            p.a_shingles,
+            p.b_shingles,
         );
     }
 }
@@ -3545,6 +3648,11 @@ fn run_context_eval(
 ) {
     use crate::eval_common::{EvalSuite, matches_locator_spec};
 
+    if max_notes == 0 {
+        eprintln!("error: --max-notes must be >= 1");
+        std::process::exit(2);
+    }
+
     let base_strat = match tb_app::ContextStrategy::parse(baseline_strategy_raw) {
         Ok(s) => s,
         Err(err) => {
@@ -3658,6 +3766,7 @@ fn run_context_eval(
             if_none_match: None,
             strategy: base_strat,
             criterion: None,
+            as_of: None,
         }) {
             Ok(v) => v,
             Err(err) => {
@@ -3677,6 +3786,7 @@ fn run_context_eval(
             if_none_match: None,
             strategy: cand_strat,
             criterion: None,
+            as_of: None,
         }) {
             Ok(v) => v,
             Err(err) => {
@@ -4315,7 +4425,7 @@ fn run_hybrid_eval(
     auto_alpha: bool,
     _repo: Option<&str>,
     pool: usize,
-    _top_k: usize,
+    top_k: usize,
     _min_should_match: Option<usize>,
     _negation_guard: bool,
     max_ram_mib: usize,
@@ -4325,6 +4435,10 @@ fn run_hybrid_eval(
     rrf_k: Option<f64>,
     _json: bool,
 ) {
+    if top_k == 0 {
+        eprintln!("error: --top-k must be >= 1");
+        std::process::exit(2);
+    }
     let (_alpha, max_ram_bytes, _recall) = match validate_hybrid_eval_args(
         alpha,
         auto_alpha,
@@ -4379,6 +4493,11 @@ fn run_hybrid_eval(
         HybridDocVectors, HybridRerankConfig, SemanticRecallConfig, StaticEmbeddingModel,
         fuse_lexical_and_semantic_rrf, rerank_hits,
     };
+
+    if top_k == 0 {
+        eprintln!("error: --top-k must be >= 1");
+        std::process::exit(2);
+    }
 
     let (alpha, max_ram_bytes, recall) = match validate_hybrid_eval_args(
         alpha,

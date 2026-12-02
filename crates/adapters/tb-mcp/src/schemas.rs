@@ -470,6 +470,7 @@ fn explicit_schema_for(name: &str) -> Option<Value> {
                     "max_tokens": { "type": "integer", "minimum": 128, "maximum": 32000, "description": "Optional overall token budget driving L0/L1/L2 graded-fidelity packing" },
                     "if_none_match": { "type": "string", "description": "Optional ETag from a prior tb_context call; returns compact not_modified delta when unchanged" },
                     "strategy": { "type": "string", "enum": ["v2", "v2_cochange", "baseline"], "default": "v2", "description": "v2 (kernel-seeded PPR + orthogonal slots + graded fidelity), v2_cochange (adds offline Git co-change edges), or baseline (lexical only)" },
+                    "as_of": { "type": "string", "description": "Optional ISO-8601 date YYYY-MM-DD for R14 temporal claim validity and transient freshness decay" },
                     "criterion": criterion_schema
                 }
             })
@@ -846,10 +847,11 @@ fn explicit_schema_for(name: &str) -> Option<Value> {
                 "target_id": { "type": "string", "description": "QuestionId (q_...) or ConflictId (c_...)" },
                 "id": { "type": "string", "description": "Alias for target_id" },
                 "target_kind": { "type": "string", "enum": ["question", "conflict"] },
-                "decision": { "type": "string", "enum": ["accept", "dismiss", "defer"], "description": "Optional when async_task=true with elicitation" },
+                "decision": { "type": "string", "enum": ["accept", "dismiss", "defer", "keep_separate"], "description": "Optional when async_task=true with elicitation" },
                 "rationale": { "type": "string" },
                 "principal": { "type": "string" },
                 "evidence_fingerprint": { "type": "string", "description": "Optional 16-hex content fingerprint from tb_detect_gaps; when recorded, editing either endpoint note reopens the question (R12/AE12)" },
+                "wording_revision": { "type": "integer", "minimum": 0, "description": "Optional monotonically increasing wording revision of the reviewed question or conflict (R12)" },
                 "async_task": { "type": "boolean", "description": "If true and decision/rationale omitted, pauses in MCP SEP-2663 input_required elicitation" }
             }
         }),

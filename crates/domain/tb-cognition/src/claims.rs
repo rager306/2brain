@@ -202,7 +202,12 @@ pub fn parse_iso_date_prefix(raw: &str) -> Option<&str> {
     }
     let prefix = trimmed.get(..10)?;
     let bytes = prefix.as_bytes();
-    if bytes[4] != b'-' || bytes[7] != b'-' {
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes[0..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || !bytes[8..10].iter().all(u8::is_ascii_digit)
+    {
         return None;
     }
     let year: u16 = prefix.get(0..4)?.parse().ok()?;
@@ -1052,9 +1057,12 @@ mod tests {
             Some(&2)
         );
 
-        // B5 regression: NotYetKnown claims must NOT participate in cycles, supersession, or ambiguity,
-        // and trailing garbage on ISO dates must be rejected.
+        // B5/B4 regression: NotYetKnown claims must NOT participate in cycles, supersession, or ambiguity,
+        // and trailing garbage or signed non-digit date components (`+1`) on ISO dates must be rejected.
         assert!(parse_iso_date_prefix("2026-03-01garbage").is_none());
+        assert!(parse_iso_date_prefix("2026-+1-+1").is_none());
+        assert!(parse_iso_date_prefix("+202-01-01").is_none());
+        assert!(parse_iso_date_prefix("2026-01-+5").is_none());
         assert_eq!(
             parse_iso_date_prefix("2026-03-01T12:00:00Z"),
             Some("2026-03-01")

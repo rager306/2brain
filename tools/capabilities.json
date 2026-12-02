@@ -99,6 +99,9 @@
       "tests": [
         "criterion_evaluates_and_or_require_exclude_and_quantity",
         "observed_at_blocks_retrospective_claims_and_deduplicates_ten_copy_origins",
+        "t1_context_as_of_isolates_not_yet_known_companions_canonicalizes_etag_and_fails_closed",
+        "t3_context_ae8_corrupt_review_decisions_degrades_why_without_aborting_or_coercing",
+        "wave37_review_regressions_b2_b3_b4_nb3_nb4",
         "AE04-08",
         "AE07-26"
       ]
@@ -139,6 +142,9 @@
         "t4_classify_exact_target_not_found_and_prior_read_receipt_hints",
         "t2_t4_t5_t9_wave36_mcp_mutations_hints_and_mentions_surface",
         "t10_mentions_cli_end_to_end_and_symmetric_suite_tasks_aliases",
+        "t2_context_emits_non_etag_cost_elapsed_ms_on_full_and_not_modified",
+        "t2_ipc_context_roundtrip_preserves_as_of_and_cost_elapsed_ms",
+        "t8_wave37_mcp_catalog_invariant_context_as_of_and_record_decision_keep_separate",
         "SEM-09",
         "AE24"
       ]
@@ -202,10 +208,11 @@
         "enabled": false
       },
       "limits": [
-        "CLI '2brain analyze|fragility|diff|mentions' is always available, while MCP cognitive analytics (tb_analyze_topology, tb_detect_gaps including opt-in include_mentions=true, tb_orient) remain opt-in behind '--allow-cognitive'. Both dual-layer structural gaps and offline unlinked mentions ('2brain mentions' / 'tb_detect_gaps(include_mentions=true)') are labelled strictly as hypothesis findings (never auto-rewriting prose; not_checked includes task_relevance/answerability/source_dependence/homonym_disambiguation)."
+        "CLI '2brain analyze|fragility|diff|mentions|duplicates' is always available, while MCP cognitive analytics (tb_analyze_topology, tb_detect_gaps including opt-in include_mentions=true, tb_orient) remain opt-in behind '--allow-cognitive'. Both dual-layer structural gaps and offline unlinked mentions ('2brain mentions' / 'tb_detect_gaps(include_mentions=true)') are labelled strictly as hypothesis findings (never auto-rewriting prose; not_checked includes task_relevance/answerability/source_dependence/homonym_disambiguation), and '2brain duplicates' is a read-only MinHash+CMS near-duplicate audit."
       ],
       "paths": [
         "crates/domain/tb-cognition/src/lib.rs",
+        "crates/domain/tb-cognition/src/dedup.rs",
         "crates/domain/tb-cognition/src/evolution.rs",
         "crates/domain/tb-cognition/src/mentions.rs"
       ],
@@ -217,6 +224,9 @@
         "t8_r12_negative_memory_suppression_and_reopening",
         "t9_detect_gaps_include_mentions_opt_in_and_default_bit_identical",
         "t10_mentions_cli_end_to_end_and_symmetric_suite_tasks_aliases",
+        "t5_minhash_find_all_pairs_detects_strata_dups_ignores_boilerplate_and_handles_edge_cases",
+        "t6_dedup_cache_generation_fence_repo_isolation_ingest_reuse_and_find_duplicates",
+        "t7_duplicates_cli_end_to_end_schema_and_fail_closed",
         "AE07-26"
       ]
     },
@@ -250,6 +260,10 @@
         "resume_retains_budget_and_cancellation_preserves_pending_reconciliation",
         "evaluate_task_next_step_matches_cli_and_reopens_on_content_change",
         "tb_task_next_step_works_direct_facade_socket_and_enforces_rule18",
+        "t4_keep_separate_suppresses_and_reopens_structural_gaps_on_endpoint_edit",
+        "t4_keep_separate_suppresses_and_reopens_unlinked_mentions",
+        "t4_record_decision_keep_separate_and_wording_revision_strict_validation",
+        "t4_fs_review_decisions_keep_separate_and_legacy_jsonl_roundtrip",
         "SEM-45",
         "AE07-26"
       ]
@@ -371,7 +385,7 @@
         "enabled": false
       },
       "limits": [
-        "G5 promotion evaluator is shipped and rehearsed via '2brain experiment evaluate-lesson' plus operational bundle builder 'tools/build_u13_lesson_bundle.py' (--selftest gated in just gate); live auto-promotion remains disabled until production holdout episodes accumulate."
+        "G5 promotion evaluator is shipped and rehearsed via '2brain experiment evaluate-lesson' plus operational bundle builder 'tools/build_u13_lesson_bundle.py' (supporting correction.open::tb-govern, error-fix, and type: error notes, AGY <conv-id> transcript labels, and <arm>=<path> per-transcript arm syntax; --selftest gated in just gate); live auto-promotion remains disabled until production holdout episodes accumulate."
       ],
       "paths": [
         "crates/domain/tb-cognition/src/experience.rs",
@@ -448,6 +462,8 @@
         "t6_replay_supports_title_weight_identity_validation_and_yaml_snippet",
         "t7_replay_ranker_cli_title_weight_rescues_en_slug_ru_body_and_rejects_negative",
         "t12_corrupt_outcome_registry_fails_closed_and_context_eval_populates_paired_ndcg",
+        "t9_eval_cli_k_and_top_k_alias_symmetry_in_schema_and_live_runs",
+        "t10_eval_cli_zero_cutoff_fails_closed_exit_2_via_aliases",
         "AE19-20"
       ]
     }

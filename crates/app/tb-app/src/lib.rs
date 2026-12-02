@@ -164,6 +164,9 @@ pub struct ReviewDecision {
     /// Optional content-bound endpoint fingerprint captured at review time (`R12`/`AE12` reopening).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_fingerprint: Option<String>,
+    /// Optional monotonically increasing wording revision of the reviewed question/conflict (`R12`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wording_revision: Option<u32>,
 }
 
 /// Driven port for workspace filesystem and Git access.
@@ -531,6 +534,12 @@ type CochangeCache = Mutex<
         Arc<Vec<tb_cognition::CochangeEdge>>,
     )>,
 >;
+type DedupCache = Mutex<
+    Option<(
+        Generation,
+        BTreeMap<Option<String>, Arc<tb_cognition::MinHashDedupIndex>>,
+    )>,
+>;
 
 /// Application composition shell parameterized over static-dispatch driven ports.
 pub struct App<W: WorkspaceStore> {
@@ -543,6 +552,7 @@ pub struct App<W: WorkspaceStore> {
     community_cache: CommunityCache,
     ppr_cache: Mutex<tb_cognition::PprWalkCache>,
     cochange_cache: CochangeCache,
+    dedup_cache: DedupCache,
     feedback: Mutex<FeedbackLedger>,
     #[cfg(feature = "hybrid-rerank")]
     hybrid_runtime: Mutex<Option<hybrid::HybridRerankRuntime>>,
@@ -563,6 +573,7 @@ impl<W: WorkspaceStore> App<W> {
             community_cache: Mutex::new(None),
             ppr_cache: Mutex::new(tb_cognition::PprWalkCache::default()),
             cochange_cache: Mutex::new(None),
+            dedup_cache: Mutex::new(None),
             feedback: Mutex::new(FeedbackLedger::new()),
             #[cfg(feature = "hybrid-rerank")]
             hybrid_runtime: Mutex::new(None),
@@ -583,6 +594,7 @@ impl<W: WorkspaceStore> App<W> {
             community_cache: Mutex::new(None),
             ppr_cache: Mutex::new(tb_cognition::PprWalkCache::default()),
             cochange_cache: Mutex::new(None),
+            dedup_cache: Mutex::new(None),
             feedback: Mutex::new(FeedbackLedger::new()),
             #[cfg(feature = "hybrid-rerank")]
             hybrid_runtime: Mutex::new(None),
@@ -651,6 +663,9 @@ impl<W: WorkspaceStore> App<W> {
     fn swap_snapshot_arc(&self, next: Arc<VaultSnapshot>) {
         let next_gen = next.generation.0;
         self.snapshot.store(next);
+        if let Ok(mut guard) = self.dedup_cache.lock() {
+            *guard = None;
+        }
         #[cfg(feature = "hybrid-rerank")]
         if let Ok(mut guard) = self.hybrid_runtime.lock()
             && let Some(rt) = guard.as_mut()
@@ -662,6 +677,95 @@ impl<W: WorkspaceStore> App<W> {
             *guard = next_gen;
             cvar.notify_all();
         }
+    }
+
+    /// Return a `Generation`-fenced, repo-scoped [`tb_cognition::MinHashDedupIndex`] cached per
+    /// `(Generation, Option<repo>)`. Enforces Rule #18 (filters `snap.files` by `repo` BEFORE
+    /// `MinHashDedupIndex::build`) and Rule #31 (monotonic lock-inside generation fence).
+    pub(crate) fn dedup_index_cached(
+        &self,
+        snap: &VaultSnapshot,
+        repo: Option<&str>,
+    ) -> Arc<tb_cognition::MinHashDedupIndex> {
+        let gen_before = snap.generation;
+        let repo_key = repo.map(str::to_owned);
+        if let Ok(guard) = self.dedup_cache.lock()
+            && let Some((cached_gen, map)) = guard.as_ref()
+            && *cached_gen == gen_before
+            && let Some(idx) = map.get(&repo_key)
+        {
+            return Arc::clone(idx);
+        }
+
+        let built = Arc::new(tb_cognition::MinHashDedupIndex::build(
+            snap.files
+                .iter()
+                .filter(|(loc, _)| repo.is_none_or(|r| loc.repo == r))
+                .map(|(loc, f)| (loc.clone(), f.body())),
+        ));
+
+        // Rule #31: acquire cache mutex FIRST, verify snapshot generation and monotonic watermark
+        // INSIDE the lock so stale in-flight builds can never regress or poison a newer generation.
+        if let Ok(mut guard) = self.dedup_cache.lock()
+            && self.snapshot.load().generation == gen_before
+        {
+            match guard.as_mut() {
+                Some((cached_gen, map)) if *cached_gen == gen_before => {
+                    map.insert(repo_key, Arc::clone(&built));
+                }
+                Some((cached_gen, _)) if *cached_gen > gen_before => {}
+                _ => {
+                    let mut map = BTreeMap::new();
+                    map.insert(repo_key, Arc::clone(&built));
+                    *guard = Some((gen_before, map));
+                }
+            }
+        }
+        built
+    }
+
+    /// Run a deterministic near-duplicate audit over the live snapshot (reusing `dedup_cache`),
+    /// enforcing Rule #18 repo scoping, Rule #27 threshold bounds `[0.05, 1.0]`, and Rule #9
+    /// `Generation` release fence (`SnapshotStale`).
+    pub fn find_duplicates(
+        &self,
+        repo: Option<&str>,
+        min_jaccard: f64,
+        limit: usize,
+    ) -> Result<(tb_cognition::DuplicateAuditReport, Generation), AppError> {
+        if !min_jaccard.is_finite() || !(0.05..=1.0).contains(&min_jaccard) {
+            return Err(AppError::InvalidArguments(format!(
+                "invalid 'min_jaccard' ({min_jaccard}): expected a finite value in [0.05, 1.0]"
+            )));
+        }
+        if limit == 0 || limit > tb_cognition::MAX_DUPLICATE_PAIRS_LIMIT {
+            return Err(AppError::InvalidArguments(format!(
+                "invalid 'limit' ({limit}): expected 1..={}",
+                tb_cognition::MAX_DUPLICATE_PAIRS_LIMIT
+            )));
+        }
+        let snap = self.snapshot();
+        let gen_before = snap.generation;
+        if let Some(r) = repo
+            && !snap.members.contains_key(r)
+        {
+            return Err(AppError::InvalidArguments(format!("unknown repo '{r}'")));
+        }
+        let idx = self.dedup_index_cached(&snap, repo);
+        let (pairs, total) = idx.find_all_pairs_with_total(min_jaccard, limit);
+        if self.snapshot.load().generation != gen_before {
+            return Err(AppError::SnapshotStale);
+        }
+        let report = tb_cognition::DuplicateAuditReport {
+            schema_version: tb_cognition::DUPLICATES_SCHEMA_VERSION.to_owned(),
+            repo_filter: repo.map(str::to_owned),
+            notes_indexed: idx.len(),
+            min_jaccard,
+            total_pairs_above_threshold: total,
+            truncated: total > pairs.len(),
+            pairs,
+        };
+        Ok((report, gen_before))
     }
 
     #[must_use]
@@ -2719,7 +2823,7 @@ impl<W: WorkspaceStore> App<W> {
         rationale: &str,
         principal: Option<&str>,
     ) -> Result<Value, AppError> {
-        self.record_decision_with_evidence(id, target_kind, decision, rationale, principal, None)
+        self.record_decision_full(id, target_kind, decision, rationale, principal, None, None)
     }
 
     /// `tb_record_decision` carrying an optional content-bound `evidence_fingerprint` (`R12`/`AE12`).
@@ -2731,6 +2835,33 @@ impl<W: WorkspaceStore> App<W> {
         rationale: &str,
         principal: Option<&str>,
         evidence_fingerprint: Option<&str>,
+    ) -> Result<Value, AppError> {
+        self.record_decision_full(
+            id,
+            target_kind,
+            decision,
+            rationale,
+            principal,
+            evidence_fingerprint,
+            None,
+        )
+    }
+
+    /// Full `tb_record_decision` supporting `accept | dismiss | defer | keep_separate`,
+    /// optional `evidence_fingerprint`, and optional `wording_revision: Option<u32>` (`R12`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors all explicit D11/R12 review decision fields cleanly"
+    )]
+    pub fn record_decision_full(
+        &self,
+        id: &str,
+        target_kind: &str,
+        decision: &str,
+        rationale: &str,
+        principal: Option<&str>,
+        evidence_fingerprint: Option<&str>,
+        wording_revision: Option<u32>,
     ) -> Result<Value, AppError> {
         let id = id.trim();
         if id.is_empty() || id.len() > 128 {
@@ -2764,9 +2895,10 @@ impl<W: WorkspaceStore> App<W> {
             "accept" => "accept",
             "dismiss" => "dismiss",
             "defer" => "defer",
+            "keep_separate" => "keep_separate",
             other => {
                 return Err(AppError::InvalidArguments(format!(
-                    "invalid decision '{other}': expected 'accept', 'dismiss', or 'defer'"
+                    "invalid decision '{other}': expected 'accept', 'dismiss', 'defer', or 'keep_separate'"
                 )));
             }
         };
@@ -2782,6 +2914,7 @@ impl<W: WorkspaceStore> App<W> {
             decided_at: format!("unix:{unix_secs}"),
             principal: principal.map(str::to_owned),
             evidence_fingerprint: evidence_fp,
+            wording_revision,
         };
         let saved = self.store.record_review_decision(rec)?;
         if let Ok(mut guard) = self.orient_cache.lock() {
@@ -3377,6 +3510,7 @@ impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
                     if_none_match: opt_str("if_none_match"),
                     strategy,
                     criterion: parsed_criterion.as_ref(),
+                    as_of: opt_str("as_of"),
                 })
             }
             "mutation_outcome" => self.mutation_outcome(req_str("request_id")?),
@@ -3564,14 +3698,33 @@ impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
                 opt_usize("limit", 20),
             ),
             "list_decisions" => self.list_decisions(opt_str("target_kind")),
-            "record_decision" => self.record_decision_with_evidence(
-                req_str("target_id").or_else(|_| req_str("id"))?,
-                req_str("target_kind")?,
-                req_str("decision")?,
-                opt_str("rationale").unwrap_or(""),
-                opt_str("principal"),
-                opt_str("evidence_fingerprint"),
-            ),
+            "record_decision" => {
+                let wording_revision = match args.get("wording_revision") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => {
+                        let Some(n) = v.as_u64() else {
+                            return Err(AppError::InvalidArguments(
+                                "'wording_revision' must be a non-negative u32 integer".into(),
+                            ));
+                        };
+                        let rev = u32::try_from(n).map_err(|_| {
+                            AppError::InvalidArguments(format!(
+                                "'wording_revision' out of u32 range: {n}"
+                            ))
+                        })?;
+                        Some(rev)
+                    }
+                };
+                self.record_decision_full(
+                    req_str("target_id").or_else(|_| req_str("id"))?,
+                    req_str("target_kind")?,
+                    req_str("decision")?,
+                    opt_str("rationale").unwrap_or(""),
+                    opt_str("principal"),
+                    opt_str("evidence_fingerprint"),
+                    wording_revision,
+                )
+            }
             "preview_mutation" => self.preview_mutation(args),
             "reconcile" => {
                 let loc = self.parse_locator_arg(args)?;
@@ -4182,13 +4335,7 @@ impl<W: WorkspaceStore> App<W> {
         };
 
         if dry_run {
-            let dedup_idx = tb_cognition::MinHashDedupIndex::build(
-                initial_snap
-                    .files
-                    .iter()
-                    .filter(|(l, _)| l.repo == target_repo)
-                    .map(|(l, f)| (l.clone(), f.body())),
-            );
+            let dedup_idx = self.dedup_index_cached(&initial_snap, Some(&target_repo));
             let mut reports = Vec::with_capacity(drafts.len());
             for d in &drafts {
                 let mut rep = ingest::evaluate_ingest_draft_with_dedup(
@@ -4196,7 +4343,7 @@ impl<W: WorkspaceStore> App<W> {
                     d,
                     &batch_locators,
                     &gate_opts,
-                    Some(&dedup_idx),
+                    Some(dedup_idx.as_ref()),
                 );
                 if duplicate_targets.contains(&d.locator) {
                     rep.admitted = false;
@@ -4247,12 +4394,7 @@ impl<W: WorkspaceStore> App<W> {
         // retries with the same `request_id` replay cleanly instead of failing on post-commit state.
         let run = || {
             let snap = self.snapshot();
-            let dedup_idx = tb_cognition::MinHashDedupIndex::build(
-                snap.files
-                    .iter()
-                    .filter(|(l, _)| l.repo == repo_for_commit)
-                    .map(|(l, f)| (l.clone(), f.body())),
-            );
+            let dedup_idx = self.dedup_index_cached(&snap, Some(&repo_for_commit));
             let mut reports = Vec::with_capacity(drafts.len());
             for d in &drafts {
                 let mut rep = ingest::evaluate_ingest_draft_with_dedup(
@@ -4260,7 +4402,7 @@ impl<W: WorkspaceStore> App<W> {
                     d,
                     &batch_locators,
                     &gate_opts,
-                    Some(&dedup_idx),
+                    Some(dedup_idx.as_ref()),
                 );
                 if duplicate_targets.contains(&d.locator) {
                     rep.admitted = false;
@@ -5092,6 +5234,7 @@ mod wave12_tests {
                 decided_at: "unix:1700000000".into(),
                 principal: Some("architect".into()),
                 evidence_fingerprint: None,
+                wording_revision: None,
             }],
             commits: vec![
                 vec![loc_core.clone(), loc_co.clone()],
@@ -5221,6 +5364,7 @@ mod wave12_tests {
                 if_none_match: None,
                 strategy: ContextStrategy::V2,
                 criterion: None,
+                as_of: None,
             })
             .expect("v2 context");
         assert!(
@@ -5242,6 +5386,7 @@ mod wave12_tests {
                 if_none_match: None,
                 strategy: ContextStrategy::V2Cochange,
                 criterion: None,
+                as_of: None,
             })
             .expect("v2_cochange context");
         assert_eq!(ctx_all["context"]["ppr"]["cochange_edges_used"], json!(1));
@@ -5268,6 +5413,7 @@ mod wave12_tests {
                 if_none_match: None,
                 strategy: ContextStrategy::V2,
                 criterion: None,
+                as_of: None,
             })
             .expect("scoped v2 context");
         let hints_scoped = ctx_scoped["context"]["rationale_hints"].as_array().unwrap();
@@ -5536,6 +5682,7 @@ mod wave12_tests {
                     decided_at: "2026-11-29T00:00:00Z".into(),
                     principal: Some("tester".into()),
                     evidence_fingerprint: None,
+                    wording_revision: None,
                 }])
             }
         }
@@ -6234,5 +6381,289 @@ mod wave12_tests {
                 .any(|m| m["matched_phrase"] == "secret code comment"),
             "fenced code `# ` comment must never leak as a note title phrase"
         );
+    }
+
+    #[test]
+    fn t4_record_decision_keep_separate_and_wording_revision_strict_validation() {
+        struct RecStore(Mutex<Vec<ReviewDecision>>);
+        impl WorkspaceStore for RecStore {
+            fn read_exact(
+                &self,
+                _locator: &Locator,
+            ) -> Result<(Vec<u8>, EvidenceReceipt), StoreError> {
+                Err(StoreError::NotFound("noop".into()))
+            }
+            fn commit_verified(
+                &self,
+                _intent: WriteIntent<CasVerified>,
+            ) -> Result<String, StoreError> {
+                Err(StoreError::Unsupported("noop".into()))
+            }
+            fn load_review_decisions(&self) -> Result<Vec<ReviewDecision>, StoreError> {
+                Ok(self.0.lock().unwrap().clone())
+            }
+            fn record_review_decision(
+                &self,
+                decision: ReviewDecision,
+            ) -> Result<ReviewDecision, StoreError> {
+                self.0.lock().unwrap().push(decision.clone());
+                Ok(decision)
+            }
+        }
+
+        let snap = VaultSnapshot {
+            generation: Generation(1),
+            members: BTreeMap::new(),
+            files: BTreeMap::new(),
+            registry: SchemaRegistry::default(),
+            graph: TypedLinkGraph::build(Vec::new(), &[]),
+            search: SearchIndex::build(std::iter::empty::<(Locator, &str, &str)>()),
+            diagnostics: Vec::new(),
+            path_index: BTreeMap::new(),
+            stem_index: BTreeMap::new(),
+            indexed_symlinks: BTreeSet::new(),
+        };
+        let app = App::new(RecStore(Mutex::new(Vec::new())), snap);
+
+        // 1. `keep_separate` with `wording_revision: 3` persists cleanly.
+        let mut args = serde_json::Map::new();
+        args.insert("target_id".into(), json!("q_1234567890abcdef"));
+        args.insert("target_kind".into(), json!("question"));
+        args.insert("decision".into(), json!("keep_separate"));
+        args.insert("rationale".into(), json!("Distinct domain concepts"));
+        args.insert("wording_revision".into(), json!(3));
+        let res = app
+            .call_read("record_decision", &args)
+            .expect("record keep_separate");
+        assert_eq!(res["record_decision"]["decision"], json!("keep_separate"));
+        assert_eq!(res["record_decision"]["wording_revision"], json!(3));
+
+        // 2. Omitted `wording_revision` is omitted from serialized JSON (`skip_serializing_if`).
+        let mut args_none = serde_json::Map::new();
+        args_none.insert("target_id".into(), json!("q_0000000000000002"));
+        args_none.insert("target_kind".into(), json!("question"));
+        args_none.insert("decision".into(), json!("keep_separate"));
+        let res_none = app
+            .call_read("record_decision", &args_none)
+            .expect("record without wording_revision");
+        assert!(
+            res_none["record_decision"]
+                .as_object()
+                .unwrap()
+                .get("wording_revision")
+                .is_none(),
+            "wording_revision: None must be omitted on serialization"
+        );
+
+        // 3. Invalid `wording_revision` values fail closed (`InvalidArguments`).
+        for bad in [
+            json!(-1),
+            json!(1.5),
+            json!("3"),
+            json!(true),
+            json!(u64::from(u32::MAX) + 1),
+        ] {
+            let mut bad_args = args_none.clone();
+            bad_args.insert("wording_revision".into(), bad.clone());
+            let err = app.call_read("record_decision", &bad_args);
+            assert!(
+                matches!(err, Err(AppError::InvalidArguments(_))),
+                "expected InvalidArguments for wording_revision={bad}, got {err:?}"
+            );
+        }
+
+        // 4. Legacy JSONL line without `wording_revision` deserializes cleanly.
+        let legacy: ReviewDecision = serde_json::from_str(
+            r#"{"id":"q_old","target_kind":"question","decision":"keep_separate","rationale":"old","decided_at":"unix:1","principal":null}"#,
+        )
+        .expect("legacy JSONL without wording_revision must deserialize");
+        assert_eq!(legacy.wording_revision, None);
+        assert_eq!(legacy.decision, "keep_separate");
+    }
+
+    #[test]
+    fn t6_dedup_cache_generation_fence_repo_isolation_ingest_reuse_and_find_duplicates() {
+        struct DedupStore;
+        impl WorkspaceStore for DedupStore {
+            fn read_exact(
+                &self,
+                _locator: &Locator,
+            ) -> Result<(Vec<u8>, EvidenceReceipt), StoreError> {
+                Err(StoreError::NotFound("noop".into()))
+            }
+            fn commit_verified(
+                &self,
+                _intent: WriteIntent<CasVerified>,
+            ) -> Result<String, StoreError> {
+                Err(StoreError::Unsupported("noop".into()))
+            }
+        }
+
+        let make_snap = |generation: Generation, extra_secret: bool| {
+            let mut members = BTreeMap::new();
+            members.insert(
+                "own".into(),
+                MemberMeta {
+                    repo: "own".into(),
+                    root: "/mem/own".into(),
+                    role: "own".into(),
+                    deps: Vec::new(),
+                },
+            );
+            members.insert(
+                "secret".into(),
+                MemberMeta {
+                    repo: "secret".into(),
+                    root: "/mem/secret".into(),
+                    role: "own".into(),
+                    deps: Vec::new(),
+                },
+            );
+            let mut snap = VaultSnapshot {
+                generation,
+                members,
+                files: BTreeMap::new(),
+                registry: SchemaRegistry::default(),
+                graph: TypedLinkGraph::build(Vec::new(), &[]),
+                search: SearchIndex::build(std::iter::empty::<(Locator, &str, &str)>()),
+                diagnostics: Vec::new(),
+                path_index: BTreeMap::new(),
+                stem_index: BTreeMap::new(),
+                indexed_symlinks: BTreeSet::new(),
+            };
+            let dup_a = "Acquire an exclusive flock on socket lock before unlinking any stale Unix domain socket path. Set directory permissions to 0700 and bound socket mode to 0600 so concurrent startups never clobber a live listener.\n";
+            let dup_b = "Acquire an exclusive flock on socket lock before unlinking any stale Unix domain socket path. Set directory permissions to 0700 and bound socket mode to 0600 so concurrent daemon startups never clobber a live listener.\n";
+            let distinct = "Quantum phase estimation uses inverse Fourier transforms over ancilla qubits to estimate eigenvalues of unitary operators.\n";
+            let mut add = |repo: &str, path: &str, body: &str| {
+                let loc = Locator::new(repo, path).unwrap();
+                let raw = format!("---\ntype: note\ndescription: \"desc\"\n---\n{body}");
+                let doc = tb_syntax::parse_document(raw.as_bytes()).unwrap();
+                let sha256 = RevisionDigest::of_bytes(raw.as_bytes());
+                let short_hash = tb_contracts::WriteGuardHash::of_bytes(raw.as_bytes()).to_hex();
+                snap.path_index
+                    .insert((loc.repo.clone(), loc.path.clone()), loc.clone());
+                snap.files.insert(
+                    loc.clone(),
+                    IndexedFile {
+                        locator: loc,
+                        sha256,
+                        short_hash,
+                        size_bytes: raw.len(),
+                        raw_text: raw,
+                        doc,
+                        description: Some("desc".into()),
+                        declared_type: Some("note".into()),
+                    },
+                );
+            };
+            add("own", "socket-a.md", dup_a);
+            add("own", "socket-b.md", dup_b);
+            add("own", "quantum.md", distinct);
+            add("secret", "secret-socket.md", dup_a);
+            if extra_secret {
+                add("secret", "secret-socket-2.md", dup_b);
+            }
+            snap.search = SearchIndex::build(
+                snap.files
+                    .iter()
+                    .map(|(l, f)| (l.clone(), f.body(), f.description.as_deref().unwrap_or(""))),
+            );
+            snap
+        };
+
+        let snap1 = make_snap(Generation(1), false);
+        let app = App::new(DedupStore, snap1.clone());
+
+        // 1. Arc::ptr_eq cache hit within the same Generation AND Rule #18 repo isolation.
+        let s1 = app.snapshot();
+        let idx_own_1 = app.dedup_index_cached(&s1, Some("own"));
+        let idx_own_2 = app.dedup_index_cached(&s1, Some("own"));
+        assert!(
+            Arc::ptr_eq(&idx_own_1, &idx_own_2),
+            "dedup_index_cached must return cached Arc within same generation"
+        );
+        assert_eq!(idx_own_1.len(), 3, "own scope must only index own notes");
+
+        let idx_all = app.dedup_index_cached(&s1, None);
+        assert_eq!(idx_all.len(), 4, "unscoped indexes own + secret");
+        assert!(!Arc::ptr_eq(&idx_own_1, &idx_all));
+
+        // 2. `find_duplicates` repo-scoped never leaks `secret` repo.
+        let (rep_own, gen_own) = app.find_duplicates(Some("own"), 0.65, 50).unwrap();
+        assert_eq!(gen_own, Generation(1));
+        assert_eq!(
+            rep_own.schema_version,
+            tb_cognition::DUPLICATES_SCHEMA_VERSION
+        );
+        assert_eq!(rep_own.repo_filter.as_deref(), Some("own"));
+        assert_eq!(rep_own.notes_indexed, 3);
+        assert_eq!(rep_own.pairs.len(), 1);
+        assert_eq!(rep_own.pairs[0].a.repo, "own");
+        assert_eq!(rep_own.pairs[0].b.repo, "own");
+
+        // 3. `ingest_payload` dry-run reuses the exact cached `Arc<MinHashDedupIndex>` for `own`.
+        let mut ingest_args = serde_json::Map::new();
+        ingest_args.insert("format".into(), json!("md"));
+        ingest_args.insert("repo".into(), json!("own"));
+        ingest_args.insert("dest".into(), json!("inbox"));
+        ingest_args.insert("stem".into(), json!("incoming-socket"));
+        ingest_args.insert("dry_run".into(), json!(true));
+        ingest_args.insert(
+            "content".into(),
+            json!(
+                "---\ntype: note\ndescription: \"Incoming\"\n---\nAcquire an exclusive flock on socket lock before unlinking any stale Unix domain socket path. Set directory permissions to 0700 and bound socket mode to 0600 so concurrent startups never clobber a live listener.\n"
+            ),
+        );
+        let dry = app
+            .ingest_payload(&ingest_args, None)
+            .expect("ingest dry_run");
+        assert_eq!(dry.payload["ingest"]["dry_run"], json!(true));
+        let idx_own_after_ingest = app.dedup_index_cached(&s1, Some("own"));
+        assert!(
+            Arc::ptr_eq(&idx_own_1, &idx_own_after_ingest),
+            "ingest dry-run must reuse cached MinHashDedupIndex"
+        );
+
+        // 4. `swap_snapshot` clears cache AND Rule #31 rejects installing stale `s1` into Generation(2).
+        let snap2 = make_snap(Generation(2), true);
+        app.swap_snapshot(snap2);
+        assert!(
+            app.dedup_cache.lock().unwrap().is_none(),
+            "swap_snapshot must clear dedup_cache immediately"
+        );
+        let stale_built = app.dedup_index_cached(&s1, Some("own"));
+        assert!(
+            app.dedup_cache.lock().unwrap().is_none(),
+            "Rule #31: stale Generation(1) build must NOT be installed when snapshot is Generation(2)"
+        );
+        let s2 = app.snapshot();
+        let idx_gen2 = app.dedup_index_cached(&s2, Some("own"));
+        assert!(!Arc::ptr_eq(&stale_built, &idx_gen2));
+
+        // 5. Fail-closed bounds & unknown repo on `find_duplicates`.
+        assert!(matches!(
+            app.find_duplicates(None, 0.04, 10),
+            Err(AppError::InvalidArguments(_))
+        ));
+        assert!(matches!(
+            app.find_duplicates(None, 1.01, 10),
+            Err(AppError::InvalidArguments(_))
+        ));
+        assert!(matches!(
+            app.find_duplicates(None, f64::NAN, 10),
+            Err(AppError::InvalidArguments(_))
+        ));
+        assert!(matches!(
+            app.find_duplicates(None, 0.65, 0),
+            Err(AppError::InvalidArguments(_))
+        ));
+        assert!(matches!(
+            app.find_duplicates(None, 0.65, 501),
+            Err(AppError::InvalidArguments(_))
+        ));
+        assert!(matches!(
+            app.find_duplicates(Some("nonexistent"), 0.65, 10),
+            Err(AppError::InvalidArguments(_))
+        ));
     }
 }
