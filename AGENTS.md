@@ -15,7 +15,8 @@ Enforced automatically by `python3 scripts/check_layer_deps.py`:
 
 ## Authoritative Entry Points
 
-- **Specs & ADRs:** [`spec/`](spec/) (normative contracts) and [`docs/adr/README.md`](docs/adr/README.md) (`ADR-0010`–`ADR-0012`).
+- **Code Over Stale Docs:** When repository documentation and existing code disagree, follow existing code conventions and report the drift.
+- **Architecture & Specs:** [`ARCHITECTURE.md`](ARCHITECTURE.md) (13-crate codemap & invariants), [`spec/`](spec/) (normative contracts), and [`docs/adr/README.md`](docs/adr/README.md) (`ADR-0010`–`ADR-0012`).
 - **Agent Reference:** [`docs/llms.txt`](docs/llms.txt) (`2brain guide llms`) and [`skill/2brain/SKILL.md`](skill/2brain/SKILL.md) (`2brain guide`).
 - **CLI JSON Contracts:** Always inspect `2brain schema [command] --fields` before scripting against `--json` outputs.
 - **MCP Client Launch:** Prefer `--tools full` (deferred-loading clients) or `--tools facade` (2–4 compact routers).

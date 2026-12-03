@@ -191,6 +191,19 @@ fn schema_lists_all_commands_and_matches_live_json_outputs() {
         cmds.len()
     );
 
+    // B4: Ensure README.md and docs/llms.txt stay in exact parity with live `CLI_SCHEMAS.len()`.
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let expected_phrase = format!("all {} JSON", cmds.len());
+    for rel in ["README.md", "docs/llms.txt"] {
+        let doc =
+            fs::read_to_string(repo_root.join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        assert!(
+            doc.contains(&expected_phrase),
+            "{rel} must reference '{expected_phrase}' matching live CLI_SCHEMAS.len()={}",
+            cmds.len()
+        );
+    }
+
     let mut by_cmd: BTreeMap<String, Value> = BTreeMap::new();
     for entry in cmds {
         let name = entry["command"].as_str().unwrap().to_owned();
@@ -276,6 +289,11 @@ fn schema_lists_all_commands_and_matches_live_json_outputs() {
     let ws_s = ws.to_str().unwrap();
 
     // Core read & analytics commands (including the 4 newly added --json commands).
+    let init_dir = tmp.path().join("init-schema-ws");
+    assert_matches_schema(
+        &by_cmd["init"],
+        &run_json(&["init", init_dir.to_str().unwrap(), "--no-git", "--json"]),
+    );
     assert_matches_schema(&by_cmd["info"], &run_json(&["info", "--json"]));
     assert_matches_schema(&by_cmd["wakeup"], &run_json(&["wakeup", ws_s, "--json"]));
     assert_matches_schema(&by_cmd["check"], &run_json(&["check", ws_s, "--json"]));
@@ -1516,4 +1534,232 @@ fn t4_procedure_run_persists_history_dry_run_skips_and_limit_bounds_exit_2() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+}
+
+#[test]
+fn w41_init_cli_scaffolds_strict_doctor_clean_vault_and_fails_closed() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Fresh `2brain init <tmp> --json` -> immediately passes `doctor --strict --json` (13/13 PASS, 0 WARN, 0 ERR)
+    //    and `health --in-process --json`.
+    let ws = tmp.path().join("starter-vault");
+    let ws_s = ws.to_str().unwrap();
+    let init_out = run_json(&["init", ws_s, "--json"]);
+    let init_schema = run_json(&["schema", "init", "--json"]);
+    assert_matches_schema(&init_schema, &init_out);
+    assert_eq!(init_out["schema_version"], "2brain.init/v1");
+    assert_eq!(init_out["member_slug"], "starter-vault");
+    assert_eq!(init_out["git_initialized"], true);
+    assert_eq!(init_out["overwritten"], false);
+    assert_eq!(init_out["created_files"].as_array().unwrap().len(), 7);
+    assert!(ws.join(".git").is_dir());
+
+    let doc = run_json(&["doctor", ws_s, "--strict", "--json"]);
+    assert_eq!(
+        doc["healthy"], true,
+        "fresh vault doctor not healthy: {doc}"
+    );
+    assert_eq!(doc["summary"]["total_checks"], 13, "doctor summary: {doc}");
+    assert_eq!(doc["summary"]["passed"], 13, "expected 13/13 PASS: {doc}");
+    assert_eq!(doc["summary"]["warned"], 0, "expected 0 WARN: {doc}");
+    assert_eq!(doc["summary"]["errored"], 0, "expected 0 ERR: {doc}");
+    assert_eq!(doc["summary"]["skipped"], 0, "expected 0 SKIP: {doc}");
+    assert_eq!(doc["summary"]["exit_code"], 0);
+
+    let health = run_json(&["health", ws_s, "--in-process", "--json"]);
+    assert_eq!(health["health_grade"]["node_count"], 3);
+    assert_eq!(health["health_grade"]["broken_links"], 0);
+    assert_eq!(health["health_grade"]["schema_errors"], 0);
+    assert!(
+        health["health_grade"]["score"].as_f64().unwrap() >= 70.0,
+        "expected healthy score >= 70: {health}"
+    );
+
+    // 2. `--no-git` mode also passes `doctor --strict --json` (0 WARN, 0 ERR, exit 0).
+    let nogit = tmp.path().join("nogit-vault");
+    let nogit_s = nogit.to_str().unwrap();
+    let nogit_init = run_json(&["init", nogit_s, "--no-git", "--name", "custom_v1", "--json"]);
+    assert_eq!(nogit_init["member_slug"], "custom_v1");
+    assert_eq!(nogit_init["git_initialized"], false);
+    assert!(!nogit.join(".git").exists());
+    let nogit_doc = run_json(&["doctor", nogit_s, "--strict", "--json"]);
+    assert_eq!(nogit_doc["healthy"], true, "no-git doctor: {nogit_doc}");
+    assert_eq!(nogit_doc["summary"]["warned"], 0);
+    assert_eq!(nogit_doc["summary"]["errored"], 0);
+    assert_eq!(nogit_doc["summary"]["exit_code"], 0);
+
+    // 3. Re-running without `--force` fails closed (exit 2) without modifying existing files.
+    fs::create_dir_all(ws.join(".2brain/engine")).unwrap();
+    fs::write(ws.join(".2brain/engine/sentinel.txt"), "keep-me").unwrap();
+    let sentinel_note = format!(
+        "{}\nUser edits preserved.\n",
+        fs::read_to_string(ws.join("index.md")).unwrap()
+    );
+    fs::write(ws.join("index.md"), &sentinel_note).unwrap();
+
+    let rerun_fail = bin().args(["init", ws_s, "--json"]).output().unwrap();
+    assert_eq!(
+        rerun_fail.status.code(),
+        Some(2),
+        "re-init without --force must exit 2: stderr={}",
+        String::from_utf8_lossy(&rerun_fail.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join("index.md")).unwrap(),
+        sentinel_note,
+        "failed re-init must not modify existing files"
+    );
+
+    // `--force` succeeds safely while preserving `.git/` and `.2brain/engine/`.
+    let forced = run_json(&["init", ws_s, "--force", "--json"]);
+    assert_eq!(forced["overwritten"], true);
+    assert_eq!(forced["git_initialized"], false);
+    assert_eq!(
+        fs::read_to_string(ws.join(".2brain/engine/sentinel.txt")).unwrap(),
+        "keep-me"
+    );
+
+    // 4. Symlink target directory, symlinked `workspace.yaml`, and invalid `--name` fail closed.
+    let real_target = tmp.path().join("real-target");
+    fs::create_dir_all(&real_target).unwrap();
+    let sym_target = tmp.path().join("sym-target");
+    symlink(&real_target, &sym_target).unwrap();
+    let sym_dir_out = bin()
+        .args(["init", sym_target.to_str().unwrap(), "--no-git"])
+        .output()
+        .unwrap();
+    assert!(
+        !sym_dir_out.status.success(),
+        "symlink target dir must fail closed"
+    );
+
+    let outside_ws = tmp.path().join("outside.yaml");
+    fs::write(&outside_ws, "version: 1\n").unwrap();
+    fs::remove_file(ws.join("workspace.yaml")).unwrap();
+    symlink(&outside_ws, ws.join("workspace.yaml")).unwrap();
+    let sym_file_out = bin()
+        .args(["init", ws_s, "--force", "--no-git"])
+        .output()
+        .unwrap();
+    assert!(
+        !sym_file_out.status.success(),
+        "symlinked workspace.yaml must fail closed even with --force"
+    );
+
+    for bad_name in ["../evil", ""] {
+        let bad_dir = tmp.path().join("bad-name-vault");
+        let out = bin()
+            .args([
+                "init",
+                bad_dir.to_str().unwrap(),
+                "--name",
+                bad_name,
+                "--no-git",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "invalid --name '{bad_name}' must exit 2: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let empty_path_out = bin().args(["init", "", "--no-git"]).output().unwrap();
+    assert_eq!(
+        empty_path_out.status.code(),
+        Some(2),
+        "empty workspace path must exit 2"
+    );
+
+    // Verify `init` stays strictly off MCP TOOL_CATALOG (38/54/15/1/5 invariant).
+    let info = run_json(&["info", "--json"]);
+    assert_eq!(info["mcp_catalog"]["readonly"], 38);
+    assert_eq!(info["mcp_catalog"]["core_total"], 54);
+    assert_eq!(info["mcp_catalog"]["cognitive"], 15);
+    assert_eq!(info["mcp_catalog"]["ingest"], 1);
+    assert_eq!(info["mcp_catalog"]["workflows"], 5);
+
+    // 5. B1: Numeric and YAML-keyword `--name` slugs (`2026`, `true`) load exact member repo (NOT dir basename)
+    //    and pass repo-scoped health + strict doctor with 0 diagnostics.
+    for slug in ["2026", "true"] {
+        let slug_dir = tmp.path().join(format!("dir-not-{slug}"));
+        let slug_s = slug_dir.to_str().unwrap();
+        let init_slug = run_json(&["init", slug_s, "--name", slug, "--no-git", "--json"]);
+        assert_eq!(init_slug["member_slug"], slug);
+        let health_slug = run_json(&["health", slug_s, "--repo", slug, "--in-process", "--json"]);
+        assert_eq!(
+            health_slug["health_grade"]["node_count"], 3,
+            "workspace.yaml must register member '{slug}' instead of falling back to dir basename: {health_slug}"
+        );
+        assert_eq!(health_slug["health_grade"]["schema_errors"], 0);
+        let doc_slug = run_json(&["doctor", slug_s, "--repo", slug, "--strict", "--json"]);
+        assert_eq!(
+            doc_slug["healthy"], true,
+            "doctor for slug '{slug}': {doc_slug}"
+        );
+        assert_eq!(doc_slug["scope_repo"], slug);
+        assert_eq!(doc_slug["summary"]["warned"], 0);
+        assert_eq!(doc_slug["summary"]["errored"], 0);
+    }
+
+    // 6. B2: Intermediate symlink components (`sym_mid/existing_sub` & `sym_mid/existing_sub/new_child`)
+    //    must fail closed with 0 files created in `outside/`.
+    let outside_tree = tmp.path().join("outside-b2");
+    let existing_sub = outside_tree.join("existing_sub");
+    fs::create_dir_all(&existing_sub).unwrap();
+    let sym_mid = tmp.path().join("sym_mid_cli");
+    symlink(&outside_tree, &sym_mid).unwrap();
+    for target in [
+        sym_mid.join("existing_sub"),
+        sym_mid.join("existing_sub").join("new_child"),
+    ] {
+        let out = bin()
+            .args(["init", target.to_str().unwrap(), "--no-git"])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "intermediate symlink target '{}' must fail closed",
+            target.display()
+        );
+    }
+    assert!(
+        fs::read_dir(&existing_sub).unwrap().next().is_none(),
+        "0 files or subdirectories may be created inside outside/existing_sub"
+    );
+
+    // 7. B3: Inherited `GIT_DIR` / `GIT_WORK_TREE` env overrides must be cleared so `git init`
+    //    always initializes `<workspace>/.git` and never touches a foreign directory.
+    let foreign_git = tmp.path().join("foreign_git");
+    let foreign_wt = tmp.path().join("foreign_wt");
+    let git_env_ws = tmp.path().join("git-env-isolated");
+    let git_env_out = bin()
+        .env("GIT_DIR", &foreign_git)
+        .env("GIT_WORK_TREE", &foreign_wt)
+        .args(["init", git_env_ws.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        git_env_out.status.success(),
+        "init with inherited GIT_DIR must succeed cleanly: stderr={}",
+        String::from_utf8_lossy(&git_env_out.stderr)
+    );
+    let git_env_json: Value = serde_json::from_slice(&git_env_out.stdout).unwrap();
+    assert_eq!(git_env_json["git_initialized"], true);
+    assert!(
+        git_env_ws.join(".git").is_dir(),
+        "workspace .git directory must be initialized inside target workspace"
+    );
+    assert!(
+        !foreign_git.exists(),
+        "inherited GIT_DIR foreign directory must remain untouched"
+    );
+    assert!(
+        !foreign_wt.exists(),
+        "inherited GIT_WORK_TREE foreign directory must remain untouched"
+    );
 }

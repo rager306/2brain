@@ -1,0 +1,48 @@
+name: Bug Report
+description: Report a reproducible defect, crash, or contract violation in 2brain
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! For security vulnerabilities, please use [GitHub Private Vulnerability Reporting](https://github.com/rager306/2brain/security/advisories/new) instead of opening a public issue.
+  - type: input
+    id: version
+    attributes:
+      label: 2brain Version & Build Features
+      description: Output of `2brain info --json` or `2brain --version`
+      placeholder: "2brain 0.8.1 (default / --features hybrid-rerank)"
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: OS & Architecture
+      placeholder: "Linux x86_64 / macOS arm64"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal commands or fixture vault layout that triggers the bug
+      placeholder: |
+        1. `2brain init ./repro-vault`
+        2. Run `2brain ...`
+        3. Observe unexpected error or output
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs Actual Behavior
+      description: What did you expect to happen, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Output / Diagnostics
+      description: Paste JSON output, exit code, or `2brain doctor --json` findings (redact private paths)
+      render: text

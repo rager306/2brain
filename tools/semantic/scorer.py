@@ -552,8 +552,36 @@ def evaluate_bundle(obs_path: Path, manifest_path: Path) -> dict[str, Any]:
             f"bundle_digest_sha256 mismatch: manifest={manifest.get('bundle_digest_sha256')} computed={computed_digest}"
         )
 
-    assigned = manifest.get("assigned_cases") or []
-    cases_by_id = {c["case_id"]: c for c in observations.get("cases", [])}
+    assigned = manifest.get("assigned_cases")
+    if not isinstance(assigned, list) or not assigned:
+        raise ValueError("manifest 'assigned_cases' must be a non-empty list")
+
+    seen_assigned: set[str] = set()
+    dup_assigned: list[str] = []
+    for cid in assigned:
+        if not isinstance(cid, str) or not cid.strip():
+            raise ValueError(f"invalid case_id in manifest assigned_cases: {cid!r}")
+        if cid in seen_assigned:
+            dup_assigned.append(cid)
+        seen_assigned.add(cid)
+    if dup_assigned:
+        raise ValueError(f"duplicate case_id(s) in manifest assigned_cases: {sorted(set(dup_assigned))}")
+
+    missing_registry = sorted(set(SCORERS.keys()) - seen_assigned)
+    if missing_registry:
+        raise ValueError(f"manifest missing registered semantic case(s): {missing_registry}")
+
+    cases_by_id: dict[str, dict[str, Any]] = {}
+    dup_obs: list[str] = []
+    for c in observations.get("cases", []):
+        cid = c.get("case_id")
+        if not isinstance(cid, str) or not cid.strip():
+            raise ValueError(f"invalid case_id in observations: {cid!r}")
+        if cid in cases_by_id:
+            dup_obs.append(cid)
+        cases_by_id[cid] = c
+    if dup_obs:
+        raise ValueError(f"duplicate case_id(s) in observations cases: {sorted(set(dup_obs))}")
 
     product_results = []
     for cid in assigned:

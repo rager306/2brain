@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability (Private Reporting)
+    url: https://github.com/rager306/2brain/security/advisories/new
+    about: Report security issues confidentially via GitHub Private Vulnerability Reporting.
+  - name: Security Policy
+    url: https://github.com/rager306/2brain/blob/main/SECURITY.md
+    about: Review supported versions, security invariants, and release verification instructions.

@@ -10,8 +10,10 @@ detects 6 deterministic recurring failure signatures, links returning frictions 
 from __future__ import annotations
 
 import argparse
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass, field
 from datetime import date
+import io
 import json
 import os
 from pathlib import Path
@@ -713,17 +715,64 @@ def _run_selftest() -> int:
         written = _write_atomic_nofollow(real_out, "clean.md", special_md)
         assert written.read_text(encoding="utf-8") == special_md
 
-    print("extract_transcript_corrections.py selftest: OK (all 6 detectors, recurs chaining, threshold, fail-closed JSONL, O_NOFOLLOW symlink refusal, YAML escaping verified)")
+        # Verify optional positional transcript_path fallback, empty-path refusal, & conflict with --transcript via main()
+        out_buf = io.StringIO()
+        with redirect_stdout(out_buf):
+            rc_pos = main([str(tr), "--existing-dir", str(existing), "--json"])
+        assert rc_pos == 0, f"positional CLI invocation failed with rc={rc_pos}"
+        parsed_pos = json.loads(out_buf.getvalue())
+        assert len(parsed_pos["detections"]) == len(DETECTORS)
+
+        out_flag_buf = io.StringIO()
+        with redirect_stdout(out_flag_buf):
+            rc_flag = main(["--transcript", str(tr), "--existing-dir", str(existing), "--json"])
+        assert rc_flag == 0, f"--transcript CLI invocation failed with rc={rc_flag}"
+        parsed_flag = json.loads(out_flag_buf.getvalue())
+        assert len(parsed_flag["detections"]) == len(DETECTORS)
+
+        for bad_argv, expected_substr in (
+            ([str(tr), "--transcript", str(tr)], "cannot specify both"),
+            (["--selftest", str(tr), "--transcript", str(tr)], "cannot specify both"),
+            ([""], "must not be empty"),
+            (["   "], "must not be empty"),
+            (["--transcript", ""], "must not be empty"),
+            (["--transcript", "   "], "must not be empty"),
+        ):
+            err_buf = io.StringIO()
+            try:
+                with redirect_stderr(err_buf):
+                    main(bad_argv)
+                raise AssertionError(f"expected exit 2 for argv={bad_argv!r}")
+            except SystemExit as exc:
+                assert exc.code == 2, f"expected exit code 2 for {bad_argv!r}, got {exc.code}"
+                assert expected_substr in err_buf.getvalue(), (
+                    f"expected {expected_substr!r} in stderr for {bad_argv!r}, got {err_buf.getvalue()!r}"
+                )
+
+    print("extract_transcript_corrections.py selftest: OK (all 6 detectors, recurs chaining, threshold, fail-closed JSONL, O_NOFOLLOW symlink refusal, YAML escaping, positional fallback verified)")
     return 0
 
 
-def main() -> int:
+def _non_empty_path(raw: str) -> Path:
+    if not raw or not raw.strip():
+        raise argparse.ArgumentTypeError("transcript path must not be empty")
+    return Path(raw)
+
+
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Extract recurring failure signatures from AGY transcript.jsonl logs into tb-govern correction.open drafts"
     )
     parser.add_argument(
+        "transcript_path",
+        nargs="?",
+        type=_non_empty_path,
+        default=None,
+        help="Optional positional path to a transcript.jsonl file or directory (alternative to --transcript)",
+    )
+    parser.add_argument(
         "--transcript",
-        type=Path,
+        type=_non_empty_path,
         action="append",
         default=[],
         help="Path to a transcript.jsonl file or directory containing **/transcript.jsonl (repeatable)",
@@ -757,13 +806,34 @@ def main() -> int:
     )
     parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON summary")
     parser.add_argument("--selftest", action="store_true", help="Run built-in offline self-test")
-    args = parser.parse_args()
+    return parser
+
+
+def _resolve_transcript_paths(
+    parser: argparse.ArgumentParser, args: argparse.Namespace
+) -> list[Path]:
+    if args.transcript_path is not None and args.transcript:
+        parser.error("cannot specify both positional transcript_path and --transcript")
+    if args.transcript_path is not None:
+        return [args.transcript_path]
+    if args.transcript:
+        return list(args.transcript)
+    parser.error(
+        "provide a positional transcript_path or at least one --transcript path unless --selftest is passed"
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    if args.transcript_path is not None and args.transcript:
+        parser.error("cannot specify both positional transcript_path and --transcript")
 
     if args.selftest:
         return _run_selftest()
 
-    if not args.transcript:
-        parser.error("at least one --transcript path is required unless --selftest is passed")
+    transcript_paths = _resolve_transcript_paths(parser, args)
     try:
         validate_iso_date(args.created_date)
     except ValueError as err:
@@ -772,7 +842,7 @@ def main() -> int:
 
     try:
         aggs = extract_corrections(
-            args.transcript,
+            transcript_paths,
             existing_dir=args.existing_dir,
             min_occurrences=args.min_occurrences,
             skip_malformed=args.skip_malformed,

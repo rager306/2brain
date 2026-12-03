@@ -37,7 +37,11 @@ jobs:
         run: cargo test --workspace --all-features
       - name: Validate truthful capability registry (U1/R23)
         run: python3 tools/check_capabilities.py
-      - name: Run isolated black-box semantic acceptance suite (21 cases + SEM-48)
+      - name: Run offline tooling selftests (U13/governance)
+        run: |
+          python3 tools/build_u13_lesson_bundle.py --selftest
+          python3 tools/extract_transcript_corrections.py --selftest
+      - name: Run isolated black-box semantic acceptance suite (23 cases + SEM-48)
         run: |
           cargo build -p two-brain --bin 2brain
           BIN="$(cargo metadata --format-version=1 --no-deps | python3 -c 'import sys,json; print(json.load(sys.stdin)["target_directory"])')/debug/2brain"

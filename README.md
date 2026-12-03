@@ -1,5 +1,10 @@
 # 2brain
 
+[![CI](https://img.shields.io/github/actions/workflow/status/rager306/2brain/ci.yml?branch=main&label=CI)](https://github.com/rager306/2brain/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/rager306/2brain)](https://github.com/rager306/2brain/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust 1.99+](https://img.shields.io/badge/rust-1.99%2B-orange.svg)](rust-toolchain.toml)
+
 Clean-room, **MIT-licensed**, single-binary typed knowledge graph engine and **MCP 2.0 (`2026-07-28`)** server written in Rust (Edition 2024).
 
 Markdown files are the source of truth: notes declare YAML frontmatter schemas (`*.type.yaml`), connect through `[[wiki-links]]` and addressable `^block-ids`, and are served to humans and AI agents over a fail-closed, revision-pinned write gate.
@@ -24,14 +29,32 @@ cargo build --release -p two-brain --bin 2brain
 cargo build --release -p two-brain --bin 2brain --features hybrid-rerank
 ```
 
-### 2. Run the daemon & check a vault
+### 2. Initialize & verify a vault in 30 seconds
 
 ```bash
-2brain check /path/to/vault                       # single-pass parse, schema, links, descriptions
-2brain doctor /path/to/vault --strict --json      # 13-check DAG audit (env, config, schema, links, graph, governance)
-2brain daemon start /path/to/vault                # shared hot graph over Unix socket
-2brain daemon status /path/to/vault
+2brain init ./my-vault && 2brain doctor ./my-vault --strict
 ```
+
+Expected output:
+
+```text
+Initialized 2brain workspace '/abs/path/to/my-vault' (member: my-vault, files: 7, git: initialized)
+Next: 2brain doctor /abs/path/to/my-vault --strict
+2brain doctor [HEALTHY] '/abs/path/to/my-vault' (19.0 ms)
+  summary      checks=13 pass=13 warn=0 error=0 skip=0 (safe_fixes=0 unsafe_fixes=0 manual=0)
+  [PASS ] schema/types-and-frontmatter       Schema validation clean (2 registered type(s))
+  [PASS ] graph/connectivity-and-fragility   Grade A (100.0/100): nodes=3 edges=6 isolated=0 overloaded_hubs=0 gini=0.000
+```
+
+Then start the shared Unix-socket daemon or run single-pass checks on any workspace:
+
+```bash
+2brain check ./my-vault                           # single-pass parse, schema, links, descriptions
+2brain daemon start ./my-vault                    # shared hot graph over Unix socket
+2brain daemon status ./my-vault
+```
+
+Release binaries from [GitHub Releases](https://github.com/rager306/2brain/releases/latest) include SLSA provenance attestations and CycloneDX 1.5 SBOMs (verify with `gh attestation verify 2brain-x86_64-unknown-linux-gnu.tar.gz --repo rager306/2brain`; see [`SECURITY.md`](SECURITY.md)).
 
 ### 3. Connect an MCP client
 
@@ -73,9 +96,13 @@ Start here when operating or contributing to this repository:
 | Entry point | Purpose |
 |---|---|
 | [`AGENTS.md`](AGENTS.md) | Repository boundaries, layer rules, build/test tiers, and workflow constraints |
+| [`ARCHITECTURE.md`](ARCHITECTURE.md) | Bird's-eye 13-crate hexagonal codemap, negative invariants, and concurrency/storage boundaries |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | Contributor workflow, local CI gates, MIT `deny.toml` policy, and AI disclosure policy |
+| [`SECURITY.md`](SECURITY.md) | Supported versions, Private Vulnerability Reporting, security invariants, and `gh attestation verify` |
+| [`CHANGELOG.md`](CHANGELOG.md) | Versioned release history (`v0.8.1` and prior waves) |
 | [`docs/llms.txt`](docs/llms.txt) | Compact agent reference (`2brain guide llms`) |
 | [`skill/2brain/SKILL.md`](skill/2brain/SKILL.md) | `done-when` workflow checklist and `SEM-02`/`SEM-09` safety rules (`2brain guide`) |
-| `2brain schema [cmd] [--fields]` | Authoritative `2brain.cli-schema/v1` JSON contracts, nested `key_paths`, and clap flags for all 34 JSON CLI commands |
+| `2brain schema [cmd] [--fields]` | Authoritative `2brain.cli-schema/v1` JSON contracts, nested `key_paths`, and clap flags for all 37 JSON CLI commands |
 | `2brain info --json` / `2brain mcp --info` | Live version, build features, and single-source MCP tool counts |
 | [`CODING_STANDARDS.md`](CODING_STANDARDS.md) | Defect classes and structural invariants enforced during code review |
 | [`REVIEW.md`](REVIEW.md) | Adversarial review policy and evidence requirements |
@@ -97,7 +124,30 @@ Start here when operating or contributing to this repository:
 
 ## Architecture (13-Crate Hexagonal Monorepo)
 
-Compile-time layer boundaries are enforced in CI by [`scripts/check_layer_deps.py`](scripts/check_layer_deps.py): `crates/domain/*` has **zero I/O, zero `tokio`, zero `clap`** and runs under Miri.
+Compile-time layer boundaries are enforced in CI by [`scripts/check_layer_deps.py`](scripts/check_layer_deps.py): `crates/domain/*` has **zero I/O, zero `tokio`, zero `clap`** and runs under Miri. See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the full codemap, negative invariants, and concurrency boundaries.
+
+```mermaid
+flowchart LR
+    BIN["crates/bin/two-brain — 2brain CLI & composition root"]
+    subgraph ADAPTERS["Adapters (5 crates)"]
+        direction TB
+        FS["tb-fs-git (O_NOFOLLOW + Git)"]
+        JRN["tb-journal (outcomes, tasks, runs, audit)"]
+        SKL["tb-skills (SEP-2640)"]
+        IPC["tb-ipc (Unix socket daemon)"]
+        MCP["tb-mcp (MCP 2.0 stdio + HTTP)"]
+    end
+    APP["crates/app/tb-app — Ports, ArcSwap VaultSnapshot, AppDispatcher"]
+    subgraph DOMAIN["Pure Domain (6 crates, 0 I/O, Miri-clean)"]
+        direction TB
+        D1["tb-contracts · tb-syntax · tb-schema"]
+        D2["tb-graph · tb-search · tb-cognition"]
+    end
+    BIN --> ADAPTERS
+    BIN --> APP
+    ADAPTERS --> APP
+    APP --> DOMAIN
+```
 
 | Layer | Crate | Responsibility |
 |---|---|---|
@@ -121,6 +171,7 @@ Compile-time layer boundaries are enforced in CI by [`scripts/check_layer_deps.p
 
 ### Orient, Diagnose & Inspect
 ```bash
+2brain init ./my-vault [--name <slug>] [--no-git] [--force] [--json]
 2brain info --json
 2brain schema [command] [--json | --fields]
 2brain guide [overview|llms|search|mutate|doctor|enrich|ingest|workflows|eval]

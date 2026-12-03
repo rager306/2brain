@@ -1,0 +1,31 @@
+changelog:
+  exclude:
+    labels:
+      - ignore-for-release
+    authors:
+      - dependabot
+      - dependabot[bot]
+      - github-actions[bot]
+  categories:
+    - title: Breaking Changes
+      labels:
+        - breaking
+    - title: Features
+      labels:
+        - feat
+        - enhancement
+    - title: Bug Fixes
+      labels:
+        - bug
+        - fix
+    - title: Security & Hardening
+      labels:
+        - security
+    - title: Documentation & Tooling
+      labels:
+        - documentation
+        - docs
+        - tooling
+    - title: Other Changes
+      labels:
+        - "*"

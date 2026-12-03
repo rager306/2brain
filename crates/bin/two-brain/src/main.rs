@@ -7,6 +7,7 @@ mod enrich;
 mod eval_common;
 mod guide;
 mod ingest;
+mod init;
 mod ipc_cli;
 mod schema_cmd;
 
@@ -68,6 +69,23 @@ enum Command {
         /// Emit compact `path (kind)` field lines with zero JSON boilerplate.
         #[arg(long = "fields", conflicts_with = "json")]
         fields: bool,
+    },
+    /// Scaffold a new schema-valid 2brain workspace (`workspace.yaml`, starter types, linked notes, optional `git init`).
+    Init {
+        /// Path to the target workspace directory to create or initialize.
+        workspace: PathBuf,
+        /// Primary member repository slug (`[a-z0-9][a-z0-9_-]*`, max 64 chars; defaults to sanitized directory name or `vault`).
+        #[arg(long = "name")]
+        name: Option<String>,
+        /// Skip running `git init` in the new workspace.
+        #[arg(long = "no-git")]
+        no_git: bool,
+        /// Overwrite existing scaffold files if `workspace.yaml` or `.2brain/` already exists (never follows symlinks or touches `.git/` or `.2brain/engine/`).
+        #[arg(long = "force")]
+        force: bool,
+        /// Emit machine-readable JSON output (`2brain.init/v1`).
+        #[arg(long = "json")]
+        json: bool,
     },
     /// Emit a deterministic ~500-token Markdown digest of a workspace (scale, active governance, top communities, hubs, diagnostics).
     Wakeup {
@@ -948,6 +966,24 @@ fn main() {
             fields,
         } => {
             schema_cmd::run_schema_command(&Cli::command(), &command, json, fields);
+        }
+        Command::Init {
+            workspace,
+            name,
+            no_git,
+            force,
+            json,
+        } => {
+            let code = init::run_init(&init::InitCliArgs {
+                workspace,
+                name,
+                no_git,
+                force,
+                json,
+            });
+            if code != 0 {
+                std::process::exit(code);
+            }
         }
         Command::Wakeup {
             path,

@@ -20,6 +20,8 @@
       "paths": [
         "crates/domain/tb-contracts/src/lib.rs",
         "crates/bin/two-brain/src/schema_cmd.rs",
+        "ARCHITECTURE.md",
+        ".github/workflows/ci.yml",
         "tools/capabilities.json",
         "tools/check_capabilities.py"
       ],
@@ -28,6 +30,7 @@
         "schema_bijection_and_guide_parity",
         "t10_clap_json_leaves_and_cli_schemas_are_in_strict_bijection",
         "t8_check_cli_single_pass_descriptions_and_escaping_symlink_fail_closed",
+        "w41_init_cli_scaffolds_strict_doctor_clean_vault_and_fails_closed",
         "SEM-18"
       ]
     },
@@ -396,6 +399,7 @@
       "paths": [
         "crates/adapters/tb-ipc/src/lib.rs",
         "crates/bin/two-brain/src/backup.rs",
+        "crates/bin/two-brain/src/init.rs",
         "crates/bin/two-brain/src/ipc_cli.rs",
         "crates/bin/two-brain/src/main.rs",
         "deploy/systemd/2brain-http.service.example"
@@ -404,6 +408,10 @@
         "backup_and_restore_roundtrip_verifies_sha256_and_loads_workspace",
         "restore_fails_closed_on_tampered_file_and_extra_untracked_file",
         "backup_refuses_symlinks_and_non_empty_output_dir",
+        "slug_validation_and_derivation_enforce_strict_grammar",
+        "init_workspace_renders_valid_yaml_indentation_and_quoted_numeric_keyword_slugs",
+        "init_workspace_creates_valid_vault_refuses_overwrite_and_rejects_symlinks",
+        "w41_init_cli_scaffolds_strict_doctor_clean_vault_and_fails_closed",
         "w38_t5_ipc_vs_in_process_bit_for_bit_json_schema_parity",
         "w38_t6_version_protocol_and_unknown_verb_mismatch_fallback",
         "w38_t7_cross_workspace_isolation_and_symlink_socket_refusal",

@@ -124,35 +124,179 @@ def validate_capabilities(repo_root: Path, cap_file: Path) -> list[str]:
     return errors
 
 
-def count_semantic_scenarios(repo_root: Path) -> int | None:
+def extract_semantic_case_ids(repo_root: Path) -> tuple[list[str] | None, list[str]]:
+    """Extract ordered case_ids from `tools/semantic/capture.py`'s `CASES` list via AST,
+    failing closed on duplicate function entries, missing literal case_ids, or duplicate case_ids."""
     capture_py = repo_root / "tools" / "semantic" / "capture.py"
     if not capture_py.exists():
-        return None
+        return None, ["missing tools/semantic/capture.py"]
+
     tree = ast.parse(capture_py.read_text(encoding="utf-8"), filename=str(capture_py))
+    cases_elts: list[ast.expr] | None = None
+    fn_defs: dict[str, ast.FunctionDef] = {}
     for node in tree.body:
-        if isinstance(node, ast.Assign):
+        if isinstance(node, ast.FunctionDef):
+            fn_defs[node.name] = node
+        elif isinstance(node, ast.Assign):
             for target in node.targets:
                 if isinstance(target, ast.Name) and target.id == "CASES":
                     if isinstance(node.value, (ast.List, ast.Tuple)):
-                        return len(node.value.elts)
+                        cases_elts = list(node.value.elts)
         elif (
             isinstance(node, ast.AnnAssign)
             and isinstance(node.target, ast.Name)
             and node.target.id == "CASES"
             and isinstance(node.value, (ast.List, ast.Tuple))
         ):
-            return len(node.value.elts)
-    return None
+            cases_elts = list(node.value.elts)
+
+    if cases_elts is None:
+        return None, ["failed to parse CASES list from tools/semantic/capture.py"]
+
+    errors: list[str] = []
+    seen_fns: set[str] = set()
+    seen_case_ids: set[str] = set()
+    case_ids: list[str] = []
+
+    for elt in cases_elts:
+        if not isinstance(elt, ast.Name):
+            errors.append("tools/semantic/capture.py: CASES must contain function references")
+            continue
+        fn_name = elt.id
+        if fn_name in seen_fns:
+            errors.append(f"tools/semantic/capture.py: duplicate CASES entry '{fn_name}'")
+            continue
+        seen_fns.add(fn_name)
+        fn_node = fn_defs.get(fn_name)
+        if fn_node is None:
+            errors.append(f"tools/semantic/capture.py: CASES function '{fn_name}' not defined")
+            continue
+
+        found_ids: list[str] = []
+        for sub in ast.walk(fn_node):
+            if isinstance(sub, ast.Return) and isinstance(sub.value, ast.Dict):
+                for k, v in zip(sub.value.keys, sub.value.values):
+                    if (
+                        isinstance(k, ast.Constant)
+                        and k.value == "case_id"
+                        and isinstance(v, ast.Constant)
+                        and isinstance(v.value, str)
+                        and v.value.strip()
+                    ):
+                        found_ids.append(v.value)
+        distinct_fn_ids = sorted(set(found_ids))
+        if len(distinct_fn_ids) != 1:
+            errors.append(
+                f"tools/semantic/capture.py: function '{fn_name}' must declare exactly one literal case_id (found {distinct_fn_ids!r})"
+            )
+            continue
+        cid = distinct_fn_ids[0]
+        if cid in seen_case_ids:
+            errors.append(f"tools/semantic/capture.py: duplicate semantic case_id '{cid}' in CASES")
+            continue
+        seen_case_ids.add(cid)
+        case_ids.append(cid)
+
+    return case_ids, errors
+
+
+def count_semantic_scenarios(repo_root: Path) -> int | None:
+    case_ids, errors = extract_semantic_case_ids(repo_root)
+    if case_ids is None or errors:
+        return None
+    return len(case_ids)
+
+
+def validate_ci_workflow_semantic_step(repo_root: Path, expected: int) -> list[str]:
+    """Locate the exact `.github/workflows/ci.yml` step invoking `run_semantic_suite.py`
+    and validate that step's `name:` field carries precisely `<expected> cases + SEM-48`."""
+    rel = ".github/workflows/ci.yml"
+    ci_path = repo_root / rel
+    if not ci_path.exists():
+        return [f"missing doc parity target '{rel}'"]
+
+    lines = ci_path.read_text(encoding="utf-8").splitlines()
+    steps: list[tuple[int, str | None, list[str]]] = []
+    cur_indent: int | None = None
+    cur_name: str | None = None
+    cur_body: list[str] = []
+
+    step_start_re = re.compile(r"^(\s*)-\s+(.*)$")
+    name_re = re.compile(r"^\s*name:\s*(.+?)\s*$")
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            if cur_indent is not None:
+                cur_body.append(line)
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if cur_indent is not None and indent <= cur_indent:
+            steps.append((cur_indent, cur_name, cur_body))
+            cur_indent = None
+            cur_name = None
+            cur_body = []
+        m_step = step_start_re.match(line)
+        if m_step and (cur_indent is None):
+            rest = m_step.group(2)
+            # Only track mapping-style step entries (`- name:` or `- uses:` or `- run:`)
+            if rest.startswith(("name:", "uses:", "run:", "id:")):
+                cur_indent = len(m_step.group(1))
+                cur_body = [line]
+                if rest.startswith("name:"):
+                    cur_name = rest[len("name:"):].strip().strip("\"'")
+                else:
+                    cur_name = None
+                continue
+        if cur_indent is not None:
+            cur_body.append(line)
+            if cur_name is None and indent > cur_indent:
+                m_name = name_re.match(line)
+                if m_name:
+                    cur_name = m_name.group(1).strip().strip("\"'")
+
+    if cur_indent is not None:
+        steps.append((cur_indent, cur_name, cur_body))
+
+    semantic_steps = [
+        (name, "\n".join(body))
+        for _indent, name, body in steps
+        if "tools/semantic/run_semantic_suite.py" in "\n".join(body)
+    ]
+    if not semantic_steps:
+        return [f"{rel}: no workflow step invokes tools/semantic/run_semantic_suite.py"]
+
+    errors: list[str] = []
+    case_re = re.compile(r"\b(\d+)\s+cases\s*\+\s*SEM-48\b")
+    for step_name, _body in semantic_steps:
+        if not step_name:
+            errors.append(
+                f"{rel}: workflow step invoking run_semantic_suite.py is missing a `name:` field"
+            )
+            continue
+        matches = [int(m.group(1)) for m in case_re.finditer(step_name)]
+        if not matches:
+            errors.append(
+                f"{rel}: run_semantic_suite.py step name {step_name!r} missing '<N> cases + SEM-48' (expected {expected})"
+            )
+        elif any(n != expected for n in matches):
+            errors.append(
+                f"{rel}: run_semantic_suite.py step name {step_name!r} count mismatch {matches} != {expected}"
+            )
+    return errors
 
 
 def validate_doc_semantic_parity(repo_root: Path) -> list[str]:
-    errors: list[str] = []
-    expected = count_semantic_scenarios(repo_root)
-    if expected is None:
-        return ["failed to parse CASES list from tools/semantic/capture.py"]
+    case_ids, errors = extract_semantic_case_ids(repo_root)
+    if case_ids is None:
+        return errors
+    expected = len(case_ids)
 
     case_re = re.compile(r"\b(\d+)\s+cases\s*\+\s*SEM-48\b")
-    for rel in ("README.md", "crates/bin/two-brain/src/guide.rs"):
+    for rel in (
+        "README.md",
+        "crates/bin/two-brain/src/guide.rs",
+    ):
         doc_path = repo_root / rel
         if not doc_path.exists():
             errors.append(f"missing doc parity target '{rel}'")
@@ -167,6 +311,7 @@ def validate_doc_semantic_parity(repo_root: Path) -> list[str]:
             errors.append(
                 f"{rel}: semantic suite count mismatch {matches} != {expected} (ground truth in tools/semantic/capture.py)"
             )
+    errors.extend(validate_ci_workflow_semantic_step(repo_root, expected))
     return errors
 
 

@@ -2,6 +2,22 @@
 
 All notable changes to `2brain` (clean-room MIT single-binary typed knowledge graph and MCP 2.0 server) are documented in this file.
 
+## [v0.8.1] - 2026-12-03
+
+### Highlights
+- **Wave 41 — Onboarding CLI (`2brain init`), Tier P Open-Source Community Health, `ARCHITECTURE.md`, and CI Hardening (`two-brain`, `tools/`, `.github/`, docs):**
+  - **Slice 41A — `2brain init <workspace>` Onboarding CLI & `tools/extract_transcript_corrections.py` Positional Fallback:**
+    - Added modular `crates/bin/two-brain/src/init.rs` implementing `2brain init <workspace> [--name <slug>] [--no-git] [--force] [--json]` (`2brain.init/v1`) with strict slug validation (`[a-z0-9][a-z0-9_-]*`, max 64 chars, fail-closed exit `2` on invalid slug or empty path), zero-TOCTOU `O_NOFOLLOW` directory-descriptor confinement (`rustix::fs::{open, openat, mkdirat, statat, renameat, renameat_with}` stripping trailing slashes and refusing symlinks everywhere even under `--force`), fail-closed exit `2` when `workspace.yaml` or `.2brain/` already exists without `--force`, preservation of `.git/` and `.2brain/engine/` under `--force`, optional `fchdir`-pinned `git init -q` (no commit / no global git identity required), and an immediately-valid 7-file starter vault (`workspace.yaml`, `.2brain/ignore`, `type/note.type.yaml`, `type/decision.type.yaml`, `index.md`, `notes/welcome.md`, `notes/architecture-decision-example.md`) that passes `2brain doctor <dir> --strict --json` with **13/13 PASS, 0 WARN, 0 ERR** and `Grade A (100.0/100)` out of the box.
+    - Registered `init` in `crates/bin/two-brain/src/schema_cmd.rs` (`2brain schema init`, 37 JSON CLI commands in strict clap bijection) while keeping `init` strictly off MCP `TOOL_CATALOG` (`38` RO / `54` core / `15` cognitive / `1` ingest / `5` workflow invariant preserved).
+    - Added optional positional `transcript_path` fallback alongside `--transcript` in `tools/extract_transcript_corrections.py` (failing closed exit `2` when both are specified simultaneously) with expanded `--selftest` coverage.
+  - **Slice 41B — Tier P Open-Source Community Health, `ARCHITECTURE.md` & CI Hardening:**
+    - Added `CONTRIBUTING.md` (local gates, 13-crate hexagonal rules, MIT `deny.toml`, Conventional Commits, AI accountability & `Assisted-by:` trailer policy), `SECURITY.md` (supported `0.8.x` versions, GitHub Private Vulnerability Reporting, core security invariants, `gh attestation verify`), `CODE_OF_CONDUCT.md` (Contributor Covenant v2.1 with explicit reporting channel), and matklad-style `ARCHITECTURE.md` (bird's-eye overview, 13-crate codemap, explicit negative invariants, concurrency & storage boundaries).
+    - Added `.github/ISSUE_TEMPLATE/{bug_report.yml,feature_request.yml,config.yml}`, `.github/PULL_REQUEST_TEMPLATE.md`, `.github/release.yml`, and `.github/dependabot.yml` (weekly `cargo` + `github-actions`).
+    - Fixed stale `21 cases + SEM-48` label in `.github/workflows/ci.yml` -> `23 cases + SEM-48`, extended `tools/check_capabilities.py` (`validate_doc_semantic_parity`) to verify `.github/workflows/ci.yml` against `tools/semantic/capture.py`, added `build_u13_lesson_bundle.py --selftest` and `extract_transcript_corrections.py --selftest` steps to `ci.yml`, and verified 0 findings across `actionlint` and `zizmor`.
+  - **Slice 41C — `README.md`, `AGENTS.md`, `REVIEW.md` & `v0.8.1` Release Prep:**
+    - Upgraded `README.md` with 4 live Shields.io badges (CI, Release, MIT, Rust 1.99+), placeholder-free `2brain init ./my-vault && 2brain doctor ./my-vault --strict` Quick Start with expected output, compact Mermaid hexagonal architecture diagram, and links to `ARCHITECTURE.md`, `CONTRIBUTING.md`, `SECURITY.md`, `CHANGELOG.md`, and `gh attestation verify`.
+    - Updated `AGENTS.md` (code-over-stale-docs rule + `ARCHITECTURE.md` link, `< 50` lines), `REVIEW.md` (`Blocking` vs `Non-Blocking` severity rubric, protected base-branch policy, lockfile/generated-artifact exclusions), `tools/capabilities.json` (`U1`, `U12`), and recorded Rule #48 in `CODING_STANDARDS.md`.
+
 ## [v0.8.0] - 2026-12-02
 
 ### Highlights
