@@ -2,6 +2,19 @@
 
 All notable changes to `2brain` (clean-room MIT single-binary typed knowledge graph and MCP 2.0 server) are documented in this file.
 
+## [v0.8.2] - 2026-12-03
+
+### Highlights
+- **Wave 42 — Pure Behavior-Preserving Modularization of Remaining Monolithic Files (`tb-fs-git`, `two-brain`, `tb-search`, docs):**
+  - **Slice 42A — `tb-fs-git/src/lib.rs` Modularization (`6,883` LOC → `860` LOC):**
+    - Split `crates/adapters/tb-fs-git/src/lib.rs` into focused sibling modules: `lib.rs` (public types, `FsWorkspaceStore`, `WorkspaceStore` impls, re-exports), `confinement.rs` (zero-TOCTOU dirfd/`O_NOFOLLOW` confinement, `confined_read_bytes*`, atomic temp writes, `write.lock`, symlink checks), `git_ops.rs` (`git_readonly_cmd*` preserving exact `fchdir` `pre_exec` `// SAFETY:` blocks with zero new `unsafe`, `read_exact_at_git_ref`, `load_snapshot_at_git_ref`, bounded `cat-file --batch`, `commit_ingest_batch` + rollback, rename & co-change loaders), `scanner.rs` (manifest parsing, `load_snapshot*`, `refresh_snapshot_incremental`, `collect_note_edges`, `check_workspace*`, `.2brain/ignore`, YAML section splicing), and `fs_tests.rs` (`#[cfg(test)] #[path = "fs_tests.rs"] mod tests;` preserving existing `--exact tests::...` selectors).
+  - **Slice 42B — `two-brain/src/main.rs` Modularization (`6,358` LOC → `1,152` LOC):**
+    - Split `crates/bin/two-brain/src/main.rs` into focused sibling modules: `main.rs` (clap `Cli`/`Command` structs & top-level dispatch), `cmd_daemon.rs` (`daemon start/status`, `build_daemon_runtime()`, `"2brain-watcher"` thread, `mcp` launch, hybrid model config/loading, single-FD `O_NOFOLLOW` bounded readers), `cmd_analytics.rs` (IPC-first + `--in-process` analytics `wakeup`, `analyze`, `audit-claims`, `fragility`, `health`, `surprising`, `mentions`, `duplicates`, `blast-radius`, plus direct workspace commands `check` and `diff`), `cmd_workflows.rs` (`outcomes`, `task`, `procedure`, `experiment` handlers), and `main_tests.rs` (`#[cfg(test)] #[path = "main_tests.rs"] mod tests;`).
+  - **Slice 42C — `tb-search/src/lib.rs` Modularization (`4,039` LOC → `967` LOC, 0 I/O, 0 `unsafe`, Miri-clean):**
+    - Split `crates/domain/tb-search/src/lib.rs` into focused sibling modules: `lib.rs` (public types, `SearchIndex`, `SearchConfig`, `SearchWeights`, `FreshnessPolicy`, re-exports), `posting.rs` (`PostingBlock<N>`, delta-varint codecs, `PositionCursor`, CoW `Arc<PostingBlock<N>>`), `scoring.rs` (5-field BM25F scoring, sparse normalization, body proximity, freshness decay, `grep_text`, slice-safe excerpt windows), and `search_tests.rs` (`#[cfg(test)] #[path = "search_tests.rs"] mod tests;`).
+  - **Slice 42D — `v0.8.2` Release Prep & Docs Sync:**
+    - Bumped workspace version `0.8.1` → `0.8.2` in `Cargo.toml` + `Cargo.lock`, synced module layouts in `ARCHITECTURE.md` and `tools/capabilities.json`, updated `README.md`, and recorded Rule #49 in `CODING_STANDARDS.md`.
+
 ## [v0.8.1] - 2026-12-03
 
 ### Highlights

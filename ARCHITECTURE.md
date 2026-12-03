@@ -60,12 +60,13 @@ runtime, Miri-clean.
   neighborhoods.
 - **`tb-search`**: Configurable 5-field (`body`, `description`, `keywords`,
   `search_questions`, opt-in filename stem `title`) delta-varint `Bm25Index`
-  with CoW `Arc<PostingBlock>` sharing, sparse-field length normalization,
-  body proximity, type-aware `FreshnessPolicy`, conservative EN+RU suffix
-  stemming (`stem`), declarative `SynonymTable` (`synonyms`), unconditional
-  `SEM-48` negation guards (`negation`), literal `grep_text` (`SEM-09`), and
-  feature-gated (`hybrid-rerank`) flat-slab F16 `.tbvec` codec (`tbvec`) plus
-  RRF semantic recall (`hybrid`).
+  with CoW `Arc<PostingBlock>` sharing (`posting`), sparse-field length
+  normalization, body proximity, type-aware `FreshnessPolicy`, and literal
+  `grep_text` (`SEM-09`) (`scoring`), conservative EN+RU suffix stemming
+  (`stem`), declarative `SynonymTable` (`synonyms`), unconditional `SEM-48`
+  negation guards (`negation`), query classification (`query_class`), feedback
+  ledger (`feedback`), and feature-gated (`hybrid-rerank`) flat-slab F16
+  `.tbvec` codec (`tbvec`) plus RRF semantic recall (`hybrid`).
 - **`tb-cognition`**: Pure-domain epistemic and topological algorithms:
   Brandes betweenness and gateways, Peel-the-Onion, compacted 5-seed Leiden
   modularity with Maslov-Sneppen null Z-score, Callon quadrants, dual-layer
@@ -95,11 +96,14 @@ with zero concrete I/O dependencies.
 
 ### Adapter Layer (`crates/adapters/*`)
 
-- **`tb-fs-git`**: `FsWorkspaceStore` implementing zero-TOCTOU dirfd-relative
-  confinement (`openat`/`O_NOFOLLOW`), `.2brain/ignore` filtering, `fs4`
-  `write.lock`, `O(1)`-FD atomic Git batch commits with rollback, incremental
-  `Arc`-sharing reloads, and local-only historical Git-blob hydration
-  (`read_exact_at_git_ref`).
+- **`tb-fs-git`**: `FsWorkspaceStore` (`lib.rs`) implementing zero-TOCTOU
+  dirfd-relative confinement (`confinement.rs`: `openat`/`O_NOFOLLOW`, atomic
+  temp writes, `fs4` `write.lock`), workspace/manifest scanning and incremental
+  `Arc`-sharing reloads (`scanner.rs`: `.2brain/ignore`, `collect_note_edges`,
+  `load_snapshot*`, `refresh_snapshot_incremental`, `check_workspace*`), and
+  local-only Git operations (`git_ops.rs`: `O(1)`-FD atomic batch commits with
+  rollback, historical Git-blob hydration `read_exact_at_git_ref`,
+  `load_snapshot_at_git_ref`, rename/co-change history loaders).
 - **`tb-journal`**: Crash-safe local persistence adapters: CRC-32 framed
   ADR-0009 `FileOutcomeStore` (`outcome_registry`, `outcome_journal`),
   CAS-checked `FileTaskStore` (`task_packets`), bounded `RunReceiptStore`
@@ -118,8 +122,9 @@ with zero concrete I/O dependencies.
 ### Composition Root (`crates/bin/two-brain`)
 
 Wires concrete adapters into `tb-app` and exposes the single `2brain` CLI
-(`main.rs`, `init.rs`, `doctor.rs`, `backup.rs`, `bench.rs`, `enrich.rs`,
-`ingest.rs`, `ipc_cli.rs`, `guide.rs`, `schema_cmd.rs`).
+(`main.rs`, `cmd_daemon.rs`, `cmd_analytics.rs`, `cmd_workflows.rs`, `init.rs`,
+`doctor.rs`, `backup.rs`, `bench.rs`, `enrich.rs`, `ingest.rs`, `ipc_cli.rs`,
+`guide.rs`, `schema_cmd.rs`, `eval_common.rs`).
 
 ## Explicit Negative Invariants
 

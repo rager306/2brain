@@ -5,7 +5,10 @@
     {
       "id": "U1",
       "title": "Freeze shared contracts and capability evidence",
-      "requirements": ["R1", "R23"],
+      "requirements": [
+        "R1",
+        "R23"
+      ],
       "states": {
         "specified": true,
         "implemented": true,
@@ -37,7 +40,9 @@
     {
       "id": "U2",
       "title": "Independent black-box capture and offline semantic scoring",
-      "requirements": ["R22"],
+      "requirements": [
+        "R22"
+      ],
       "states": {
         "specified": true,
         "implemented": true,
@@ -54,12 +59,19 @@
         "tools/semantic/scorer.py",
         "tools/semantic/run_semantic_suite.py"
       ],
-      "tests": ["SEM-01", "SEM-45", "SEM-48"]
+      "tests": [
+        "SEM-01",
+        "SEM-45",
+        "SEM-48"
+      ]
     },
     {
       "id": "U3",
       "title": "Conditional evidence hydration and exact receipts",
-      "requirements": ["R2", "R3"],
+      "requirements": [
+        "R2",
+        "R3"
+      ],
       "states": {
         "specified": true,
         "implemented": true,
@@ -77,7 +89,9 @@
         "crates/app/tb-app/src/read_core.rs",
         "crates/adapters/tb-fs-git/src/lib.rs",
         "crates/adapters/tb-mcp/src/handlers_read.rs",
-        "crates/adapters/tb-mcp/src/lib.rs"
+        "crates/adapters/tb-mcp/src/lib.rs",
+        "crates/adapters/tb-fs-git/src/confinement.rs",
+        "crates/adapters/tb-fs-git/src/git_ops.rs"
       ],
       "tests": [
         "w40_t4_read_exact_at_git_ref_hydration_ignore_symlink_utf8_size_cap_and_glob_literal",
@@ -93,7 +107,13 @@
     {
       "id": "U4",
       "title": "Sufficient task context with conflicts, temporal claims, origin dedup, and typed criteria",
-      "requirements": ["R4", "R7", "R8", "R14", "R26"],
+      "requirements": [
+        "R4",
+        "R7",
+        "R8",
+        "R14",
+        "R26"
+      ],
       "states": {
         "specified": true,
         "implemented": true,
@@ -125,7 +145,12 @@
     {
       "id": "U5",
       "title": "Budgets, progressive disclosure, revocation, and egress boundary",
-      "requirements": ["R6", "R9", "R21", "R24"],
+      "requirements": [
+        "R6",
+        "R9",
+        "R21",
+        "R24"
+      ],
       "states": {
         "specified": true,
         "implemented": true,
@@ -145,7 +170,9 @@
         "crates/adapters/tb-mcp/src/lib.rs",
         "crates/adapters/tb-ipc/src/lib.rs",
         "crates/adapters/tb-journal/src/audit_log.rs",
-        "crates/bin/two-brain/src/main.rs"
+        "crates/bin/two-brain/src/main.rs",
+        "crates/bin/two-brain/src/cmd_analytics.rs",
+        "crates/bin/two-brain/src/cmd_daemon.rs"
       ],
       "tests": [
         "egress_policy_enforces_revocation_external_egress_payload_mode_and_audit_log",
@@ -170,7 +197,10 @@
     {
       "id": "U6",
       "title": "Generation-fenced incremental invalidation and release-time revocation checks",
-      "requirements": ["R5", "R24"],
+      "requirements": [
+        "R5",
+        "R24"
+      ],
       "states": {
         "specified": true,
         "implemented": true,
@@ -189,7 +219,12 @@
         "crates/domain/tb-search/src/stem.rs",
         "crates/domain/tb-search/src/synonyms.rs",
         "crates/app/tb-app/src/lib.rs",
-        "crates/adapters/tb-fs-git/src/lib.rs"
+        "crates/adapters/tb-fs-git/src/lib.rs",
+        "crates/domain/tb-search/src/posting.rs",
+        "crates/domain/tb-search/src/scoring.rs",
+        "crates/adapters/tb-fs-git/src/confinement.rs",
+        "crates/adapters/tb-fs-git/src/git_ops.rs",
+        "crates/adapters/tb-fs-git/src/scanner.rs"
       ],
       "tests": [
         "sparse_optional_enrichment_field_is_not_penalized_by_empty_corpus_docs",
@@ -221,7 +256,10 @@
     {
       "id": "U7",
       "title": "Reproducible graph findings, topology, fragility, and diff graphs",
-      "requirements": ["R10", "R11"],
+      "requirements": [
+        "R10",
+        "R11"
+      ],
       "states": {
         "specified": true,
         "implemented": true,
@@ -260,7 +298,10 @@
     {
       "id": "U8",
       "title": "Persistent review decisions with reopening and bounded investigation controller",
-      "requirements": ["R12", "R13"],
+      "requirements": [
+        "R12",
+        "R13"
+      ],
       "states": {
         "specified": true,
         "implemented": true,
@@ -279,7 +320,8 @@
         "crates/app/tb-app/src/lib.rs",
         "crates/adapters/tb-mcp/src/catalog.rs",
         "crates/adapters/tb-mcp/src/lib.rs",
-        "crates/bin/two-brain/src/main.rs"
+        "crates/bin/two-brain/src/main.rs",
+        "crates/bin/two-brain/src/cmd_workflows.rs"
       ],
       "tests": [
         "controller_selects_cheapest_route_and_terminates_when_criterion_met",
@@ -298,7 +340,9 @@
     {
       "id": "U9",
       "title": "Durable ADR-0009 outcome registry, recovery, compaction, and pruning",
-      "requirements": ["R16"],
+      "requirements": [
+        "R16"
+      ],
       "states": {
         "specified": true,
         "implemented": true,
@@ -313,14 +357,19 @@
       "paths": [
         "crates/adapters/tb-journal/src/outcome_registry.rs",
         "crates/adapters/tb-journal/src/outcome_journal.rs",
-        "crates/bin/two-brain/src/main.rs"
+        "crates/bin/two-brain/src/main.rs",
+        "crates/bin/two-brain/src/cmd_workflows.rs"
       ],
-      "tests": ["ADR-0009"]
+      "tests": [
+        "ADR-0009"
+      ]
     },
     {
       "id": "U10",
       "title": "Durable TaskPacket handoff and optimistic revision concurrency",
-      "requirements": ["R17"],
+      "requirements": [
+        "R17"
+      ],
       "states": {
         "specified": true,
         "implemented": true,
@@ -336,7 +385,8 @@
         "crates/domain/tb-contracts/src/task.rs",
         "crates/adapters/tb-journal/src/task_packets.rs",
         "crates/adapters/tb-mcp/src/lib.rs",
-        "crates/bin/two-brain/src/main.rs"
+        "crates/bin/two-brain/src/main.rs",
+        "crates/bin/two-brain/src/cmd_workflows.rs"
       ],
       "tests": [
         "task_packet_enforces_critical_obligations_and_monotonic_budget",
@@ -347,7 +397,9 @@
     {
       "id": "U11",
       "title": "Granted ProcedureSpec, independent Postcondition verification, and RunReceipt",
-      "requirements": ["R15"],
+      "requirements": [
+        "R15"
+      ],
       "states": {
         "specified": true,
         "implemented": true,
@@ -364,7 +416,8 @@
         "crates/adapters/tb-journal/src/run_receipts.rs",
         "crates/adapters/tb-mcp/src/lib.rs",
         "crates/bin/two-brain/src/main.rs",
-        "tools/procedures/release-wave-v1.json"
+        "tools/procedures/release-wave-v1.json",
+        "crates/bin/two-brain/src/cmd_workflows.rs"
       ],
       "tests": [
         "procedure_enforces_grants_preview_and_separates_commit_from_postcondition",
@@ -384,7 +437,9 @@
     {
       "id": "U12",
       "title": "Verified SHA-256 backup/restore and operator readiness",
-      "requirements": ["R25"],
+      "requirements": [
+        "R25"
+      ],
       "states": {
         "specified": true,
         "implemented": true,
@@ -402,7 +457,9 @@
         "crates/bin/two-brain/src/init.rs",
         "crates/bin/two-brain/src/ipc_cli.rs",
         "crates/bin/two-brain/src/main.rs",
-        "deploy/systemd/2brain-http.service.example"
+        "deploy/systemd/2brain-http.service.example",
+        "crates/bin/two-brain/src/cmd_analytics.rs",
+        "crates/bin/two-brain/src/cmd_daemon.rs"
       ],
       "tests": [
         "backup_and_restore_roundtrip_verifies_sha256_and_loads_workspace",
@@ -426,7 +483,9 @@
     {
       "id": "U13",
       "title": "Verified experience promotion against family-separated holdout",
-      "requirements": ["R18"],
+      "requirements": [
+        "R18"
+      ],
       "states": {
         "specified": true,
         "implemented": true,
@@ -443,7 +502,8 @@
         "crates/bin/two-brain/src/main.rs",
         "tools/build_u13_lesson_bundle.py",
         "tools/semantic/capture.py",
-        "tools/semantic/scorer.py"
+        "tools/semantic/scorer.py",
+        "crates/bin/two-brain/src/cmd_workflows.rs"
       ],
       "tests": [
         "training_only_self_corroboration_is_rejected",
@@ -457,7 +517,10 @@
     {
       "id": "U14",
       "title": "Optional retrieval/selection and cognitive/EBM research experiments",
-      "requirements": ["R19", "R20"],
+      "requirements": [
+        "R19",
+        "R20"
+      ],
       "states": {
         "specified": true,
         "implemented": true,
@@ -480,7 +543,9 @@
         "tools/eval/export_model2vec.py",
         "tools/extract_transcript_corrections.py",
         "tools/semantic/capture.py",
-        "tools/semantic/scorer.py"
+        "tools/semantic/scorer.py",
+        "crates/bin/two-brain/src/cmd_daemon.rs",
+        "crates/bin/two-brain/src/cmd_workflows.rs"
       ],
       "tests": [
         "ppr_deduplicates_ten_copy_origin_amplification_and_rejects_unresolved_seeds",

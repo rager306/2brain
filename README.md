@@ -99,7 +99,7 @@ Start here when operating or contributing to this repository:
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | Bird's-eye 13-crate hexagonal codemap, negative invariants, and concurrency/storage boundaries |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | Contributor workflow, local CI gates, MIT `deny.toml` policy, and AI disclosure policy |
 | [`SECURITY.md`](SECURITY.md) | Supported versions, Private Vulnerability Reporting, security invariants, and `gh attestation verify` |
-| [`CHANGELOG.md`](CHANGELOG.md) | Versioned release history (`v0.8.1` and prior waves) |
+| [`CHANGELOG.md`](CHANGELOG.md) | Versioned release history (`v0.8.2` and prior waves) |
 | [`docs/llms.txt`](docs/llms.txt) | Compact agent reference (`2brain guide llms`) |
 | [`skill/2brain/SKILL.md`](skill/2brain/SKILL.md) | `done-when` workflow checklist and `SEM-02`/`SEM-09` safety rules (`2brain guide`) |
 | `2brain schema [cmd] [--fields]` | Authoritative `2brain.cli-schema/v1` JSON contracts, nested `key_paths`, and clap flags for all 37 JSON CLI commands |
