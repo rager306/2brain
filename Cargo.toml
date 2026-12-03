@@ -40,7 +40,7 @@ tb-mcp = { path = "crates/adapters/tb-mcp" }
 arc-swap = "1.9"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
-fs4 = "0.12"
+fs4 = "1.1"
 getrandom = "0.4"
 http = "1"
 http-body-util = "0.1"
