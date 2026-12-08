@@ -501,6 +501,66 @@ pub(crate) fn write_file_atomic_nofollow(path: &Path, bytes: &[u8]) -> Result<()
     Ok(())
 }
 
+#[cfg(feature = "gardener")]
+pub(crate) fn append_bytes_nofollow(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use fs4::fs_std::FileExt;
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags, fstat, fsync, openat, statat};
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    let (parent, file_name) = split_parent_and_name(path)?;
+    let dir_fd = open_or_create_dir_nofollow(parent)?;
+    let fd = openat(
+        &dir_fd,
+        file_name,
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::from_raw_mode(0o600),
+    )
+    .map_err(|e| format!("cannot open '{}' for append: {e}", path.display()))?;
+
+    let mut file = fs::File::from(fd);
+    let pre_st = fstat(&file).map_err(|e| format!("fstat '{}': {e}", path.display()))?;
+    if FileType::from_raw_mode(pre_st.st_mode) != FileType::RegularFile {
+        return Err(format!(
+            "target '{}' exists and is not a regular file",
+            path.display()
+        ));
+    }
+    file.lock_exclusive()
+        .map_err(|e| format!("lock '{}': {e}", path.display()))?;
+    let fd_st = fstat(&file).map_err(|e| format!("fstat '{}': {e}", path.display()))?;
+    let path_st = statat(&dir_fd, file_name, AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|e| format!("statat '{}': {e}", path.display()))?;
+    let inode_ok = FileType::from_raw_mode(path_st.st_mode) == FileType::RegularFile
+        && fd_st.st_dev == path_st.st_dev
+        && fd_st.st_ino == path_st.st_ino;
+    if !inode_ok {
+        return Err(format!(
+            "target '{}' inode changed while acquiring lock",
+            path.display()
+        ));
+    }
+    if fd_st.st_size > 0 {
+        file.seek(SeekFrom::End(-1))
+            .map_err(|e| format!("seek '{}': {e}", path.display()))?;
+        let mut tail = [0u8; 1];
+        file.read_exact(&mut tail)
+            .map_err(|e| format!("read tail '{}': {e}", path.display()))?;
+        if tail[0] != b'\n' {
+            return Err(format!(
+                "refusing append to '{}': existing JSONL lacks trailing newline",
+                path.display()
+            ));
+        }
+    }
+    file.seek(SeekFrom::End(0))
+        .map_err(|e| format!("seek EOF '{}': {e}", path.display()))?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("cannot append '{}': {e}", path.display()))?;
+    fsync(&dir_fd).map_err(|e| format!("cannot fsync parent dir '{}': {e}", parent.display()))?;
+    Ok(())
+}
+
 pub(crate) fn save_cache_atomic(path: &Path, cache: &EnrichmentCache) -> Result<(), String> {
     write_file_atomic_nofollow(path, cache.to_jsonl().as_bytes())
 }

@@ -711,3 +711,284 @@ fn r12_requires_valid_hex_fingerprint_and_rehearsal_blocks_broken_link() {
         (Some(1), calls_before)
     );
 }
+
+fn setup_two_repo_actualize_ws(ws: &Path) {
+    let primary = ws.join("primary");
+    let secret = ws.join("secret");
+    init_vault(
+        &primary,
+        &[
+            (
+                "spec.md",
+                "---\ntype: note\ndescription: Upstream spec\n---\n\nLive spec content.\n",
+            ),
+            (
+                "guide.md",
+                "---\ntype: note\ndescription: Derived guide\nsource_note: spec.md\nsource_sha256: \"deadbeef11111111\"\n---\n\nDerived from [[spec]].\n",
+            ),
+            (
+                "synth.md",
+                "---\ntype: note\ndescription: Synthesis depending on guide\n---\n\nSummarizes [[guide]].\n",
+            ),
+            (
+                "canon.md",
+                "---\ntype: principle\ndescription: Durable rule\nfreshness: transient\ndate: \"2020-01-01\"\n---\n\nDurable rule.\n",
+            ),
+            (
+                "old-note.md",
+                "---\ntype: note\ndescription: Stale transient note\nfreshness: transient\ndate: \"2020-01-01\"\n---\n\nTransient note.\n",
+            ),
+        ],
+    );
+    fs::write(primary.join("type/note.type.yaml"), "fields:\n  description: String\n  topics?: String[]\n  freshness?: String\n  date?: String\n  source_note?: String\n  source_sha256?: String\n").unwrap();
+    fs::write(primary.join("type/principle.type.yaml"), "extends: note\n").unwrap();
+    fs::create_dir_all(secret.join(".2brain")).unwrap();
+    fs::write(
+        secret.join(".2brain/repo.yaml"),
+        "name: secret\nrole: dependency\ndeps: []\n",
+    )
+    .unwrap();
+    fs::write(secret.join("dep.md"), "---\ntype: note\ndescription: Secret dep\nfreshness: transient\ndate: \"2020-01-01\"\n---\n\nDepends on [[primary::guide]].\n").unwrap();
+    fs::write(ws.join("workspace.yaml"), "members:\n  - name: primary\n    path: primary\n    role: own\n  - name: secret\n    path: secret\n    role: dependency\n").unwrap();
+}
+
+#[test]
+fn wave44_actualize_cli_source_drift_retree_cascade_and_repo_isolation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    setup_two_repo_actualize_ws(&ws);
+
+    let rep = run_json(&[
+        "actualize",
+        ws.to_str().unwrap(),
+        "--repo",
+        "primary",
+        "--as-of",
+        "2026-06-01",
+        "--in-process",
+        "--json",
+    ]);
+    let items = rep["actualization"]["items"].as_array().unwrap();
+    assert!(!items.iter().any(|i| i["locator"]["repo"] == "secret"));
+    assert!(!items.iter().any(|i| i["locator"]["path"] == "canon.md"));
+    assert!(items.iter().any(|i| i["locator"]["path"] == "guide.md"
+        && i["recommended_action"] == "revalidate_against_sources"));
+    assert!(items.iter().any(|i| i["locator"]["path"] == "synth.md"));
+    assert!(
+        rep["actualization"]["summary"]["cascade_invalidated"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
+    assert!(
+        rep["actualization"]["summary"]["durable_protected"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
+
+    // P0 regression: `garden hygiene --repo <dependency> --apply` must fail closed without writes.
+    let dep_out = bin()
+        .args([
+            "garden",
+            "hygiene",
+            ws.to_str().unwrap(),
+            "--repo",
+            "secret",
+            "--apply",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !dep_out.status.success(),
+        "dependency repo hygiene --apply must fail closed"
+    );
+    assert!(
+        !fs::read_to_string(ws.join("secret/dep.md"))
+            .unwrap()
+            .contains("freshness: stale")
+    );
+}
+
+fn extend_note_schema_and_commit(ws: &Path, extra_fields: &str) {
+    fs::write(
+        ws.join("type/note.type.yaml"),
+        format!("fields:\n  description: String\n{extra_fields}"),
+    )
+    .unwrap();
+    git_in(ws, &["add", "."]);
+    git_in(ws, &["commit", "-q", "-m", "extend note schema"]);
+}
+
+fn init_hygiene_apply_fixture(ws: &Path) {
+    init_vault(
+        ws,
+        &[
+            (
+                "knowledge/stale.md",
+                "---\ntype: note\ndescription: Old transient note\nmeta:\n  freshness: high\nfreshness: transient\ndate: \"2020-01-01\"\n---\n\nStale transient content.\n",
+            ),
+            (
+                "knowledge/flow.md",
+                "---\n{type: note, description: Flow YAML, freshness: transient, date: \"2020-01-01\"}\n---\n\nFlow-root note.\n",
+            ),
+            (
+                "knowledge/source.md",
+                "---\ntype: note\ndescription: Upstream source\n---\n\nUpstream content.\n",
+            ),
+            (
+                "knowledge/drift.md",
+                "---\ntype: note\ndescription: Drifted note\nsource_note: knowledge/source.md\nsource_sha256: \"deadbeef11111111\"\n---\n\nDrifted synthesis.\n",
+            ),
+        ],
+    );
+    extend_note_schema_and_commit(
+        ws,
+        "  meta?: Any\n  freshness?: String\n  date?: String\n  source_note?: String\n  source_sha256?: String\n",
+    );
+}
+
+#[test]
+fn wave44_garden_hygiene_emit_procedure_findings_and_apply() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    init_hygiene_apply_fixture(&ws);
+
+    let proc_path = tmp.path().join("hygiene-proc.json");
+    let hygiene = run_json(&[
+        "garden",
+        "hygiene",
+        ws.to_str().unwrap(),
+        "--as-of",
+        "2026-06-01",
+        "--emit-procedure",
+        proc_path.to_str().unwrap(),
+        "--emit-findings",
+        "--apply",
+        "--json",
+    ]);
+    assert!(proc_path.is_file() && hygiene["apply_receipt"]["verified_success"] == true);
+    let updated_stale = fs::read_to_string(ws.join("knowledge/stale.md")).unwrap();
+    assert!(
+        updated_stale.contains("  freshness: high")
+            && updated_stale.contains("\nfreshness: stale\n")
+    );
+    let findings = hygiene["findings_written"].as_array().unwrap();
+    assert!(
+        findings
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|p| Path::new(p).is_file())
+    );
+    let hist = run_json(&[
+        "procedure",
+        "history",
+        ws.to_str().unwrap(),
+        "--in-process",
+        "--json",
+    ]);
+    let receipts = hist["receipts"].as_array().unwrap();
+    assert!(
+        receipts
+            .iter()
+            .any(|r| r["procedure_id"] == "garden-hygiene-actualize")
+    );
+}
+
+#[test]
+fn wave44_garden_intake_prioritize_findings_episodes_and_receipt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    init_vault(
+        &ws,
+        &[
+            (
+                "inbox/clean.md",
+                "---\ntype: note\ndescription: Clean substantial intake note\nfreshness: transient\ndate: \"2020-01-01\"\n---\n\n# Architecture Note\n\nSubstantial operational guidance with clear context and concrete steps for reproducible verification.\n",
+            ),
+            (
+                "inbox/secret.md",
+                "---\ntype: note\ndescription: Leaked key draft\n---\n\nNever egress AKIAIOSFODNN7EXAMPLE to any cloud endpoint.\n",
+            ),
+        ],
+    );
+    extend_note_schema_and_commit(
+        &ws,
+        "  topics?: String[]\n  freshness?: String\n  date?: String\n",
+    );
+
+    let ep_path = tmp.path().join("episodes.jsonl");
+    let stage_dir = tmp.path().join("stage");
+    let intake = run_json(&[
+        "garden",
+        "intake",
+        ws.to_str().unwrap(),
+        "--mode",
+        "pure-fsm",
+        "--prioritize",
+        "--emit-findings",
+        "--emit-episodes",
+        ep_path.to_str().unwrap(),
+        "--stage-dir",
+        stage_dir.to_str().unwrap(),
+        "--apply",
+        "--json",
+    ]);
+    assert_eq!(
+        (
+            intake["applied"].as_bool(),
+            intake["promoted"].as_u64(),
+            intake["hard_blocked"].as_u64()
+        ),
+        (Some(true), Some(1), Some(1))
+    );
+    let receipt_sha = intake["run_receipt_sha256"].as_str().unwrap();
+    let hist = run_json(&[
+        "procedure",
+        "history",
+        ws.to_str().unwrap(),
+        "--in-process",
+        "--json",
+    ]);
+    assert!(
+        hist["receipts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["procedure_id"] == "garden-intake" && r["receipt_sha256"] == receipt_sha)
+    );
+    assert_eq!(fs::read_to_string(&ep_path).unwrap().lines().count(), 2);
+}
+
+#[test]
+fn wave44_garden_intake_aborts_before_mutation_when_runs_store_corrupt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    init_vault(
+        &ws,
+        &[(
+            "inbox/next.md",
+            "---\ntype: note\ndescription: Blocked by runs rogue file\n---\n\nSubstantial operational note body for intake check.\n",
+        )],
+    );
+    fs::create_dir_all(ws.join(".2brain/engine/runs")).unwrap();
+    fs::write(ws.join(".2brain/engine/runs/rogue.json"), "{}").unwrap();
+    let blocked = bin()
+        .args([
+            "garden",
+            "intake",
+            ws.to_str().unwrap(),
+            "--mode",
+            "pure-fsm",
+            "--apply",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!blocked.status.success());
+    assert!(
+        ws.join("inbox/next.md").is_file(),
+        "precheck failure must leave inbox/next.md untouched"
+    );
+}

@@ -454,6 +454,12 @@ impl HygienePolicy {
                 ));
             }
         }
+        if !c.biased_max_entropy.is_finite() || !(0.0..=2.0).contains(&c.biased_max_entropy) {
+            return Err(invalid(
+                "hygiene.cognitive.biased_max_entropy",
+                "must be finite within 0..=2",
+            ));
+        }
         if c.focused_max_modularity > c.dispersed_min_modularity {
             return Err(invalid(
                 "hygiene.cognitive",

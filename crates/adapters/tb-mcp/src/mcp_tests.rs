@@ -42,8 +42,13 @@ fn tool_surface_counts_match_38_readonly_and_54_full() {
         allow_cognitive: true,
         ..LaunchPolicy::default()
     });
-    assert_eq!(cognitive.len(), 53);
+    assert_eq!(cognitive.len(), 54);
     assert!(cognitive.iter().any(|t| t.name.as_ref() == "tb_wakeup"));
+    assert!(
+        cognitive
+            .iter()
+            .any(|t| t.name.as_ref() == "tb_actualization_queue")
+    );
     assert!(cognitive.iter().any(|t| t.name.as_ref() == "tb_doctor"));
     assert!(
         cognitive
@@ -1383,7 +1388,7 @@ fn catalog_schema_facade_bijection_and_38_54_baseline_counts() {
     let sum = catalog_summary();
     assert_eq!(sum.readonly, 38, "default RO baseline must remain 38");
     assert_eq!(sum.core_total, 54, "core full baseline must remain 54");
-    assert_eq!(sum.cognitive, 15, "cognitive tier must have 15 tools");
+    assert_eq!(sum.cognitive, 16, "cognitive tier must have 16 tools");
     assert_eq!(sum.workflows, 5, "workflow tier must have 5 tools");
     assert_eq!(sum.ingest, 1, "ingest tier must have 1 tool");
     assert_eq!(sum.session_internal, 1, "tb_response_ring internal spec");
@@ -2375,11 +2380,11 @@ fn adr0010_self_healing_validation_visible_hints_and_diagnostics_severity_filter
 
 #[test]
 fn t2_t4_t5_t9_wave36_mcp_mutations_hints_and_mentions_surface() {
-    // Verify exact tool catalog counts are 100% preserved (38 RO / 54 core / 15 cognitive).
+    // Verify exact tool catalog counts are 100% preserved (38 RO / 54 core / 16 cognitive).
     let summary = catalog_summary();
     assert_eq!(summary.readonly, 38);
     assert_eq!(summary.core_total, 54);
-    assert_eq!(summary.cognitive, 15);
+    assert_eq!(summary.cognitive, 16);
 
     struct LiveEditDispatcher {
         snapshot: Arc<VaultSnapshot>,
@@ -2661,11 +2666,11 @@ fn t2_t4_t5_t9_wave36_mcp_mutations_hints_and_mentions_surface() {
 
 #[test]
 fn t8_wave37_mcp_catalog_invariant_context_as_of_and_record_decision_keep_separate() {
-    // 1. MCP tool catalog counts remain bit-identical at 38 RO / 54 core / 15 cognitive / 5 workflow.
+    // 1. MCP tool catalog counts remain bit-identical at 38 RO / 54 core / 16 cognitive / 5 workflow.
     let summary = catalog_summary();
     assert_eq!(summary.readonly, 38);
     assert_eq!(summary.core_total, 54);
-    assert_eq!(summary.cognitive, 15);
+    assert_eq!(summary.cognitive, 16);
     assert_eq!(summary.workflows, 5);
 
     // 2. `tb_context` schema advertises `as_of` string and validates cleanly.
@@ -2714,11 +2719,11 @@ fn t8_wave37_mcp_catalog_invariant_context_as_of_and_record_decision_keep_separa
 
 #[test]
 fn t5_mcp_policy_rejects_procedure_history_and_preserves_catalog_counts() {
-    // 1. Exact MCP catalog baseline counts remain unchanged (38 RO / 54 core / 15 cog / 5 wf).
+    // 1. Exact MCP catalog baseline counts remain unchanged (38 RO / 54 core / 16 cog / 5 wf).
     let summary = catalog_summary();
     assert_eq!(summary.readonly, 38);
     assert_eq!(summary.core_total, 54);
-    assert_eq!(summary.cognitive, 15);
+    assert_eq!(summary.cognitive, 16);
     assert_eq!(summary.workflows, 5);
     assert!(
         catalog::find_tool_spec("tb_procedure_history").is_none(),
@@ -2858,7 +2863,7 @@ fn w40_t6_t8_historical_tb_content_sem02_ring_policy_isolation_and_schema_parity
         }
     }
 
-    // T8: Catalog parity (38 RO / 54 core / +15 cognitive / +5 workflow) + `at_commit` schema in Full & Concise.
+    // T8: Catalog parity (38 RO / 54 core / +16 cognitive / +5 workflow) + `at_commit` schema in Full & Concise.
     assert_eq!(build_tool_catalog(&LaunchPolicy::default()).len(), 38);
     let full_core = build_tool_catalog(&LaunchPolicy {
         allow_mutations: true,
@@ -2871,7 +2876,7 @@ fn w40_t6_t8_historical_tb_content_sem02_ring_policy_isolation_and_schema_parity
         allow_cognitive: true,
         ..LaunchPolicy::default()
     });
-    assert_eq!(with_cog.len(), 38 + 15);
+    assert_eq!(with_cog.len(), 38 + 16);
     let with_wf = build_tool_catalog(&LaunchPolicy {
         allow_workflows: true,
         ..LaunchPolicy::default()
@@ -3045,4 +3050,209 @@ fn w40_t6_t8_historical_tb_content_sem02_ring_policy_isolation_and_schema_parity
         sav_res.structured_content.as_ref().unwrap()["response_ring"]["savings"]["credited_saved_tokens"],
         json!(0)
     );
+}
+
+#[test]
+fn wave44_tb_actualization_queue_enforces_grants_and_policy() {
+    let mut snap = VaultSnapshot::empty();
+    let src_loc = Locator::new("public", "src.md").unwrap();
+    let dep_loc = Locator::new("public", "synth.md").unwrap();
+    let rev_loc = Locator::new("secret", "hidden.md").unwrap();
+    for (loc, txt) in [
+        (
+            &src_loc,
+            "# Source\nDistributed quorum consensus lattice.\n",
+        ),
+        (
+            &dep_loc,
+            "---\nfreshness: transient\nsource_hashes:\n  src.md: deadbeef0000\n---\n# Synth\n[[src]]\n",
+        ),
+        (&rev_loc, "# Secret\nHidden notes [[src::public]].\n"),
+    ] {
+        insert_indexed_test_file(&mut snap, loc, txt);
+    }
+    snap.graph = Arc::new(tb_app::TypedLinkGraph::build(
+        vec![src_loc.clone(), dep_loc.clone(), rev_loc.clone()],
+        &[
+            (dep_loc, src_loc.clone(), tb_syntax::EdgeKind::Navigational),
+            (rev_loc, src_loc, tb_syntax::EdgeKind::Navigational),
+        ],
+    ));
+    register_own_test_repos(&mut snap, &["public", "secret"]);
+
+    let disp: Arc<dyn AppDispatcher> = Arc::new(App::new(DummyStore, snap));
+    let denied_ro = TwoBrainMcp::new(Arc::clone(&disp), LaunchPolicy::default());
+    assert_eq!(
+        denied_ro
+            .dispatch_tool("tb_actualization_queue", &Map::new())
+            .is_error,
+        Some(true)
+    );
+
+    let scoped = TwoBrainMcp::new(
+        disp,
+        LaunchPolicy {
+            allow_cognitive: true,
+            tools_mode: ToolsMode::Facade,
+            egress: Some(EgressPolicy {
+                allowed_repos: vec!["public".into()],
+                revoked_repos: vec!["secret".into()],
+                ..EgressPolicy::default()
+            }),
+            ..LaunchPolicy::default()
+        },
+    );
+    assert_eq!(
+        scoped
+            .dispatch_entrypoint(
+                "tb_analyze",
+                json!({ "action": "actualization_queue" })
+                    .as_object()
+                    .unwrap()
+            )
+            .is_error,
+        Some(true)
+    );
+    assert_eq!(
+        scoped
+            .dispatch_entrypoint(
+                "tb_analyze",
+                json!({ "action": "actualization_queue", "args": { "repo": "secret" } })
+                    .as_object()
+                    .unwrap()
+            )
+            .is_error,
+        Some(true)
+    );
+    let ok_scoped = scoped.dispatch_entrypoint(
+        "tb_analyze",
+        json!({ "action": "actualization_queue", "args": { "repo": "public" } })
+            .as_object()
+            .unwrap(),
+    );
+    assert_ne!(ok_scoped.is_error, Some(true));
+    let aq = &ok_scoped.structured_content.as_ref().unwrap()["actualization"];
+    assert_eq!(aq["schema_version"], "2brain.actualization/v1");
+    assert_eq!(aq["repo_filter"], "public");
+    assert!(!aq["items"].as_array().unwrap().is_empty());
+}
+
+struct RecordingDecisionStore(std::sync::Mutex<Vec<tb_app::ReviewDecision>>);
+impl WorkspaceStore for RecordingDecisionStore {
+    fn read_exact(&self, locator: &Locator) -> Result<(Vec<u8>, EvidenceReceipt), StoreError> {
+        Err(StoreError::NotFound(locator.path.clone()))
+    }
+    fn commit_verified(&self, _intent: WriteIntent<CasVerified>) -> Result<String, StoreError> {
+        Err(StoreError::Unsupported("dummy".into()))
+    }
+    fn load_review_decisions(&self) -> Result<Vec<tb_app::ReviewDecision>, StoreError> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+    fn record_review_decision(
+        &self,
+        decision: tb_app::ReviewDecision,
+    ) -> Result<tb_app::ReviewDecision, StoreError> {
+        self.0.lock().unwrap().push(decision.clone());
+        Ok(decision)
+    }
+}
+
+#[test]
+fn wave44_mcp_cluster_gaps_reasoning_and_actualization_r12_decisions() {
+    let mut snap = VaultSnapshot::empty();
+    let src_loc = Locator::new("public", "src.md").unwrap();
+    insert_indexed_test_file(
+        &mut snap,
+        &src_loc,
+        "# Source\nDistributed quorum consensus lattice.\n",
+    );
+    snap.graph = Arc::new(tb_app::TypedLinkGraph::build(vec![src_loc], &[]));
+    register_own_test_repos(&mut snap, &["public"]);
+
+    let app = App::new(RecordingDecisionStore(Default::default()), snap);
+    let decision = app.record_decision_full(
+        "public::src.md",
+        "actualization",
+        "dismiss",
+        "Verified up to date",
+        None,
+        Some("abcdef0123456789"),
+        None,
+    );
+    assert!(
+        decision.is_ok(),
+        "actualization decision must be accepted: {decision:?}"
+    );
+
+    let disp: Arc<dyn AppDispatcher> = Arc::new(app);
+    let unres = TwoBrainMcp::new(
+        disp,
+        LaunchPolicy {
+            allow_cognitive: true,
+            ..LaunchPolicy::default()
+        },
+    );
+    let gaps = unres.dispatch_tool(
+        "tb_detect_gaps",
+        json!({ "include_cluster_gaps": true }).as_object().unwrap(),
+    );
+    assert!(
+        gaps.structured_content
+            .as_ref()
+            .unwrap()
+            .get("cluster_gaps")
+            .is_some()
+    );
+
+    let bias = unres.dispatch_tool(
+        "tb_audit_bias",
+        json!({
+            "response_text": "Short answer ignoring consensus lattice.",
+            "sources": [{ "repo": "public", "path": "src.md" }],
+            "optimize_reasoning": true
+        })
+        .as_object()
+        .unwrap(),
+    );
+    assert!(
+        bias.structured_content
+            .as_ref()
+            .unwrap()
+            .get("reasoning_steering")
+            .is_some()
+    );
+}
+
+fn insert_indexed_test_file(snap: &mut VaultSnapshot, loc: &Locator, txt: &str) {
+    let doc = tb_syntax::parse_document(txt.as_bytes()).unwrap();
+    let digest = tb_contracts::RevisionDigest::of_bytes(txt.as_bytes());
+    let short_hash = digest.to_hex()[..16].to_owned();
+    snap.files.insert(
+        loc.clone(),
+        Arc::new(tb_app::IndexedFile {
+            locator: loc.clone(),
+            sha256: digest,
+            short_hash,
+            size_bytes: txt.len(),
+            raw_text: txt.to_owned().into_boxed_str(),
+            description: None,
+            declared_type: doc.declared_type.clone(),
+            doc,
+        }),
+    );
+}
+
+fn register_own_test_repos(snap: &mut VaultSnapshot, repos: &[&str]) {
+    for &repo in repos {
+        Arc::make_mut(&mut snap.members).insert(
+            repo.into(),
+            tb_app::MemberMeta {
+                repo: repo.into(),
+                root: format!("/{repo}"),
+                role: "own".into(),
+                deps: Vec::new(),
+            },
+        );
+    }
+    snap.generation = tb_contracts::Generation(1);
 }

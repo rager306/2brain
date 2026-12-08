@@ -9,9 +9,9 @@ use std::time::Duration;
 
 use clap::{Args, Subcommand};
 use notify::{RecursiveMode, Watcher};
-use tb_app::{App, AppDispatcher, RunReceiptStorePort, TaskStorePort};
+use tb_app::{App, AppDispatcher, FeedbackStorePort, RunReceiptStorePort, TaskStorePort};
 use tb_ipc::IpcClient;
-use tb_journal::{FileOutcomeStore, FileTaskStore, RunReceiptStore};
+use tb_journal::{FileFeedbackStore, FileOutcomeStore, FileTaskStore, RunReceiptStore};
 use tb_mcp::{
     AuditRecorder, EgressPolicy, HttpServerConfig, LaunchPolicy, PayloadMode, ResourceUpdateHub,
     TwoBrainMcp,
@@ -755,6 +755,39 @@ fn spawn_hybrid_idle_sweeper(
     tokio::spawn(async {})
 }
 
+fn init_app_with_stores_or_exit(
+    canonical: &std::path::Path,
+) -> (
+    Arc<App<tb_fs_git::FsWorkspaceStore>>,
+    Arc<dyn TaskStorePort>,
+) {
+    let (store, snapshot) = match tb_fs_git::load_snapshot(canonical) {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!("error loading workspace '{}': {err}", canonical.display());
+            std::process::exit(1);
+        }
+    };
+    let outcomes = Arc::new(FileOutcomeStore::for_workspace(canonical));
+    let task_store: Arc<dyn TaskStorePort> = Arc::new(FileTaskStore::for_workspace(canonical));
+    let run_receipt_store: Arc<dyn RunReceiptStorePort> =
+        Arc::new(RunReceiptStore::for_workspace(canonical));
+    let feedback_store: Arc<dyn FeedbackStorePort> =
+        Arc::new(FileFeedbackStore::for_workspace(canonical));
+    let app = match App::with_outcomes(store, snapshot, outcomes)
+        .with_task_store(Arc::clone(&task_store))
+        .with_run_receipt_store(run_receipt_store)
+        .with_feedback_store(feedback_store)
+    {
+        Ok(a) => Arc::new(a),
+        Err(err) => {
+            eprintln!("error loading feedback store: {err}");
+            std::process::exit(1);
+        }
+    };
+    (app, task_store)
+}
+
 pub(crate) fn run_daemon_start(workspace: &std::path::Path, hybrid: &HybridCliArgs) {
     // Validate CLI flags & model JSON BEFORE any disk side effects or workspace load.
     let prepared_hybrid = match prepare_hybrid_cli_config(hybrid) {
@@ -777,22 +810,7 @@ pub(crate) fn run_daemon_start(workspace: &std::path::Path, hybrid: &HybridCliAr
         std::process::exit(1);
     }
 
-    let (store, snapshot) = match tb_fs_git::load_snapshot(&canonical) {
-        Ok(pair) => pair,
-        Err(err) => {
-            eprintln!("error loading workspace '{}': {err}", canonical.display());
-            std::process::exit(1);
-        }
-    };
-    let outcomes = Arc::new(FileOutcomeStore::for_workspace(&canonical));
-    let task_store: Arc<dyn TaskStorePort> = Arc::new(FileTaskStore::for_workspace(&canonical));
-    let run_receipt_store: Arc<dyn RunReceiptStorePort> =
-        Arc::new(RunReceiptStore::for_workspace(&canonical));
-    let app = Arc::new(
-        App::with_outcomes(store, snapshot, outcomes)
-            .with_task_store(task_store)
-            .with_run_receipt_store(run_receipt_store),
-    );
+    let (app, _) = init_app_with_stores_or_exit(&canonical);
     let hybrid_sweep_ttl = match apply_prepared_hybrid(&app, prepared_hybrid) {
         Ok(ttl) => ttl,
         Err(err) => {
@@ -1203,22 +1221,7 @@ fn run_mcp_in_process(
         eprintln!("error recovering outcome registry: {err}");
         std::process::exit(1);
     }
-    let (store, snapshot) = match tb_fs_git::load_snapshot(&canonical) {
-        Ok(pair) => pair,
-        Err(err) => {
-            eprintln!("error loading workspace '{}': {err}", canonical.display());
-            std::process::exit(1);
-        }
-    };
-    let outcomes = Arc::new(FileOutcomeStore::for_workspace(&canonical));
-    let task_store: Arc<dyn TaskStorePort> = Arc::new(FileTaskStore::for_workspace(&canonical));
-    let run_receipt_store: Arc<dyn RunReceiptStorePort> =
-        Arc::new(RunReceiptStore::for_workspace(&canonical));
-    let app = Arc::new(
-        App::with_outcomes(store, snapshot, outcomes)
-            .with_task_store(Arc::clone(&task_store))
-            .with_run_receipt_store(run_receipt_store),
-    );
+    let (app, task_store) = init_app_with_stores_or_exit(&canonical);
     let hybrid_sweep_ttl = match apply_prepared_hybrid(&app, prepared_hybrid) {
         Ok(ttl) => ttl,
         Err(err) => {

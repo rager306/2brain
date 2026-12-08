@@ -1747,6 +1747,7 @@ version = "0.8.2"
 dependencies = [
  "bytes",
  "clap",
+ "fs4",
  "http-body-util",
  "hyper",
  "hyper-util",

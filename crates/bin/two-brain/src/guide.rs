@@ -56,8 +56,10 @@ const TOPIC_ENRICH: &str = r#"# 2brain Guide: Offline Note Enrichment & G5 Gates
    `2brain enrich evaluate <ws> --cache <cache.jsonl> --model <m> --prompt-version v1 --suite <holdout.json> [--keywords-only] --json`
 4. Apply atomically with round-trip frontmatter preservation (dry-run first, then real apply):
    `2brain enrich apply <ws> --cache <cache.jsonl> --model <m> --prompt-version v1 [--keywords-only] --dry-run --json`
-5. Autonomous DLP, topology hygiene, and rehearsed intake (`--features gardener`):
-   `2brain garden dlp <ws> --json` · `2brain garden hygiene <ws> --json` · `2brain garden intake <ws> --dry-run --json`
+   5. Autonomous DLP, topology hygiene, and rehearsed intake (`--features gardener`):
+   `2brain garden dlp <ws> --json` · `2brain garden hygiene <ws> [--emit-procedure <p>] [--emit-findings] [--apply] --json` · `2brain garden intake <ws> [--prioritize] [--emit-findings] [--emit-episodes <e>] --dry-run --json`
+   6. Unified actualization queue (default build):
+   `2brain actualize <ws> [--repo <slug>] [--as-of YYYY-MM-DD] [--from-ref HEAD~5] --json` (MCP: `tb_actualization_queue` under `--allow-cognitive`)
 "#;
 
 const TOPIC_INGEST: &str = r#"# 2brain Guide: Ingest & Recurring Error-Fix Atoms
@@ -77,7 +79,7 @@ const TOPIC_WORKFLOWS: &str = r#"# 2brain Guide: Durable Workflows (D08/D09/D10/
 - Inspect exact CLI `--json` output contracts (or compact `path (kind)` lines) before scripting:
   `2brain schema [command] [--json | --fields]` (`2brain.cli-schema/v1`).
 - Persist cross-client task handoffs with CAS revisions and completion guards (cannot mark `completed` with unchecked steps or unresolved pending operations):
-  `2brain task create|show|checkpoint|list` (MCP under `--allow-workflows`: `tb_task_checkpoint`, `tb_task_resume`, `tb_task_list`).
+  `2brain task create|show|resume|checkpoint|list` (MCP under `--allow-workflows`: `tb_task_checkpoint`, `tb_task_resume`, `tb_task_list`).
 - Evaluate the next bounded `InvestigationSession` step with content-bound `source_generation`:
   `2brain task next-step <ws> <task-id> --candidates <json> --json` (MCP: `tb_task_next_step`, also routed via `tb_query(action="task_next_step")` in `--tools facade`).
 - Run declarative procedures with independent postconditions and `RunReceipt` (starter template: `tools/procedures/release-wave-v1.json`, `dry_run: true` by default):

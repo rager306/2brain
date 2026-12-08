@@ -1196,3 +1196,137 @@ pub(crate) fn run_check(
         }
     }
 }
+
+pub(crate) struct ActualizeCliArgs<'a> {
+    pub(crate) path: &'a std::path::Path,
+    pub(crate) repo: Option<&'a str>,
+    pub(crate) as_of: Option<&'a str>,
+    pub(crate) from_ref: Option<&'a str>,
+    pub(crate) limit: usize,
+    pub(crate) max_cascade_hops: usize,
+    pub(crate) json_out: bool,
+    pub(crate) in_process: bool,
+}
+
+pub(crate) fn run_actualize(args: ActualizeCliArgs<'_>) {
+    reject_empty_repo_flag("--repo", args.repo);
+    if !(1..=200).contains(&args.limit) {
+        eprintln!(
+            "error: invalid '--limit' ({}): expected 1..=200",
+            args.limit
+        );
+        std::process::exit(2);
+    }
+    if args.max_cascade_hops > 4 {
+        eprintln!(
+            "error: invalid '--max-cascade-hops' ({}): expected 0..=4",
+            args.max_cascade_hops
+        );
+        std::process::exit(2);
+    }
+    let started = Instant::now();
+    let clamped_limit = args.limit;
+    let clamped_hops = args.max_cascade_hops;
+    let mut ipc_args = serde_json::Map::new();
+    if let Some(r) = args.repo {
+        ipc_args.insert("repo".into(), serde_json::json!(r));
+    }
+    if let Some(d) = args.as_of {
+        ipc_args.insert("as_of".into(), serde_json::json!(d));
+    }
+    if let Some(fr) = args.from_ref {
+        ipc_args.insert("from_ref".into(), serde_json::json!(fr));
+    }
+    ipc_args.insert("limit".into(), serde_json::json!(clamped_limit));
+    ipc_args.insert("max_cascade_hops".into(), serde_json::json!(clamped_hops));
+
+    let report: tb_cognition::ActualizationQueueReport = match ipc_cli::call_read_over_ipc(
+        args.path,
+        args.in_process,
+        "actualization_queue",
+        &ipc_args,
+    ) {
+        ipc_cli::IpcReadOutcome::ClientError(err) => {
+            eprintln!("error: {err}");
+            std::process::exit(2);
+        }
+        ipc_cli::IpcReadOutcome::Ok(mut val) => val
+            .as_object_mut()
+            .and_then(|obj| obj.remove("actualization"))
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_else(|| run_actualize_in_process(&args, clamped_limit, clamped_hops)),
+        ipc_cli::IpcReadOutcome::Fallback => {
+            run_actualize_in_process(&args, clamped_limit, clamped_hops)
+        }
+    };
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    if args.json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "actualization": report,
+                "elapsed_ms": elapsed_ms,
+            }))
+            .expect("json serialization")
+        );
+        return;
+    }
+    print_actualize_human(&report, elapsed_ms);
+}
+
+fn run_actualize_in_process(
+    args: &ActualizeCliArgs<'_>,
+    limit: usize,
+    max_cascade_hops: usize,
+) -> tb_cognition::ActualizationQueueReport {
+    let (store, snap) = match tb_fs_git::load_snapshot(args.path) {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!("error loading workspace '{}': {err}", args.path.display());
+            std::process::exit(1);
+        }
+    };
+    let fb_store = std::sync::Arc::new(tb_journal::FileFeedbackStore::for_workspace(args.path));
+    let app = App::new(store, snap)
+        .with_feedback_store(fb_store)
+        .unwrap_or_else(|err| {
+            eprintln!("error loading feedback store: {err}");
+            std::process::exit(1);
+        });
+    match app.actualization_queue(tb_app::ActualizationOptions {
+        repo_filter: args.repo,
+        as_of: args.as_of,
+        from_ref: args.from_ref,
+        limit,
+        max_cascade_hops,
+    }) {
+        Ok((rep, _)) => rep,
+        Err(err @ (tb_app::AppError::InvalidArguments(_) | tb_app::AppError::NotFound(_))) => {
+            eprintln!("error: {err}");
+            std::process::exit(2);
+        }
+        Err(err) => {
+            eprintln!("error building actualization queue: {err}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn print_actualize_human(report: &tb_cognition::ActualizationQueueReport, elapsed_ms: f64) {
+    let s = &report.summary;
+    println!(
+        "2brain actualize items={} safe_auto={} quarantined={} cascades={} durable_protected={} ({elapsed_ms:.1} ms)",
+        s.total_items, s.safe_auto_apply, s.quarantined, s.cascade_invalidated, s.durable_protected
+    );
+    for item in &report.items {
+        println!(
+            "  [p={}] {}::{} action={:?} safe={} reasons={}",
+            item.priority,
+            item.locator.repo,
+            item.locator.path,
+            item.recommended_action,
+            item.safe_for_auto_apply,
+            item.reasons.len()
+        );
+    }
+}

@@ -124,6 +124,23 @@ impl FeedbackLedger {
     /// Record one retrieval feedback observation: `selected` fulfilled `query`, while
     /// `skipped_above` notes appeared above it and were skipped by the agent/user.
     pub fn record(&mut self, query: &str, selected: &Locator, skipped_above: &[Locator]) {
+        self.record_raw(query, selected, skipped_above);
+    }
+
+    /// Aggregate total positive selection counts per locator across recorded feedback keywords.
+    #[must_use]
+    pub fn selection_counts(&self) -> BTreeMap<Locator, u32> {
+        let mut counts: BTreeMap<Locator, u32> = BTreeMap::new();
+        for bucket in self.combo.values() {
+            for (loc, entry) in bucket {
+                let cur = counts.entry(loc.clone()).or_insert(0);
+                *cur = cur.saturating_add(entry.positives);
+            }
+        }
+        counts
+    }
+
+    fn record_raw(&mut self, query: &str, selected: &Locator, skipped_above: &[Locator]) {
         let terms = significant_terms(query);
         if terms.is_empty() {
             return;
@@ -296,5 +313,11 @@ mod tests {
         let injected = fb.force_inject_candidates("backoff jitter", Some("vault"), 10);
         assert_eq!(injected.len(), MAX_FORCE_INJECT);
         assert!(injected.iter().all(|(l, _)| l.repo == "vault"));
+
+        // Selecting a note across distinct queries accumulates counts in selection_counts().
+        fb.record("exponential backoff", &a, &[]);
+        fb.record("retry storm", &a, &[]);
+        let counts = fb.selection_counts();
+        assert_eq!(counts.get(&a).copied(), Some(4));
     }
 }

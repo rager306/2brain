@@ -102,7 +102,7 @@ Start here when operating or contributing to this repository:
 | [`CHANGELOG.md`](CHANGELOG.md) | Versioned release history (`v0.8.2` and prior waves) |
 | [`docs/llms.txt`](docs/llms.txt) | Compact agent reference (`2brain guide llms`) |
 | [`skill/2brain/SKILL.md`](skill/2brain/SKILL.md) | `done-when` workflow checklist and `SEM-02`/`SEM-09` safety rules (`2brain guide`) |
-| `2brain schema [cmd] [--fields]` | Authoritative `2brain.cli-schema/v1` JSON contracts, nested `key_paths`, and clap flags for all 37 JSON CLI commands |
+| `2brain schema [cmd] [--fields]` | Authoritative `2brain.cli-schema/v1` JSON contracts, nested `key_paths`, and clap flags for all 38 JSON CLI commands |
 | `2brain info --json` / `2brain mcp --info` | Live version, build features, and single-source MCP tool counts |
 | [`CODING_STANDARDS.md`](CODING_STANDARDS.md) | Defect classes and structural invariants enforced during code review |
 | [`REVIEW.md`](REVIEW.md) | Adversarial review policy and evidence requirements |
@@ -156,13 +156,13 @@ flowchart LR
 | | `tb-schema` | `*.type.yaml` parser, inheritance, cross-repo qualification, deterministic diagnostics |
 | | `tb-graph` | `u32` CSR `TypedLinkGraph`, iterative Tarjan SCC/bridges/articulation points, triangles, bounded N-hop neighborhood |
 | | `tb-search` | Configurable 5-field (`body`, `description`, `keywords`, `search_questions`, opt-in filename stem `title` default `0.0`) delta-varint BM25, sparse-field normalization, body proximity, type-aware freshness decay, EN+RU conservative stemming (`exact 1.0 > stem 0.85 > synonym 0.45`), declarative `search.synonyms`, `SEM-48` negation guards, optional `--features hybrid-rerank` flat-slab F16 `.tbvec` + RRF, literal `grep_text` (SEM-09) |
-| | `tb-cognition` | CSR Brandes betweenness & gateways (`bc/deg`), Peel-the-Onion, 5-seed Leiden modularity + NMI + Maslov-Sneppen null Z-score, Callon quadrants, Dual-Layer (`TypedLinkGraph ⊕ Rare-IDF`) gaps (`U7`/`R11`/`R12`), `D03`/`R14` claims & Polysingularity contradictions, `D08`/`U8` investigation controller, Git diff graph, hub fragility, `U13`/`U14` paired G5 evaluators |
+| | `tb-cognition` | CSR Brandes betweenness & gateways (`bc/deg`), Peel-the-Onion, 5-seed Leiden modularity + NMI + Maslov-Sneppen null Z-score, InfraNodus `(M, C, E)` top-4 BC entropy + `insightClusters` + cluster-level conductance gaps (`discourse`), ephemeral 4-token `optimize_reasoning` + `compare_with` (`reasoning`), unified `ReTree` actualization queue (`actualization`), Callon quadrants, Dual-Layer (`TypedLinkGraph ⊕ Rare-IDF`) gaps (`U7`/`R11`/`R12`), `D03`/`R14` claims & Polysingularity contradictions, `D08`/`U8` investigation controller, Git diff graph, hub fragility, `U13`/`U14` paired G5 evaluators |
 | **Application** | `tb-app` | Hexagonal ports, immutable `VaultSnapshot` behind `ArcSwap`, zero-clone `SpeculativeOverlay`, generation-fenced caches, `tb_context` release-admission SHA-256 verification, offline enrichment & ingest orchestration |
 | **Adapters** | `tb-fs-git` | Zero-TOCTOU dirfd-relative (`openat`/`O_NOFOLLOW`) confinement (SEM-18), `fs4` `write.lock`, `O(1)`-FD atomic Git batch commits with rollback, Git object snapshot loader |
 | | `tb-journal` | CRC-32 framed durable outcome journal (`ADR-0009`), crash-safe `usage.json`, workspace `registry.lock`, `TaskPacket` store |
 | | `tb-skills` | **SEP-2640** `skill://` catalog (5 built-in + dynamic vault `mcp.skill`/`pattern` projection) with SHA-256 manifests |
 | | `tb-ipc` | Big-endian `u32` Unix-socket daemon protocol, `O_NOFOLLOW` `<socket>.lock`, `0700`/`0600` permissions, resource-update push streaming |
-| | `tb-mcp` | **MCP 2.0 (`2026-07-28` + legacy `2024-11-05..2025-11-25`)** over stdio & Streamable HTTP, SEP-2640 Skills, SEP-2663 Tasks + Elicitation, single-source `TOOL_CATALOG` (`38` RO / `54` core + `15` cognitive + `1` ingest + `5` workflows), stateful `ReadLedger` + stateless HMAC `read_receipt` (SEM-02) |
+| | `tb-mcp` | **MCP 2.0 (`2026-07-28` + legacy `2024-11-05..2025-11-25`)** over stdio & Streamable HTTP, SEP-2640 Skills, SEP-2663 Tasks + Elicitation, single-source `TOOL_CATALOG` (`38` RO / `54` core + `16` cognitive + `1` ingest + `5` workflows), stateful `ReadLedger` + stateless HMAC `read_receipt` (SEM-02) |
 | **Binary** | `two-brain` | Composition root producing the single `2brain` binary |
 
 ---
@@ -187,6 +187,7 @@ flowchart LR
 ```bash
 2brain check /path/to/vault [--audit-descriptions] [--json]
 2brain analyze /path/to/vault --json
+2brain actualize /path/to/vault [--repo <slug>] [--as-of 2026-12-01] [--from-ref HEAD~5] [--json]
 2brain audit-claims /path/to/vault --as-of 2026-12-01 --json
 2brain fragility /path/to/vault --json
 2brain diff /path/to/vault HEAD~5 --json

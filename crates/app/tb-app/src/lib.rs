@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Condvar, Mutex};
 
+pub mod actualize;
 mod analytics;
 pub mod context;
 mod dispatch;
@@ -23,9 +24,13 @@ mod read_core;
 pub mod search_doc;
 mod write_core;
 
+pub use actualize::{
+    ActualizationOptions, HygieneProcedurePlan, build_hygiene_procedure_plan,
+    extract_source_hash_drifts,
+};
 pub use analytics::{
-    compute_snapshot_health, detect_unlinked_mentions_in_snapshot, extract_claims,
-    extract_claims_scoped, snapshot_link_health_counts, snapshot_node_meta,
+    DetectGapsOptions, compute_snapshot_health, detect_unlinked_mentions_in_snapshot,
+    extract_claims, extract_claims_scoped, snapshot_link_health_counts, snapshot_node_meta,
 };
 pub use context::{ContextOptions, ContextStrategy};
 pub use dispatch::AppDispatcher;
@@ -56,7 +61,7 @@ use tb_cognition::{OrientHint, TopologyReport};
 use tb_contracts::{
     CasVerified, EvidenceReceipt, Generation, Locator, RevisionDigest, WriteIntent,
 };
-use tb_graph::TypedLinkGraph;
+pub use tb_graph::TypedLinkGraph;
 use tb_schema::{Diagnostic, SchemaRegistry};
 use tb_search::{FeedbackLedger, SearchIndex};
 use tb_syntax::ParsedDocument;
@@ -581,6 +586,22 @@ type DedupCache = Mutex<
     )>,
 >;
 
+/// Persisted retrieval feedback observation (`<workspace>/.2brain/engine/feedback-events.jsonl`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FeedbackEventRecord {
+    pub query: String,
+    pub selected: Locator,
+    #[serde(default)]
+    pub skipped_above: Vec<Locator>,
+    pub recorded_unix_ms: u64,
+}
+
+/// Driven port for durable retrieval feedback event persistence.
+pub trait FeedbackStorePort: Send + Sync {
+    fn load_events(&self) -> Result<Vec<FeedbackEventRecord>, AppError>;
+    fn append_event(&self, event: &FeedbackEventRecord) -> Result<(), AppError>;
+}
+
 /// Application composition shell parameterized over static-dispatch driven ports.
 pub struct App<W: WorkspaceStore> {
     pub(crate) store: W,
@@ -588,6 +609,7 @@ pub struct App<W: WorkspaceStore> {
     pub(crate) outcomes: Arc<dyn OutcomePort>,
     pub(crate) task_store: Option<Arc<dyn TaskStorePort>>,
     pub(crate) run_receipt_store: Option<Arc<dyn RunReceiptStorePort>>,
+    pub(crate) feedback_store: Option<Arc<dyn FeedbackStorePort>>,
     pub(crate) orient_cache: Mutex<Option<(Generation, OrientHint)>>,
     pub(crate) topology_cache: Mutex<Option<(Generation, usize, usize, TopologyReport)>>,
     pub(crate) community_cache: CommunityCache,
@@ -613,6 +635,7 @@ impl<W: WorkspaceStore> App<W> {
             outcomes: Arc::new(DisabledOutcomePort),
             task_store: None,
             run_receipt_store: None,
+            feedback_store: None,
             orient_cache: Mutex::new(None),
             topology_cache: Mutex::new(None),
             community_cache: Mutex::new(None),
@@ -636,6 +659,7 @@ impl<W: WorkspaceStore> App<W> {
             outcomes,
             task_store: None,
             run_receipt_store: None,
+            feedback_store: None,
             orient_cache: Mutex::new(None),
             topology_cache: Mutex::new(None),
             community_cache: Mutex::new(None),
@@ -666,6 +690,33 @@ impl<W: WorkspaceStore> App<W> {
         self
     }
 
+    /// Attach a durable [`FeedbackStorePort`] and hydrate any persisted retrieval feedback events
+    /// into the resident [`FeedbackLedger`], failing closed on corrupt storage.
+    pub fn with_feedback_store(
+        mut self,
+        store: Arc<dyn FeedbackStorePort>,
+    ) -> Result<Self, AppError> {
+        let events = store.load_events()?;
+        if let Ok(mut fb) = self.feedback.lock() {
+            for ev in &events {
+                fb.record(&ev.query, &ev.selected, &ev.skipped_above);
+            }
+        } else {
+            return Err(AppError::Io("feedback lock poisoned".into()));
+        }
+        self.feedback_store = Some(store);
+        Ok(self)
+    }
+
+    /// Return aggregated positive selection counts per locator from [`FeedbackLedger`].
+    #[must_use]
+    pub fn feedback_selection_counts(&self) -> BTreeMap<Locator, u32> {
+        self.feedback
+            .lock()
+            .map(|fb| fb.selection_counts())
+            .unwrap_or_default()
+    }
+
     /// Record bounded, non-poisonable scoped retrieval feedback (`Combo` + `Keyword` + `skip-above`).
     pub fn record_feedback(
         &self,
@@ -684,6 +735,17 @@ impl<W: WorkspaceStore> App<W> {
                 "{}/{}",
                 selected.repo, selected.path
             )));
+        }
+        if let Some(ref store) = self.feedback_store {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+            store.append_event(&FeedbackEventRecord {
+                query: query.to_owned(),
+                selected: selected.clone(),
+                skipped_above: skipped_above.to_vec(),
+                recorded_unix_ms: now_ms,
+            })?;
         }
         let stats = if let Ok(mut fb) = self.feedback.lock() {
             fb.record(query, selected, skipped_above);

@@ -74,9 +74,7 @@ runtime, Miri-clean.
   length-stratified LSH + 64-slot MinHash near-duplicate detection (`dedup`),
   temporal claims and Polysingularity contradictions (`claims`), deterministic
   criteria (`criterion`), `2brain.doctor/v1` DAG evaluator (`doctor`), hub
-  fragility with counterfactual `F18` hub-impact (`evolution`), bounded
-  investigation controller (`investigation`), and paired G5 evaluators
-  (`experiment`, `experience`, `replay`).
+  fragility with counterfactual `F18` hub-impact (`evolution`), InfraNodus `(M, C, E)` top-4 BC entropy + `insightClusters` + cluster-level conductance gaps (`discourse`), ephemeral 4-token co-occurrence `optimize_reasoning` + `compare_with` (`reasoning`), unified `ReTree` actualization queue (`actualization`), bounded investigation controller (`investigation`), and paired G5 evaluators (`experiment`, `experience`, `replay`).
 - **`tb-gardener`**: Pure zero-I/O `#![forbid(unsafe_code)]` Miri-clean
   gardener core: deterministic DLP scanner (`aho-corasick` + `regex-automata`
   + Shannon entropy) emitting egress typestates
@@ -97,8 +95,8 @@ with zero concrete I/O dependencies.
 - `lib.rs` / `read_core.rs` / `write_core.rs`: `App`, immutable
   `VaultSnapshot` (`ArcSwap`), `SpeculativeOverlay`, post-write bounded
   diagnostics, and release-admitted `tb_context` assembly (`context.rs`).
-- `analytics.rs` / `doctor.rs` / `enrich.rs` / `ingest.rs` / `procedures.rs`:
-  Generation-fenced topology, fragility, dedup, and PPR caches; workspace
+- `analytics.rs` / `actualize.rs` / `doctor.rs` / `enrich.rs` / `ingest.rs` / `procedures.rs`:
+  Generation-fenced topology, fragility, dedup, actualization, and PPR caches; workspace
   doctor orchestration and fix planning; offline enrichment and ingest
   pipelines; D09/D10 procedure execution and postcondition verification.
 - `dispatch.rs`: Unified `AppDispatcher` verb router consumed identically by
@@ -117,14 +115,14 @@ with zero concrete I/O dependencies.
 - **`tb-journal`**: Crash-safe local persistence adapters: CRC-32 framed
   ADR-0009 `FileOutcomeStore` (`outcome_registry`, `outcome_journal`),
   CAS-checked `FileTaskStore` (`task_packets`), bounded `RunReceiptStore`
-  (`run_receipts`), and hash-chained `AuditLog` (`audit_log`).
+  (`run_receipts`), `FileFeedbackStore` (`feedback_store.rs`), and hash-chained `AuditLog` (`audit_log`).
 - **`tb-skills`**: SEP-2640 `skill://` catalog projecting built-in guides and
   vault `mcp.skill`/`pattern` notes with SHA-256 manifests.
 - **`tb-ipc`**: Big-endian `u32` framed Unix-socket client/server (`IpcClient`,
   `DaemonLock`) with `O_NOFOLLOW` lock acquisition, `0700`/`0600` permissions,
   transparent CLI-over-IPC handshake, and resource-update push streaming.
 - **`tb-mcp`**: MCP 2.0 server (`TwoBrainMcp`) over stdio and Streamable HTTP,
-  single-source `TOOL_CATALOG` (`catalog.rs`), `ToolsMode::{Full, Concise,
+  `Single-source TOOL_CATALOG` (`catalog.rs`, `38` RO / `54` core + `16` cognitive + `1` ingest + `5` workflows), `ToolsMode::{Full, Concise,
   Facade}` (`facade.rs`, `schemas.rs`), `EgressPolicy` (`policy.rs`),
   `ResourceUpdateHub` (`subscriptions.rs`), and modularized read/write/workflow
   handlers (`handlers_read.rs`, `handlers_write.rs`, `handlers_workflow.rs`).
@@ -141,7 +139,7 @@ Wires concrete adapters into `tb-app` and exposes the single `2brain` CLI
 (`main.rs`, `cmd_daemon.rs`, `cmd_analytics.rs`, `cmd_workflows.rs`, `init.rs`,
 `doctor.rs`, `backup.rs`, `bench.rs`, `enrich.rs`, `ingest.rs`, `ipc_cli.rs`,
 `guide.rs`, `schema_cmd.rs`, `eval_common.rs`, plus feature-gated
-`enrich_llm.rs` and `garden/{mod,dlp_hygiene,providers,rehearsal,moc,intake}.rs`).
+`enrich_llm.rs` and `garden/{mod,dlp_hygiene,hygiene_apply,providers,rehearsal,moc,intake,intake_glue}.rs`).
 
 ## Explicit Negative Invariants
 

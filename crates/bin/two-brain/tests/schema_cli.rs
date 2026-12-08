@@ -195,8 +195,8 @@ fn schema_lists_all_commands_and_matches_live_json_outputs() {
     #[cfg(feature = "gardener")]
     assert_eq!(
         cmds.len(),
-        44,
-        "expected 44 CLI schemas under --features gardener"
+        45,
+        "expected 45 CLI schemas under --features gardener"
     );
     let doc_schema_count = if cfg!(feature = "gardener") {
         cmds.len() - 7
@@ -1685,11 +1685,11 @@ fn w41_init_cli_scaffolds_strict_doctor_clean_vault_and_fails_closed() {
         "empty workspace path must exit 2"
     );
 
-    // Verify `init` stays strictly off MCP TOOL_CATALOG (38/54/15/1/5 invariant).
+    // Verify `init` stays strictly off MCP TOOL_CATALOG (38/54/16/1/5 invariant).
     let info = run_json(&["info", "--json"]);
     assert_eq!(info["mcp_catalog"]["readonly"], 38);
     assert_eq!(info["mcp_catalog"]["core_total"], 54);
-    assert_eq!(info["mcp_catalog"]["cognitive"], 15);
+    assert_eq!(info["mcp_catalog"]["cognitive"], 16);
     assert_eq!(info["mcp_catalog"]["ingest"], 1);
     assert_eq!(info["mcp_catalog"]["workflows"], 5);
 
@@ -1771,5 +1771,32 @@ fn w41_init_cli_scaffolds_strict_doctor_clean_vault_and_fails_closed() {
     assert!(
         !foreign_wt.exists(),
         "inherited GIT_WORK_TREE foreign directory must remain untouched"
+    );
+}
+
+#[test]
+fn wave44_actualize_and_task_resume_schema_cli() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    init_git_workspace(&ws);
+    let ws_s = ws.to_str().unwrap();
+
+    let schema = run_json(&["schema", "actualize", "--json"]);
+    let actualize = run_json(&["actualize", ws_s, "--in-process", "--json"]);
+    assert_matches_schema(&schema, &actualize);
+
+    run_json(&[
+        "task",
+        "create",
+        ws_s,
+        "--id",
+        "res-1",
+        "--title",
+        "Alias test",
+        "--json",
+    ]);
+    assert_eq!(
+        run_json(&["task", "resume", ws_s, "res-1", "--json"]),
+        run_json(&["task", "show", ws_s, "res-1", "--json"])
     );
 }

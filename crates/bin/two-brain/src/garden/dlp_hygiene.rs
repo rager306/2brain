@@ -1,18 +1,21 @@
 //! Subcommands `2brain garden dlp` and `2brain garden hygiene`.
 
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde_json::{Value, json};
 use tb_app::{
-    VaultSnapshot, compute_snapshot_health, detect_unlinked_mentions_in_snapshot,
+    ActualizationOptions, App, AppError, VaultSnapshot, compute_snapshot_health,
     extract_claims_scoped, search_doc,
 };
 use tb_cognition::{
-    MinHashDedupIndex, UnlinkedMentionConfig, analyze_fragility_scoped, analyze_topology,
-    audit_contradictions, fast_community_map_scoped, find_surprising_connections_scoped,
+    ActualizationQueueReport, ClusterGapReport, MinHashDedupIndex, UnlinkedMentionConfig,
+    analyze_fragility_scoped, analyze_topology, audit_contradictions, detect_cluster_gaps,
+    fast_community_map_scoped, find_surprising_connections_scoped,
 };
 use tb_contracts::Locator;
 use tb_gardener::{
@@ -20,8 +23,12 @@ use tb_gardener::{
     classify_cognitive_state,
 };
 use tb_graph::TypedLinkGraph;
+use tb_journal::{FileFeedbackStore, RunReceiptStore};
 use tb_syntax::FrontmatterValue;
 
+use super::hygiene_apply::{
+    HygieneSideEffectsInput, execute_hygiene_side_effects, insert_hygiene_optional_fields,
+};
 use super::{
     compile_dlp_or_exit, load_gardener_policy_or_exit, load_snapshot_or_exit, normalize_dir_filter,
     path_matches_dir, validate_repo_filter_or_exit,
@@ -194,54 +201,175 @@ struct DecaySummary {
     stale: usize,
 }
 
-pub(super) fn run_hygiene(
-    workspace: &Path,
-    policy_path: Option<&Path>,
-    repo: Option<&str>,
-    as_json: bool,
-) {
+pub(super) struct HygieneRunArgs {
+    pub(super) workspace: PathBuf,
+    pub(super) policy: Option<PathBuf>,
+    pub(super) repo: Option<String>,
+    pub(super) as_of: Option<String>,
+    pub(super) from_ref: Option<String>,
+    pub(super) emit_procedure: Option<PathBuf>,
+    pub(super) emit_findings: bool,
+    pub(super) apply: bool,
+    pub(super) dry_run: bool,
+    pub(super) as_json: bool,
+}
+
+pub(super) fn run_hygiene(args: HygieneRunArgs) {
     let started = Instant::now();
+    let repo = args.repo.as_deref();
     reject_empty_repo_flag("--repo", repo);
-    let policy = load_gardener_policy_or_exit(policy_path);
-    let (_, snap) = load_snapshot_or_exit(workspace);
+    let policy = load_gardener_policy_or_exit(args.policy.as_deref());
+    let canonical_ws = fs::canonicalize(&args.workspace).unwrap_or_else(|e| {
+        eprintln!(
+            "error resolving workspace '{}': {e}",
+            args.workspace.display()
+        );
+        std::process::exit(1);
+    });
+    let (store, snap) = load_snapshot_or_exit(&canonical_ws);
+    let app = App::new(store, snap)
+        .with_feedback_store(Arc::new(FileFeedbackStore::for_workspace(&canonical_ws)))
+        .unwrap_or_else(|err| {
+            eprintln!("error loading feedback store: {err}");
+            std::process::exit(1);
+        })
+        .with_run_receipt_store(Arc::new(RunReceiptStore::for_workspace(&canonical_ws)));
+    let snap = app.snapshot();
     validate_repo_filter_or_exit(&snap, repo);
 
     let health = compute_snapshot_health(&snap, repo);
     let scoped_graph = build_scoped_graph(&snap, repo);
     let topology = analyze_topology(&scoped_graph, 5, 10);
     let cognitive_state = classify_cognitive_state(&topology, &policy.hygiene.cognitive);
+    let cluster_gaps = detect_cluster_gaps(&scoped_graph, repo, 15);
     let decay = evaluate_decay_entries(&snap, repo, &policy.hygiene);
-    let payload = build_hygiene_payload(
-        workspace,
-        repo,
+    let (actualization, _) = load_hygiene_actualization(&app, &args);
+    let side_effects = execute_hygiene_side_effects(
+        &app,
         &snap,
-        (&health, &cognitive_state, &decay),
-        started.elapsed().as_secs_f64() * 1000.0,
+        &actualization,
+        &HygieneSideEffectsInput {
+            workspace: &canonical_ws,
+            repo,
+            emit_procedure: args.emit_procedure.as_deref(),
+            emit_findings: args.emit_findings,
+            apply: args.apply,
+            dry_run: args.dry_run,
+        },
+    )
+    .unwrap_or_else(|err| {
+        eprintln!("error: {err}");
+        std::process::exit(2);
+    });
+
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let mut payload = build_hygiene_payload(
+        &app,
+        &snap,
+        HygieneSections {
+            workspace: &canonical_ws,
+            repo,
+            health: &health,
+            cognitive_state: &cognitive_state,
+            decay: &decay,
+            cluster_gaps: &cluster_gaps,
+            actualization: &actualization,
+        },
+        elapsed_ms,
     );
-    if as_json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&payload).expect("json serialization")
-        );
-        return;
-    }
-    print_hygiene_summary(
+    insert_hygiene_optional_fields(&mut payload, side_effects);
+    emit_hygiene_output(
+        &payload,
+        args.as_json,
         (&health, &cognitive_state, &topology, &decay),
-        started.elapsed().as_secs_f64() * 1000.0,
+        elapsed_ms,
     );
 }
 
-fn build_hygiene_payload(
-    workspace: &Path,
-    repo: Option<&str>,
-    snap: &VaultSnapshot,
-    (health, cognitive_state, decay): (
+fn emit_hygiene_output(
+    payload: &Value,
+    as_json: bool,
+    summary_parts: (
         &tb_cognition::VaultHealthReport,
         &tb_gardener::CognitiveStateReport,
+        &tb_cognition::TopologyReport,
         &DecaySummary,
     ),
     elapsed_ms: f64,
+) {
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(payload).expect("json serialization")
+        );
+    } else {
+        print_hygiene_summary(summary_parts, elapsed_ms);
+    }
+}
+
+fn load_hygiene_actualization<W: tb_app::WorkspaceStore>(
+    app: &App<W>,
+    args: &HygieneRunArgs,
+) -> (ActualizationQueueReport, tb_contracts::Generation) {
+    app.actualization_queue(ActualizationOptions {
+        repo_filter: args.repo.as_deref(),
+        as_of: args.as_of.as_deref(),
+        from_ref: args.from_ref.as_deref(),
+        limit: 50,
+        max_cascade_hops: 2,
+    })
+    .unwrap_or_else(|err| match err {
+        AppError::InvalidArguments(_) | AppError::NotFound(_) => {
+            eprintln!("error: {err}");
+            std::process::exit(2);
+        }
+        _ => {
+            eprintln!("error building actualization queue: {err}");
+            std::process::exit(1);
+        }
+    })
+}
+
+struct HygieneSections<'a> {
+    workspace: &'a Path,
+    repo: Option<&'a str>,
+    health: &'a tb_cognition::VaultHealthReport,
+    cognitive_state: &'a tb_gardener::CognitiveStateReport,
+    decay: &'a DecaySummary,
+    cluster_gaps: &'a ClusterGapReport,
+    actualization: &'a ActualizationQueueReport,
+}
+
+fn detect_hygiene_mentions<W: tb_app::WorkspaceStore>(app: &App<W>, repo: Option<&str>) -> Value {
+    let (rep, _) = app
+        .detect_unlinked_mentions_report(
+            &UnlinkedMentionConfig {
+                repo_filter: repo.map(str::to_owned),
+                limit: 25,
+                ..UnlinkedMentionConfig::default()
+            },
+            &HashSet::new(),
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("error detecting unlinked mentions: {e}");
+            std::process::exit(1);
+        });
+    json!({
+        "notes_scanned": rep.notes_scanned,
+        "total_mentions": rep.mentions.len(),
+        "suppressed_by_negative_memory": rep.suppressed_by_negative_memory,
+        "reopened_questions": rep.reopened_questions,
+        "mentions": rep.mentions,
+    })
+}
+
+fn build_hygiene_payload<W: tb_app::WorkspaceStore>(
+    app: &App<W>,
+    snap: &VaultSnapshot,
+    sections: HygieneSections<'_>,
+    elapsed_ms: f64,
 ) -> Value {
+    let repo = sections.repo;
     let kinds: BTreeMap<Locator, Option<String>> = snap
         .files
         .iter()
@@ -252,48 +380,36 @@ fn build_hygiene_payload(
     let claims = extract_claims_scoped(snap, repo);
     let contradictions = audit_contradictions(&claims, None, 25);
     let near_duplicates = evaluate_near_duplicates(snap, repo, 0.70, 25);
-    let mention_cfg = UnlinkedMentionConfig {
-        repo_filter: repo.map(str::to_owned),
-        limit: 25,
-        ..UnlinkedMentionConfig::default()
-    };
-    let unlinked_mentions =
-        detect_unlinked_mentions_in_snapshot(snap, &mention_cfg, &HashSet::new(), &BTreeMap::new())
-            .unwrap_or_else(|e| {
-                eprintln!("error detecting unlinked mentions: {e}");
-                std::process::exit(1);
-            });
+    let unlinked_mentions = detect_hygiene_mentions(app, repo);
     let fast_comms = fast_community_map_scoped(&snap.graph, repo);
     let surprising_connections =
         find_surprising_connections_scoped(&snap.graph, &fast_comms, repo, 25);
     let recommendations = build_hygiene_recommendations(
-        &cognitive_state.recommendations,
-        &decay.entries,
+        &sections.cognitive_state.recommendations,
+        &sections.decay.entries,
         &fragility.fragile_hubs,
         &contradictions.conflicts,
     );
     json!({
         "schema_version": "2brain.garden-hygiene/v1",
-        "workspace": workspace.display().to_string(),
+        "workspace": sections.workspace.display().to_string(),
         "repo_filter": repo,
-        "health": health,
-        "cognitive_state": cognitive_state,
+        "health": sections.health,
+        "cognitive_state": sections.cognitive_state,
         "fragility": fragility,
         "contradictions": contradictions,
         "decay_summary": {
-            "assessed": decay.entries.len(),
-            "current": decay.current,
-            "aging": decay.aging,
-            "stale": decay.stale,
+            "assessed": sections.decay.entries.len(),
+            "current": sections.decay.current,
+            "aging": sections.decay.aging,
+            "stale": sections.decay.stale,
         },
-        "decay": decay.entries,
+        "decay": sections.decay.entries,
         "near_duplicates": near_duplicates,
-        "unlinked_mentions": {
-            "notes_scanned": unlinked_mentions.notes_scanned,
-            "total_mentions": unlinked_mentions.mentions.len(),
-            "mentions": unlinked_mentions.mentions,
-        },
+        "unlinked_mentions": unlinked_mentions,
         "surprising_connections": surprising_connections,
+        "cluster_gaps": sections.cluster_gaps,
+        "actualization_queue": sections.actualization,
         "recommendations": recommendations,
         "elapsed_ms": elapsed_ms,
     })
@@ -431,7 +547,10 @@ fn today_utc_epoch_days() -> i64 {
     (secs / 86_400) as i64
 }
 
-fn build_scoped_graph(snap: &VaultSnapshot, repo_filter: Option<&str>) -> TypedLinkGraph {
+pub(super) fn build_scoped_graph(
+    snap: &VaultSnapshot,
+    repo_filter: Option<&str>,
+) -> TypedLinkGraph {
     let Some(allowed) = repo_filter else {
         return (*snap.graph).clone();
     };

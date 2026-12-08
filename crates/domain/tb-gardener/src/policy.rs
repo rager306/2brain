@@ -339,11 +339,18 @@ impl FsmPolicy {
     }
 }
 
+fn default_biased_max_entropy() -> f64 {
+    0.85
+}
+
 /// `InfraNodus`-style cognitive-state thresholds.
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CognitiveStateThresholds {
     /// Largest-community node share at or above which the graph is `Biased`.
     pub biased_dominant_share: f64,
+    /// Top-4 betweenness Shannon entropy (bits, `0..=2`) at or below which multi-cluster graphs count as `Biased`.
+    #[serde(default = "default_biased_max_entropy")]
+    pub biased_max_entropy: f64,
     /// Modularity below this is `Focused`.
     pub focused_max_modularity: f64,
     /// Modularity at or above this is `Dispersed`.
@@ -358,6 +365,7 @@ impl Default for CognitiveStateThresholds {
     fn default() -> Self {
         Self {
             biased_dominant_share: 0.6,
+            biased_max_entropy: default_biased_max_entropy(),
             focused_max_modularity: 0.4,
             dispersed_min_modularity: 0.65,
             min_nodes: 8,

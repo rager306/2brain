@@ -734,6 +734,7 @@ fn parse_hygiene(obj: &Obj<'_>) -> Result<HygienePolicy, PolicyError> {
 fn parse_cognitive_thresholds(c: &Obj<'_>, policy: &mut HygienePolicy) -> Result<(), PolicyError> {
     c.only(&[
         "biased_dominant_share",
+        "biased_max_entropy",
         "focused_max_modularity",
         "dispersed_min_modularity",
         "min_nodes",
@@ -741,6 +742,9 @@ fn parse_cognitive_thresholds(c: &Obj<'_>, policy: &mut HygienePolicy) -> Result
     ])?;
     if let Some(v) = c.float("biased_dominant_share")? {
         policy.cognitive.biased_dominant_share = v;
+    }
+    if let Some(v) = c.float("biased_max_entropy")? {
+        policy.cognitive.biased_max_entropy = v;
     }
     if let Some(v) = c.float("focused_max_modularity")? {
         policy.cognitive.focused_max_modularity = v;

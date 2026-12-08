@@ -1,6 +1,6 @@
 # ADR-0014: Knowledge Aktualization & Bounded Deep-Research Cascades (Waves 44–45)
 
-- **Status:** Proposed
+- **Status:** Partially Implemented (Wave 44); Wave 45 Proposed
 - **Date:** 2026-12-08
 - **Extends:** [`ADR-0013`](ADR-0013-rust-gardener-agentic-layer.md)
 - **Scope:** `crates/domain/tb-cognition`, `crates/domain/tb-gardener`, `crates/domain/tb-research` *(planned)*, `crates/app/tb-app`, `crates/bin/two-brain`

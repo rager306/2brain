@@ -90,7 +90,8 @@ pub struct SnapshotDiffReport {
 }
 
 /// Durable knowledge types that must NEVER decay on calendar age alone.
-fn is_durable_kind(kind: Option<&str>) -> bool {
+#[must_use]
+pub fn is_durable_kind(kind: Option<&str>) -> bool {
     kind.is_some_and(|k| {
         matches!(
             k.to_ascii_lowercase().as_str(),

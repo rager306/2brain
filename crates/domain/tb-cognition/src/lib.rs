@@ -21,11 +21,13 @@ use tb_graph::TypedLinkGraph;
 use tb_search::SearchIndex;
 use tb_syntax::tokenize;
 
+pub mod actualization;
 pub mod cache;
 pub mod claims;
 pub mod cochange;
 pub mod criterion;
 pub mod dedup;
+pub mod discourse;
 pub mod doctor;
 pub mod evolution;
 pub mod experience;
@@ -33,8 +35,26 @@ pub mod experiment;
 pub mod health;
 pub mod investigation;
 pub mod mentions;
+pub mod reasoning;
 pub mod replay;
 pub mod surprising;
+
+pub use actualization::{
+    ACTUALIZATION_SCHEMA_VERSION, ActualizationAction, ActualizationItem, ActualizationNoteInput,
+    ActualizationQueueReport, ActualizationReason, ActualizationRequest, ActualizationSummary,
+    DecayPolicyParams, SourceHashDrift, actualization_evidence_fingerprint,
+    build_actualization_queue, decay_score, effective_half_life,
+};
+pub use discourse::{
+    CLUSTER_GAPS_SCHEMA_VERSION, ClusterGap, ClusterGapReport, DiscourseAction, DiscourseInput,
+    DiscourseRecommendation, DiscourseState, DiscourseStateReport, DiscourseThresholds,
+    GapDepthTier, InsightTriad, LatentTopic, QuestionMode, classify_discourse_state,
+    compute_top4_bc_entropy, detect_cluster_gaps, extract_passage_anchors,
+};
+pub use reasoning::{
+    CrossLayerDiff, REASONING_SCHEMA_VERSION, ReasoningSteeringMode, ReasoningSteeringReport,
+    optimize_reasoning,
+};
 
 pub use cache::{
     CommunityUpdateMode, DEFAULT_PPR_CACHE_CAPACITY, DEFAULT_PPR_LAZY_CULL_MAX_AGE,
@@ -91,7 +111,7 @@ pub use evolution::{
     BetweennessMover, DecayCandidate, EdgeDiffEntry, FragilityReport, HubFragilityEntry,
     OVERLOADED_HUB_DEGREE, OVERLOADED_HUB_DETACHED, SnapshotDiffReport, SnapshotNodeMeta,
     TopologyDelta, analyze_fragility, analyze_fragility_scoped, check_hub_overloaded_scoped,
-    diff_snapshots,
+    diff_snapshots, is_durable_kind,
 };
 pub use experience::{
     EpisodeObservation, ExperienceArm, LessonCandidate, PROMOTION_SCHEMA_VERSION,
@@ -147,6 +167,8 @@ pub struct CommunitySummary {
     pub external_edges: usize,
     pub density: f64,
     pub centrality: f64,
+    #[serde(default)]
+    pub influence_share: f64,
     pub quadrant: CallonQuadrant,
     pub representatives: Vec<Locator>,
 }
@@ -160,6 +182,8 @@ pub struct CommunityReport {
     pub modularity_z_score: f64,
     pub mean_nmi: f64,
     pub min_nmi: f64,
+    #[serde(default)]
+    pub top4_bc_entropy: f64,
     pub community_count: usize,
     pub communities: Vec<CommunitySummary>,
 }
@@ -182,6 +206,8 @@ pub struct TopologyReport {
     pub communities: CommunityReport,
     pub peel: PeelReport,
     pub fragile_hubs: Vec<FragileHub>,
+    #[serde(default)]
+    pub discourse: DiscourseStateReport,
 }
 
 /// Articulation point with high degree whose removal disconnects parts of the knowledge graph.
@@ -241,6 +267,10 @@ pub struct StructuralGap {
     /// Explicit structural cause and `hypothesis` validity envelope (`U7`/`R11`).
     #[serde(default)]
     pub finding: GapFinding,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub from_anchors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub to_anchors: Vec<String>,
 }
 
 /// Full structural gap detection report (`tb_detect_gaps`).
@@ -271,6 +301,8 @@ pub struct SourceCoverage {
     pub matched_terms: usize,
     pub signature_terms: Vec<String>,
     pub overlap_ratio: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matched_anchors: Vec<String>,
 }
 
 /// Compact (~400-token) structural contextual hint (`tb_orient`).
@@ -287,6 +319,12 @@ pub struct OrientHint {
     pub peel_hidden_bridges: Vec<GatewayRow>,
     pub top_gaps: Vec<StructuralGap>,
     pub fragile_hubs: Vec<FragileHub>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discourse_state: Option<DiscourseState>,
+    #[serde(default)]
+    pub top4_bc_entropy: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub latent_topics: Vec<LatentTopic>,
 }
 
 /// Node count above which [`brandes_betweenness`] switches from exact $O(V(V+E))$ Brandes
@@ -621,10 +659,34 @@ pub fn analyze_topology(
     let adj = build_masked_adj(graph, None);
     let communities = analyze_communities(graph, &adj, &cb, 5, 5, top_limit);
 
-    // Hub fragility: articulation points ordered by undirected degree descending.
-    let health = graph.health();
-    let mut fragile_hubs: Vec<FragileHub> = health
-        .articulation_points
+    let frag_locs = graph.health().articulation_points;
+    let fragile_hubs = collect_sorted_fragile_hubs(graph, frag_locs, top_limit);
+    let discourse = classify_discourse_state(&DiscourseInput {
+        node_count: graph.node_count(),
+        communities: &communities,
+        top_gateways: &top_gateways,
+        fragile_hubs: &fragile_hubs,
+        thresholds: &DiscourseThresholds::default(),
+    });
+
+    TopologyReport {
+        node_count: graph.node_count(),
+        edge_count: graph.edge_count(),
+        top_betweenness,
+        top_gateways,
+        communities,
+        peel,
+        fragile_hubs,
+        discourse,
+    }
+}
+
+fn collect_sorted_fragile_hubs(
+    graph: &TypedLinkGraph,
+    points: Vec<Locator>,
+    top_limit: usize,
+) -> Vec<FragileHub> {
+    let mut hubs: Vec<FragileHub> = points
         .into_iter()
         .filter_map(|loc| {
             let id = graph.node_id(&loc)?;
@@ -635,22 +697,13 @@ pub fn analyze_topology(
             })
         })
         .collect();
-    fragile_hubs.sort_by(|a, b| {
+    hubs.sort_by(|a, b| {
         b.degree
             .cmp(&a.degree)
             .then_with(|| a.locator.cmp(&b.locator))
     });
-    fragile_hubs.truncate(top_limit);
-
-    TopologyReport {
-        node_count: graph.node_count(),
-        edge_count: graph.edge_count(),
-        top_betweenness,
-        top_gateways,
-        communities,
-        peel,
-        fragile_hubs,
-    }
+    hubs.truncate(top_limit);
+    hubs
 }
 
 /// Dual-Layer Discrepancy (`TypedLinkGraph ⊕ Rare-IDF`) with Template Detector,
@@ -970,38 +1023,19 @@ pub fn detect_structural_gaps_with_evidence<'a>(
         if reopened {
             reopened_questions += 1;
         }
-        let cause_label = if dist.is_none() {
-            "island_pair"
-        } else {
-            "lexical_bridge"
-        };
-        gaps.push(StructuralGap {
-            question_id: qid,
+        gaps.push(build_anchored_gap(GapBuildArgs {
+            qid,
             from: loc_a.clone(),
             to: loc_b.clone(),
-            graph_distance: dist,
-            lexical_similarity: sim,
-            shared_terms: shared_terms
-                .into_iter()
-                .take(6)
-                .map(str::to_owned)
-                .collect(),
-            tautology_filtered: false,
-            evidence_fingerprint: fp,
+            dist,
+            sim,
+            shared_terms,
+            fp,
             reopened,
             prior_decision,
-            finding: GapFinding {
-                cause_kind: "structural_opportunity".to_owned(),
-                cause_label: cause_label.to_owned(),
-                validity: "hypothesis".to_owned(),
-                not_checked: vec![
-                    "task_relevance".to_owned(),
-                    "answerability".to_owned(),
-                    "source_dependence".to_owned(),
-                ],
-                next_step: "review_or_record_decision".to_owned(),
-            },
-        });
+            from_body: doc_list[i].1,
+            to_body: doc_list[j].1,
+        }));
     }
 
     GapReport {
@@ -1011,6 +1045,61 @@ pub fn detect_structural_gaps_with_evidence<'a>(
         filtered_by_anti_tautology,
         template_terms_filtered,
         gaps,
+    }
+}
+
+struct GapBuildArgs<'a> {
+    qid: String,
+    from: Locator,
+    to: Locator,
+    dist: Option<usize>,
+    sim: f64,
+    shared_terms: Vec<&'a str>,
+    fp: String,
+    reopened: bool,
+    prior_decision: Option<String>,
+    from_body: &'a str,
+    to_body: &'a str,
+}
+
+fn build_anchored_gap(args: GapBuildArgs<'_>) -> StructuralGap {
+    let cause_label = if args.dist.is_none() {
+        "island_pair"
+    } else {
+        "lexical_bridge"
+    };
+    let terms_owned: Vec<String> = args
+        .shared_terms
+        .into_iter()
+        .take(6)
+        .map(str::to_owned)
+        .collect();
+    let from_anchors = extract_passage_anchors(args.from_body, &terms_owned, 3);
+    let to_anchors = extract_passage_anchors(args.to_body, &terms_owned, 3);
+    StructuralGap {
+        question_id: args.qid,
+        from: args.from,
+        to: args.to,
+        graph_distance: args.dist,
+        lexical_similarity: args.sim,
+        shared_terms: terms_owned,
+        tautology_filtered: false,
+        evidence_fingerprint: args.fp,
+        reopened: args.reopened,
+        prior_decision: args.prior_decision,
+        finding: GapFinding {
+            cause_kind: "structural_opportunity".to_owned(),
+            cause_label: cause_label.to_owned(),
+            validity: "hypothesis".to_owned(),
+            not_checked: vec![
+                "task_relevance".to_owned(),
+                "answerability".to_owned(),
+                "source_dependence".to_owned(),
+            ],
+            next_step: "review_or_record_decision".to_owned(),
+        },
+        from_anchors,
+        to_anchors,
     }
 }
 
@@ -1048,7 +1137,7 @@ pub fn audit_response_bias<'a>(
     let mut covered = Vec::new();
     let mut blind_spots = Vec::new();
 
-    for ((loc, _), counts) in source_list.iter().zip(per_source_terms) {
+    for ((loc, body), counts) in source_list.iter().zip(per_source_terms) {
         let mut sig: Vec<(String, f64)> = counts
             .into_iter()
             .map(|(t, tf)| {
@@ -1059,19 +1148,8 @@ pub fn audit_response_bias<'a>(
             .collect();
         sig.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let top_sig: Vec<String> = sig.into_iter().take(8).map(|(t, _)| t).collect();
-        let matched = top_sig.iter().filter(|t| answer_terms.contains(*t)).count();
-        let ratio = if top_sig.is_empty() {
-            1.0
-        } else {
-            matched as f64 / top_sig.len() as f64
-        };
-        let row = SourceCoverage {
-            locator: (*loc).clone(),
-            matched_terms: matched,
-            signature_terms: top_sig,
-            overlap_ratio: ratio,
-        };
-        if ratio >= 0.25 {
+        let row = build_source_coverage_row(loc, body, &answer_terms, top_sig);
+        if row.overlap_ratio >= 0.25 {
             covered.push(row);
         } else {
             blind_spots.push(row);
@@ -1090,6 +1168,28 @@ pub fn audit_response_bias<'a>(
         coverage_ratio,
         covered,
         blind_spots,
+    }
+}
+
+fn build_source_coverage_row(
+    loc: &Locator,
+    body: &str,
+    answer_terms: &HashSet<String>,
+    top_sig: Vec<String>,
+) -> SourceCoverage {
+    let matched = top_sig.iter().filter(|t| answer_terms.contains(*t)).count();
+    let ratio = if top_sig.is_empty() {
+        1.0
+    } else {
+        matched as f64 / top_sig.len() as f64
+    };
+    let matched_anchors = extract_passage_anchors(body, &top_sig, 3);
+    SourceCoverage {
+        locator: loc.clone(),
+        matched_terms: matched,
+        signature_terms: top_sig,
+        overlap_ratio: ratio,
+        matched_anchors,
     }
 }
 
@@ -1146,6 +1246,9 @@ pub fn build_orient_hint_with_evidence<'a>(
         peel_hidden_bridges: topo.peel.residual_gateways,
         top_gaps: gaps.gaps,
         fragile_hubs: topo.fragile_hubs,
+        discourse_state: Some(topo.discourse.state),
+        top4_bc_entropy: topo.discourse.top4_bc_entropy,
+        latent_topics: topo.discourse.latent_topics,
     }
 }
 
@@ -1632,13 +1735,60 @@ fn analyze_communities(
     };
     let min_nmi = nmi_vals.iter().copied().fold(1.0f64, f64::min);
 
-    // Configuration null-model Z-score.
+    let null_trials_res = evaluate_null_z_score(adj, observed_q, null_trials);
+    let members = group_community_members(best_labels);
+    let community_count = members.values().filter(|m| m.len() >= 2).count();
+    let mut raws = build_raw_communities(adj, best_labels, members);
+    let (med_c, med_d) = (
+        median(raws.iter().map(|r| r.centrality).collect()),
+        median(raws.iter().map(|r| r.density).collect()),
+    );
+    raws.sort_by(|a, b| {
+        b.nodes
+            .len()
+            .cmp(&a.nodes.len())
+            .then_with(|| b.centrality.total_cmp(&a.centrality))
+    });
+
+    let top4_bc_entropy = compute_top4_bc_entropy(betweenness, best_labels, graph);
+    let communities = finalize_community_summaries(
+        &CommunityFormatCtx {
+            graph,
+            adj,
+            betweenness,
+            med_c,
+            med_d,
+        },
+        raws.into_iter().take(top_limit).collect(),
+    );
+
+    CommunityReport {
+        modularity: observed_q,
+        null_mean_modularity: null_trials_res.0,
+        null_std_modularity: null_trials_res.1,
+        modularity_z_score: null_trials_res.2,
+        mean_nmi,
+        min_nmi,
+        top4_bc_entropy,
+        community_count,
+        communities,
+    }
+}
+
+struct RawComm {
+    nodes: Vec<usize>,
+    internal_edges: usize,
+    external_edges: usize,
+    density: f64,
+    centrality: f64,
+}
+
+fn evaluate_null_z_score(adj: &SimpleAdj, observed_q: f64, null_trials: usize) -> (f64, f64, f64) {
     let mut null_qs = Vec::with_capacity(null_trials);
     for t in 0..null_trials {
         let seed = 0xdead_beef_0000_u64.wrapping_add((t as u64 + 1) * 7919);
         let null_adj = randomize_degree_preserving(adj, seed);
-        let (_, nq) = detect_connected_communities(&null_adj, seed ^ 0x55aa);
-        null_qs.push(nq);
+        null_qs.push(detect_connected_communities(&null_adj, seed ^ 0x55aa).1);
     }
     let null_mean = if null_qs.is_empty() {
         0.0
@@ -1655,46 +1805,51 @@ fn analyze_communities(
         0.0
     };
     let null_std = null_var.sqrt();
-    let z_score = if null_std > 1e-9 {
+    let z = if null_std > 1e-9 {
         (observed_q - null_mean) / null_std
     } else if observed_q > null_mean + 1e-6 {
         10.0
     } else {
         0.0
     };
+    (null_mean, null_std, z)
+}
 
-    // Group nodes into communities (only non-trivial size >= 2 for strategic summary).
+fn group_community_members(best_labels: &[usize]) -> BTreeMap<usize, Vec<usize>> {
     let mut members: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (u, &c) in best_labels.iter().enumerate() {
         members.entry(c).or_default().push(u);
     }
-    let community_count = members.values().filter(|m| m.len() >= 2).count();
+    members
+}
 
-    struct RawComm {
-        nodes: Vec<usize>,
-        internal_edges: usize,
-        external_edges: usize,
-        density: f64,
-        centrality: f64,
+fn count_comm_degrees(adj: &SimpleAdj, best_labels: &[usize], nodes: &[usize]) -> (usize, usize) {
+    let comm_label = best_labels[nodes[0]];
+    let mut int_deg = 0usize;
+    let mut ext_deg = 0usize;
+    for &u in nodes {
+        for &v in &adj.neighbors[u] {
+            if best_labels[v] == comm_label {
+                int_deg += 1;
+            } else {
+                ext_deg += 1;
+            }
+        }
     }
-    let mut raws: Vec<RawComm> = Vec::new();
+    (int_deg / 2, ext_deg)
+}
+
+fn build_raw_communities(
+    adj: &SimpleAdj,
+    best_labels: &[usize],
+    members: BTreeMap<usize, Vec<usize>>,
+) -> Vec<RawComm> {
+    let mut raws = Vec::new();
     for nodes in members.into_values() {
         if nodes.len() < 2 {
             continue;
         }
-        let comm_label = best_labels[nodes[0]];
-        let mut int_deg = 0usize;
-        let mut ext_deg = 0usize;
-        for &u in &nodes {
-            for &v in &adj.neighbors[u] {
-                if best_labels[v] == comm_label {
-                    int_deg += 1;
-                } else {
-                    ext_deg += 1;
-                }
-            }
-        }
-        let internal_edges = int_deg / 2;
+        let (internal_edges, ext_deg) = count_comm_degrees(adj, best_labels, &nodes);
         let k = nodes.len();
         let max_edges = k * (k - 1) / 2;
         let density = if max_edges > 0 {
@@ -1702,47 +1857,64 @@ fn analyze_communities(
         } else {
             0.0
         };
-        let centrality = ext_deg as f64;
         raws.push(RawComm {
             nodes,
             internal_edges,
             external_edges: ext_deg,
             density,
-            centrality,
+            centrality: ext_deg as f64,
         });
     }
+    raws
+}
 
-    let med_c = median(raws.iter().map(|r| r.centrality).collect());
-    let med_d = median(raws.iter().map(|r| r.density).collect());
+struct CommunityFormatCtx<'a> {
+    graph: &'a TypedLinkGraph,
+    adj: &'a SimpleAdj,
+    betweenness: &'a [f64],
+    med_c: f64,
+    med_d: f64,
+}
 
-    raws.sort_by(|a, b| {
-        b.nodes
-            .len()
-            .cmp(&a.nodes.len())
-            .then_with(|| b.centrality.total_cmp(&a.centrality))
-    });
-
-    let communities: Vec<CommunitySummary> = raws
-        .into_iter()
-        .take(top_limit)
+fn finalize_community_summaries(
+    ctx: &CommunityFormatCtx<'_>,
+    raws: Vec<RawComm>,
+) -> Vec<CommunitySummary> {
+    let total_bc: f64 = ctx
+        .betweenness
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .sum();
+    raws.into_iter()
         .enumerate()
         .map(|(id, mut raw)| {
-            let quadrant = match (raw.centrality >= med_c, raw.density >= med_d) {
+            let quadrant = match (raw.centrality >= ctx.med_c, raw.density >= ctx.med_d) {
                 (true, true) => CallonQuadrant::Motor,
                 (true, false) => CallonQuadrant::BasicTransversal,
                 (false, true) => CallonQuadrant::Niche,
                 (false, false) => CallonQuadrant::EmergingDeclining,
             };
+            let bc_sum: f64 = raw
+                .nodes
+                .iter()
+                .map(|&u| ctx.betweenness.get(u).copied().unwrap_or(0.0).max(0.0))
+                .sum();
+            let influence_share = if total_bc > 0.0 {
+                (bc_sum / total_bc).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             raw.nodes.sort_by(|&a, &b| {
-                betweenness[b]
-                    .total_cmp(&betweenness[a])
-                    .then_with(|| adj.neighbors[b].len().cmp(&adj.neighbors[a].len()))
+                ctx.betweenness[b]
+                    .total_cmp(&ctx.betweenness[a])
+                    .then_with(|| ctx.adj.neighbors[b].len().cmp(&ctx.adj.neighbors[a].len()))
             });
-            let representatives: Vec<Locator> = raw
+            let representatives = raw
                 .nodes
                 .iter()
                 .take(3)
-                .filter_map(|&u| graph.locator(NodeId(u as u32)).cloned())
+                .filter_map(|&u| ctx.graph.locator(NodeId(u as u32)).cloned())
                 .collect();
             CommunitySummary {
                 id,
@@ -1751,22 +1923,12 @@ fn analyze_communities(
                 external_edges: raw.external_edges,
                 density: raw.density,
                 centrality: raw.centrality,
+                influence_share,
                 quadrant,
                 representatives,
             }
         })
-        .collect();
-
-    CommunityReport {
-        modularity: observed_q,
-        null_mean_modularity: null_mean,
-        null_std_modularity: null_std,
-        modularity_z_score: z_score,
-        mean_nmi,
-        min_nmi,
-        community_count,
-        communities,
-    }
+        .collect()
 }
 
 fn count_active_communities(labels: &[usize], masked: Option<&[bool]>) -> usize {

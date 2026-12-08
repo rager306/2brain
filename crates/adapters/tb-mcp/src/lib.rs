@@ -345,6 +345,52 @@ impl TwoBrainMcp {
         self.apply_payload_mode(res)
     }
 
+    fn handle_doctor(&self, args: &Map<String, Value>) -> CallToolResult {
+        if !self.policy.allow_cognitive {
+            return err_text(
+                "policy/launch_grant: cognitive analytics tools require --allow-cognitive",
+            );
+        }
+        let mut fwd = args.clone();
+        // B4: strip untrusted internal governance keys before populating from trusted store.
+        fwd.remove("governance_tasks");
+        fwd.remove("governance_task_error");
+        fwd.remove("governance_tasks_unavailable");
+        if let Some(ref store) = self.task_store {
+            let repo_filter = opt_str(args, "repo");
+            match store.list_tasks() {
+                Ok(tasks) => {
+                    let filtered = tb_app::filter_governance_tasks(&tasks, repo_filter);
+                    fwd.insert(
+                        "governance_tasks".into(),
+                        serde_json::to_value(filtered).unwrap_or(Value::Null),
+                    );
+                }
+                Err(err) => {
+                    fwd.insert(
+                        "governance_task_error".into(),
+                        Value::String(err.to_string()),
+                    );
+                }
+            }
+        } else {
+            // NB3: allow daemon App::with_task_store to inspect workspace tasks; if neither
+            // MCP nor daemon has a task store, report task_store unavailable transparently.
+            fwd.insert("governance_tasks_unavailable".into(), Value::Bool(true));
+        }
+        map_app(self.dispatcher.call_read("doctor", &fwd))
+    }
+
+    fn handle_cognitive_read(&self, name: &str, args: &Map<String, Value>) -> CallToolResult {
+        if !self.policy.allow_cognitive {
+            return err_text(
+                "policy/launch_grant: cognitive analytics tools require --allow-cognitive",
+            );
+        }
+        let verb = name.strip_prefix("tb_").unwrap_or(name);
+        map_app(self.dispatcher.call_read(verb, args))
+    }
+
     pub(crate) fn dispatch_tool_inner(
         &self,
         name: &str,
@@ -484,41 +530,7 @@ impl TwoBrainMcp {
                 }
                 map_app(self.dispatcher.call_read("blast_radius", &scoped))
             }
-            "tb_doctor" => {
-                if !self.policy.allow_cognitive {
-                    return err_text(
-                        "policy/launch_grant: cognitive analytics tools require --allow-cognitive",
-                    );
-                }
-                let mut fwd = args.clone();
-                // B4: strip untrusted internal governance keys before populating from trusted store.
-                fwd.remove("governance_tasks");
-                fwd.remove("governance_task_error");
-                fwd.remove("governance_tasks_unavailable");
-                if let Some(ref store) = self.task_store {
-                    let repo_filter = opt_str(args, "repo");
-                    match store.list_tasks() {
-                        Ok(tasks) => {
-                            let filtered = tb_app::filter_governance_tasks(&tasks, repo_filter);
-                            fwd.insert(
-                                "governance_tasks".into(),
-                                serde_json::to_value(filtered).unwrap_or(Value::Null),
-                            );
-                        }
-                        Err(err) => {
-                            fwd.insert(
-                                "governance_task_error".into(),
-                                Value::String(err.to_string()),
-                            );
-                        }
-                    }
-                } else {
-                    // NB3: allow daemon App::with_task_store to inspect workspace tasks; if neither
-                    // MCP nor daemon has a task store, report task_store unavailable transparently.
-                    fwd.insert("governance_tasks_unavailable".into(), Value::Bool(true));
-                }
-                map_app(self.dispatcher.call_read("doctor", &fwd))
-            }
+            "tb_doctor" => self.handle_doctor(args),
             "tb_orient"
             | "tb_wakeup"
             | "tb_analyze_topology"
@@ -528,17 +540,10 @@ impl TwoBrainMcp {
             | "tb_fragility_report"
             | "tb_health_grade"
             | "tb_surprising_connections"
+            | "tb_actualization_queue"
             | "tb_diff_graphs"
             | "tb_list_decisions"
-            | "tb_record_feedback" => {
-                if !self.policy.allow_cognitive {
-                    return err_text(
-                        "policy/launch_grant: cognitive analytics tools require --allow-cognitive",
-                    );
-                }
-                let verb = name.strip_prefix("tb_").unwrap_or(name);
-                map_app(self.dispatcher.call_read(verb, args))
-            }
+            | "tb_record_feedback" => self.handle_cognitive_read(name, args),
             other => {
                 if !self
                     .underlying_tools
@@ -1212,7 +1217,7 @@ fn make_tool_for_spec(spec: &ToolSpec, input_schema: Arc<Map<String, Value>>) ->
 }
 
 /// Build the active tool catalogue driven directly from [`catalog::TOOL_CATALOG`].
-/// Preserves exact 38 read-only / 54 core / +15 cognitive / +1 ingest / +5 workflow counts.
+/// Preserves exact 38 read-only / 54 core / +16 cognitive / +1 ingest / +5 workflow counts.
 fn build_tool_catalog(policy: &LaunchPolicy) -> Vec<Tool> {
     catalog::TOOL_CATALOG
         .iter()

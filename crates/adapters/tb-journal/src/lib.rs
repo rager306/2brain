@@ -6,6 +6,7 @@
 //! `prune_tombstones_to`, and exact-frame replay.
 
 pub mod audit_log;
+pub mod feedback_store;
 mod outcome_digest;
 mod outcome_journal;
 mod outcome_registry;
@@ -13,6 +14,7 @@ pub mod run_receipts;
 pub mod task_packets;
 
 pub use audit_log::{AuditEntryInput, AuditEvent, FileAuditLog, verify_audit_chain};
+pub use feedback_store::FileFeedbackStore;
 pub use run_receipts::{MAX_RUN_RECEIPT_FILE_BYTES, RunReceiptStore, runs_dir_for_workspace};
 pub use task_packets::{FileTaskStore, tasks_dir_for_workspace};
 

@@ -1697,6 +1697,7 @@ mod cognitive_tests {
             external_edges: 1,
             density: 0.5,
             centrality: 0.1,
+            influence_share: 0.25,
             quadrant: CallonQuadrant::Niche,
             representatives: vec![loc(rep)],
         }
@@ -1729,6 +1730,7 @@ mod cognitive_tests {
                 modularity_z_score: 0.0,
                 mean_nmi: 1.0,
                 min_nmi: 1.0,
+                top4_bc_entropy: 1.5,
                 community_count: communities.len(),
                 communities,
             },
@@ -1744,6 +1746,7 @@ mod cognitive_tests {
                     degree: 9,
                 })
                 .collect(),
+            discourse: Default::default(),
         }
     }
 

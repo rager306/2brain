@@ -8,8 +8,8 @@ use tb_cognition::{
     AmbiguousClaimRef, ClaimRecord, Modality, Polarity, SnapshotNodeMeta, VaultHealthInput,
     analyze_fragility as run_fragility, analyze_topology as run_topology,
     audit_contradictions as run_contradictions, audit_response_bias as run_bias_audit,
-    compute_blast_radius, compute_health_grade, diff_snapshots as run_diff,
-    fast_top_communities_scoped, is_claim_relevant,
+    compute_blast_radius, compute_health_grade, detect_cluster_gaps, diff_snapshots as run_diff,
+    fast_top_communities_scoped, is_claim_relevant, optimize_reasoning,
 };
 use tb_contracts::{Generation, Locator, NodeId};
 use tb_graph::TypedLinkGraph;
@@ -20,6 +20,17 @@ use crate::{
     App, AppError, IndexedFile, LinkResolution, ReviewDecision, VaultSnapshot, WorkspaceStore,
     doctor, search_doc,
 };
+
+/// Options for [`App::detect_gaps_full`] combining pair gaps, unlinked mentions, and cluster gaps.
+#[derive(Clone, Debug)]
+pub struct DetectGapsOptions<'a> {
+    pub suppressed_question_ids: &'a HashSet<String>,
+    pub limit: usize,
+    pub include_mentions: bool,
+    pub mention_max_df: usize,
+    pub mention_min_distance: usize,
+    pub include_cluster_gaps: bool,
+}
 
 impl<W: WorkspaceStore> App<W> {
     /// Run a deterministic near-duplicate audit over the live snapshot (reusing `dedup_cache`),
@@ -514,32 +525,21 @@ impl<W: WorkspaceStore> App<W> {
         mention_max_df: usize,
         mention_min_distance: usize,
     ) -> Result<Value, AppError> {
-        let clamped_limit = limit.clamp(1, 30);
-        let mention_cfg = if include_mentions {
-            if !(1..=1000).contains(&mention_max_df) {
-                return Err(AppError::InvalidArguments(format!(
-                    "'mention_max_df' must be in 1..=1000 (got {mention_max_df})"
-                )));
-            }
-            if !(1..=10).contains(&mention_min_distance) {
-                return Err(AppError::InvalidArguments(format!(
-                    "'mention_min_distance' must be in 1..=10 (got {mention_min_distance})"
-                )));
-            }
-            Some(tb_cognition::UnlinkedMentionConfig {
-                repo_filter: None,
-                max_df: mention_max_df,
-                min_graph_distance: mention_min_distance,
-                limit: clamped_limit,
-                exclude_prefixes: tb_cognition::DEFAULT_MENTION_EXCLUDE_PREFIXES
-                    .iter()
-                    .map(|s| (*s).to_owned())
-                    .collect(),
-            })
-        } else {
-            None
-        };
+        self.detect_gaps_full(&DetectGapsOptions {
+            suppressed_question_ids,
+            limit,
+            include_mentions,
+            mention_max_df,
+            mention_min_distance,
+            include_cluster_gaps: false,
+        })
+    }
 
+    /// Full `tb_detect_gaps` supporting optional `unlinked_mentions` (`ADR-0011`) and
+    /// optional `cluster_gaps` (`ADR-0014` Wave 44).
+    pub fn detect_gaps_full(&self, opts: &DetectGapsOptions<'_>) -> Result<Value, AppError> {
+        let clamped_limit = opts.limit.clamp(1, 30);
+        let mention_cfg = build_mention_config_if_enabled(opts, clamped_limit)?;
         let snap = self.snapshot();
         let gen_before = snap.generation;
         let prior_decisions = self.load_latest_question_decisions()?;
@@ -553,35 +553,37 @@ impl<W: WorkspaceStore> App<W> {
             &snap.search,
             snap.files.iter().map(|(loc, f)| (loc, f.body())),
             &doc_digests,
-            suppressed_question_ids,
+            opts.suppressed_question_ids,
             &prior_decisions,
             clamped_limit,
         );
-        let mentions_report = if let Some(ref cfg) = mention_cfg {
-            Some(detect_unlinked_mentions_in_snapshot(
-                &snap,
-                cfg,
-                suppressed_question_ids,
-                &prior_decisions,
-            )?)
-        } else {
-            None
-        };
+        let mentions_report = mention_cfg
+            .as_ref()
+            .map(|cfg| {
+                detect_unlinked_mentions_in_snapshot(
+                    &snap,
+                    cfg,
+                    opts.suppressed_question_ids,
+                    &prior_decisions,
+                )
+            })
+            .transpose()?;
+        let cluster_gaps = opts
+            .include_cluster_gaps
+            .then(|| detect_cluster_gaps(&snap.graph, None, clamped_limit));
         if self.snapshot.load().generation != gen_before {
             return Err(AppError::SnapshotStale);
         }
-        if let Some(unlinked_mentions) = mentions_report {
-            Ok(json!({
-                "detect_gaps": report,
-                "unlinked_mentions": unlinked_mentions,
-                "generation": gen_before.0,
-            }))
-        } else {
-            Ok(json!({
-                "detect_gaps": report,
-                "generation": gen_before.0,
-            }))
+        let mut obj = serde_json::Map::new();
+        obj.insert("detect_gaps".into(), json!(report));
+        if let Some(um) = mentions_report {
+            obj.insert("unlinked_mentions".into(), json!(um));
         }
+        if let Some(cg) = cluster_gaps {
+            obj.insert("cluster_gaps".into(), json!(cg));
+        }
+        obj.insert("generation".into(), json!(gen_before.0));
+        Ok(Value::Object(obj))
     }
 
     /// Detect offline hypothesis-only unlinked prose mentions (`ADR-0011`, generation-fenced)
@@ -623,20 +625,35 @@ impl<W: WorkspaceStore> App<W> {
 
     /// `tb_audit_bias`: deterministic source-cluster coverage vs blind spots for a draft answer.
     pub fn audit_bias(&self, locators: &[Locator], response_text: &str) -> Result<Value, AppError> {
+        self.audit_bias_with_options(locators, response_text, false)
+    }
+
+    /// `tb_audit_bias` with optional ephemeral 4-token co-occurrence reasoning steering
+    /// (`optimize_reasoning`, zero CSR mutation).
+    pub fn audit_bias_with_options(
+        &self,
+        locators: &[Locator],
+        response_text: &str,
+        optimize: bool,
+    ) -> Result<Value, AppError> {
         let snap = self.snapshot();
         let gen_before = snap.generation;
         let sources: Vec<(&Locator, &str)> = locators
             .iter()
             .filter_map(|loc| snap.files.get(loc).map(|f| (&f.locator, f.body())))
             .collect();
-        let report = run_bias_audit(sources, response_text);
+        let report = run_bias_audit(sources.iter().copied(), response_text);
+        let steering = optimize.then(|| optimize_reasoning(sources, response_text));
         if self.snapshot.load().generation != gen_before {
             return Err(AppError::SnapshotStale);
         }
-        Ok(json!({
-            "audit_bias": report,
-            "generation": gen_before.0,
-        }))
+        let mut obj = serde_json::Map::new();
+        obj.insert("audit_bias".into(), json!(report));
+        if let Some(rs) = steering {
+            obj.insert("reasoning_steering".into(), json!(rs));
+        }
+        obj.insert("generation".into(), json!(gen_before.0));
+        Ok(Value::Object(obj))
     }
 
     /// `tb_audit_contradictions`: pure-domain D03 Claim Layer + R14 Temporal Validity +
@@ -866,39 +883,8 @@ impl<W: WorkspaceStore> App<W> {
                 "decision 'id' must be 1..=128 characters".into(),
             ));
         }
-        // Fail closed on empty/non-hex `evidence_fingerprint` and normalize hex to lowercase (B3/Rule #29).
-        let evidence_fp = match evidence_fingerprint {
-            None => None,
-            Some(raw) => {
-                let trimmed = raw.trim();
-                if trimmed.len() != 16 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return Err(AppError::InvalidArguments(format!(
-                        "decision 'evidence_fingerprint' must be a 16-hex digest (got '{raw}')"
-                    )));
-                }
-                Some(trimmed.to_ascii_lowercase())
-            }
-        };
-        let target_kind = match target_kind.trim().to_ascii_lowercase().as_str() {
-            "question" => "question",
-            "conflict" => "conflict",
-            other => {
-                return Err(AppError::InvalidArguments(format!(
-                    "invalid target_kind '{other}': expected 'question' or 'conflict'"
-                )));
-            }
-        };
-        let decision = match decision.trim().to_ascii_lowercase().as_str() {
-            "accept" => "accept",
-            "dismiss" => "dismiss",
-            "defer" => "defer",
-            "keep_separate" => "keep_separate",
-            other => {
-                return Err(AppError::InvalidArguments(format!(
-                    "invalid decision '{other}': expected 'accept', 'dismiss', 'defer', or 'keep_separate'"
-                )));
-            }
-        };
+        let evidence_fp = validate_evidence_fingerprint(evidence_fingerprint)?;
+        let (target_kind, decision) = parse_decision_kind_and_action(target_kind, decision)?;
         let unix_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -940,6 +926,81 @@ impl<W: WorkspaceStore> App<W> {
             }
         }))
     }
+}
+
+fn build_mention_config_if_enabled(
+    opts: &DetectGapsOptions<'_>,
+    clamped_limit: usize,
+) -> Result<Option<tb_cognition::UnlinkedMentionConfig>, AppError> {
+    if !opts.include_mentions {
+        return Ok(None);
+    }
+    if !(1..=1000).contains(&opts.mention_max_df) {
+        return Err(AppError::InvalidArguments(format!(
+            "'mention_max_df' must be in 1..=1000 (got {})",
+            opts.mention_max_df
+        )));
+    }
+    if !(1..=10).contains(&opts.mention_min_distance) {
+        return Err(AppError::InvalidArguments(format!(
+            "'mention_min_distance' must be in 1..=10 (got {})",
+            opts.mention_min_distance
+        )));
+    }
+    Ok(Some(tb_cognition::UnlinkedMentionConfig {
+        repo_filter: None,
+        max_df: opts.mention_max_df,
+        min_graph_distance: opts.mention_min_distance,
+        limit: clamped_limit,
+        exclude_prefixes: tb_cognition::DEFAULT_MENTION_EXCLUDE_PREFIXES
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect(),
+    }))
+}
+
+fn validate_evidence_fingerprint(raw: Option<&str>) -> Result<Option<String>, AppError> {
+    match raw {
+        None => Ok(None),
+        Some(v) => {
+            let trimmed = v.trim();
+            if trimmed.len() != 16 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(AppError::InvalidArguments(format!(
+                    "decision 'evidence_fingerprint' must be a 16-hex digest (got '{v}')"
+                )));
+            }
+            Ok(Some(trimmed.to_ascii_lowercase()))
+        }
+    }
+}
+
+fn parse_decision_kind_and_action(
+    target_kind: &str,
+    decision: &str,
+) -> Result<(&'static str, &'static str), AppError> {
+    let kind = match target_kind.trim().to_ascii_lowercase().as_str() {
+        "question" => "question",
+        "conflict" => "conflict",
+        "actualization" => "actualization",
+        "note" => "note",
+        other => {
+            return Err(AppError::InvalidArguments(format!(
+                "invalid target_kind '{other}': expected 'question', 'conflict', 'actualization', or 'note'"
+            )));
+        }
+    };
+    let act = match decision.trim().to_ascii_lowercase().as_str() {
+        "accept" => "accept",
+        "dismiss" => "dismiss",
+        "defer" => "defer",
+        "keep_separate" => "keep_separate",
+        other => {
+            return Err(AppError::InvalidArguments(format!(
+                "invalid decision '{other}': expected 'accept', 'dismiss', 'defer', or 'keep_separate'"
+            )));
+        }
+    };
+    Ok((kind, act))
 }
 
 fn extract_note_title_for_mentions(file: &IndexedFile) -> Option<String> {

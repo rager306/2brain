@@ -43,6 +43,33 @@ struct Cli {
     command: Command,
 }
 
+#[derive(Debug, clap::Args)]
+pub(crate) struct ActualizeCmd {
+    /// Path to the workspace directory.
+    path: PathBuf,
+    /// Optional repository slug filter (`Rule #18` isolation).
+    #[arg(long = "repo")]
+    repo: Option<String>,
+    /// Optional ISO-8601 date (`YYYY-MM-DD`) for temporal claims & decay evaluation.
+    #[arg(long = "as-of")]
+    as_of: Option<String>,
+    /// Optional baseline Git ref (e.g. `HEAD~5`) for change-driven decay comparison.
+    #[arg(long = "from-ref")]
+    from_ref: Option<String>,
+    /// Maximum queued items to return (`1..=200`, default `25`).
+    #[arg(long = "limit", default_value_t = 25)]
+    limit: usize,
+    /// Maximum `ReTree` inbound dependency cascade hops (`0..=4`, default `2`).
+    #[arg(long = "max-cascade-hops", default_value_t = 2)]
+    max_cascade_hops: usize,
+    /// Emit machine-readable JSON (`2brain.actualization/v1`).
+    #[arg(long = "json")]
+    json: bool,
+    /// Bypass any running workspace daemon and load the workspace directly in-process.
+    #[arg(long = "in-process")]
+    in_process: bool,
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Print build, architecture, and protocol surface details.
@@ -303,6 +330,12 @@ enum Command {
         #[arg(long = "in-process")]
         in_process: bool,
     },
+    /// Build prioritized knowledge actualization queue combining source-hash drift, change-driven
+    /// decay, contradictions, feedback-reinforced half-life, and `ReTree` cascades (`2brain.actualization/v1`).
+    Actualize {
+        #[command(flatten)]
+        args: ActualizeCmd,
+    },
     /// Compute structural & topological Difference Graph (`G(T1) -> G(T2)`) and Change-Driven Decay.
     Diff {
         /// Path to the workspace directory (must be a Git repository).
@@ -467,7 +500,7 @@ enum Command {
         /// Acknowledge durable outcome-registry tracking for request_id mutations.
         #[arg(long = "outcome-registry")]
         outcome_registry: bool,
-        /// Enable the 15 v2 cognitive & epistemic tools (tb_orient, tb_wakeup, tb_analyze_topology, tb_detect_gaps, tb_audit_bias, tb_audit_contradictions, tb_fragility_report, tb_blast_radius, tb_health_grade, tb_doctor, tb_surprising_connections, tb_diff_graphs, tb_record_decision, tb_list_decisions, tb_record_feedback).
+        /// Enable the 16 v2 cognitive & epistemic tools (tb_orient, tb_wakeup, tb_analyze_topology, tb_detect_gaps, tb_audit_bias, tb_audit_contradictions, tb_fragility_report, tb_blast_radius, tb_health_grade, tb_doctor, tb_surprising_connections, tb_actualization_queue, tb_diff_graphs, tb_record_decision, tb_list_decisions, tb_record_feedback).
         #[arg(long = "allow-cognitive")]
         allow_cognitive: bool,
         /// Require a short-lived HMAC risk_ack_token from tb_preview_mutation before destructive high blast-radius mutations (delete_file, rename, rename_type).
@@ -578,6 +611,7 @@ pub(crate) enum TaskCommand {
         json: bool,
     },
     /// Show a persisted D08 TaskPacket by id.
+    #[command(alias = "resume")]
     Show {
         /// Path to the workspace directory.
         workspace: PathBuf,
@@ -843,47 +877,47 @@ pub(crate) enum ExperimentCommand {
     },
 }
 
+fn run_info_command(json: bool) {
+    let catalog = tb_mcp::catalog_summary();
+    let features: &[&str] = &[
+        #[cfg(feature = "hybrid-rerank")]
+        "hybrid-rerank",
+        #[cfg(feature = "gardener")]
+        "gardener",
+    ];
+    if json {
+        let payload = serde_json::json!({
+            "schema_version": "2brain.info/v1",
+            "version": env!("CARGO_PKG_VERSION"),
+            "license": "MIT",
+            "architecture": "hexagonal/onion (15 crates, 1 binary)",
+            "protocol": "MCP 2026-07-28 (stateless) + legacy + SEP-2640 skills + SEP-2663 tasks",
+            "features": features,
+            "mcp_catalog": catalog,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).expect("json serialization")
+        );
+    } else {
+        println!(
+            "2brain {} (clean-room MIT monorepo)",
+            env!("CARGO_PKG_VERSION")
+        );
+        println!("  architecture hexagonal/onion (15 crates, 1 binary)");
+        println!("  protocol     MCP 2026-07-28 (stateless) + legacy + SEP-2640 skills + tasks");
+        println!("  layers       domain (0 I/O) -> app (ports) -> adapters -> cli");
+        println!(
+            "  tools        {}",
+            cmd_daemon::format_mcp_info_tools_line(&catalog)
+        );
+    }
+}
+
 fn main() {
     let cli = Cli::parse();
     match cli.command {
-        Command::Info { json } => {
-            let catalog = tb_mcp::catalog_summary();
-            let features: &[&str] = &[
-                #[cfg(feature = "hybrid-rerank")]
-                "hybrid-rerank",
-                #[cfg(feature = "gardener")]
-                "gardener",
-            ];
-            if json {
-                let payload = serde_json::json!({
-                    "schema_version": "2brain.info/v1",
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "license": "MIT",
-                    "architecture": "hexagonal/onion (15 crates, 1 binary)",
-                    "protocol": "MCP 2026-07-28 (stateless) + legacy + SEP-2640 skills + SEP-2663 tasks",
-                    "features": features,
-                    "mcp_catalog": catalog,
-                });
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&payload).expect("json serialization")
-                );
-            } else {
-                println!(
-                    "2brain {} (clean-room MIT monorepo)",
-                    env!("CARGO_PKG_VERSION")
-                );
-                println!("  architecture hexagonal/onion (15 crates, 1 binary)");
-                println!(
-                    "  protocol     MCP 2026-07-28 (stateless) + legacy + SEP-2640 skills + tasks"
-                );
-                println!("  layers       domain (0 I/O) -> app (ports) -> adapters -> cli");
-                println!(
-                    "  tools        {}",
-                    cmd_daemon::format_mcp_info_tools_line(&catalog)
-                );
-            }
-        }
+        Command::Info { json } => run_info_command(json),
         Command::Guide { topic, list } => {
             if list {
                 for &t in guide::AVAILABLE_TOPICS {
@@ -1055,6 +1089,18 @@ fn main() {
             json,
             in_process,
         ),
+        Command::Actualize { args } => {
+            cmd_analytics::run_actualize(cmd_analytics::ActualizeCliArgs {
+                path: &args.path,
+                repo: args.repo.as_deref(),
+                as_of: args.as_of.as_deref(),
+                from_ref: args.from_ref.as_deref(),
+                limit: args.limit,
+                max_cascade_hops: args.max_cascade_hops,
+                json_out: args.json,
+                in_process: args.in_process,
+            })
+        }
         Command::Diff {
             path,
             from_ref,

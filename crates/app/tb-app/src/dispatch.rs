@@ -8,10 +8,11 @@ use serde_json::{Value, json};
 use tb_contracts::Locator;
 
 use crate::{
-    App, AppError, BlockTarget, CLI_IPC_PROTOCOL_VERSION, ContentQuery, ContextOptions,
-    ContextStrategy, DoctorOptions, IdempotentOutcome, ProcedureSpec, PromoteSource,
-    TaskNextStepOptions, VaultSnapshot, WorkspaceMemberAction, WorkspaceStore,
-    evaluate_task_next_step, filter_governance_tasks, validate_member_role, validate_slug,
+    ActualizationOptions, App, AppError, BlockTarget, CLI_IPC_PROTOCOL_VERSION, ContentQuery,
+    ContextOptions, ContextStrategy, DetectGapsOptions, DoctorOptions, IdempotentOutcome,
+    ProcedureSpec, PromoteSource, TaskNextStepOptions, VaultSnapshot, WorkspaceMemberAction,
+    WorkspaceStore, evaluate_task_next_step, filter_governance_tasks, validate_member_role,
+    validate_slug,
 };
 
 /// Uniform command dispatcher shared by in-process [`App<W>`] and remote Unix-socket `tb-ipc` clients.
@@ -56,6 +57,115 @@ impl<W: WorkspaceStore + 'static> App<W> {
             .ok_or_else(|| AppError::InvalidArguments("'path' is required".into()))?;
         Locator::new(repo, path).map_err(|e| AppError::InvalidArguments(e.to_string()))
     }
+}
+
+fn dispatch_actualization_queue<W: WorkspaceStore + 'static>(
+    app: &App<W>,
+    args: &serde_json::Map<String, Value>,
+) -> Result<Value, AppError> {
+    let opt_str = |k: &str| {
+        args.get(k)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    };
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(25);
+    let hops = args
+        .get("max_cascade_hops")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(2);
+    let (report, gen_before) = app.actualization_queue(ActualizationOptions {
+        repo_filter: opt_str("repo"),
+        as_of: opt_str("as_of"),
+        from_ref: opt_str("from_ref"),
+        limit,
+        max_cascade_hops: hops,
+    })?;
+    Ok(json!({
+        "actualization": report,
+        "generation": gen_before.0,
+    }))
+}
+
+fn dispatch_detect_gaps<W: WorkspaceStore + 'static>(
+    app: &App<W>,
+    args: &serde_json::Map<String, Value>,
+) -> Result<Value, AppError> {
+    let suppressed = string_set_arg(args, "suppressed_question_ids");
+    let include_mentions = args
+        .get("include_mentions")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let include_cluster_gaps = args
+        .get("include_cluster_gaps")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mention_max_df = match args.get("mention_max_df") {
+        None | Some(Value::Null) => tb_cognition::DEFAULT_MAX_DF,
+        Some(v) => v.as_u64().map(|n| n as usize).ok_or_else(|| {
+            AppError::InvalidArguments("'mention_max_df' must be an integer in 1..=1000".into())
+        })?,
+    };
+    let mention_min_distance = match args.get("mention_min_distance") {
+        None | Some(Value::Null) => tb_cognition::DEFAULT_MIN_GRAPH_DISTANCE,
+        Some(v) => v.as_u64().map(|n| n as usize).ok_or_else(|| {
+            AppError::InvalidArguments("'mention_min_distance' must be an integer in 1..=10".into())
+        })?,
+    };
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map_or(15, |n| n as usize);
+    app.detect_gaps_full(&DetectGapsOptions {
+        suppressed_question_ids: &suppressed,
+        limit,
+        include_mentions,
+        mention_max_df,
+        mention_min_distance,
+        include_cluster_gaps,
+    })
+}
+
+fn parse_source_locators(
+    args: &serde_json::Map<String, Value>,
+    default_repo: &str,
+) -> Vec<Locator> {
+    let Some(arr) = args.get("sources").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(Value::as_object)
+        .filter_map(|obj| {
+            let path = obj.get("path").and_then(Value::as_str)?;
+            let repo = obj
+                .get("repo")
+                .and_then(Value::as_str)
+                .unwrap_or(default_repo);
+            Locator::new(repo, path).ok()
+        })
+        .collect()
+}
+
+fn dispatch_audit_bias<W: WorkspaceStore + 'static>(
+    app: &App<W>,
+    args: &serde_json::Map<String, Value>,
+) -> Result<Value, AppError> {
+    let response_text = args
+        .get("response_text")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::InvalidArguments("'response_text' is required".into()))?;
+    let optimize = args
+        .get("optimize_reasoning")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let default_repo = app.default_repo_name().unwrap_or_default();
+    let locs = parse_source_locators(args, &default_repo);
+    app.audit_bias_with_options(&locs, response_text, optimize)
 }
 
 impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
@@ -301,57 +411,8 @@ impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
             "analyze_topology" => {
                 self.analyze_topology(opt_usize("peel_top_k", 5), opt_usize("limit", 10))
             }
-            "detect_gaps" => {
-                let suppressed = string_set_arg(args, "suppressed_question_ids");
-                let include_mentions = args
-                    .get("include_mentions")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let mention_max_df = match args.get("mention_max_df") {
-                    None | Some(Value::Null) => tb_cognition::DEFAULT_MAX_DF,
-                    Some(v) => v.as_u64().map(|n| n as usize).ok_or_else(|| {
-                        AppError::InvalidArguments(
-                            "'mention_max_df' must be an integer in 1..=1000".into(),
-                        )
-                    })?,
-                };
-                let mention_min_distance = match args.get("mention_min_distance") {
-                    None | Some(Value::Null) => tb_cognition::DEFAULT_MIN_GRAPH_DISTANCE,
-                    Some(v) => v.as_u64().map(|n| n as usize).ok_or_else(|| {
-                        AppError::InvalidArguments(
-                            "'mention_min_distance' must be an integer in 1..=10".into(),
-                        )
-                    })?,
-                };
-                self.detect_gaps_with_options(
-                    &suppressed,
-                    opt_usize("limit", 15),
-                    include_mentions,
-                    mention_max_df,
-                    mention_min_distance,
-                )
-            }
-            "audit_bias" => {
-                let response_text = req_str("response_text")?;
-                let default_repo = self.default_repo_name().unwrap_or_default();
-                let mut locs = Vec::new();
-                if let Some(arr) = args.get("sources").and_then(Value::as_array) {
-                    for item in arr {
-                        if let Some(obj) = item.as_object()
-                            && let Some(path) = obj.get("path").and_then(Value::as_str)
-                        {
-                            let repo = obj
-                                .get("repo")
-                                .and_then(Value::as_str)
-                                .unwrap_or(&default_repo);
-                            if let Ok(loc) = Locator::new(repo, path) {
-                                locs.push(loc);
-                            }
-                        }
-                    }
-                }
-                self.audit_bias(&locs, response_text)
-            }
+            "detect_gaps" => dispatch_detect_gaps(self, args),
+            "audit_bias" => dispatch_audit_bias(self, args),
             "audit_contradictions" => {
                 self.audit_contradictions(opt_str("as_of"), opt_usize("limit", 50))
             }
@@ -687,6 +748,7 @@ impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
                     "generation": gen_before.0,
                 }))
             }
+            "actualization_queue" => dispatch_actualization_queue(self, args),
             "procedure_history" => {
                 let limit = match args.get("limit") {
                     None | Some(Value::Null) => 20,

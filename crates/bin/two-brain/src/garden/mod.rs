@@ -5,7 +5,9 @@
 mod bench_judges;
 mod bench_metrics;
 mod dlp_hygiene;
+mod hygiene_apply;
 mod intake;
+mod intake_glue;
 mod moc;
 mod note_runner;
 mod providers;
@@ -21,7 +23,7 @@ use tb_app::VaultSnapshot;
 use tb_gardener::{DlpEngine, ExecutionMode, FinishKind, GardenerPolicy, parse_policy_yaml};
 
 use bench_judges::{BenchArgs, run_bench_judges};
-use dlp_hygiene::{run_dlp, run_hygiene};
+use dlp_hygiene::{HygieneRunArgs, run_dlp, run_hygiene};
 use intake::{IntakeArgs, run_intake};
 use review::run_review;
 
@@ -82,6 +84,15 @@ pub struct IntakeCommonArgs {
     /// When `--resume` is set, re-run notes previously parked in `Hold`.
     #[arg(long = "retry-held")]
     retry_held: bool,
+    /// Prioritize candidates by unified actualization priority and discourse bridge targets before `--limit`.
+    #[arg(long = "prioritize")]
+    prioritize: bool,
+    /// Write stage-dir `finding.open` draft notes for held and hard-blocked candidates.
+    #[arg(long = "emit-findings")]
+    emit_findings: bool,
+    /// Append `tb_cognition::EpisodeObservation` JSONL records to this path for G5 `evaluate-lesson`.
+    #[arg(long = "emit-episodes")]
+    emit_episodes: Option<PathBuf>,
     /// Apply staged promotions, MOC updates, and inbox removals after worktree rehearsal.
     #[arg(long = "apply")]
     apply: bool,
@@ -109,6 +120,9 @@ impl IntakeCommonArgs {
             mode: self.mode.into(),
             resume,
             retry_held: self.retry_held,
+            prioritize: self.prioritize,
+            emit_findings: self.emit_findings,
+            emit_episodes: self.emit_episodes,
             apply: self.apply,
             dry_run: self.dry_run,
             as_json: self.json,
@@ -135,7 +149,8 @@ pub enum GardenCommand {
         #[arg(long = "json")]
         json: bool,
     },
-    /// Inspect vault cognitive topology, freshness decay, fragility, contradictions, duplicates, mentions, and bridges (`2brain.garden-hygiene/v1`).
+    /// Inspect vault cognitive topology, freshness decay, fragility, contradictions, duplicates,
+    /// mentions, bridges, cluster gaps, and unified actualization queue (`2brain.garden-hygiene/v1`).
     Hygiene {
         /// Path to the workspace directory.
         workspace: PathBuf,
@@ -145,6 +160,24 @@ pub enum GardenCommand {
         /// Optional repository slug filter.
         #[arg(long = "repo")]
         repo: Option<String>,
+        /// Optional ISO-8601 date (`YYYY-MM-DD`) for temporal claims & decay evaluation.
+        #[arg(long = "as-of")]
+        as_of: Option<String>,
+        /// Optional baseline Git ref (e.g. `HEAD~5`) for change-driven decay comparison.
+        #[arg(long = "from-ref")]
+        from_ref: Option<String>,
+        /// Write generated safe `2brain.procedure/v1` freshness plan to this JSON path (`O_NOFOLLOW`).
+        #[arg(long = "emit-procedure")]
+        emit_procedure: Option<PathBuf>,
+        /// Write stage-dir `finding.open` draft notes for quarantined actualization items.
+        #[arg(long = "emit-findings")]
+        emit_findings: bool,
+        /// Execute safe freshness updates via `run_procedure_scoped` after `evaluate_overlay` check.
+        #[arg(long = "apply")]
+        apply: bool,
+        /// Preview plan generation without mutating workspace notes (overrides `--apply`).
+        #[arg(long = "dry-run")]
+        dry_run: bool,
         /// Emit machine-readable JSON (`2brain.garden-hygiene/v1`).
         #[arg(long = "json")]
         json: bool,
@@ -226,8 +259,25 @@ pub fn run_garden_command(command: GardenCommand) {
             workspace,
             policy,
             repo,
+            as_of,
+            from_ref,
+            emit_procedure,
+            emit_findings,
+            apply,
+            dry_run,
             json,
-        } => run_hygiene(&workspace, policy.as_deref(), repo.as_deref(), json),
+        } => run_hygiene(HygieneRunArgs {
+            workspace,
+            policy,
+            repo,
+            as_of,
+            from_ref,
+            emit_procedure,
+            emit_findings,
+            apply,
+            dry_run,
+            as_json: json,
+        }),
         GardenCommand::Intake { .. } | GardenCommand::Resume { .. } => dispatch_intake(command),
         GardenCommand::Review {
             workspace,

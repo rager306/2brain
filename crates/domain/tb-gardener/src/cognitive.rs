@@ -5,13 +5,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
-use tb_cognition::{CommunitySummary, TopologyReport};
+use tb_cognition::{
+    DiscourseAction, DiscourseInput, DiscourseState, DiscourseThresholds, InsightTriad,
+    LatentTopic, TopologyReport, classify_discourse_state,
+};
+pub use tb_cognition::{decay_score, effective_half_life};
 use tb_contracts::Locator;
 
 use crate::policy::{CognitiveStateThresholds, HygienePolicy};
-
-/// Cap on the reinforcement exponent so the half-life stays finite.
-const MAX_REINFORCEMENTS: u32 = 64;
 
 /// `InfraNodus` discourse state of a knowledge graph.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
@@ -25,6 +26,17 @@ pub enum CognitiveState {
     Diversified,
     /// Many weakly connected clusters.
     Dispersed,
+}
+
+impl From<DiscourseState> for CognitiveState {
+    fn from(value: DiscourseState) -> Self {
+        match value {
+            DiscourseState::Biased => Self::Biased,
+            DiscourseState::Focused => Self::Focused,
+            DiscourseState::Diversified => Self::Diversified,
+            DiscourseState::Dispersed => Self::Dispersed,
+        }
+    }
 }
 
 /// Suggested next move for the gardener.
@@ -45,6 +57,20 @@ pub enum CognitiveAction {
     ConsolidateClusters,
     /// Add redundant links around single-point-of-failure hubs.
     ReinforceFragileHubs,
+}
+
+impl From<DiscourseAction> for CognitiveAction {
+    fn from(value: DiscourseAction) -> Self {
+        match value {
+            DiscourseAction::CollectMoreNotes => Self::CollectMoreNotes,
+            DiscourseAction::DiversifyTopics => Self::DiversifyTopics,
+            DiscourseAction::BridgeCommunities => Self::BridgeCommunities,
+            DiscourseAction::StrengthenGateways => Self::StrengthenGateways,
+            DiscourseAction::DevelopPeripheralTopics => Self::DevelopPeripheralTopics,
+            DiscourseAction::ConsolidateClusters => Self::ConsolidateClusters,
+            DiscourseAction::ReinforceFragileHubs => Self::ReinforceFragileHubs,
+        }
+    }
 }
 
 /// One ranked recommendation (rank 1 is most urgent).
@@ -71,161 +97,62 @@ pub struct CognitiveStateReport {
     pub dominant_share: f64,
     /// Modularity copied from the topology report.
     pub modularity: f64,
+    /// WWW '19 top-4 betweenness community Shannon entropy in bits (`0..=2`).
+    #[serde(default)]
+    pub top4_bc_entropy: f64,
     /// Community count copied from the topology report.
     pub community_count: usize,
+    /// State-conditioned insight cluster triads (`insightClusters` + `gapDepth`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub insight_clusters: Vec<InsightTriad>,
+    /// Peripheral `Niche`/`EmergingDeclining` latent topics.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub latent_topics: Vec<LatentTopic>,
     /// Ranked recommendations.
     pub recommendations: Vec<CognitiveRecommendation>,
 }
 
-fn first_representatives<'a>(
-    communities: impl Iterator<Item = &'a CommunitySummary>,
-    limit: usize,
-) -> Vec<Locator> {
-    communities
-        .filter_map(|c| c.representatives.first().cloned())
-        .take(limit)
-        .collect()
-}
-
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "node and community sizes are far below 2^52"
-)]
-fn share(part: usize, whole: usize) -> f64 {
-    if whole == 0 {
-        0.0
-    } else {
-        (part as f64 / whole as f64).clamp(0.0, 1.0)
-    }
-}
-
-/// Route a topology report to one of four states and rank follow-up actions.
-///
-/// Order of rules: insufficient data → `Focused` + `CollectMoreNotes`; dominant share
-/// `>= biased_dominant_share` → `Biased`; modularity `>= dispersed_min_modularity` → `Dispersed`;
-/// modularity `>= focused_max_modularity` → `Diversified`; otherwise `Focused`.
+/// Route a topology report via unified WWW '19 `(M, C, E)` classification and rank follow-up actions.
 #[must_use]
 pub fn classify_cognitive_state(
     topology: &TopologyReport,
     thresholds: &CognitiveStateThresholds,
 ) -> CognitiveStateReport {
-    let communities = &topology.communities;
-    let largest = communities
-        .communities
-        .iter()
-        .map(|c| c.size)
-        .max()
-        .unwrap_or(0);
-    let dominant_share = share(largest, topology.node_count);
-    let insufficient =
-        topology.node_count < thresholds.min_nodes || communities.communities.is_empty();
-    let limit = thresholds.max_targets_per_action;
-
-    let mut by_size_desc: Vec<&CommunitySummary> = communities.communities.iter().collect();
-    by_size_desc.sort_by(|a, b| b.size.cmp(&a.size).then(a.id.cmp(&b.id)));
-    let largest_targets = first_representatives(by_size_desc.iter().copied(), limit);
-    let smallest_targets = first_representatives(by_size_desc.iter().rev().copied(), limit);
-    let gateway_targets: Vec<Locator> = topology
-        .top_gateways
-        .iter()
-        .map(|g| g.locator.clone())
-        .take(limit)
-        .collect();
-
-    let state;
-    let mut plan: Vec<(u8, CognitiveAction, &str, Vec<Locator>)> = Vec::new();
-    if insufficient {
-        state = CognitiveState::Focused;
-        plan.push((
-            0,
-            CognitiveAction::CollectMoreNotes,
-            "graph is too small or has no communities to classify reliably",
-            Vec::new(),
-        ));
-    } else if dominant_share >= thresholds.biased_dominant_share {
-        state = CognitiveState::Biased;
-        plan.push((
-            1,
-            CognitiveAction::DiversifyTopics,
-            "one community holds most notes; introduce topics outside it",
-            Vec::new(),
-        ));
-        plan.push((
-            2,
-            CognitiveAction::DevelopPeripheralTopics,
-            "grow the smaller communities to rebalance the graph",
-            smallest_targets,
-        ));
-    } else if communities.modularity >= thresholds.dispersed_min_modularity {
-        state = CognitiveState::Dispersed;
-        plan.push((
-            1,
-            CognitiveAction::BridgeCommunities,
-            "communities are weakly connected; link the largest ones first",
-            largest_targets,
-        ));
-        plan.push((
-            2,
-            CognitiveAction::ConsolidateClusters,
-            "scattered small clusters could be merged or cross-linked",
-            smallest_targets,
-        ));
-    } else if communities.modularity >= thresholds.focused_max_modularity {
-        state = CognitiveState::Diversified;
-        plan.push((
-            1,
-            CognitiveAction::StrengthenGateways,
-            "healthy balance; keep reinforcing the conceptual gateways",
-            gateway_targets,
-        ));
-    } else {
-        state = CognitiveState::Focused;
-        plan.push((
-            1,
-            CognitiveAction::BridgeCommunities,
-            "few tightly knit topics; bridge them through gateway notes",
-            gateway_targets,
-        ));
-        plan.push((
-            2,
-            CognitiveAction::DevelopPeripheralTopics,
-            "extend the periphery to widen coverage",
-            smallest_targets,
-        ));
-    }
-    if !insufficient && !topology.fragile_hubs.is_empty() {
-        plan.push((
-            3,
-            CognitiveAction::ReinforceFragileHubs,
-            "hub notes are single points of failure for connectivity",
-            topology
-                .fragile_hubs
-                .iter()
-                .map(|h| h.locator.clone())
-                .take(limit)
-                .collect(),
-        ));
-    }
-    plan.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-    let recommendations = plan
+    let dt = DiscourseThresholds {
+        biased_dominant_share: thresholds.biased_dominant_share,
+        biased_max_entropy: thresholds.biased_max_entropy,
+        focused_max_modularity: thresholds.focused_max_modularity,
+        dispersed_min_modularity: thresholds.dispersed_min_modularity,
+        min_nodes: thresholds.min_nodes,
+        max_targets_per_action: thresholds.max_targets_per_action,
+    };
+    let rep = classify_discourse_state(&DiscourseInput {
+        node_count: topology.node_count,
+        communities: &topology.communities,
+        top_gateways: &topology.top_gateways,
+        fragile_hubs: &topology.fragile_hubs,
+        thresholds: &dt,
+    });
+    let recommendations = rep
+        .recommendations
         .into_iter()
-        .zip(1_u32..)
-        .map(
-            |((_, action, rationale, targets), rank)| CognitiveRecommendation {
-                rank,
-                action,
-                rationale: rationale.to_owned(),
-                targets,
-            },
-        )
+        .map(|r| CognitiveRecommendation {
+            rank: r.rank,
+            action: r.action.into(),
+            rationale: r.rationale,
+            targets: r.targets,
+        })
         .collect();
 
     CognitiveStateReport {
-        state,
-        insufficient_data: insufficient,
-        dominant_share,
-        modularity: communities.modularity,
-        community_count: communities.community_count,
+        state: rep.state.into(),
+        insufficient_data: rep.insufficient_data,
+        dominant_share: rep.dominant_share,
+        modularity: rep.modularity,
+        top4_bc_entropy: rep.top4_bc_entropy,
+        community_count: rep.community_count,
+        insight_clusters: rep.insight_clusters,
+        latent_topics: rep.latent_topics,
         recommendations,
     }
 }
@@ -254,59 +181,6 @@ impl DecayRecommendation {
             Self::Current
         }
     }
-}
-
-fn pow_u32(mut base: f64, mut exp: u32) -> f64 {
-    let mut acc = 1.0;
-    while exp > 0 {
-        if exp & 1 == 1 {
-            acc *= base;
-        }
-        exp >>= 1;
-        if exp > 0 {
-            base *= base;
-        }
-    }
-    acc
-}
-
-/// Half-life after reinforcement: `base * multiplier^min(reinforcements, 64)`.
-///
-/// Uses deterministic pure-Rust exponentiation by squaring so identical inputs are bit-exact
-/// across native targets and Miri. Invalid inputs fail safe: a non-positive or non-finite
-/// `base_days` yields `0.0` (everything decays immediately), a multiplier below 1 or non-finite
-/// is treated as 1.
-#[must_use]
-pub fn effective_half_life(base_days: f64, reinforcements: u32, multiplier: f64) -> f64 {
-    if !base_days.is_finite() || base_days <= 0.0 {
-        return 0.0;
-    }
-    let multiplier = if multiplier.is_finite() && multiplier >= 1.0 {
-        multiplier
-    } else {
-        1.0
-    };
-    let exponent = reinforcements.min(MAX_REINFORCEMENTS);
-    let value = base_days * pow_u32(multiplier, exponent);
-    if value.is_finite() { value } else { f64::MAX }
-}
-
-/// Retention `0.5^(age / half_life)` in `0..=1`.
-///
-/// Age `<= 0` (including future-dated notes) retains `1.0`; a non-finite age or a non-positive
-/// half-life retains `0.0`.
-#[must_use]
-pub fn decay_score(age_days: f64, effective_half_life: f64) -> f64 {
-    if age_days.is_nan() || !effective_half_life.is_finite() || effective_half_life <= 0.0 {
-        return 0.0;
-    }
-    if age_days <= 0.0 {
-        return 1.0;
-    }
-    if age_days.is_infinite() {
-        return 0.0;
-    }
-    (-age_days / effective_half_life).exp2().clamp(0.0, 1.0)
 }
 
 /// Decay verdict for one note.

@@ -30,6 +30,7 @@ tb-ipc = { workspace = true }
 tb-mcp = { workspace = true }
 tb-llm = { workspace = true, optional = true }
 clap = { workspace = true }
+fs4 = { workspace = true }
 notify = { workspace = true }
 rustix = { workspace = true }
 saphyr = { workspace = true }

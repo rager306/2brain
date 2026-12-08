@@ -1,7 +1,7 @@
 //! Single-source declarative MCP tool catalog (`Wave 24` / Rule #36).
 //!
 //! Drives:
-//! - `build_tool_catalog` (preserving exact 38 default RO / 54 core / 15 cognitive / 5 workflow counts)
+//! - `build_tool_catalog` (preserving exact 38 default RO / 54 core / 16 cognitive / 5 workflow counts)
 //! - `facade.rs` router action lists (`tb_query`, `tb_mutate`, `tb_analyze`, `tb_help`)
 //! - `is_mutating_tool`, `is_cognitive_tool`, `is_budget_exempt_tool`
 //! - Rule #18 workspace-wide blocklist, explicit-repo exemptions, and `scope_repo` injection
@@ -25,7 +25,7 @@ pub enum ToolTier {
     WorkspaceShape,
     /// Inline ingest pipeline behind `--allow-mutations --allow-ingest` (1 tool).
     Ingest,
-    /// Cognitive analytics & review decisions behind `--allow-cognitive` (15 tools).
+    /// Cognitive analytics & review decisions behind `--allow-cognitive` (16 tools).
     Cognitive,
     /// Durable TaskPacket / ProcedureSpec / Investigation workflow tools behind `--allow-workflows` (5 tools).
     Workflow,
@@ -574,7 +574,7 @@ pub const TOOL_CATALOG: &[ToolSpec] = &[
         "Convert inline md/txt/html/csv/json/jsonl payloads into typed notes with fail-closed schema/link/dedup/description gates.",
         ToolTier::Ingest,
     ),
-    // ── Cognitive Analytics & Review Decisions (15) ──────────────────────────
+    // ── Cognitive Analytics & Review Decisions (16) ──────────────────────────
     ToolSpec {
         blocked_under_repo_policy: true,
         ..cog(
@@ -659,6 +659,11 @@ pub const TOOL_CATALOG: &[ToolSpec] = &[
             "Compare two Git snapshots (G(T1) -> G(T2)) for topological drift and Change-Driven Decay.",
         )
     },
+    cog(
+        "tb_actualization_queue",
+        "actualization_queue",
+        "Build prioritized knowledge actualization queue combining source-hash drift, change-driven decay, contradictions, feedback-reinforced half-life, and ReTree downstream cascade invalidation (2brain.actualization/v1, Rule #18 repo-isolated).",
+    ),
     ToolSpec {
         is_mutating: true,
         read_only: false,

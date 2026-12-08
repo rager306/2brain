@@ -354,7 +354,7 @@ fn doc_tool_references_and_mcp_info_line_match_live_catalog() {
     let sum = tb_mcp::catalog_summary();
     let line = format_mcp_info_tools_line(&sum);
     assert!(line.contains("54 core (38 read-only, 16 mutating)"));
-    assert!(line.contains("15 cognitive"));
+    assert!(line.contains("16 cognitive"));
     assert!(line.contains("5 workflow"));
 
     // Every `tb_*` identifier referenced across SKILL.md, docs/llms.txt, guide.rs, and
@@ -592,6 +592,7 @@ fn w38_t8_cli_debug_assert_and_in_process_flags_no_collision() {
         "health",
         "fragility",
         "surprising",
+        "actualize",
         "audit-claims",
         "duplicates",
     ] {

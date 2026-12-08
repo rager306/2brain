@@ -193,7 +193,7 @@ fn info_and_schema_expose_gardener_feature_and_preserve_mcp_catalog() {
     );
     assert_eq!(info["mcp_catalog"]["readonly"], 38);
     assert_eq!(info["mcp_catalog"]["core_total"], 54);
-    assert_eq!(info["mcp_catalog"]["cognitive"], 15);
+    assert_eq!(info["mcp_catalog"]["cognitive"], 16);
     assert_eq!(info["mcp_catalog"]["ingest"], 1);
     assert_eq!(info["mcp_catalog"]["workflows"], 5);
 

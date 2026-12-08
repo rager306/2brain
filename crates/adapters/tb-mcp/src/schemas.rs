@@ -263,6 +263,35 @@ pub fn has_explicit_schema(name: &str) -> bool {
     explicit_schema_for(name).is_some()
 }
 
+fn detect_gaps_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "suppressed_question_ids": { "type": "array", "items": { "type": "string" } },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 30 },
+            "include_mentions": { "type": "boolean", "default": false, "description": "If true, also attach offline hypothesis-only unlinked prose mentions (ADR-0011)" },
+            "mention_max_df": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 10, "description": "C4 anti-hub-collapse DF ceiling for unlinked mentions (default 10)" },
+            "mention_min_distance": { "type": "integer", "minimum": 1, "maximum": 10, "default": 3, "description": "Minimum undirected graph distance for unlinked mentions (default 3; excludes d=1 and d=2)" },
+            "include_cluster_gaps": { "type": "boolean", "default": false, "description": "If true, also attach community-level disconnected / low-conductance cluster gaps (2brain.cluster-gaps/v1)" },
+            "async_task": { "type": "boolean" }
+        }
+    })
+}
+
+fn actualization_queue_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "repo": { "type": "string", "description": "Optional repository slug (required under repo restrictions)" },
+            "as_of": { "type": "string", "description": "Optional ISO-8601 date YYYY-MM-DD for temporal claim/decay evaluation" },
+            "from_ref": { "type": "string", "description": "Optional Git ref/SHA for change-driven decay comparison" },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 25 },
+            "max_cascade_hops": { "type": "integer", "minimum": 0, "maximum": 4, "default": 2 },
+            "async_task": { "type": "boolean" }
+        }
+    })
+}
+
 fn explicit_schema_for(name: &str) -> Option<Value> {
     let schema = match name {
         "tb_overview" | "tb_graph_health" | "tb_imports" | "tb_top_level_dirs" | "tb_types"
@@ -753,23 +782,14 @@ fn explicit_schema_for(name: &str) -> Option<Value> {
                 "async_task": { "type": "boolean" }
             }
         }),
-        "tb_detect_gaps" => json!({
-            "type": "object",
-            "properties": {
-                "suppressed_question_ids": { "type": "array", "items": { "type": "string" } },
-                "limit": { "type": "integer", "minimum": 1, "maximum": 30 },
-                "include_mentions": { "type": "boolean", "default": false, "description": "If true, also attach offline hypothesis-only unlinked prose mentions (ADR-0011)" },
-                "mention_max_df": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 10, "description": "C4 anti-hub-collapse DF ceiling for unlinked mentions (default 10)" },
-                "mention_min_distance": { "type": "integer", "minimum": 1, "maximum": 10, "default": 3, "description": "Minimum undirected graph distance for unlinked mentions (default 3; excludes d=1 and d=2)" },
-                "async_task": { "type": "boolean" }
-            }
-        }),
+        "tb_detect_gaps" => detect_gaps_schema(),
         "tb_audit_bias" => json!({
             "type": "object",
             "required": ["response_text", "sources"],
             "properties": {
                 "response_text": { "type": "string" },
                 "sources": { "type": "array", "items": { "type": "object" } },
+                "optimize_reasoning": { "type": "boolean", "default": false, "description": "If true, also attach ephemeral 4-token sliding-window reasoning steering (2brain.reasoning-steering/v1)" },
                 "async_task": { "type": "boolean" }
             }
         }),
@@ -830,6 +850,7 @@ fn explicit_schema_for(name: &str) -> Option<Value> {
                 "async_task": { "type": "boolean" }
             }
         }),
+        "tb_actualization_queue" => actualization_queue_schema(),
         "tb_diff_graphs" => json!({
             "type": "object",
             "required": ["from_ref"],
@@ -845,9 +866,9 @@ fn explicit_schema_for(name: &str) -> Option<Value> {
             "type": "object",
             "required": ["target_id", "target_kind"],
             "properties": {
-                "target_id": { "type": "string", "description": "QuestionId (q_...) or ConflictId (c_...)" },
+                "target_id": { "type": "string", "description": "QuestionId (q_...), ConflictId (c_...), or Locator (repo::path)" },
                 "id": { "type": "string", "description": "Alias for target_id" },
-                "target_kind": { "type": "string", "enum": ["question", "conflict"] },
+                "target_kind": { "type": "string", "enum": ["question", "conflict", "actualization", "note"] },
                 "decision": { "type": "string", "enum": ["accept", "dismiss", "defer", "keep_separate"], "description": "Optional when async_task=true with elicitation" },
                 "rationale": { "type": "string" },
                 "principal": { "type": "string" },
@@ -859,7 +880,7 @@ fn explicit_schema_for(name: &str) -> Option<Value> {
         "tb_list_decisions" => json!({
             "type": "object",
             "properties": {
-                "target_kind": { "type": "string", "enum": ["question", "conflict"] }
+                "target_kind": { "type": "string", "enum": ["question", "conflict", "actualization", "note"] }
             }
         }),
         "tb_record_feedback" => json!({

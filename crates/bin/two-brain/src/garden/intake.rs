@@ -5,11 +5,12 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use serde::Serialize;
-use serde_json::json;
-use tb_app::{IndexedFile, ReviewDecision, VaultSnapshot, search_doc};
+use serde_json::{Value, json};
+use tb_app::{App, IndexedFile, ReviewDecision, RunReceiptStorePort, VaultSnapshot, search_doc};
 use tb_cognition::MinHashDedupIndex;
 use tb_contracts::Locator;
 use tb_fs_git::FsWorkspaceStore;
@@ -17,8 +18,14 @@ use tb_gardener::{
     ClassifiedNote, DlpEngine, DlpRoute, ExecutionMode, FinishKind, GardenerCheckpoint,
     GardenerEvent, GardenerFsm, GardenerPolicy, GardenerState, RunManifest, check_note_substance,
 };
+use tb_journal::FileFeedbackStore;
 use tb_llm::{AnthropicClient, GeminiDecisionsClient, HttpClient, OpenAiClient, SystemOneClient};
 use tb_syntax::parse_document;
+
+use super::intake_glue::{
+    PrioritizeCtx, append_intake_episodes, emit_intake_findings, persist_intake_run_receipt,
+    prioritize_candidates,
+};
 
 use super::moc::{collect_superseded_moc_map, extract_topics_from_fm, plan_moc_updates};
 use super::note_runner::{FsmRunOutput, NoteRunCtx, run_note_with_mode};
@@ -52,19 +59,22 @@ pub(super) struct IntakeArgs {
     pub(super) mode: ExecutionMode,
     pub(super) resume: bool,
     pub(super) retry_held: bool,
+    pub(super) prioritize: bool,
+    pub(super) emit_findings: bool,
+    pub(super) emit_episodes: Option<PathBuf>,
     pub(super) apply: bool,
     pub(super) dry_run: bool,
     pub(super) as_json: bool,
 }
 
 #[derive(Serialize)]
-struct IntakeItemReport {
-    src_path: String,
+pub(super) struct IntakeItemReport {
+    pub(super) src_path: String,
     dst_path: Option<String>,
-    route: DlpRoute,
-    phase: String,
-    reasons: Vec<String>,
-    usage_tokens: u64,
+    pub(super) route: DlpRoute,
+    pub(super) phase: String,
+    pub(super) reasons: Vec<String>,
+    pub(super) usage_tokens: u64,
     cost_usd: f64,
     staged_path: Option<String>,
 }
@@ -106,12 +116,33 @@ pub(super) fn run_intake(args: IntakeArgs) {
     let providers = build_intake_providers(&args, &policy);
     let (canonical_ws, store, snap, target_repo, repo_root) = load_intake_workspace(&args);
     let effective_dry_run = !args.apply || args.dry_run;
-    let git_context = (!effective_dry_run).then(|| preflight_clean_git(&repo_root));
+    let git_context = (!effective_dry_run).then(|| preflight_live_apply(&repo_root, &canonical_ws));
     let stage_root = args
         .stage_dir
         .clone()
         .unwrap_or_else(|| canonical_ws.join(".2brain").join("gardener-stage"));
-    let candidates = select_candidates(&snap, &target_repo, dir_filter.as_deref(), args.limit);
+    let store_for_app = store.clone();
+    let app = App::new(store_for_app, snap)
+        .with_feedback_store(Arc::new(FileFeedbackStore::for_workspace(&canonical_ws)))
+        .unwrap_or_else(|err| {
+            eprintln!("error loading feedback store: {err}");
+            std::process::exit(1);
+        });
+    let snap = app.snapshot();
+    let candidates = if args.prioritize {
+        let all = select_candidates(&snap, &target_repo, dir_filter.as_deref(), None);
+        prioritize_candidates(
+            &app,
+            &PrioritizeCtx {
+                snap: &snap,
+                target_repo: &target_repo,
+                limit: args.limit,
+            },
+            all,
+        )
+    } else {
+        select_candidates(&snap, &target_repo, dir_filter.as_deref(), args.limit)
+    };
     let mut run = execute_intake_candidates(
         &args,
         (&policy, &engine, &providers),
@@ -322,6 +353,45 @@ struct FinalizeBatchCtx<'a> {
     started: Instant,
 }
 
+fn preflight_live_apply(repo_root: &Path, canonical_ws: &Path) -> (PathBuf, String) {
+    if let Err(err) = tb_journal::RunReceiptStore::for_workspace(canonical_ws).check_ready() {
+        eprintln!("error pre-checking run receipt store: {err}");
+        std::process::exit(1);
+    }
+    preflight_clean_git(repo_root)
+}
+
+fn finalize_intake_side_effects<'a>(
+    ctx: &FinalizeBatchCtx<'a>,
+    run: &StageRunState,
+    commit_sha: Option<&str>,
+) -> (Option<String>, Option<Vec<String>>, Option<String>) {
+    let receipt_sha = commit_sha.map(|sha| {
+        persist_intake_run_receipt(ctx.canonical_ws, ctx.target_repo, sha, &run.promotions)
+            .unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            })
+    });
+    let findings = ctx.args.emit_findings.then(|| {
+        emit_intake_findings(ctx.stage_root, ctx.target_repo, &run.item_reports).unwrap_or_else(
+            |e| {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            },
+        )
+    });
+    let ep_path = ctx.args.emit_episodes.as_deref().map(|path| {
+        append_intake_episodes(path, ctx.target_repo, ctx.args.mode, &run.item_reports)
+            .unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            });
+        path.display().to_string()
+    });
+    (receipt_sha, findings, ep_path)
+}
+
 fn finalize_intake_batch(ctx: FinalizeBatchCtx<'_>, run: &mut StageRunState) {
     downgrade_destination_collisions(run, ctx.args.mode, ctx.candidates);
     if let Err(err) =
@@ -332,25 +402,29 @@ fn finalize_intake_batch(ctx: FinalizeBatchCtx<'_>, run: &mut StageRunState) {
     }
 
     let moc_updates = plan_moc_updates(ctx.snap, ctx.target_repo, &run.promotions);
-    let (rollback_tag, commit_sha, applied) = if !ctx.effective_dry_run
-        && !run.promotions.is_empty()
-    {
-        let (git_toplevel, member_prefix) = ctx.git_context.expect("git context validated upfront");
-        let (tag, commit) = rehearse_and_apply_promotions(&RehearsalApplyContext {
-            canonical_ws: ctx.canonical_ws,
-            repo_root: ctx.repo_root,
-            git_toplevel: &git_toplevel,
-            member_prefix: &member_prefix,
-            target_repo: ctx.target_repo,
-            store: ctx.store,
-            snap: ctx.snap,
-            promotions: &run.promotions,
-            moc_updates: &moc_updates,
-        });
-        (Some(tag), Some(commit), true)
-    } else {
-        (None, None, false)
-    };
+    let (rollback_tag, commit_sha, applied) =
+        if !ctx.effective_dry_run && !run.promotions.is_empty() {
+            let (git_toplevel, member_prefix) = ctx
+                .git_context
+                .as_ref()
+                .expect("git context validated upfront");
+            let (tag, commit) = rehearse_and_apply_promotions(&RehearsalApplyContext {
+                canonical_ws: ctx.canonical_ws,
+                repo_root: ctx.repo_root,
+                git_toplevel: git_toplevel.as_path(),
+                member_prefix: member_prefix.as_str(),
+                target_repo: ctx.target_repo,
+                store: ctx.store,
+                snap: ctx.snap,
+                promotions: &run.promotions,
+                moc_updates: &moc_updates,
+            });
+            (Some(tag), Some(commit), true)
+        } else {
+            (None, None, false)
+        };
+    let (run_receipt_sha256, findings_written, episodes_path) =
+        finalize_intake_side_effects(&ctx, run, commit_sha.as_deref());
 
     emit_intake_report(&IntakeReportInput {
         as_json: ctx.args.as_json,
@@ -363,6 +437,9 @@ fn finalize_intake_batch(ctx: FinalizeBatchCtx<'_>, run: &mut StageRunState) {
         stage_root: ctx.stage_root,
         rollback_tag: rollback_tag.as_deref(),
         commit_sha: commit_sha.as_deref(),
+        run_receipt_sha256: run_receipt_sha256.as_deref(),
+        findings_written: findings_written.as_deref(),
+        episodes_path: episodes_path.as_deref(),
         total_candidates: ctx.candidates.len(),
         run,
         moc_updates_count: moc_updates.len(),
@@ -917,15 +994,33 @@ struct IntakeReportInput<'a> {
     stage_root: &'a Path,
     rollback_tag: Option<&'a str>,
     commit_sha: Option<&'a str>,
+    run_receipt_sha256: Option<&'a str>,
+    findings_written: Option<&'a [String]>,
+    episodes_path: Option<&'a str>,
     total_candidates: usize,
     run: &'a StageRunState,
     moc_updates_count: usize,
     elapsed_ms: f64,
 }
 
+fn insert_intake_optional_fields(payload: &mut Value, input: &IntakeReportInput<'_>) {
+    let Some(obj) = payload.as_object_mut() else {
+        return;
+    };
+    if let Some(sha) = input.run_receipt_sha256 {
+        obj.insert("run_receipt_sha256".into(), json!(sha));
+    }
+    if let Some(findings) = input.findings_written {
+        obj.insert("findings_written".into(), Value::from(findings.to_vec()));
+    }
+    if let Some(ep) = input.episodes_path {
+        obj.insert("episodes_path".into(), json!(ep));
+    }
+}
+
 fn emit_intake_report(input: &IntakeReportInput<'_>) {
     if input.as_json {
-        let payload = json!({
+        let mut payload = json!({
             "schema_version": "2brain.garden-intake/v1",
             "mode": input.mode.as_label(),
             "workspace": input.canonical_ws.display().to_string(),
@@ -946,6 +1041,7 @@ fn emit_intake_report(input: &IntakeReportInput<'_>) {
             "items": input.run.item_reports,
             "elapsed_ms": input.elapsed_ms,
         });
+        insert_intake_optional_fields(&mut payload, input);
         println!(
             "{}",
             serde_json::to_string_pretty(&payload).expect("json serialization")
