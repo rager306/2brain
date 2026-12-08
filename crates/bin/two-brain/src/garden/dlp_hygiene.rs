@@ -1,13 +1,19 @@
 //! Subcommands `2brain garden dlp` and `2brain garden hygiene`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use tb_app::{VaultSnapshot, compute_snapshot_health, extract_claims_scoped, search_doc};
-use tb_cognition::{analyze_fragility_scoped, analyze_topology, audit_contradictions};
+use tb_app::{
+    VaultSnapshot, compute_snapshot_health, detect_unlinked_mentions_in_snapshot,
+    extract_claims_scoped, search_doc,
+};
+use tb_cognition::{
+    MinHashDedupIndex, UnlinkedMentionConfig, analyze_fragility_scoped, analyze_topology,
+    audit_contradictions, fast_community_map_scoped, find_surprising_connections_scoped,
+};
 use tb_contracts::Locator;
 use tb_gardener::{
     ClassifiedNote, DecayRecommendation, DlpMatch, DlpRoute, HygienePolicy, assess_decay,
@@ -204,6 +210,38 @@ pub(super) fn run_hygiene(
     let scoped_graph = build_scoped_graph(&snap, repo);
     let topology = analyze_topology(&scoped_graph, 5, 10);
     let cognitive_state = classify_cognitive_state(&topology, &policy.hygiene.cognitive);
+    let decay = evaluate_decay_entries(&snap, repo, &policy.hygiene);
+    let payload = build_hygiene_payload(
+        workspace,
+        repo,
+        &snap,
+        (&health, &cognitive_state, &decay),
+        started.elapsed().as_secs_f64() * 1000.0,
+    );
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).expect("json serialization")
+        );
+        return;
+    }
+    print_hygiene_summary(
+        (&health, &cognitive_state, &topology, &decay),
+        started.elapsed().as_secs_f64() * 1000.0,
+    );
+}
+
+fn build_hygiene_payload(
+    workspace: &Path,
+    repo: Option<&str>,
+    snap: &VaultSnapshot,
+    (health, cognitive_state, decay): (
+        &tb_cognition::VaultHealthReport,
+        &tb_gardener::CognitiveStateReport,
+        &DecaySummary,
+    ),
+    elapsed_ms: f64,
+) -> Value {
     let kinds: BTreeMap<Locator, Option<String>> = snap
         .files
         .iter()
@@ -211,43 +249,65 @@ pub(super) fn run_hygiene(
         .map(|(loc, f)| (loc.clone(), f.declared_type.clone()))
         .collect();
     let fragility = analyze_fragility_scoped(&snap.graph, &kinds, repo, 15);
-    let claims = extract_claims_scoped(&snap, repo);
+    let claims = extract_claims_scoped(snap, repo);
     let contradictions = audit_contradictions(&claims, None, 25);
-    let decay = evaluate_decay_entries(&snap, repo, &policy.hygiene);
+    let near_duplicates = evaluate_near_duplicates(snap, repo, 0.70, 25);
+    let mention_cfg = UnlinkedMentionConfig {
+        repo_filter: repo.map(str::to_owned),
+        limit: 25,
+        ..UnlinkedMentionConfig::default()
+    };
+    let unlinked_mentions =
+        detect_unlinked_mentions_in_snapshot(snap, &mention_cfg, &HashSet::new(), &BTreeMap::new())
+            .unwrap_or_else(|e| {
+                eprintln!("error detecting unlinked mentions: {e}");
+                std::process::exit(1);
+            });
+    let fast_comms = fast_community_map_scoped(&snap.graph, repo);
+    let surprising_connections =
+        find_surprising_connections_scoped(&snap.graph, &fast_comms, repo, 25);
     let recommendations = build_hygiene_recommendations(
         &cognitive_state.recommendations,
         &decay.entries,
         &fragility.fragile_hubs,
         &contradictions.conflicts,
     );
+    json!({
+        "schema_version": "2brain.garden-hygiene/v1",
+        "workspace": workspace.display().to_string(),
+        "repo_filter": repo,
+        "health": health,
+        "cognitive_state": cognitive_state,
+        "fragility": fragility,
+        "contradictions": contradictions,
+        "decay_summary": {
+            "assessed": decay.entries.len(),
+            "current": decay.current,
+            "aging": decay.aging,
+            "stale": decay.stale,
+        },
+        "decay": decay.entries,
+        "near_duplicates": near_duplicates,
+        "unlinked_mentions": {
+            "notes_scanned": unlinked_mentions.notes_scanned,
+            "total_mentions": unlinked_mentions.mentions.len(),
+            "mentions": unlinked_mentions.mentions,
+        },
+        "surprising_connections": surprising_connections,
+        "recommendations": recommendations,
+        "elapsed_ms": elapsed_ms,
+    })
+}
 
-    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-    if as_json {
-        let payload = json!({
-            "schema_version": "2brain.garden-hygiene/v1",
-            "workspace": workspace.display().to_string(),
-            "repo_filter": repo,
-            "health": health,
-            "cognitive_state": cognitive_state,
-            "fragility": fragility,
-            "contradictions": contradictions,
-            "decay_summary": {
-                "assessed": decay.entries.len(),
-                "current": decay.current,
-                "aging": decay.aging,
-                "stale": decay.stale,
-            },
-            "decay": decay.entries,
-            "recommendations": recommendations,
-            "elapsed_ms": elapsed_ms,
-        });
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&payload).expect("json serialization")
-        );
-        return;
-    }
-
+fn print_hygiene_summary(
+    (health, cognitive_state, topology, decay): (
+        &tb_cognition::VaultHealthReport,
+        &tb_gardener::CognitiveStateReport,
+        &tb_cognition::TopologyReport,
+        &DecaySummary,
+    ),
+    elapsed_ms: f64,
+) {
     println!(
         "2brain garden hygiene grade={:?} ({:.1}/100) state={:?} nodes={} Q={:.3} decay(assessed={}, aging={}, stale={}) ({elapsed_ms:.1} ms)",
         health.grade,
@@ -397,6 +457,27 @@ fn build_scoped_graph(snap: &VaultSnapshot, repo_filter: Option<&str>) -> TypedL
         }
     }
     TypedLinkGraph::build(nodes, &edges)
+}
+
+fn evaluate_near_duplicates(
+    snap: &VaultSnapshot,
+    repo: Option<&str>,
+    min_jaccard: f64,
+    limit: usize,
+) -> Value {
+    let idx = MinHashDedupIndex::build(
+        snap.files
+            .iter()
+            .filter(|(loc, _)| repo.is_none_or(|r| loc.repo == r))
+            .map(|(loc, file)| (loc.clone(), file.body())),
+    );
+    let (pairs, total) = idx.find_all_pairs_with_total(min_jaccard, limit);
+    json!({
+        "notes_indexed": idx.len(),
+        "min_jaccard": min_jaccard,
+        "total_pairs": total,
+        "pairs": pairs,
+    })
 }
 
 fn note_reinforcements(fm: Option<&BTreeMap<String, FrontmatterValue>>) -> u32 {

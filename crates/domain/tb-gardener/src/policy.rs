@@ -5,7 +5,7 @@
 //! unknown keys, invalid regexes, bad stage graphs, negative budgets and non-finite numbers are
 //! errors, never silently repaired.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use regex_automata::meta::Regex;
 use serde::{Deserialize, Serialize};
@@ -13,9 +13,10 @@ use thiserror::Error;
 
 pub use crate::policy_yaml::parse_policy_yaml;
 
+use crate::dlp::DlpRoute;
 use crate::fsm::{
-    DecisionQuestion, FsmError, PredicateExpr, StageRole, StageSpec, StageTransition, Target,
-    template_placeholders,
+    DecisionQuestion, DecisionQuestionKind, FsmError, PredicateExpr, StageRole, StageSpec,
+    StageTransition, Target,
 };
 
 /// Policy schema identifier.
@@ -23,10 +24,6 @@ pub const POLICY_SCHEMA: &str = "2brain.gardener-policy/v1";
 
 /// Maximum nesting depth of a gate expression.
 pub(crate) const MAX_PREDICATE_DEPTH: usize = 16;
-/// Maximum ordinal levels in a decision question.
-const MAX_LEVELS: u32 = 1000;
-/// Maximum generation attempts per stage.
-const MAX_ATTEMPTS: u32 = 16;
 
 /// Policy parse or validation failure.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -89,16 +86,6 @@ pub(crate) fn invalid(path: impl Into<String>, reason: impl Into<String>) -> Pol
     }
 }
 
-fn is_unit_prob(value: f64) -> bool {
-    value.is_finite() && (0.0..=1.0).contains(&value)
-}
-
-fn is_symbolic_id(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-}
-
 /// Compile a regex for DLP use; rejects patterns that match the empty string.
 ///
 /// # Errors
@@ -136,6 +123,29 @@ impl Default for EntropyPolicy {
     }
 }
 
+/// Default cap for multimodal attachments (15 MiB).
+pub const DEFAULT_MAX_MEDIA_BYTES: usize = 15 * 1024 * 1024;
+/// Hard ceiling for multimodal attachments (50 MiB).
+pub const HARD_MAX_MEDIA_BYTES: usize = 50 * 1024 * 1024;
+
+/// Default allowed MIME types for multimodal decision attachments.
+#[must_use]
+pub fn default_allowed_media_mimes() -> Vec<String> {
+    [
+        "image/png",
+        "image/jpeg",
+        "image/webp",
+        "application/pdf",
+        "audio/mpeg",
+        "audio/wav",
+        "audio/ogg",
+        "video/mp4",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+
 /// DLP rules.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DlpPolicy {
@@ -153,6 +163,12 @@ pub struct DlpPolicy {
     pub redact_regexes: Vec<String>,
     /// High-entropy token scanner.
     pub entropy: EntropyPolicy,
+    /// Fail-closed gate for multimodal cloud egress (text DLP cannot inspect binary media).
+    pub allow_multimodal_cloud_egress: bool,
+    /// Maximum allowed attachment size in bytes (`1..=50 MiB`).
+    pub max_media_bytes: usize,
+    /// Allowed lowercase MIME types for multimodal attachments.
+    pub allowed_media_mimes: Vec<String>,
 }
 
 impl Default for DlpPolicy {
@@ -171,52 +187,38 @@ impl Default for DlpPolicy {
             tier2_regexes: Vec::new(),
             redact_regexes: vec![r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}".to_owned()],
             entropy: EntropyPolicy::default(),
+            allow_multimodal_cloud_egress: false,
+            max_media_bytes: DEFAULT_MAX_MEDIA_BYTES,
+            allowed_media_mimes: default_allowed_media_mimes(),
         }
     }
 }
 
 impl DlpPolicy {
-    /// Check phrases and entropy settings without compiling regexes.
+    /// Fail-closed admission check for multimodal attachments before cloud/judge egress.
     ///
     /// # Errors
-    /// [`PolicyError`] on the first violation.
-    pub(crate) fn validate_non_regex(&self) -> Result<(), PolicyError> {
-        for (path, phrases) in [
-            ("dlp.tier1_phrases", &self.tier1_phrases),
-            ("dlp.tier2_phrases", &self.tier2_phrases),
-        ] {
-            if let Some(index) = phrases.iter().position(String::is_empty) {
-                return Err(invalid(
-                    format!("{path}[{index}]"),
-                    "phrase must not be empty",
-                ));
-            }
+    /// Returns a machine-readable reason when the attachment violates DLP or media caps.
+    pub fn admit_media(&self, route: DlpRoute, mime: &str, byte_len: usize) -> Result<(), String> {
+        if route == DlpRoute::HardBlocked {
+            return Err("multimodal attachment refused on hard-blocked note".to_owned());
         }
-        let entropy = self.entropy;
-        if !entropy.threshold.is_finite() || entropy.threshold <= 0.0 || entropy.threshold > 8.0 {
-            return Err(invalid("dlp.entropy.threshold", "must be finite in (0, 8]"));
+        if route == DlpRoute::CloudEligible && !self.allow_multimodal_cloud_egress {
+            return Err("multimodal_cloud_egress_disabled_by_policy".to_owned());
         }
-        if entropy.min_len == 0 {
-            return Err(invalid("dlp.entropy.min_len", "must be at least 1"));
+        if byte_len == 0 || byte_len > self.max_media_bytes {
+            return Err(format!(
+                "media byte length {byte_len} outside 1..={}",
+                self.max_media_bytes
+            ));
         }
-        Ok(())
-    }
-
-    /// Check phrases, regexes and entropy settings.
-    ///
-    /// # Errors
-    /// [`PolicyError`] on the first violation.
-    pub fn validate(&self) -> Result<(), PolicyError> {
-        self.validate_non_regex()?;
-        for (path, patterns) in [
-            ("dlp.tier1_regexes", &self.tier1_regexes),
-            ("dlp.tier2_path_patterns", &self.tier2_path_patterns),
-            ("dlp.tier2_regexes", &self.tier2_regexes),
-            ("dlp.redact_regexes", &self.redact_regexes),
-        ] {
-            for (index, pattern) in patterns.iter().enumerate() {
-                compile_regex(pattern, path, index)?;
-            }
+        let norm_mime = mime.trim().to_ascii_lowercase();
+        if !self
+            .allowed_media_mimes
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(&norm_mime))
+        {
+            return Err(format!("disallowed media MIME '{mime}'"));
         }
         Ok(())
     }
@@ -229,6 +231,9 @@ pub struct FsmThresholds {
     pub decision_go_min: f64,
     /// Every question at or below this fraction → skip.
     pub decision_skip_max: f64,
+    /// Optional 2nd-axis confidence floor (`0..=1`); lower confidence parks in `Hold`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_confidence: Option<f64>,
 }
 
 impl Default for FsmThresholds {
@@ -236,6 +241,7 @@ impl Default for FsmThresholds {
         Self {
             decision_go_min: 0.5,
             decision_skip_max: 0.2,
+            min_confidence: None,
         }
     }
 }
@@ -296,6 +302,9 @@ impl Default for FsmPolicy {
                 prompt: "Would restructuring or clarifying this note make it clearly more useful?"
                     .to_owned(),
                 levels: 5,
+                kind: DecisionQuestionKind::Score,
+                invert: false,
+                min_confidence: None,
             }],
             gate_expr: PredicateExpr::And(vec![
                 PredicateExpr::LocalValid,
@@ -327,203 +336,6 @@ impl FsmPolicy {
     #[must_use]
     pub fn transition(&self, id: &str) -> &StageTransition {
         self.transitions.get(id).unwrap_or(&DEFAULT_TRANSITION)
-    }
-
-    /// Validate stage graph, thresholds, budgets and gate expressions.
-    ///
-    /// # Errors
-    /// [`PolicyError`] on the first violation, including cyclic stage routing.
-    pub fn validate(&self) -> Result<(), PolicyError> {
-        if self.stages.is_empty() {
-            return Err(invalid("fsm.stages", "at least one stage is required"));
-        }
-        for (key, spec) in &self.stages {
-            validate_stage(key, spec)?;
-        }
-        if !self.stages.contains_key(&self.entry_stage) {
-            return Err(invalid(
-                "fsm.entry_stage",
-                format!("unknown stage `{}`", self.entry_stage),
-            ));
-        }
-        self.validate_transitions()?;
-        self.check_acyclic()?;
-        let t = self.thresholds;
-        if !is_unit_prob(t.decision_go_min) || !is_unit_prob(t.decision_skip_max) {
-            return Err(invalid(
-                "fsm.thresholds",
-                "decision thresholds must be finite and within 0..=1",
-            ));
-        }
-        if t.decision_skip_max > t.decision_go_min {
-            return Err(invalid(
-                "fsm.thresholds",
-                "decision_skip_max must not exceed decision_go_min",
-            ));
-        }
-        self.validate_budget()
-    }
-
-    fn validate_transitions(&self) -> Result<(), PolicyError> {
-        for (from, transition) in &self.transitions {
-            if !self.stages.contains_key(from) {
-                return Err(invalid(
-                    format!("fsm.transitions.{from}"),
-                    "transition declared for unknown stage",
-                ));
-            }
-            for (name, target) in [
-                ("on_pass", &transition.on_pass),
-                ("on_fail", &transition.on_fail),
-                ("on_skip", &transition.on_skip),
-            ] {
-                if let Target::Stage(next) = target
-                    && !self.stages.contains_key(next)
-                {
-                    return Err(invalid(
-                        format!("fsm.transitions.{from}.{name}"),
-                        format!("unknown target stage `{next}`"),
-                    ));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn validate_budget(&self) -> Result<(), PolicyError> {
-        let b = self.budget;
-        if !b.max_cost_usd.is_finite() || b.max_cost_usd < 0.0 {
-            return Err(invalid(
-                "fsm.budget.max_cost_usd",
-                "must be finite and non-negative",
-            ));
-        }
-        if b.max_generation_attempts == 0 || b.max_generation_attempts > MAX_ATTEMPTS {
-            return Err(invalid(
-                "fsm.budget.max_generation_attempts",
-                format!("must be within 1..={MAX_ATTEMPTS}"),
-            ));
-        }
-        Ok(())
-    }
-
-    fn check_acyclic(&self) -> Result<(), PolicyError> {
-        fn visit<'a>(
-            policy: &'a FsmPolicy,
-            id: &'a str,
-            on_path: &mut BTreeSet<&'a str>,
-            done: &mut BTreeSet<&'a str>,
-        ) -> Result<(), PolicyError> {
-            if done.contains(id) {
-                return Ok(());
-            }
-            if !on_path.insert(id) {
-                return Err(invalid(
-                    "fsm.transitions",
-                    format!("stage routing contains a cycle through `{id}`"),
-                ));
-            }
-            let transition = policy.transition(id);
-            for target in [
-                &transition.on_pass,
-                &transition.on_fail,
-                &transition.on_skip,
-            ] {
-                if let Target::Stage(next) = target {
-                    visit(policy, next, on_path, done)?;
-                }
-            }
-            on_path.remove(id);
-            done.insert(id);
-            Ok(())
-        }
-        let mut done = BTreeSet::new();
-        for id in self.stages.keys() {
-            visit(self, id, &mut BTreeSet::new(), &mut done)?;
-        }
-        Ok(())
-    }
-}
-
-fn validate_stage(key: &str, spec: &StageSpec) -> Result<(), PolicyError> {
-    let path = format!("fsm.stages.{key}");
-    if key.is_empty() || spec.id.is_empty() {
-        return Err(invalid(path, "stage id must not be empty"));
-    }
-    if spec.id != key {
-        return Err(invalid(path, "stage id does not match its map key"));
-    }
-    if !key
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-    {
-        return Err(invalid(path, "stage id may only use [A-Za-z0-9_.-]"));
-    }
-    if matches!(key, "ready" | "hold" | "skip") {
-        return Err(invalid(path, "stage id collides with a reserved target"));
-    }
-    template_placeholders(&spec.prompt_template)
-        .map_err(|e| invalid(format!("{path}.prompt_template"), e.to_string()))?;
-    if spec.role == StageRole::Gate && spec.decision_questions.is_empty() {
-        return Err(invalid(
-            path,
-            "gate stages need at least one decision question",
-        ));
-    }
-    let mut keys = BTreeSet::new();
-    for (index, question) in spec.decision_questions.iter().enumerate() {
-        let qpath = format!("{path}.decision_questions[{index}]");
-        if question.key.is_empty() || question.prompt.trim().is_empty() {
-            return Err(invalid(qpath, "key and prompt must not be empty"));
-        }
-        if !keys.insert(question.key.as_str()) {
-            return Err(invalid(qpath, "duplicate question key"));
-        }
-        if !(2..=MAX_LEVELS).contains(&question.levels) {
-            return Err(invalid(
-                qpath,
-                format!("levels must be within 2..={MAX_LEVELS}"),
-            ));
-        }
-    }
-    validate_predicate(&spec.gate_expr, &format!("{path}.gate"), 0)
-}
-
-fn validate_predicate(expr: &PredicateExpr, path: &str, depth: usize) -> Result<(), PolicyError> {
-    if depth > MAX_PREDICATE_DEPTH {
-        return Err(invalid(path, "gate expression nests too deeply"));
-    }
-    let finite = |value: f64| -> Result<(), PolicyError> {
-        if value.is_finite() {
-            Ok(())
-        } else {
-            Err(invalid(path, "threshold must be finite"))
-        }
-    };
-    match expr {
-        PredicateExpr::AllPredicatesGte(min) => finite(*min),
-        PredicateExpr::PredicateGte { key, min } | PredicateExpr::ScoreGte { key, min } => {
-            if key.is_empty() {
-                return Err(invalid(path, "key must not be empty"));
-            }
-            finite(*min)
-        }
-        PredicateExpr::ChoiceIn { key, allowed } => {
-            if key.is_empty() || allowed.is_empty() {
-                return Err(invalid(path, "key and allowed values must not be empty"));
-            }
-            Ok(())
-        }
-        PredicateExpr::LocalValid => Ok(()),
-        PredicateExpr::And(items) | PredicateExpr::Or(items) => {
-            if items.is_empty() {
-                return Err(invalid(path, "and/or needs at least one operand"));
-            }
-            for item in items {
-                validate_predicate(item, path, depth + 1)?;
-            }
-            Ok(())
-        }
     }
 }
 
@@ -587,73 +399,10 @@ impl Default for HygienePolicy {
     }
 }
 
-impl HygienePolicy {
-    /// Check ranges and finiteness.
-    ///
-    /// # Errors
-    /// [`PolicyError`] on the first violation.
-    pub fn validate(&self) -> Result<(), PolicyError> {
-        self.validate_cognitive()?;
-        for (class, days) in &self.half_life_days {
-            if class.is_empty() || !days.is_finite() || *days <= 0.0 {
-                return Err(invalid(
-                    format!("hygiene.half_life_days.{class}"),
-                    "class must be named and half-life finite and positive",
-                ));
-            }
-        }
-        if !self.reinforcement_multiplier.is_finite() || self.reinforcement_multiplier < 1.0 {
-            return Err(invalid(
-                "hygiene.reinforcement_multiplier",
-                "must be finite and at least 1",
-            ));
-        }
-        if !self.grace_days.is_finite() || self.grace_days < 0.0 {
-            return Err(invalid(
-                "hygiene.grace_days",
-                "must be finite and non-negative",
-            ));
-        }
-        let decay_ok = is_unit_prob(self.aging_below)
-            && is_unit_prob(self.stale_below)
-            && self.stale_below <= self.aging_below;
-        if !decay_ok {
-            return Err(invalid(
-                "hygiene",
-                "need 0 <= stale_below <= aging_below <= 1 (finite)",
-            ));
-        }
-        Ok(())
-    }
-
-    fn validate_cognitive(&self) -> Result<(), PolicyError> {
-        let c = self.cognitive;
-        for (name, value) in [
-            ("biased_dominant_share", c.biased_dominant_share),
-            ("focused_max_modularity", c.focused_max_modularity),
-            ("dispersed_min_modularity", c.dispersed_min_modularity),
-        ] {
-            if !is_unit_prob(value) {
-                return Err(invalid(
-                    format!("hygiene.cognitive.{name}"),
-                    "must be finite within 0..=1",
-                ));
-            }
-        }
-        if c.focused_max_modularity > c.dispersed_min_modularity {
-            return Err(invalid(
-                "hygiene.cognitive",
-                "focused_max_modularity must not exceed dispersed_min_modularity",
-            ));
-        }
-        Ok(())
-    }
-}
-
 /// Symbolic reference to a provider; never carries a credential value.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ProviderRef {
-    /// Provider protocol label (for example `openai-compatible`).
+    /// Provider protocol label (`openai-compatible`, `subq`, `gemini-decisions`, `anthropic`, etc.).
     pub kind: String,
     /// Symbolic endpoint name resolved by the adapter layer.
     pub endpoint_ref: String,
@@ -661,69 +410,41 @@ pub struct ProviderRef {
     pub model: String,
     /// Name of the environment variable holding the credential, if any.
     pub api_key_env: Option<String>,
+    /// Optional input price in USD per 1M tokens for `max_cost_usd` accounting.
+    pub input_price_per_mtok: Option<f64>,
+    /// Optional output price in USD per 1M tokens for `max_cost_usd` accounting.
+    pub output_price_per_mtok: Option<f64>,
+}
+
+impl ProviderRef {
+    /// Estimate USD spend for a token count tuple; returns `0.0` when pricing is unset.
+    #[must_use]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "token counts fit f64 cleanly for USD cost estimation"
+    )]
+    pub fn estimate_cost_usd(&self, input_tokens: u64, output_tokens: u64) -> f64 {
+        let in_usd = self
+            .input_price_per_mtok
+            .map_or(0.0, |rate| (input_tokens as f64 / 1_000_000.0) * rate);
+        let out_usd = self
+            .output_price_per_mtok
+            .map_or(0.0, |rate| (output_tokens as f64 / 1_000_000.0) * rate);
+        in_usd + out_usd
+    }
 }
 
 /// Providers per egress route.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProvidersPolicy {
     /// Provider for tier-2 (local-only) notes.
     pub local: Option<ProviderRef>,
     /// Provider for cloud-eligible notes.
     pub cloud: Option<ProviderRef>,
-    /// Provider for judging.
+    /// Primary provider for judging.
     pub judge: Option<ProviderRef>,
-}
-
-impl ProvidersPolicy {
-    /// Ensure every reference is symbolic.
-    ///
-    /// # Errors
-    /// [`PolicyError`] when a field is empty, an endpoint looks like a URL, or the key variable
-    /// name is not an upper-case environment variable identifier.
-    pub fn validate(&self) -> Result<(), PolicyError> {
-        for (role, provider) in [
-            ("local", &self.local),
-            ("cloud", &self.cloud),
-            ("judge", &self.judge),
-        ] {
-            if let Some(p) = provider {
-                validate_provider_ref(&format!("providers.{role}"), p)?;
-            }
-        }
-        Ok(())
-    }
-}
-
-fn validate_provider_ref(path: &str, provider: &ProviderRef) -> Result<(), PolicyError> {
-    if !is_symbolic_id(&provider.kind) {
-        return Err(invalid(
-            format!("{path}.kind"),
-            "must be a symbolic identifier",
-        ));
-    }
-    if !is_symbolic_id(&provider.endpoint_ref) {
-        return Err(invalid(
-            format!("{path}.endpoint_ref"),
-            "must be a symbolic name, not a URL",
-        ));
-    }
-    if provider.model.trim().is_empty() {
-        return Err(invalid(format!("{path}.model"), "must not be empty"));
-    }
-    if let Some(env) = &provider.api_key_env {
-        let mut bytes = env.bytes();
-        let valid_env = bytes
-            .next()
-            .is_some_and(|b| b.is_ascii_uppercase() || b == b'_')
-            && bytes.all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
-        if !valid_env {
-            return Err(invalid(
-                format!("{path}.api_key_env"),
-                "must be an upper-case environment variable name",
-            ));
-        }
-    }
-    Ok(())
+    /// Optional cross-family secondary judge for gray-zone `Agreement Gate`.
+    pub judge_secondary: Option<ProviderRef>,
 }
 
 /// Complete gardener policy.
@@ -737,17 +458,4 @@ pub struct GardenerPolicy {
     pub hygiene: HygienePolicy,
     /// Provider references.
     pub providers: ProvidersPolicy,
-}
-
-impl GardenerPolicy {
-    /// Validate every section.
-    ///
-    /// # Errors
-    /// The first [`PolicyError`] found.
-    pub fn validate(&self) -> Result<(), PolicyError> {
-        self.dlp.validate()?;
-        self.fsm.validate()?;
-        self.hygiene.validate()?;
-        self.providers.validate()
-    }
 }

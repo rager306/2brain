@@ -58,12 +58,29 @@ impl Default for RetryPolicy {
 }
 
 impl RetryPolicy {
-    /// Delay before retry number `retry` (0-based).
+    /// Deterministic delay before retry number `retry` (0-based).
     #[must_use]
     pub fn backoff(&self, retry: u32) -> Duration {
         let factor = 1u32.checked_shl(retry.min(20)).unwrap_or(u32::MAX);
         self.base_delay.saturating_mul(factor).min(self.max_delay)
     }
+
+    /// Delay before retry number `retry` with `0..=25%` jitter to avoid `429`/`529` thundering herds.
+    #[must_use]
+    pub fn backoff_jittered(&self, retry: u32) -> Duration {
+        let base = self.backoff(retry);
+        let jitter = base.saturating_mul(jitter_quarter_pct()) / 100;
+        base.saturating_add(jitter).min(self.max_delay)
+    }
+}
+
+fn jitter_quarter_pct() -> u32 {
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    nanos.wrapping_add(seq.wrapping_mul(17)) % 26
 }
 
 /// A request description reusable across retries.
@@ -272,7 +289,7 @@ enum Failure {
 }
 
 fn retryable_status(status: u16) -> bool {
-    matches!(status, 429 | 500 | 502 | 503 | 504)
+    matches!(status, 429 | 500 | 502 | 503 | 504 | 529)
 }
 
 type TlsClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
@@ -328,7 +345,7 @@ impl HttpClient {
                         return Err(error);
                     }
                     let delay = retry_after.map_or_else(
-                        || self.policy.backoff(retry),
+                        || self.policy.backoff_jittered(retry),
                         |d| d.min(self.policy.max_delay),
                     );
                     tokio::time::sleep(delay).await;

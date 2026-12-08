@@ -12,8 +12,72 @@ use std::future::Future;
 
 use thiserror::Error;
 
-/// Upper bound on questions per `/v1/decisions` request (provider limit).
-pub const MAX_DECISION_QUESTIONS: usize = 400;
+/// Upper bound on questions per `/v1/decisions` request across adapters (adapters enforce provider limits).
+pub const MAX_DECISION_QUESTIONS: usize = 1000;
+
+/// Supported multimodal input block categories for decision APIs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MediaKind {
+    Image,
+    Document,
+    Audio,
+    Video,
+}
+
+impl MediaKind {
+    /// Canonical wire string used by multimodal decision payloads.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::Document => "document",
+            Self::Audio => "audio",
+            Self::Video => "video",
+        }
+    }
+}
+
+/// Optional visual/document resolution hint supported by Gemini Decisions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MediaResolution {
+    Low,
+    Medium,
+    High,
+    UltraHigh,
+}
+
+impl MediaResolution {
+    /// Canonical wire string for Gemini `MediaResolution`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::UltraHigh => "ultra_high",
+        }
+    }
+}
+
+/// Binary or HTTPS URI payload backing a [`MediaBlock`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MediaSource {
+    /// Inline raw bytes encoded by the adapter (no `file://` or host paths cross ports).
+    InlineBytes { mime_type: String, data: Vec<u8> },
+    /// Public HTTPS URI (non-HTTPS, `gs://`, and YouTube URIs are rejected fail-closed).
+    HttpsUri {
+        uri: String,
+        mime_type: Option<String>,
+    },
+}
+
+/// One typed multimodal attachment on a [`DecisionRequest`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MediaBlock {
+    pub kind: MediaKind,
+    pub source: MediaSource,
+    pub resolution: Option<MediaResolution>,
+}
 
 /// Classification of a payload produced by the local DLP scanner.
 ///
@@ -132,12 +196,13 @@ impl DecisionQuestion {
     }
 }
 
-/// `POST /v1/decisions` request.
+/// `POST /v1/decisions` / `/v1/systemone` / `/v1beta/decisions` request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecisionRequest {
     pub model: String,
     pub input: String,
     pub questions: Vec<DecisionQuestion>,
+    pub media: Vec<MediaBlock>,
     pub payload: PayloadClass,
 }
 
@@ -154,28 +219,76 @@ impl DecisionRequest {
                 self.questions.len()
             ));
         }
+        for (idx, block) in self.media.iter().enumerate() {
+            validate_media_block(idx, block)?;
+        }
         let mut seen = BTreeSet::new();
         for q in &self.questions {
-            if q.name().trim().is_empty() || !seen.insert(q.name()) {
-                return bad(format!("empty or duplicate question name '{}'", q.name()));
-            }
-            match q {
-                DecisionQuestion::Predicate { .. } => {}
-                DecisionQuestion::Choice { name, choices, .. } => {
-                    let values: BTreeSet<_> = choices.iter().map(|c| c.value.as_str()).collect();
-                    if choices.len() < 2 || values.len() != choices.len() {
-                        return bad(format!("choice '{name}' needs >= 2 distinct values"));
-                    }
-                }
-                DecisionQuestion::Score { name, levels, .. } => {
-                    if levels.len() < 2 {
-                        return bad(format!("score '{name}' needs >= 2 levels"));
-                    }
-                }
-            }
+            validate_question_item(&mut seen, q)?;
         }
         Ok(())
     }
+}
+
+fn validate_question_item<'a>(
+    seen: &mut BTreeSet<&'a str>,
+    q: &'a DecisionQuestion,
+) -> Result<(), LlmError> {
+    if q.name().trim().is_empty() || !seen.insert(q.name()) {
+        return Err(LlmError::PolicyViolation(format!(
+            "empty or duplicate question name '{}'",
+            q.name()
+        )));
+    }
+    match q {
+        DecisionQuestion::Predicate { .. } => Ok(()),
+        DecisionQuestion::Choice { name, choices, .. } => {
+            let values: BTreeSet<_> = choices.iter().map(|c| c.value.as_str()).collect();
+            if choices.len() < 2 || values.len() != choices.len() {
+                return Err(LlmError::PolicyViolation(format!(
+                    "choice '{name}' needs >= 2 distinct values"
+                )));
+            }
+            Ok(())
+        }
+        DecisionQuestion::Score { name, levels, .. } => {
+            if levels.len() < 2 {
+                return Err(LlmError::PolicyViolation(format!(
+                    "score '{name}' needs >= 2 levels"
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_media_block(idx: usize, block: &MediaBlock) -> Result<(), LlmError> {
+    let bad = |msg: String| Err(LlmError::PolicyViolation(msg));
+    match &block.source {
+        MediaSource::InlineBytes { mime_type, data } => {
+            if mime_type.trim().is_empty() || !mime_type.contains('/') {
+                return bad(format!("media[{idx}] has invalid mime_type '{mime_type}'"));
+            }
+            if data.is_empty() {
+                return bad(format!("media[{idx}] inline data is empty"));
+            }
+        }
+        MediaSource::HttpsUri { uri, .. } => {
+            let trimmed = uri.trim();
+            if !trimmed.starts_with("https://") {
+                return bad(format!(
+                    "media[{idx}] URI must start with https:// (gs://, http://, file:// forbidden)"
+                ));
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.contains("youtube.com/") || lower.contains("youtu.be/") {
+                return bad(format!(
+                    "media[{idx}] YouTube URLs are not supported by decision endpoints"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Answer to a [`DecisionQuestion::Predicate`].
@@ -184,6 +297,8 @@ pub struct PredicateAnswer {
     pub name: String,
     /// Probability in `[0, 1]` that the predicate holds.
     pub probability: f64,
+    /// Optional 2nd-axis model confidence in `[0, 1]`.
+    pub confidence: Option<f64>,
 }
 
 /// Answer to a [`DecisionQuestion::Choice`].
@@ -214,6 +329,7 @@ pub struct DecisionOutcome {
     pub choices: Vec<ChoiceAnswer>,
     pub scores: Vec<ScoreAnswer>,
     pub usage: LlmUsage,
+    pub modality_usage: Vec<(String, u64)>,
 }
 
 /// Plain text generation request (system + single user turn).
@@ -328,6 +444,7 @@ mod tests {
             model: "m".into(),
             input: "x".into(),
             questions,
+            media: Vec::new(),
             payload: PayloadClass::CloudEligible,
         }
     }

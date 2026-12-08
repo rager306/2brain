@@ -231,6 +231,23 @@ pub(super) fn rehearse_and_apply_promotions(ctx: &RehearsalApplyContext<'_>) -> 
     commit_promotions_under_lock(ctx, &planned_writes, &planned_deletes)
 }
 
+/// Split out any duplicate destination paths (keeping first occurrence in deterministic order).
+pub(super) fn partition_destination_collisions(
+    promotions: Vec<PlannedPromotion>,
+) -> (Vec<PlannedPromotion>, Vec<PlannedPromotion>) {
+    let mut seen_dests = BTreeSet::new();
+    let mut unique = Vec::with_capacity(promotions.len());
+    let mut collided = Vec::new();
+    for promo in promotions {
+        if seen_dests.insert(promo.dst_loc.path.clone()) {
+            unique.push(promo);
+        } else {
+            collided.push(promo);
+        }
+    }
+    (unique, collided)
+}
+
 fn ensure_unique_destinations(promotions: &[PlannedPromotion]) {
     let mut seen_dests = BTreeSet::new();
     for p in promotions {
@@ -244,6 +261,24 @@ fn ensure_unique_destinations(promotions: &[PlannedPromotion]) {
     }
 }
 
+fn parse_overlay_doc_or_exit(loc: &Locator, text: &str) -> tb_syntax::ParsedDocument {
+    let doc = parse_document(text.as_bytes()).unwrap_or_else(|err| {
+        eprintln!(
+            "error: intake rehearsal failed parsing staged markdown '{}': {err}",
+            loc.path
+        );
+        std::process::exit(1);
+    });
+    if let Some(fm_err) = &doc.frontmatter_error {
+        eprintln!(
+            "error: intake rehearsal staged frontmatter error in '{}': {fm_err}",
+            loc.path
+        );
+        std::process::exit(1);
+    }
+    doc
+}
+
 fn run_overlay_gate(ctx: &RehearsalApplyContext<'_>) -> (usize, usize) {
     let mut overlay = OverlaySpec::default();
     for p in ctx.promotions {
@@ -253,14 +288,12 @@ fn run_overlay_gate(ctx: &RehearsalApplyContext<'_>) -> (usize, usize) {
                 .renamed_from
                 .insert(p.dst_loc.clone(), p.src_loc.clone());
         }
-        if let Ok(doc) = parse_document(p.new_content.as_bytes()) {
-            overlay.replaced.insert(p.dst_loc.clone(), doc);
-        }
+        let doc = parse_overlay_doc_or_exit(&p.dst_loc, &p.new_content);
+        overlay.replaced.insert(p.dst_loc.clone(), doc);
     }
     for (moc_loc, moc_text) in ctx.moc_updates {
-        if let Ok(doc) = parse_document(moc_text.as_bytes()) {
-            overlay.replaced.insert(moc_loc.clone(), doc);
-        }
+        let doc = parse_overlay_doc_or_exit(moc_loc, moc_text);
+        overlay.replaced.insert(moc_loc.clone(), doc);
     }
     let report = evaluate_overlay(ctx.snap, &overlay, Some(ctx.target_repo), 50);
     if report.schema_errors_after > 0 || report.newly_broken_links_total > 0 {
@@ -341,6 +374,8 @@ fn run_isolated_worktree_doctor(params: &WorktreeDoctorParams<'_>) {
         include_git_renames: false,
         ..DoctorOptions::default()
     };
+    let base_warned = run_workspace_doctor(ctx.store, ctx.snap, &doc_opts, Vec::new())
+        .map_or(0, |d| d.report.summary.warned);
     let doc_out =
         run_workspace_doctor(&r_store, &r_snap, &doc_opts, Vec::new()).unwrap_or_else(|err| {
             wt_guard.cleanup();
@@ -348,17 +383,30 @@ fn run_isolated_worktree_doctor(params: &WorktreeDoctorParams<'_>) {
             std::process::exit(1);
         });
     wt_guard.cleanup();
+    assert_rehearsal_healthy(params, &doc_out, base_warned, &r_snap);
+}
 
+fn assert_rehearsal_healthy(
+    params: &WorktreeDoctorParams<'_>,
+    doc_out: &tb_app::doctor::DoctorRunOutput,
+    base_warned: usize,
+    r_snap: &VaultSnapshot,
+) {
+    let ctx = params.ctx;
     let (base_broken, _, _) = tb_app::snapshot_link_health_counts(ctx.snap, Some(ctx.target_repo));
-    let (reh_broken, _, _) = tb_app::snapshot_link_health_counts(&r_snap, Some(ctx.target_repo));
-    if doc_out.report.summary.errored > 0
-        || params.overlay_schema_errs > 0
-        || params.overlay_broken > 0
-        || reh_broken > base_broken
-    {
+    let (reh_broken, _, _) = tb_app::snapshot_link_health_counts(r_snap, Some(ctx.target_repo));
+    let doctor_regressed =
+        doc_out.report.summary.errored > 0 || doc_out.report.summary.warned > base_warned;
+    let overlay_failed =
+        params.overlay_schema_errs > 0 || params.overlay_broken > 0 || reh_broken > base_broken;
+    if doctor_regressed || overlay_failed {
         eprintln!(
-            "error: rehearsal doctor gate failed (errored={}, broken_links={} -> {})",
-            doc_out.report.summary.errored, base_broken, reh_broken
+            "error: rehearsal doctor gate failed (errored={}, warned={} -> {}, broken_links={} -> {})",
+            doc_out.report.summary.errored,
+            base_warned,
+            doc_out.report.summary.warned,
+            base_broken,
+            reh_broken
         );
         std::process::exit(1);
     }

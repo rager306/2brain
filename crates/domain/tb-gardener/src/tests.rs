@@ -551,6 +551,7 @@ mod dlp_tests {
             tier2_regexes: Vec::new(),
             redact_regexes: Vec::new(),
             entropy: crate::EntropyPolicy::default(),
+            ..DlpPolicy::default()
         };
         let eng = DlpEngine::compile(&policy).expect("zero-regex policy compiles");
         assert!(matches!(
@@ -978,17 +979,16 @@ mod fsm_tests {
     fn passing_verdict() -> JudgeVerdict {
         JudgeVerdict {
             predicates: BTreeMap::from([("faithful".to_owned(), 0.9)]),
-            scores: BTreeMap::new(),
-            choices: BTreeMap::new(),
             local_valid: true,
+            ..JudgeVerdict::default()
         }
     }
 
     fn answers(value: f64) -> GardenerEvent {
-        GardenerEvent::DecisionAnswered {
-            answers: BTreeMap::from([("needs_improvement".to_owned(), value)]),
-            usage: Usage::default(),
-        }
+        GardenerEvent::decision_answered(
+            BTreeMap::from([("needs_improvement".to_owned(), value)]),
+            Usage::default(),
+        )
     }
 
     fn to_awaiting_decision(policy: &FsmPolicy) -> GardenerState {
@@ -1115,6 +1115,7 @@ mod fsm_tests {
             scores: BTreeMap::from([("clarity".to_owned(), 4.0), ("nan".to_owned(), f64::NAN)]),
             choices: BTreeMap::from([("verdict".to_owned(), "accept".to_owned())]),
             local_valid: true,
+            ..JudgeVerdict::default()
         };
         assert!(PredicateExpr::AllPredicatesGte(0.5).eval(&v));
         assert!(!PredicateExpr::AllPredicatesGte(0.6).eval(&v));
@@ -1268,21 +1269,18 @@ mod fsm_tests {
     fn malformed_decision_answers_are_errors_not_states() {
         let policy = FsmPolicy::default();
         let s = to_awaiting_decision(&policy);
-        let empty = GardenerEvent::DecisionAnswered {
-            answers: BTreeMap::new(),
-            usage: Usage::default(),
-        };
+        let empty = GardenerEvent::decision_answered(BTreeMap::new(), Usage::default());
         assert_eq!(
             GardenerFsm::step(s.clone(), empty, &policy),
             Err(FsmError::MissingAnswer("needs_improvement".to_owned()))
         );
-        let extra = GardenerEvent::DecisionAnswered {
-            answers: BTreeMap::from([
+        let extra = GardenerEvent::decision_answered(
+            BTreeMap::from([
                 ("needs_improvement".to_owned(), 3.0),
                 ("rogue".to_owned(), 1.0),
             ]),
-            usage: Usage::default(),
-        };
+            Usage::default(),
+        );
         assert_eq!(
             GardenerFsm::step(s.clone(), extra, &policy),
             Err(FsmError::UnexpectedAnswer("rogue".to_owned()))
@@ -1502,9 +1500,11 @@ mod fsm_tests {
         assert!(
             matches!(e.as_slice(), [GardenerEffect::RequestDecision { stage, .. }] if stage == "triage")
         );
-        let ask = |v: f64| GardenerEvent::DecisionAnswered {
-            answers: BTreeMap::from([("relevant".to_owned(), v)]),
-            usage: Usage::default(),
+        let ask = |v: f64| {
+            GardenerEvent::decision_answered(
+                BTreeMap::from([("relevant".to_owned(), v)]),
+                Usage::default(),
+            )
         };
         // gate passes (3/3 = 1.0) and routes straight into the generate stage, which has no questions
         let (s, e) = step(s, ask(3.0), &policy);
@@ -1534,10 +1534,10 @@ mod fsm_tests {
         let s = to_awaiting_decision(&policy);
         let (s, e) = step(
             s,
-            GardenerEvent::DecisionAnswered {
-                answers: BTreeMap::from([("needs_improvement".to_owned(), 4.0)]),
-                usage: tokens(150),
-            },
+            GardenerEvent::decision_answered(
+                BTreeMap::from([("needs_improvement".to_owned(), 4.0)]),
+                tokens(150),
+            ),
             &policy,
         );
         assert_eq!(
@@ -1566,9 +1566,11 @@ mod fsm_tests {
             );
             step(s, GardenerEvent::Begin, &policy).0
         };
-        let ask = |v: f64| GardenerEvent::DecisionAnswered {
-            answers: BTreeMap::from([("relevant".to_owned(), v)]),
-            usage: Usage::default(),
+        let ask = |v: f64| {
+            GardenerEvent::decision_answered(
+                BTreeMap::from([("relevant".to_owned(), v)]),
+                Usage::default(),
+            )
         };
         assert_eq!(step(start(), ask(0.0), &policy).0, GardenerState::Skipped);
         assert_eq!(

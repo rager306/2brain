@@ -9,18 +9,32 @@
 #![forbid(unsafe_code)]
 
 pub mod anthropic;
+pub mod base64;
+mod decision_wire;
 pub mod egress;
+pub mod gemini_decisions;
 pub mod http_client;
 pub mod openai;
+pub mod systemone;
 
 pub use anthropic::{AnthropicBackend, AnthropicClient, extract_json_object};
 pub use egress::{
-    CloudEndpoint, EgressTarget, LoopbackEndpoint, RedactedSecret, batch_item_cloud,
-    decision_request_cloud, decision_request_local, generation_request_cloud,
+    CloudEndpoint, EgressTarget, LoopbackEndpoint, RedactedSecret, attach_decision_media,
+    batch_item_cloud, decision_request_cloud, decision_request_local, generation_request_cloud,
     generation_request_local,
+};
+pub use gemini_decisions::{
+    GeminiDecisionsBackend, GeminiDecisionsClient, MAX_GEMINI_DECISION_QUESTIONS,
+    gemini_decision_body, parse_gemini_decision_response,
 };
 pub use http_client::{HttpClient, RetryPolicy};
 pub use openai::{GenerationApi, OpenAiBackend, OpenAiClient};
+pub use systemone::{
+    MAX_SYSTEMONE_IMAGES, MAX_SYSTEMONE_QUESTIONS, SystemOneBackend, SystemOneClient,
+    parse_systemone_response, systemone_body,
+};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_judges;

@@ -5,7 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use saphyr::{LoadableYamlNode, Scalar, Yaml};
 use tb_syntax::FrontmatterValue;
 
-use crate::fsm::{DecisionQuestion, PredicateExpr, StageRole, StageSpec, StageTransition, Target};
+use crate::fsm::{
+    DecisionQuestion, DecisionQuestionKind, PredicateExpr, StageRole, StageSpec, StageTransition,
+    Target,
+};
 use crate::policy::{
     DlpPolicy, FsmPolicy, GardenerPolicy, HygienePolicy, MAX_PREDICATE_DEPTH, POLICY_SCHEMA,
     PolicyError, ProviderRef, ProvidersPolicy, invalid,
@@ -282,6 +285,17 @@ impl<'a> Obj<'a> {
             .transpose()
     }
 
+    fn bool(&self, key: &str) -> Result<Option<bool>, PolicyError> {
+        match self.get(key) {
+            None => Ok(None),
+            Some(FrontmatterValue::Bool(b)) => Ok(Some(*b)),
+            Some(_) => Err(PolicyError::WrongType {
+                path: self.sub(key),
+                expected: "a boolean",
+            }),
+        }
+    }
+
     fn uint(&self, key: &str) -> Result<Option<u64>, PolicyError> {
         match self.get(key) {
             None => Ok(None),
@@ -336,6 +350,9 @@ fn parse_dlp(obj: &Obj<'_>) -> Result<DlpPolicy, PolicyError> {
         "tier2_regexes",
         "redact_regexes",
         "entropy",
+        "allow_multimodal_cloud_egress",
+        "max_media_bytes",
+        "allowed_media_mimes",
     ])?;
     let mut policy = DlpPolicy::default();
     policy.tier1_phrases = obj
@@ -356,6 +373,15 @@ fn parse_dlp(obj: &Obj<'_>) -> Result<DlpPolicy, PolicyError> {
     policy.redact_regexes = obj
         .strings("redact_regexes")?
         .unwrap_or(policy.redact_regexes);
+    if let Some(v) = obj.bool("allow_multimodal_cloud_egress")? {
+        policy.allow_multimodal_cloud_egress = v;
+    }
+    if let Some(v) = obj.uint("max_media_bytes")? {
+        policy.max_media_bytes = to_usize(v, &obj.sub("max_media_bytes"))?;
+    }
+    if let Some(mimes) = obj.strings("allowed_media_mimes")? {
+        policy.allowed_media_mimes = mimes;
+    }
     if let Some(entropy) = obj.obj("entropy")? {
         entropy.only(&["threshold", "min_len"])?;
         if let Some(v) = entropy.float("threshold")? {
@@ -366,6 +392,43 @@ fn parse_dlp(obj: &Obj<'_>) -> Result<DlpPolicy, PolicyError> {
         }
     }
     Ok(policy)
+}
+
+fn parse_fsm_thresholds(obj: &Obj<'_>, policy: &mut FsmPolicy) -> Result<(), PolicyError> {
+    if let Some(t) = obj.obj("thresholds")? {
+        t.only(&["decision_go_min", "decision_skip_max", "min_confidence"])?;
+        if let Some(v) = t.float("decision_go_min")? {
+            policy.thresholds.decision_go_min = v;
+        }
+        if let Some(v) = t.float("decision_skip_max")? {
+            policy.thresholds.decision_skip_max = v;
+        }
+        if let Some(v) = t.float("min_confidence")? {
+            policy.thresholds.min_confidence = Some(v);
+        }
+    }
+    Ok(())
+}
+
+fn parse_fsm_budget(obj: &Obj<'_>, policy: &mut FsmPolicy) -> Result<(), PolicyError> {
+    if let Some(b) = obj.obj("budget")? {
+        b.only(&[
+            "max_tokens_per_note",
+            "max_cost_usd",
+            "max_generation_attempts",
+        ])?;
+        if let Some(v) = b.uint("max_tokens_per_note")? {
+            policy.budget.max_tokens_per_note = v;
+        }
+        if let Some(v) = b.float("max_cost_usd")? {
+            policy.budget.max_cost_usd = v;
+        }
+        if let Some(v) = b.uint("max_generation_attempts")? {
+            policy.budget.max_generation_attempts = u32::try_from(v)
+                .map_err(|_| invalid(b.sub("max_generation_attempts"), "value too large"))?;
+        }
+    }
+    Ok(())
 }
 
 fn parse_fsm(obj: &Obj<'_>) -> Result<FsmPolicy, PolicyError> {
@@ -386,32 +449,8 @@ fn parse_fsm(obj: &Obj<'_>) -> Result<FsmPolicy, PolicyError> {
                 .insert(from.clone(), parse_transition(&t_obj)?);
         }
     }
-    if let Some(t) = obj.obj("thresholds")? {
-        t.only(&["decision_go_min", "decision_skip_max"])?;
-        if let Some(v) = t.float("decision_go_min")? {
-            policy.thresholds.decision_go_min = v;
-        }
-        if let Some(v) = t.float("decision_skip_max")? {
-            policy.thresholds.decision_skip_max = v;
-        }
-    }
-    if let Some(b) = obj.obj("budget")? {
-        b.only(&[
-            "max_tokens_per_note",
-            "max_cost_usd",
-            "max_generation_attempts",
-        ])?;
-        if let Some(v) = b.uint("max_tokens_per_note")? {
-            policy.budget.max_tokens_per_note = v;
-        }
-        if let Some(v) = b.float("max_cost_usd")? {
-            policy.budget.max_cost_usd = v;
-        }
-        if let Some(v) = b.uint("max_generation_attempts")? {
-            policy.budget.max_generation_attempts = u32::try_from(v)
-                .map_err(|_| invalid(b.sub("max_generation_attempts"), "value too large"))?;
-        }
-    }
+    parse_fsm_thresholds(obj, &mut policy)?;
+    parse_fsm_budget(obj, &mut policy)?;
     Ok(policy)
 }
 
@@ -439,7 +478,10 @@ fn parse_stage(id: &str, obj: &Obj<'_>) -> Result<StageSpec, PolicyError> {
         Some("gate") => StageRole::Gate,
         Some(_) => return Err(invalid(obj.sub("role"), "expected `generate` or `gate`")),
     };
-    let prompt_template = obj.required_string("prompt_template")?;
+    let prompt_template = match role {
+        StageRole::Gate => obj.string("prompt_template")?.unwrap_or_default(),
+        StageRole::Generate => obj.required_string("prompt_template")?,
+    };
     let questions = parse_stage_questions(obj)?;
     let gate_expr = match (obj.get("gate"), role) {
         (Some(value), _) => parse_predicate(value, &obj.sub("gate"), 0)?,
@@ -467,15 +509,54 @@ fn parse_stage_questions(obj: &Obj<'_>) -> Result<Vec<DecisionQuestion>, PolicyE
             for (index, item) in items.iter().enumerate() {
                 let q =
                     Obj::from_value(item, format!("{}[{index}]", obj.sub("decision_questions")))?;
-                q.only(&["key", "prompt", "levels"])?;
-                let levels = q.uint("levels")?.ok_or_else(|| PolicyError::MissingField {
-                    path: q.sub("levels"),
-                })?;
+                q.only(&[
+                    "key",
+                    "prompt",
+                    "levels",
+                    "kind",
+                    "options",
+                    "invert",
+                    "min_confidence",
+                ])?;
+                let kind_str = q.string("kind")?.unwrap_or_else(|| "score".to_owned());
+                let (kind, default_levels) = match kind_str.to_ascii_lowercase().as_str() {
+                    "score" => (DecisionQuestionKind::Score, None),
+                    "predicate" | "noul" => (DecisionQuestionKind::Predicate, Some(2)),
+                    "choice" => {
+                        let options =
+                            q.strings("options")?
+                                .ok_or_else(|| PolicyError::MissingField {
+                                    path: q.sub("options"),
+                                })?;
+                        (DecisionQuestionKind::Choice { options }, Some(2))
+                    }
+                    other => {
+                        return Err(invalid(
+                            q.sub("kind"),
+                            format!(
+                                "expected `score`, `predicate`/`noul`, or `choice`, found `{other}`"
+                            ),
+                        ));
+                    }
+                };
+                let levels = match (q.uint("levels")?, default_levels) {
+                    (Some(v), _) => {
+                        u32::try_from(v).map_err(|_| invalid(q.sub("levels"), "value too large"))?
+                    }
+                    (None, Some(d)) => d,
+                    (None, None) => {
+                        return Err(PolicyError::MissingField {
+                            path: q.sub("levels"),
+                        });
+                    }
+                };
                 questions.push(DecisionQuestion {
                     key: q.required_string("key")?,
                     prompt: q.required_string("prompt")?,
-                    levels: u32::try_from(levels)
-                        .map_err(|_| invalid(q.sub("levels"), "value too large"))?,
+                    levels,
+                    kind,
+                    invert: q.bool("invert")?.unwrap_or(false),
+                    min_confidence: q.float("min_confidence")?,
                 });
             }
             Ok(questions)
@@ -510,7 +591,9 @@ fn parse_predicate(
     let opath = obj.sub(operator);
     match operator.as_str() {
         "all_predicates_gte" => Ok(PredicateExpr::AllPredicatesGte(number(operand, &opath)?)),
-        "predicate_gte" | "score_gte" => parse_threshold_predicate(operator, operand, opath),
+        "predicate_gte" | "score_gte" | "confidence_gte" | "predicate_lte" | "score_lte" => {
+            parse_bound_predicate(operator, operand, opath)
+        }
         "choice_in" => parse_choice_predicate(operand, opath),
         "local_valid" => match operand {
             FrontmatterValue::Bool(true) => Ok(PredicateExpr::LocalValid),
@@ -524,21 +607,28 @@ fn parse_predicate(
     }
 }
 
-fn parse_threshold_predicate(
+fn parse_bound_predicate(
     operator: &str,
     operand: &FrontmatterValue,
     opath: String,
 ) -> Result<PredicateExpr, PolicyError> {
-    let o = Obj::from_value(operand, opath)?;
-    o.only(&["key", "min"])?;
-    let key = o.required_string("key")?;
-    let min = o
-        .float("min")?
-        .ok_or_else(|| PolicyError::MissingField { path: o.sub("min") })?;
-    Ok(if operator == "predicate_gte" {
-        PredicateExpr::PredicateGte { key, min }
+    let field = if operator.ends_with("_lte") {
+        "max"
     } else {
-        PredicateExpr::ScoreGte { key, min }
+        "min"
+    };
+    let o = Obj::from_value(operand, opath)?;
+    o.only(&["key", field])?;
+    let key = o.required_string("key")?;
+    let bound = o
+        .float(field)?
+        .ok_or_else(|| PolicyError::MissingField { path: o.sub(field) })?;
+    Ok(match operator {
+        "predicate_gte" => PredicateExpr::PredicateGte { key, min: bound },
+        "confidence_gte" => PredicateExpr::ConfidenceGte { key, min: bound },
+        "predicate_lte" => PredicateExpr::PredicateLte { key, max: bound },
+        "score_lte" => PredicateExpr::ScoreLte { key, max: bound },
+        _ => PredicateExpr::ScoreGte { key, min: bound },
     })
 }
 
@@ -668,20 +758,33 @@ fn parse_cognitive_thresholds(c: &Obj<'_>, policy: &mut HygienePolicy) -> Result
 }
 
 fn parse_provider(obj: &Obj<'_>) -> Result<ProviderRef, PolicyError> {
-    obj.only(&["kind", "endpoint_ref", "model", "api_key_env"])?;
+    obj.only(&[
+        "kind",
+        "endpoint_ref",
+        "model",
+        "api_key_env",
+        "input_price_per_mtok",
+        "output_price_per_mtok",
+    ])?;
     Ok(ProviderRef {
         kind: obj.required_string("kind")?,
         endpoint_ref: obj.required_string("endpoint_ref")?,
         model: obj.required_string("model")?,
         api_key_env: obj.string("api_key_env")?,
+        input_price_per_mtok: obj.float("input_price_per_mtok")?,
+        output_price_per_mtok: obj.float("output_price_per_mtok")?,
     })
 }
 
 fn parse_providers(obj: &Obj<'_>) -> Result<ProvidersPolicy, PolicyError> {
-    obj.only(&["local", "cloud", "judge"])?;
+    obj.only(&["local", "cloud", "judge", "judge_secondary"])?;
     Ok(ProvidersPolicy {
         local: obj.obj("local")?.map(|o| parse_provider(&o)).transpose()?,
         cloud: obj.obj("cloud")?.map(|o| parse_provider(&o)).transpose()?,
         judge: obj.obj("judge")?.map(|o| parse_provider(&o)).transpose()?,
+        judge_secondary: obj
+            .obj("judge_secondary")?
+            .map(|o| parse_provider(&o))
+            .transpose()?,
     })
 }

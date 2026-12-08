@@ -140,7 +140,14 @@ pub(crate) fn run_enrich_llm(args: EnrichLlmArgs) {
         },
     );
 
-    let (jobs, skipped_dlp) = build_redacted_llm_jobs(&args, &cfg, &snap, &plan);
+    let review_decisions =
+        tb_app::WorkspaceStore::load_review_decisions(&store).unwrap_or_else(|e| {
+            eprintln!("error loading review decisions: {e}");
+            std::process::exit(1);
+        });
+    let suppressed = build_enrich_suppressed_map(&review_decisions);
+    let (jobs, skipped_dlp, skipped_r12) =
+        build_redacted_llm_jobs((&args, &cfg), &snap, &plan, &suppressed);
     let mut workers = run_llm_workers(&args, &cfg, jobs);
     for rec in workers.records.drain(..) {
         cache.insert(rec);
@@ -149,30 +156,48 @@ pub(crate) fn run_enrich_llm(args: EnrichLlmArgs) {
         eprintln!("error: {err}");
         std::process::exit(1);
     }
+    finish_enrich_llm(
+        (&args, &cfg, &store, &snap),
+        (&plan, &cache),
+        (skipped_dlp, skipped_r12),
+        &mut workers,
+    );
+}
 
+fn finish_enrich_llm(
+    (args, cfg, store, snap): (
+        &EnrichLlmArgs,
+        &ResolvedLlmConfig,
+        &tb_fs_git::FsWorkspaceStore,
+        &VaultSnapshot,
+    ),
+    (plan, cache): (&tb_app::enrich::EnrichmentPlanReport, &EnrichmentCache),
+    (skipped_dlp, skipped_r12): (usize, usize),
+    workers: &mut WorkersResult,
+) {
     let opts = EnrichmentOptions {
         repo_filter: args.repo.as_deref(),
         exclude_prefixes: &cfg.exclude_prefixes,
         keywords_only: args.keywords_only,
     };
-    let evaluation_opt = evaluate_optional_suite(&args, &cfg, &snap, &cache, opts);
+    let evaluation_opt = evaluate_optional_suite(args, cfg, snap, cache, opts);
     let apply_out = maybe_apply_enrichments(
-        &args,
-        &store,
-        &snap,
-        &cache,
+        args,
+        store,
+        snap,
+        cache,
         opts,
         evaluation_opt.as_ref(),
         &mut workers.outcome.errors,
     );
 
     emit_enrich_llm_report(&ReportContext {
-        args: &args,
+        args,
         provider_norm: &cfg.provider_norm,
         total_notes: plan.total_notes,
         cached_hits: plan.cached_hits,
         pending_misses: plan.pending_misses,
-        skipped_excluded: plan.skipped_excluded,
+        skipped_excluded: plan.skipped_excluded + skipped_r12,
         skipped_dlp,
         cache_len: cache.len(),
         workers: &workers.outcome,
@@ -313,18 +338,72 @@ fn reject_readonly_apply_target(args: &EnrichLlmArgs, snap: &VaultSnapshot) {
     }
 }
 
+fn build_enrich_suppressed_map(
+    decisions: &[tb_app::ReviewDecision],
+) -> std::collections::BTreeMap<String, Option<String>> {
+    let mut map = std::collections::BTreeMap::new();
+    for d in decisions {
+        if !(d.target_kind.eq_ignore_ascii_case("note")
+            || d.target_kind.eq_ignore_ascii_case("enrich"))
+        {
+            continue;
+        }
+        let suppress = d.decision.eq_ignore_ascii_case("dismiss")
+            || d.decision.eq_ignore_ascii_case("defer")
+            || d.decision.eq_ignore_ascii_case("keep_separate");
+        if suppress {
+            map.insert(
+                d.id.clone(),
+                d.evidence_fingerprint
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase()),
+            );
+        } else {
+            map.remove(&d.id);
+        }
+    }
+    map
+}
+
+fn fingerprint_matches_hash(note_hash: &str, opt_fp: Option<&str>) -> bool {
+    let Some(fp) = opt_fp else {
+        return true;
+    };
+    let valid_hex = matches!(fp.len(), 16 | 64) && fp.bytes().all(|b| b.is_ascii_hexdigit());
+    valid_hex
+        && note_hash
+            .get(..fp.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(fp))
+}
+
+fn is_enrich_suppressed(
+    suppressed: &std::collections::BTreeMap<String, Option<String>>,
+    repo: &str,
+    path: &str,
+    note_hash: &str,
+) -> bool {
+    let qualified = format!("{repo}::{path}");
+    for key in [qualified.as_str(), path] {
+        if let Some(opt_fp) = suppressed.get(key) {
+            return fingerprint_matches_hash(note_hash, opt_fp.as_deref());
+        }
+    }
+    false
+}
+
 fn build_redacted_llm_jobs(
-    args: &EnrichLlmArgs,
-    cfg: &ResolvedLlmConfig,
+    (args, cfg): (&EnrichLlmArgs, &ResolvedLlmConfig),
     snap: &VaultSnapshot,
     plan: &tb_app::enrich::EnrichmentPlanReport,
-) -> (Vec<PendingJob>, usize) {
+    suppressed: &std::collections::BTreeMap<String, Option<String>>,
+) -> (Vec<PendingJob>, usize, usize) {
     let sys_prompt = if args.keywords_only {
         "Extract concise search keywords for the knowledge-graph note. Respond with a single JSON object: {\"keywords\": [\"...\"], \"search_questions\": []}."
     } else {
         "Extract concise search keywords and natural search questions for the knowledge-graph note. Respond with a single JSON object: {\"keywords\": [\"...\"], \"search_questions\": [\"...\"]}."
     };
     let mut skipped_dlp = 0usize;
+    let mut skipped_r12 = 0usize;
     let mut jobs = Vec::new();
     for item in plan
         .items
@@ -333,6 +412,10 @@ fn build_redacted_llm_jobs(
     {
         if args.limit.is_some_and(|lim| jobs.len() >= lim) {
             break;
+        }
+        if is_enrich_suppressed(suppressed, &item.repo, &item.path, &item.note_hash) {
+            skipped_r12 += 1;
+            continue;
         }
         let Ok(loc) = tb_contracts::Locator::new(&item.repo, &item.path) else {
             continue;
@@ -345,7 +428,7 @@ fn build_redacted_llm_jobs(
             None => skipped_dlp += 1,
         }
     }
-    (jobs, skipped_dlp)
+    (jobs, skipped_dlp, skipped_r12)
 }
 
 fn build_single_job(

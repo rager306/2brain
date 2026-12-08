@@ -159,6 +159,7 @@ fn decision_req() -> DecisionRequest {
     DecisionRequest {
         model: "gpt-6-luna".into(),
         input: "I was charged twice.".into(),
+        media: Vec::new(),
         payload: PayloadClass::CloudEligible,
         questions: vec![
             DecisionQuestion::Predicate {

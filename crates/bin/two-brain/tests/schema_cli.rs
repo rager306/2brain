@@ -195,11 +195,11 @@ fn schema_lists_all_commands_and_matches_live_json_outputs() {
     #[cfg(feature = "gardener")]
     assert_eq!(
         cmds.len(),
-        41,
-        "expected 41 CLI schemas under --features gardener"
+        44,
+        "expected 44 CLI schemas under --features gardener"
     );
     let doc_schema_count = if cfg!(feature = "gardener") {
-        cmds.len() - 4
+        cmds.len() - 7
     } else {
         cmds.len()
     };

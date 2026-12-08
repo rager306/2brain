@@ -13,7 +13,9 @@
 pub mod cognitive;
 pub mod dlp;
 pub mod fsm;
+mod fsm_eval;
 pub mod policy;
+mod policy_validate;
 mod policy_yaml;
 pub mod sanitize;
 
@@ -27,19 +29,22 @@ pub use dlp::{
     LocalPayload,
 };
 pub use fsm::{
-    CHECKPOINT_SCHEMA, DecisionQuestion, FinishKind, FsmError, GardenerCheckpoint, GardenerEffect,
-    GardenerEvent, GardenerFsm, GardenerState, JudgeVerdict, PredicateExpr, Progress, StageRole,
-    StageSpec, StageTransition, Target, Usage, normalize_expected_score, render_meta_prompt,
+    CHECKPOINT_SCHEMA, DecisionQuestion, DecisionQuestionKind, ExecutionMode, FinishKind, FsmError,
+    GardenerCheckpoint, GardenerEffect, GardenerEvent, GardenerFsm, GardenerState, JudgeVerdict,
+    PredicateExpr, Progress, RunManifest, StageRole, StageSpec, StageTransition, Target, Usage,
+    normalize_expected_score, render_meta_prompt,
 };
 pub use policy::{
-    CognitiveStateThresholds, DlpPolicy, EntropyPolicy, FsmBudget, FsmPolicy, FsmThresholds,
-    GardenerPolicy, HygienePolicy, POLICY_SCHEMA, PolicyError, ProviderRef, ProvidersPolicy,
-    parse_policy_yaml,
+    CognitiveStateThresholds, DEFAULT_MAX_MEDIA_BYTES, DlpPolicy, EntropyPolicy, FsmBudget,
+    FsmPolicy, FsmThresholds, GardenerPolicy, HARD_MAX_MEDIA_BYTES, HygienePolicy, POLICY_SCHEMA,
+    PolicyError, ProviderRef, ProvidersPolicy, default_allowed_media_mimes, parse_policy_yaml,
 };
 pub use sanitize::{
-    SanitizeError, append_moc_entries_dedup, preserve_related_bullets, remap_superseded_mocs,
-    sanitize_frontmatter,
+    SanitizeError, append_moc_entries_dedup, check_note_substance, preserve_related_bullets,
+    remap_superseded_mocs, sanitize_frontmatter,
 };
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_wave43_5;

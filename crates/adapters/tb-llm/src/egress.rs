@@ -14,7 +14,7 @@ use http::uri::Scheme;
 use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
 use tb_app::llm_port::{
     BatchItem, DecisionQuestion as PortDecisionQuestion, DecisionRequest, EgressClass,
-    GenerationRequest, LlmError, PayloadClass,
+    GenerationRequest, LlmError, MediaBlock, PayloadClass,
 };
 use tb_gardener::dlp::{CloudPayload, LocalPayload};
 
@@ -243,8 +243,17 @@ pub fn decision_request_cloud(
         model: model.into(),
         input: input.into(),
         questions,
+        media: Vec::new(),
         payload: PayloadClass::CloudEligible,
     }
+}
+
+/// Attach pre-validated multimodal blocks to an existing [`DecisionRequest`] created from
+/// [`decision_request_cloud`] or [`decision_request_local`].
+#[must_use]
+pub fn attach_decision_media(mut req: DecisionRequest, media: Vec<MediaBlock>) -> DecisionRequest {
+    req.media = media;
+    req
 }
 
 /// Build a local-only decision request directly from a DLP [`LocalPayload`].
@@ -259,6 +268,7 @@ pub fn decision_request_local(
         model: model.into(),
         input: input.into(),
         questions,
+        media: Vec::new(),
         payload: PayloadClass::LocalOnly,
     }
 }

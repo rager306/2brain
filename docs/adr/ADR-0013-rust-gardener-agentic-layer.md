@@ -70,3 +70,21 @@ Inspection of `Cargo.lock`, `deny.toml`, and the host Cargo cache establishes th
 
 - **Shipped modules:** [`crates/domain/tb-gardener`](../../crates/domain/tb-gardener/src/lib.rs) (`#![forbid(unsafe_code)]`, 0 I/O), [`crates/app/tb-app/src/llm_port.rs`](../../crates/app/tb-app/src/llm_port.rs), [`crates/adapters/tb-llm`](../../crates/adapters/tb-llm/src/lib.rs) (`hyper-rustls` + `ring` + `webpki-roots`, zero OpenSSL), and `--features gardener` handlers in [`crates/bin/two-brain/src/garden/mod.rs`](../../crates/bin/two-brain/src/garden/mod.rs) (`dlp_hygiene.rs`, `providers.rs`, `rehearsal.rs`, `moc.rs`, `intake.rs`) and [`crates/bin/two-brain/src/enrich_llm.rs`](../../crates/bin/two-brain/src/enrich_llm.rs).
 - **Live `/root/vault` rehearsal & enrichment:** `garden dlp` classified `1,610` notes (`237` `HardBlocked`, `64` `LocalOnly`, `1,309` `CloudEligible`); `garden hygiene` reported `Grade A` (`92.78`, `diversified`, `Q=0.499`); `garden intake --dry-run --limit 5` promoted `3`, held `1` (`no_local_provider`), and hard-blocked `1`; `enrich llm` (`gpt-4.1-mini`) generated `60` entries (`55,117` tokens) and applied commit `2ede171` (rollback tag `pre-wave43-enrich-2026-12-08`) after detached worktree `doctor --strict` rehearsal (`passed=12, warned=1, errored=0`, matching baseline).
+
+### Wave 43.5 Addendum — Multi-Judge Multimodal Wiring, 3 FSM Modes & Live 50-Note Calibration
+
+- **Implemented extensions:**
+  - Explicit `--mode pure-fsm | fsm-judge | fsm-judge-llm` execution in `tb_gardener::fsm` (`StageRole::{Generate, Gate}`, `min_confidence` floor, `RunManifest` ledger, `$0` `check_note_substance` + MinHash pre-filters, and `$0` Stage C `audit_response_bias` coverage gate).
+  - Pure-Rust RFC 4648 base64 (`tb_llm::base64`), `SystemOneClient` (`POST /v1/systemone` for SubQ Snap `1.3`, Liquid `d1`, OpenRouter, and local loopback engines; object-shaped `{"mediaType", "base64"}` images, rejecting non-image/HTTPS attachments fail-closed), and `GeminiDecisionsClient` (`POST /v1beta/decisions` with `x-goog-api-key`, multimodal `text`/`image`/`document`/`audio`/`video`, and `modality_usage` breakdown).
+  - Fail-closed multimodal DLP (`DlpPolicy::admit_media`, default `allow_multimodal_cloud_egress: false`), non-destructive `checkpoint.jsonl` / `hold.jsonl` merging with `2brain garden resume` & `garden review`, cross-family gray-zone `Agreement Gate` (`judge_secondary`), `R12` 16-hex negative-memory matching, and `2brain garden bench-judges`.
+- **Live 50-Note Multi-Judge Benchmark (`/root/2brain/tools/judgement/labelled.json`, `threshold=0.70`, `concurrency=4`, `2026-12-08`, `0` errors across all 4 judges):**
+
+| Judge (`spec`) | Input Tok | Cost (USD) | p50 / p95 Latency | Duplicate F1 / κ / ECE | Stale Acc / κ / ECE | Type Acc / κ |
+| --- | ---: | ---: | ---: | --- | --- | --- |
+| `gemini:gemini-decision-1` | 47,261 | \$0.00473 | 180.1 ms / 216.0 ms | **1.000 / 1.000** / 0.048 | 0.818 / 0.000 / **0.101** | **0.980 / 0.977** |
+| `subq:subq-snap-1.3` | 44,296 | \$0.00177 | 198.1 ms / 224.3 ms | 0.933 / 0.921 / **0.035** | 0.805 / **0.388** / 0.217 | 0.920 / 0.907 |
+| `liquid:d1` | 44,202 | **\$0.00088** | 315.2 ms / 20,262.5 ms | 0.800 / 0.788 / 0.112 | 0.788 / 0.101 / 0.131 | **0.980 / 0.977** |
+| `openai:gpt-6-luna` | 57,486 | \$0.00575 | 378.0 ms / 1,682.1 ms | 0.545 / 0.501 / 0.102 | 0.372 / -0.016 / 0.565 | 0.940 / 0.930 |
+
+- **Cross-family `Agreement Gate` (`subq` primary + `gemini` secondary):** resolved 1/1 gray-zone `duplicate` case cleanly, achieving **100.0% accuracy (49/49 decided)**.
+- **Multimodal DLP & Live Smoke Probe (`sample.png` & `sample.pdf`):** default execution without `--allow-multimodal-cloud-egress` exited `2` (`multimodal_cloud_egress_disabled_by_policy`); with opt-in, `gemini:gemini-decision-1` returned `status: ok` on both PNG (`1,188` tok, `242.8 ms`, `modality_usage: text=99, image=1089`) and PDF (`670` tok, `330.0 ms`, `modality_usage: text=141, image=529`), while `subq:subq-snap-1.3` returned `status: ok` on PNG (`159` tok, `204.8 ms`) and refused PDF fail-closed before HTTP (`0.07 ms`).

@@ -10,13 +10,17 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::dlp::DlpRoute;
+use crate::fsm_eval::{
+    DecisionAnswerMaps, Outcome, classify_dlp_route, enter_stage, follow, hold, on_decision,
+    over_budget, request_generation, spend,
+};
 use crate::policy::FsmPolicy;
 
 /// Checkpoint schema identifier.
 pub const CHECKPOINT_SCHEMA: &str = "2brain.gardener-checkpoint/v1";
 
 /// Tolerance applied when range-checking `/v1/decisions` expected values.
-const SCORE_EPSILON: f64 = 1e-9;
+pub(crate) const SCORE_EPSILON: f64 = 1e-9;
 
 /// Errors raised by the pure FSM helpers.
 #[derive(Debug, Clone, PartialEq, Error)]
@@ -69,6 +73,31 @@ pub enum FsmError {
     Checkpoint(String),
 }
 
+/// Execution mode controlling pure-FSM, judge-only, and full judge+LLM cascades.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExecutionMode {
+    /// Zero network calls: DLP, substance/MinHash guards, deterministic sanitizers, and rehearsal.
+    PureFsm,
+    /// Calibrated decision judge routing + deterministic sanitizers + rehearsal (no generative LLM).
+    FsmJudge,
+    /// Full cascade: Stage A calibrated judge -> Stage B generative LLM -> Stage C judge + rehearsal.
+    #[default]
+    FsmJudgeLlm,
+}
+
+impl ExecutionMode {
+    /// Stable kebab-case label.
+    #[must_use]
+    pub const fn as_label(self) -> &'static str {
+        match self {
+            Self::PureFsm => "pure-fsm",
+            Self::FsmJudge => "fsm-judge",
+            Self::FsmJudgeLlm => "fsm-judge-llm",
+        }
+    }
+}
+
 /// How a stage participates in the pipeline.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -79,15 +108,45 @@ pub enum StageRole {
     Generate,
 }
 
-/// One calibrated `/v1/decisions` question.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+fn default_score_levels() -> u32 {
+    5
+}
+
+/// Wire question shape for calibrated Stage A decision calls.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DecisionQuestionKind {
+    /// Ordinal `0..=levels-1` expected score.
+    #[default]
+    Score,
+    /// Binary `noul` probability in `0..=1`.
+    Predicate,
+    /// Categorical mutually-exclusive options (use `"none"` to indicate no action).
+    Choice {
+        /// Allowed categorical option values.
+        options: Vec<String>,
+    },
+}
+
+/// One calibrated `/v1/decisions` or `/v1/systemone` question.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DecisionQuestion {
     /// Stable answer key.
     pub key: String,
     /// Question text sent to the decision provider.
     pub prompt: String,
     /// Number of ordinal levels `N`; raw expected values live in `0..=N-1`.
+    #[serde(default = "default_score_levels")]
     pub levels: u32,
+    /// Decision question kind (`score`, `predicate`/`noul`, or `choice`).
+    #[serde(default)]
+    pub kind: DecisionQuestionKind,
+    /// Invert binary predicate probability (`p -> 1 - p`) when question polarity is opposite to action.
+    #[serde(default)]
+    pub invert: bool,
+    /// Optional 2nd-axis confidence floor overriding stage/policy default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_confidence: Option<f64>,
 }
 
 /// Declarative predicate over a [`JudgeVerdict`]. Missing keys and NaN values fail closed.
@@ -102,11 +161,32 @@ pub enum PredicateExpr {
         /// Inclusive lower bound.
         min: f64,
     },
+    /// The named predicate is `<= max` (supports inverted-polarity checks cleanly).
+    PredicateLte {
+        /// Predicate key.
+        key: String,
+        /// Inclusive upper bound.
+        max: f64,
+    },
     /// The named score is `>= min`.
     ScoreGte {
         /// Score key.
         key: String,
         /// Inclusive lower bound.
+        min: f64,
+    },
+    /// The named score is `<= max`.
+    ScoreLte {
+        /// Score key.
+        key: String,
+        /// Inclusive upper bound.
+        max: f64,
+    },
+    /// The named 2nd-axis confidence is `>= min`.
+    ConfidenceGte {
+        /// Answer key whose confidence is checked.
+        key: String,
+        /// Inclusive lower bound in `0..=1`.
         min: f64,
     },
     /// The named choice is one of `allowed`.
@@ -122,30 +202,6 @@ pub enum PredicateExpr {
     And(Vec<PredicateExpr>),
     /// Any sub-expression holds (empty `Or` is false).
     Or(Vec<PredicateExpr>),
-}
-
-impl PredicateExpr {
-    /// Evaluate against a verdict.
-    #[must_use]
-    pub fn eval(&self, verdict: &JudgeVerdict) -> bool {
-        match self {
-            Self::AllPredicatesGte(min) => {
-                !verdict.predicates.is_empty()
-                    && verdict.predicates.values().all(|value| *value >= *min)
-            }
-            Self::PredicateGte { key, min } => {
-                verdict.predicates.get(key).is_some_and(|v| *v >= *min)
-            }
-            Self::ScoreGte { key, min } => verdict.scores.get(key).is_some_and(|v| *v >= *min),
-            Self::ChoiceIn { key, allowed } => verdict
-                .choices
-                .get(key)
-                .is_some_and(|choice| allowed.iter().any(|a| a == choice)),
-            Self::LocalValid => verdict.local_valid,
-            Self::And(items) => !items.is_empty() && items.iter().all(|e| e.eval(verdict)),
-            Self::Or(items) => items.iter().any(|e| e.eval(verdict)),
-        }
-    }
 }
 
 /// Declarative stage definition.
@@ -217,6 +273,12 @@ pub struct JudgeVerdict {
     pub choices: BTreeMap<String, String>,
     /// Result of the deterministic local validator.
     pub local_valid: bool,
+    /// 2nd-axis confidence scores keyed by question name (`0..=1`).
+    #[serde(default)]
+    pub confidences: BTreeMap<String, f64>,
+    /// Full calibrated option/level probability maps keyed by question name.
+    #[serde(default)]
+    pub probabilities: BTreeMap<String, BTreeMap<String, f64>>,
 }
 
 /// Per-run progress carried by non-terminal states.
@@ -312,10 +374,14 @@ pub enum GardenerEvent {
     DlpClassified(DlpRoute),
     /// Start the entry stage.
     Begin,
-    /// Raw 0-based expected values keyed by question key.
+    /// Raw answers keyed by question key.
     DecisionAnswered {
-        /// Answers from `/v1/decisions`.
+        /// Score expected values (`0..=N-1`) or predicate probabilities (`0..=1`).
         answers: BTreeMap<String, f64>,
+        /// Optional 2nd-axis confidences (`0..=1`) keyed by question key.
+        confidences: BTreeMap<String, f64>,
+        /// Optional categorical selections keyed by question key.
+        choices: BTreeMap<String, String>,
         /// Usage of the decision call.
         usage: Usage,
     },
@@ -339,6 +405,17 @@ pub enum GardenerEvent {
 }
 
 impl GardenerEvent {
+    /// Convenience constructor for score/predicate answers without separate confidence/choice maps.
+    #[must_use]
+    pub fn decision_answered(answers: BTreeMap<String, f64>, usage: Usage) -> Self {
+        Self::DecisionAnswered {
+            answers,
+            confidences: BTreeMap::new(),
+            choices: BTreeMap::new(),
+            usage,
+        }
+    }
+
     const fn label(&self) -> &'static str {
         match self {
             Self::DlpClassified(_) => "dlp_classified",
@@ -491,6 +568,38 @@ pub fn normalize_expected_score(raw_0_based: f64, num_levels: u32) -> Result<f64
     Ok(raw_0_based.clamp(0.0, f64::from(max)) + 1.0)
 }
 
+/// Audit manifest metadata stored alongside a [`GardenerCheckpoint`] (HarnessMM CCS ledger).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunManifest {
+    /// FSM execution mode (`pure-fsm`, `fsm-judge`, `fsm-judge-llm`).
+    pub mode: ExecutionMode,
+    /// Primary judge or generator model identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    /// Secondary cross-family judge invoked for gray-zone `Agreement Gate`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_model_id: Option<String>,
+    /// Rubric / policy identifier or entry stage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rubric_id: Option<String>,
+    /// Threshold applied when routing decision scores/predicates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<f64>,
+    /// Calibrated agreement / comparison outcome (`agree`, `disagree`, `gray_zone`, `deterministic`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison: Option<String>,
+    /// Minimum observed 2nd-axis decision/judge confidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f64>,
+    /// `true` when any deterministic rehearsal/validator callback was bypassed (always `false` in guarded flows).
+    #[serde(default)]
+    pub bypassed_callback: bool,
+    /// Estimated total USD spend recorded for this note.
+    #[serde(default)]
+    pub cost_usd: f64,
+}
+
 /// Persisted machine snapshot (`2brain.gardener-checkpoint/v1`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -503,6 +612,9 @@ pub struct GardenerCheckpoint {
     pub note_hash: String,
     /// Machine state.
     pub state: GardenerState,
+    /// Optional provenance & calibration manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<RunManifest>,
 }
 
 impl GardenerCheckpoint {
@@ -518,7 +630,15 @@ impl GardenerCheckpoint {
             path: path.into(),
             note_hash: note_hash.into(),
             state,
+            manifest: None,
         }
+    }
+
+    /// Attach a [`RunManifest`] to this checkpoint.
+    #[must_use]
+    pub fn with_manifest(mut self, manifest: RunManifest) -> Self {
+        self.manifest = Some(manifest);
+        self
     }
 
     /// Serialize to compact JSON.
@@ -550,7 +670,7 @@ impl GardenerCheckpoint {
 #[derive(Copy, Clone, Debug, Default)]
 pub struct GardenerFsm;
 
-type StepResult = Result<(GardenerState, Vec<GardenerEffect>), FsmError>;
+pub(crate) type StepResult = Result<(GardenerState, Vec<GardenerEffect>), FsmError>;
 
 impl GardenerFsm {
     /// Advance one event.
@@ -568,15 +688,9 @@ impl GardenerFsm {
         let state_label = state.label();
         let event_label = event.label();
         match (state, event) {
-            (GardenerState::Queued, GardenerEvent::DlpClassified(route)) => match route {
-                DlpRoute::HardBlocked => Ok((
-                    GardenerState::HardBlocked,
-                    vec![GardenerEffect::Finished(FinishKind::HardBlocked)],
-                )),
-                DlpRoute::LocalOnly | DlpRoute::CloudEligible => {
-                    Ok((GardenerState::DlpClassified { route }, Vec::new()))
-                }
-            },
+            (GardenerState::Queued, GardenerEvent::DlpClassified(route)) => {
+                classify_dlp_route(route)
+            }
             (GardenerState::DlpClassified { route }, GardenerEvent::Begin) => {
                 let progress = Progress {
                     route,
@@ -586,58 +700,32 @@ impl GardenerFsm {
                 enter_stage(policy, &policy.entry_stage, progress)
             }
             (
-                GardenerState::AwaitingDecision {
-                    stage,
-                    mut progress,
+                GardenerState::AwaitingDecision { stage, progress },
+                GardenerEvent::DecisionAnswered {
+                    answers,
+                    confidences,
+                    choices,
+                    usage,
                 },
-                GardenerEvent::DecisionAnswered { answers, usage },
-            ) => {
-                spend(&mut progress, usage);
-                if let Some(reasons) = over_budget(&progress, policy) {
-                    return Ok(hold(reasons));
-                }
-                on_decision(policy, &stage, progress, &answers)
-            }
+            ) => step_decision(
+                policy,
+                &stage,
+                progress,
+                DecisionPayload {
+                    answers,
+                    confidences,
+                    choices,
+                    usage,
+                },
+            ),
             (
-                GardenerState::AwaitingGeneration {
-                    stage,
-                    mut progress,
-                },
+                GardenerState::AwaitingGeneration { stage, progress },
                 GardenerEvent::Generated { usage },
-            ) => {
-                spend(&mut progress, usage);
-                if let Some(reasons) = over_budget(&progress, policy) {
-                    return Ok(hold(reasons));
-                }
-                let route = progress.route;
-                Ok((
-                    GardenerState::AwaitingJudge {
-                        stage: stage.clone(),
-                        progress,
-                    },
-                    vec![GardenerEffect::RequestJudge { stage, route }],
-                ))
-            }
+            ) => step_generation(policy, stage, progress, usage),
             (
-                GardenerState::AwaitingJudge {
-                    stage,
-                    mut progress,
-                },
+                GardenerState::AwaitingJudge { stage, progress },
                 GardenerEvent::Judged { verdict, usage },
-            ) => {
-                spend(&mut progress, usage);
-                if let Some(reasons) = over_budget(&progress, policy) {
-                    return Ok(hold(reasons));
-                }
-                let spec = policy.stage(&stage)?;
-                if spec.gate_expr.eval(&verdict) {
-                    return follow(policy, &stage, Outcome::Pass, progress);
-                }
-                if progress.attempts < policy.budget.max_generation_attempts {
-                    return Ok(request_generation(stage, progress));
-                }
-                follow(policy, &stage, Outcome::Fail, progress)
-            }
+            ) => step_judge(policy, stage, progress, (verdict, usage)),
             _ => Err(FsmError::WrongEvent {
                 state: state_label,
                 event: event_label,
@@ -646,134 +734,71 @@ impl GardenerFsm {
     }
 }
 
-#[derive(Copy, Clone)]
-enum Outcome {
-    Pass,
-    Fail,
-    Skip,
+struct DecisionPayload {
+    answers: BTreeMap<String, f64>,
+    confidences: BTreeMap<String, f64>,
+    choices: BTreeMap<String, String>,
+    usage: Usage,
 }
 
-fn hold(reasons: Vec<String>) -> (GardenerState, Vec<GardenerEffect>) {
-    (
-        GardenerState::Hold { reasons },
-        vec![GardenerEffect::Finished(FinishKind::Hold)],
+fn step_decision(
+    policy: &FsmPolicy,
+    stage: &str,
+    mut progress: Progress,
+    payload: DecisionPayload,
+) -> StepResult {
+    spend(&mut progress, payload.usage);
+    if let Some(reasons) = over_budget(&progress, policy) {
+        return Ok(hold(reasons));
+    }
+    on_decision(
+        policy,
+        stage,
+        progress,
+        &DecisionAnswerMaps {
+            answers: &payload.answers,
+            confidences: &payload.confidences,
+            choices: &payload.choices,
+        },
     )
 }
 
-fn spend(progress: &mut Progress, usage: Usage) {
-    progress.spent.tokens = progress.spent.tokens.saturating_add(usage.tokens);
-    // A NaN/negative cost must never lower the running total.
-    if usage.cost_usd.is_finite() && usage.cost_usd > 0.0 {
-        progress.spent.cost_usd += usage.cost_usd;
-    } else if !usage.cost_usd.is_finite() {
-        progress.spent.cost_usd = f64::INFINITY;
-    }
-}
-
-fn over_budget(progress: &Progress, policy: &FsmPolicy) -> Option<Vec<String>> {
-    let mut reasons = Vec::new();
-    if progress.spent.tokens > policy.budget.max_tokens_per_note {
-        reasons.push("token_budget_exceeded".to_owned());
-    }
-    if progress.spent.cost_usd > policy.budget.max_cost_usd {
-        reasons.push("cost_budget_exceeded".to_owned());
-    }
-    (!reasons.is_empty()).then_some(reasons)
-}
-
-fn request_generation(
+fn step_generation(
+    policy: &FsmPolicy,
     stage: String,
     mut progress: Progress,
-) -> (GardenerState, Vec<GardenerEffect>) {
-    progress.attempts += 1;
-    let effect = GardenerEffect::RequestGeneration {
-        stage: stage.clone(),
-        route: progress.route,
-        attempt: progress.attempts,
-    };
-    (
-        GardenerState::AwaitingGeneration { stage, progress },
-        vec![effect],
-    )
-}
-
-fn enter_stage(policy: &FsmPolicy, stage_id: &str, mut progress: Progress) -> StepResult {
-    let spec = policy.stage(stage_id)?;
-    progress.attempts = 0;
-    if !spec.decision_questions.is_empty() {
-        let effect = GardenerEffect::RequestDecision {
-            stage: spec.id.clone(),
-            route: progress.route,
-            questions: spec.decision_questions.clone(),
-        };
-        return Ok((
-            GardenerState::AwaitingDecision {
-                stage: spec.id.clone(),
-                progress,
-            },
-            vec![effect],
-        ));
-    }
-    match spec.role {
-        StageRole::Generate => Ok(request_generation(spec.id.clone(), progress)),
-        StageRole::Gate => follow(policy, &spec.id, Outcome::Pass, progress),
-    }
-}
-
-fn follow(policy: &FsmPolicy, stage_id: &str, outcome: Outcome, progress: Progress) -> StepResult {
-    let transition = policy.transition(stage_id);
-    let (target, hold_reason) = match outcome {
-        Outcome::Pass => (&transition.on_pass, "stage_passed_to_hold"),
-        Outcome::Fail => (&transition.on_fail, "judge_rejected"),
-        Outcome::Skip => (&transition.on_skip, "stage_skipped_to_hold"),
-    };
-    match target {
-        Target::Stage(next) => enter_stage(policy, next, progress),
-        Target::Ready => Ok((
-            GardenerState::ReadyForApply { progress },
-            vec![GardenerEffect::Finished(FinishKind::ReadyForApply)],
-        )),
-        Target::Hold => Ok(hold(vec![format!("{hold_reason}:{stage_id}")])),
-        Target::Skip => Ok((
-            GardenerState::Skipped,
-            vec![GardenerEffect::Finished(FinishKind::Skipped)],
-        )),
-    }
-}
-
-fn on_decision(
-    policy: &FsmPolicy,
-    stage_id: &str,
-    progress: Progress,
-    answers: &BTreeMap<String, f64>,
+    usage: Usage,
 ) -> StepResult {
-    let spec = policy.stage(stage_id)?;
-    if let Some(extra) = answers
-        .keys()
-        .find(|key| !spec.decision_questions.iter().any(|q| &q.key == *key))
-    {
-        return Err(FsmError::UnexpectedAnswer(extra.clone()));
+    spend(&mut progress, usage);
+    if let Some(reasons) = over_budget(&progress, policy) {
+        return Ok(hold(reasons));
     }
-    let mut min_fraction = f64::INFINITY;
-    let mut max_fraction = f64::NEG_INFINITY;
-    for question in &spec.decision_questions {
-        let raw = answers
-            .get(&question.key)
-            .ok_or_else(|| FsmError::MissingAnswer(question.key.clone()))?;
-        let normalized = normalize_expected_score(*raw, question.levels)?;
-        let fraction = (normalized - 1.0) / f64::from(question.levels - 1);
-        min_fraction = min_fraction.min(fraction);
-        max_fraction = max_fraction.max(fraction);
+    let route = progress.route;
+    Ok((
+        GardenerState::AwaitingJudge {
+            stage: stage.clone(),
+            progress,
+        },
+        vec![GardenerEffect::RequestJudge { stage, route }],
+    ))
+}
+
+fn step_judge(
+    policy: &FsmPolicy,
+    stage: String,
+    mut progress: Progress,
+    (verdict, usage): (JudgeVerdict, Usage),
+) -> StepResult {
+    spend(&mut progress, usage);
+    if let Some(reasons) = over_budget(&progress, policy) {
+        return Ok(hold(reasons));
     }
-    let thresholds = &policy.thresholds;
-    if min_fraction >= thresholds.decision_go_min {
-        return match spec.role {
-            StageRole::Generate => Ok(request_generation(spec.id.clone(), progress)),
-            StageRole::Gate => follow(policy, stage_id, Outcome::Pass, progress),
-        };
+    let spec = policy.stage(&stage)?;
+    if spec.gate_expr.eval(&verdict) {
+        return follow(policy, &stage, Outcome::Pass, progress);
     }
-    if max_fraction <= thresholds.decision_skip_max {
-        return follow(policy, stage_id, Outcome::Skip, progress);
+    if progress.attempts < policy.budget.max_generation_attempts {
+        return Ok(request_generation(stage, progress));
     }
-    Ok(hold(vec![format!("decision_inconclusive:{stage_id}")]))
+    follow(policy, &stage, Outcome::Fail, progress)
 }

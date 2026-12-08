@@ -613,3 +613,54 @@ pub fn append_moc_entries_dedup(
     let count = bullets.len();
     (insert_bullets(moc_text, heading, &bullets), count)
 }
+
+const PLACEHOLDER_WORDS: &[&str] = &["todo", "tbd", "fixme", "wip", "stub", "placeholder"];
+
+/// Deterministic pre-judge substance & placeholder gate preventing 80% false-positive rate on
+/// empty or placeholder-only notes. Pure-domain (`0` I/O, Miri-clean).
+///
+/// # Errors
+/// Returns a machine-readable hold reason (`empty_note_body`, `placeholder_note_body`, or
+/// `insufficient_note_substance`) when the note lacks meaningful body content.
+pub fn check_note_substance(raw_text: &str) -> Result<(), &'static str> {
+    let Ok(parsed) = tb_syntax::parse_document(raw_text.as_bytes()) else {
+        return Err("insufficient_note_substance");
+    };
+    let body = raw_text.get(parsed.body_offset..).unwrap_or(raw_text);
+    let words: Vec<String> = body
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .flat_map(|l| {
+            l.trim_start_matches(['-', '*', '>', ' '])
+                .split_whitespace()
+        })
+        .map(|tok| {
+            tok.chars()
+                .filter(|c| c.is_alphanumeric())
+                .collect::<String>()
+                .to_ascii_lowercase()
+        })
+        .filter(|w| !w.is_empty())
+        .collect();
+    let non_ws_chars: usize = words.iter().map(|w| w.chars().count()).sum();
+    if non_ws_chars == 0 {
+        return Err("empty_note_body");
+    }
+    if words
+        .iter()
+        .all(|w| PLACEHOLDER_WORDS.contains(&w.as_str()))
+    {
+        return Err("placeholder_note_body");
+    }
+    let desc_chars = parsed
+        .frontmatter
+        .as_ref()
+        .and_then(|fm| fm.get("description"))
+        .and_then(FrontmatterValue::as_str)
+        .map_or(0, |s| s.split_whitespace().map(str::len).sum());
+    if non_ws_chars < 20 && desc_chars < 10 {
+        return Err("insufficient_note_substance");
+    }
+    Ok(())
+}

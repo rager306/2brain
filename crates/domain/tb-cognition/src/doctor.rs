@@ -1014,7 +1014,7 @@ pub fn evaluate_governance_check(
                     ),
                     fix_safety: FixSafety::Manual,
                     suggestions: vec![format!(
-                        "inspect `2brain task resume --id {}` or `tb_task_next_step`",
+                        "inspect `2brain task show <workspace> --id {}` or `tb_task_next_step`",
                         task.task_id
                     )],
                     fix_command: None,

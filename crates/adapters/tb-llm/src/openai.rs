@@ -240,6 +240,7 @@ pub fn parse_decision_response(
                 outcome.predicates.push(PredicateAnswer {
                     name: name.to_string(),
                     probability: prob_field(a, "probability")?,
+                    confidence: opt_confidence(a)?,
                 });
             }
             ("choice", DecisionQuestion::Choice { choices, .. }) => {
@@ -606,6 +607,17 @@ impl OpenAiClient {
         req: &DecisionRequest,
     ) -> Result<DecisionOutcome, LlmError> {
         req.validate()?;
+        if !req.media.is_empty() {
+            return Err(policy(
+                "openai /v1/decisions does not support media attachments",
+            ));
+        }
+        if req.questions.len() > 400 {
+            return Err(policy(format!(
+                "openai /v1/decisions allows at most 400 questions, got {}",
+                req.questions.len()
+            )));
+        }
         let body = self
             .post_json_with_policy(
                 endpoint,

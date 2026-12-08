@@ -3,11 +3,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use tb_gardener::{GardenerPolicy, PredicateExpr, ProviderRef};
+use tb_gardener::{DecisionQuestionKind, GardenerPolicy, PredicateExpr, ProviderRef};
 use tb_llm::{
-    AnthropicClient, CloudEndpoint, LoopbackEndpoint, OpenAiClient, RedactedSecret,
-    decision_request_cloud, decision_request_local, generation_request_cloud,
-    generation_request_local,
+    AnthropicClient, CloudEndpoint, GeminiDecisionsClient, LoopbackEndpoint, OpenAiClient,
+    RedactedSecret, SystemOneClient, decision_request_cloud, decision_request_local,
+    generation_request_cloud, generation_request_local,
 };
 
 #[derive(Clone)]
@@ -28,17 +28,38 @@ pub(super) struct ResolvedProvider {
     pub(super) model: String,
     pub(super) endpoint: ResolvedEndpoint,
     pub(super) secret: Option<RedactedSecret>,
+    pub(super) input_price_per_mtok: Option<f64>,
+    pub(super) output_price_per_mtok: Option<f64>,
+}
+
+impl ResolvedProvider {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "token counts fit f64 cleanly for USD spend tracking"
+    )]
+    pub(super) fn estimate_cost_usd(&self, input_tokens: u64, output_tokens: u64) -> f64 {
+        let in_usd = self
+            .input_price_per_mtok
+            .map_or(0.0, |rate| (input_tokens as f64 / 1_000_000.0) * rate);
+        let out_usd = self
+            .output_price_per_mtok
+            .map_or(0.0, |rate| (output_tokens as f64 / 1_000_000.0) * rate);
+        in_usd + out_usd
+    }
 }
 
 pub(super) struct IntakeProviders {
     pub(super) local: Option<ResolvedProvider>,
     pub(super) cloud: Option<ResolvedProvider>,
     pub(super) judge: Option<ResolvedProvider>,
+    pub(super) judge_secondary: Option<ResolvedProvider>,
 }
 
 pub(super) struct ProviderClients<'a> {
     pub(super) openai: &'a OpenAiClient,
     pub(super) anthropic: &'a AnthropicClient,
+    pub(super) systemone: &'a SystemOneClient,
+    pub(super) gemini: &'a GeminiDecisionsClient,
     pub(super) rt: &'a tokio::runtime::Runtime,
 }
 
@@ -81,48 +102,48 @@ pub(super) fn resolve_intake_providers(
     policy: &GardenerPolicy,
     local_override: Option<&str>,
     cloud_override: Option<&str>,
-    api_key_file: Option<&Path>,
+    (api_key_file, need_cloud_gen): (Option<&Path>, bool),
 ) -> IntakeProviders {
     let local = match (&policy.providers.local, local_override) {
-        (Some(pref), ov) => Some(resolve_provider_or_exit(
+        (Some(pref), ov) => Some(resolve_role_provider(
             pref,
-            true,
-            ov,
-            api_key_file,
-            "local",
+            (true, ov, api_key_file, "local"),
         )),
         (None, Some(url)) => Some(default_local_override(url)),
         (None, None) => None,
     };
-    let cloud = match (&policy.providers.cloud, cloud_override) {
-        (Some(pref), ov) => Some(resolve_provider_or_exit(
-            pref,
-            false,
-            ov,
-            api_key_file,
-            "cloud",
-        )),
-        (None, Some(url)) => Some(default_cloud_override(url, api_key_file)),
-        (None, None) => None,
+    let cloud = if need_cloud_gen {
+        match (&policy.providers.cloud, cloud_override) {
+            (Some(pref), ov) => Some(resolve_role_provider(
+                pref,
+                (false, ov, api_key_file, "cloud"),
+            )),
+            (None, Some(url)) => Some(default_cloud_override(url, api_key_file)),
+            (None, None) => None,
+        }
+    } else {
+        None
     };
     let judge = policy
         .providers
         .judge
         .as_ref()
-        .map(|pref| resolve_provider_or_exit(pref, false, None, api_key_file, "judge"));
+        .map(|pref| resolve_role_provider(pref, (false, None, api_key_file, "judge")));
+    let judge_secondary =
+        policy.providers.judge_secondary.as_ref().map(|pref| {
+            resolve_role_provider(pref, (false, None, api_key_file, "judge_secondary"))
+        });
     IntakeProviders {
         local,
         cloud,
         judge,
+        judge_secondary,
     }
 }
 
-fn resolve_provider_or_exit(
+fn resolve_role_provider(
     pref: &ProviderRef,
-    force_loopback: bool,
-    url_override: Option<&str>,
-    api_key_file: Option<&Path>,
-    role: &str,
+    (force_loopback, url_override, api_key_file, role): (bool, Option<&str>, Option<&Path>, &str),
 ) -> ResolvedProvider {
     resolve_provider_ref(pref, force_loopback, url_override, api_key_file).unwrap_or_else(|err| {
         eprintln!("error configuring {role} provider: {err}");
@@ -140,6 +161,8 @@ fn default_local_override(url: &str) -> ResolvedProvider {
         model: "local-default".to_owned(),
         endpoint: ResolvedEndpoint::Loopback(ep),
         secret: None,
+        input_price_per_mtok: None,
+        output_price_per_mtok: None,
     }
 }
 
@@ -157,6 +180,8 @@ fn default_cloud_override(url: &str, api_key_file: Option<&Path>) -> ResolvedPro
         model: "gpt-5-mini".to_owned(),
         endpoint: ResolvedEndpoint::Cloud(ep),
         secret,
+        input_price_per_mtok: None,
+        output_price_per_mtok: None,
     }
 }
 
@@ -172,37 +197,70 @@ fn upper_snake(s: &str) -> String {
         .collect()
 }
 
+fn env_nonempty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn is_env_ident(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
 fn resolve_endpoint_url(endpoint_ref: &str) -> Result<String, String> {
     let key = upper_snake(endpoint_ref);
     for env_name in [
         format!("TWOBRAIN_GARDENER_ENDPOINT_{key}"),
         format!("TWOBRAIN_ENDPOINT_{key}"),
     ] {
-        if let Ok(val) = std::env::var(&env_name)
-            && !val.trim().is_empty()
-        {
-            return Ok(val.trim().to_owned());
+        if let Some(val) = env_nonempty(&env_name) {
+            return Ok(val);
         }
     }
-    if endpoint_ref
-        .bytes()
-        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-        && let Ok(val) = std::env::var(endpoint_ref)
-        && !val.trim().is_empty()
+    if is_env_ident(endpoint_ref)
+        && let Some(val) = env_nonempty(endpoint_ref)
     {
-        return Ok(val.trim().to_owned());
+        return Ok(val);
     }
-    match endpoint_ref.to_ascii_lowercase().as_str() {
-        "openai" | "openai_default" => Ok("https://api.openai.com".to_owned()),
-        "anthropic" | "anthropic_default" => Ok("https://api.anthropic.com".to_owned()),
-        "ollama" | "ollama_local" => Ok("http://127.0.0.1:11434".to_owned()),
-        "llama_cpp" | "llama-cpp" | "llama_server" | "llama-server" => {
-            Ok("http://127.0.0.1:8080".to_owned())
-        }
-        "vllm" => Ok("http://127.0.0.1:8000".to_owned()),
-        _ => Err(format!(
+    well_known_endpoint_url(endpoint_ref).ok_or_else(|| {
+        format!(
             "cannot resolve symbolic endpoint_ref '{endpoint_ref}' (set TWOBRAIN_ENDPOINT_{key} or pass --local-endpoint / --cloud-endpoint)"
-        )),
+        )
+    })
+}
+
+fn well_known_endpoint_url(endpoint_ref: &str) -> Option<String> {
+    let url = match endpoint_ref.to_ascii_lowercase().as_str() {
+        "openai" | "openai_default" => "https://api.openai.com",
+        "anthropic" | "anthropic_default" => "https://api.anthropic.com",
+        "subq" | "subq_default" => "https://api.subq.ai",
+        "gemini" | "google" | "gemini_decisions" | "gemini-decisions" => {
+            "https://generativelanguage.googleapis.com"
+        }
+        "liquid" | "liquid_d1" => "https://api.liquid.ai",
+        "openrouter" | "openrouter_default" => "https://openrouter.ai/api",
+        "ollama" | "ollama_local" => "http://127.0.0.1:11434",
+        "llama_cpp" | "llama-cpp" | "llama_server" | "llama-server" | "jev" | "d1_local" => {
+            "http://127.0.0.1:8080"
+        }
+        "vllm" => "http://127.0.0.1:8000",
+        _ => return None,
+    };
+    Some(url.to_owned())
+}
+
+fn default_env_for_kind(kind: &str) -> &'static str {
+    match kind.to_ascii_lowercase().as_str() {
+        "anthropic" => "ANTHROPIC_API_KEY",
+        "subq" | "systemone" => "SUBQ_API_KEY",
+        "gemini" | "gemini-decisions" | "google" => "GEMINI_API_KEY",
+        "liquid" => "LIQUID_API_KEY",
+        "openrouter" => "OPENROUTER_API_KEY",
+        _ => "OPENAI_API_KEY",
     }
 }
 
@@ -228,15 +286,9 @@ fn resolve_secret(
             Err(_) => Ok(None),
         };
     }
-    let fallback_env = if kind.eq_ignore_ascii_case("anthropic") {
-        "ANTHROPIC_API_KEY"
-    } else {
-        "OPENAI_API_KEY"
-    };
-    if let Ok(raw) = std::env::var(fallback_env)
-        && !raw.trim().is_empty()
-    {
-        return RedactedSecret::new(raw.trim())
+    let fallback_env = default_env_for_kind(kind);
+    if let Some(raw) = env_nonempty(fallback_env) {
+        return RedactedSecret::new(&raw)
             .map(Some)
             .map_err(|e| format!("invalid secret in env {fallback_env}: {e}"));
     }
@@ -249,7 +301,7 @@ fn resolve_secret(
     }
 }
 
-fn resolve_provider_ref(
+pub(super) fn resolve_provider_ref(
     pref: &ProviderRef,
     force_loopback: bool,
     url_override: Option<&str>,
@@ -285,6 +337,8 @@ fn resolve_provider_ref(
         model: pref.model.clone(),
         endpoint,
         secret,
+        input_price_per_mtok: pref.input_price_per_mtok,
+        output_price_per_mtok: pref.output_price_per_mtok,
     })
 }
 
@@ -298,10 +352,12 @@ struct JudgeQuestionSets {
 fn collect_judge_questions(expr: &PredicateExpr, sets: &mut JudgeQuestionSets) {
     match expr {
         PredicateExpr::AllPredicatesGte(_) => sets.need_default_predicate = true,
-        PredicateExpr::PredicateGte { key, .. } => {
+        PredicateExpr::PredicateGte { key, .. }
+        | PredicateExpr::PredicateLte { key, .. }
+        | PredicateExpr::ConfidenceGte { key, .. } => {
             sets.predicates.insert(key.clone());
         }
-        PredicateExpr::ScoreGte { key, .. } => {
+        PredicateExpr::ScoreGte { key, .. } | PredicateExpr::ScoreLte { key, .. } => {
             sets.scores.insert(key.clone());
         }
         PredicateExpr::ChoiceIn { key, allowed } => {
@@ -317,6 +373,50 @@ fn collect_judge_questions(expr: &PredicateExpr, sets: &mut JudgeQuestionSets) {
             }
         }
     }
+}
+
+pub(super) fn build_stage_a_questions(
+    questions: &[tb_gardener::DecisionQuestion],
+) -> Vec<tb_app::llm_port::DecisionQuestion> {
+    questions
+        .iter()
+        .map(|q| match &q.kind {
+            DecisionQuestionKind::Predicate => tb_app::llm_port::DecisionQuestion::Predicate {
+                name: q.key.clone(),
+                instructions: q.prompt.clone(),
+            },
+            DecisionQuestionKind::Choice { options } => {
+                let mut choices: Vec<tb_app::llm_port::DecisionChoice> = options
+                    .iter()
+                    .map(|v| tb_app::llm_port::DecisionChoice {
+                        value: v.clone(),
+                        description: format!("Category '{v}'"),
+                    })
+                    .collect();
+                if choices.len() == 1 {
+                    choices.push(tb_app::llm_port::DecisionChoice {
+                        value: "__other__".to_owned(),
+                        description: "None of the above".to_owned(),
+                    });
+                }
+                tb_app::llm_port::DecisionQuestion::Choice {
+                    name: q.key.clone(),
+                    instructions: q.prompt.clone(),
+                    choices,
+                }
+            }
+            DecisionQuestionKind::Score => tb_app::llm_port::DecisionQuestion::Score {
+                name: q.key.clone(),
+                instructions: q.prompt.clone(),
+                levels: (0..q.levels)
+                    .map(|i| tb_app::llm_port::ScoreLevel {
+                        label: format!("level_{i}"),
+                        description: format!("Ordinal level {i} of {}", q.levels),
+                    })
+                    .collect(),
+            },
+        })
+        .collect()
 }
 
 pub(super) fn build_stage_c_questions(
@@ -379,7 +479,7 @@ pub(super) fn build_stage_c_questions(
 }
 
 pub(super) async fn call_decisions(
-    client: &OpenAiClient,
+    clients: &ProviderClients<'_>,
     provider: &ResolvedProvider,
     payload: &EgressPayloadRef<'_>,
     input_and_questions: (String, Vec<tb_app::llm_port::DecisionQuestion>),
@@ -389,11 +489,31 @@ pub(super) async fn call_decisions(
         EgressPayloadRef::Cloud(p) => decision_request_cloud(p, &provider.model, input, questions),
         EgressPayloadRef::Local(p) => decision_request_local(p, &provider.model, input, questions),
     };
-    match &provider.endpoint {
-        ResolvedEndpoint::Cloud(ep) => client.decisions(ep, provider.secret.as_ref(), &req).await,
-        ResolvedEndpoint::Loopback(ep) => {
-            client.decisions(ep, provider.secret.as_ref(), &req).await
+    dispatch_decision_request(clients, provider, &req).await
+}
+
+pub(super) async fn dispatch_decision_request(
+    clients: &ProviderClients<'_>,
+    provider: &ResolvedProvider,
+    req: &tb_app::llm_port::DecisionRequest,
+) -> Result<tb_app::llm_port::DecisionOutcome, tb_app::llm_port::LlmError> {
+    let sec = provider.secret.as_ref();
+    let kind_lower = provider.kind.to_ascii_lowercase();
+    match (kind_lower.as_str(), &provider.endpoint) {
+        ("subq" | "systemone" | "liquid" | "openrouter", ResolvedEndpoint::Cloud(ep)) => {
+            clients.systemone.systemone(ep, sec, req).await
         }
+        ("subq" | "systemone" | "liquid" | "openrouter", ResolvedEndpoint::Loopback(ep)) => {
+            clients.systemone.systemone(ep, sec, req).await
+        }
+        ("gemini" | "gemini-decisions" | "google", ResolvedEndpoint::Cloud(ep)) => {
+            clients.gemini.decisions(ep, sec, req).await
+        }
+        ("gemini" | "gemini-decisions" | "google", ResolvedEndpoint::Loopback(ep)) => {
+            clients.gemini.decisions(ep, sec, req).await
+        }
+        (_, ResolvedEndpoint::Cloud(ep)) => clients.openai.decisions(ep, sec, req).await,
+        (_, ResolvedEndpoint::Loopback(ep)) => clients.openai.decisions(ep, sec, req).await,
     }
 }
 
@@ -401,14 +521,14 @@ pub(super) async fn call_generation(
     clients: &ProviderClients<'_>,
     provider: &ResolvedProvider,
     payload: &EgressPayloadRef<'_>,
-    prompt: String,
+    (system, prompt): (Option<String>, String),
 ) -> Result<tb_app::llm_port::GenerationResponse, tb_app::llm_port::LlmError> {
     let req = match payload {
         EgressPayloadRef::Cloud(p) => {
-            generation_request_cloud(p, &provider.model, None, prompt, 4096, false)
+            generation_request_cloud(p, &provider.model, system, prompt, 4096, false)
         }
         EgressPayloadRef::Local(p) => {
-            generation_request_local(p, &provider.model, None, prompt, 4096, false)
+            generation_request_local(p, &provider.model, system, prompt, 4096, false)
         }
     };
     let kind_lower = provider.kind.to_ascii_lowercase();

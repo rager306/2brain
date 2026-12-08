@@ -1,24 +1,120 @@
 #![cfg(feature = "gardener")]
-//! Autonomous knowledge-base gardener CLI (`2brain garden dlp|hygiene|intake`).
-//!
-//! Pure-domain policy, DLP typestates, sans-IO FSM, cognitive routing, and sanitizers
-//! come from `tb-gardener`; HTTP/TLS calls go through `tb-llm`; all file reads/writes
-//! enforce single-FD `O_NOFOLLOW` confinement and atomic dirfd replacement.
+//! Autonomous knowledge-base gardener CLI
+//! (`2brain garden dlp|hygiene|intake|resume|review|bench-judges`).
 
+mod bench_judges;
+mod bench_metrics;
 mod dlp_hygiene;
 mod intake;
 mod moc;
+mod note_runner;
 mod providers;
 mod rehearsal;
+mod review;
+mod stage_c_judge;
+mod stage_store;
 
 use std::path::{Path, PathBuf};
 
-use clap::Subcommand;
+use clap::{Args, Subcommand, ValueEnum};
 use tb_app::VaultSnapshot;
-use tb_gardener::{DlpEngine, FinishKind, GardenerPolicy, parse_policy_yaml};
+use tb_gardener::{DlpEngine, ExecutionMode, FinishKind, GardenerPolicy, parse_policy_yaml};
 
+use bench_judges::{BenchArgs, run_bench_judges};
 use dlp_hygiene::{run_dlp, run_hygiene};
 use intake::{IntakeArgs, run_intake};
+use review::run_review;
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+pub enum GardenModeArg {
+    #[value(name = "pure-fsm")]
+    PureFsm,
+    #[value(name = "fsm-judge")]
+    FsmJudge,
+    #[value(name = "fsm-judge-llm")]
+    FsmJudgeLlm,
+}
+
+impl From<GardenModeArg> for ExecutionMode {
+    fn from(value: GardenModeArg) -> Self {
+        match value {
+            GardenModeArg::PureFsm => Self::PureFsm,
+            GardenModeArg::FsmJudge => Self::FsmJudge,
+            GardenModeArg::FsmJudgeLlm => Self::FsmJudgeLlm,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct IntakeCommonArgs {
+    /// Path to the workspace directory.
+    workspace: PathBuf,
+    /// Optional `2brain.gardener-policy/v1` YAML policy file.
+    #[arg(long = "policy")]
+    policy: Option<PathBuf>,
+    /// Source folder prefix inside the target repository (default: `inbox`).
+    #[arg(long = "dir")]
+    dir: Option<String>,
+    /// Optional target repository slug (defaults to the single writable workspace member).
+    #[arg(long = "repo")]
+    repo: Option<String>,
+    /// Destination folder inside the target repository for promoted notes (default: `knowledge`).
+    #[arg(long = "dest", default_value = "knowledge")]
+    dest: String,
+    /// Optional maximum number of candidate notes to process.
+    #[arg(long = "limit")]
+    limit: Option<usize>,
+    /// Directory for staged outputs (`staged/`, `checkpoint.jsonl`, `hold.jsonl`).
+    #[arg(long = "stage-dir")]
+    stage_dir: Option<PathBuf>,
+    /// Optional loopback endpoint override (`http://127.0.0.1:...`) for local-only/loopback routing.
+    #[arg(long = "local-endpoint")]
+    local_endpoint: Option<String>,
+    /// Optional cloud HTTPS endpoint override (`https://...`) for cloud-eligible routing.
+    #[arg(long = "cloud-endpoint")]
+    cloud_endpoint: Option<String>,
+    /// Optional path to an API key file (read via `O_NOFOLLOW`).
+    #[arg(long = "api-key-file")]
+    api_key_file: Option<PathBuf>,
+    /// Execution mode (`pure-fsm`, `fsm-judge`, `fsm-judge-llm`).
+    #[arg(long = "mode", value_enum, default_value_t = GardenModeArg::FsmJudgeLlm)]
+    mode: GardenModeArg,
+    /// When `--resume` is set, re-run notes previously parked in `Hold`.
+    #[arg(long = "retry-held")]
+    retry_held: bool,
+    /// Apply staged promotions, MOC updates, and inbox removals after worktree rehearsal.
+    #[arg(long = "apply")]
+    apply: bool,
+    /// Preview staging and decisions without mutating the workspace.
+    #[arg(long = "dry-run")]
+    dry_run: bool,
+    /// Emit machine-readable JSON (`2brain.garden-intake/v1`).
+    #[arg(long = "json")]
+    json: bool,
+}
+
+impl IntakeCommonArgs {
+    fn into_intake_args(self, resume: bool) -> IntakeArgs {
+        IntakeArgs {
+            workspace: self.workspace,
+            policy: self.policy,
+            dir: self.dir,
+            repo: self.repo,
+            dest: self.dest,
+            limit: self.limit,
+            stage_dir: self.stage_dir,
+            local_endpoint: self.local_endpoint,
+            cloud_endpoint: self.cloud_endpoint,
+            api_key_file: self.api_key_file,
+            mode: self.mode.into(),
+            resume,
+            retry_held: self.retry_held,
+            apply: self.apply,
+            dry_run: self.dry_run,
+            as_json: self.json,
+        }
+    }
+}
 
 #[derive(Debug, Subcommand)]
 pub enum GardenCommand {
@@ -39,7 +135,7 @@ pub enum GardenCommand {
         #[arg(long = "json")]
         json: bool,
     },
-    /// Inspect vault cognitive topology, freshness decay, fragility, and contradictions (`2brain.garden-hygiene/v1`).
+    /// Inspect vault cognitive topology, freshness decay, fragility, contradictions, duplicates, mentions, and bridges (`2brain.garden-hygiene/v1`).
     Hygiene {
         /// Path to the workspace directory.
         workspace: PathBuf,
@@ -53,44 +149,59 @@ pub enum GardenCommand {
         #[arg(long = "json")]
         json: bool,
     },
-    /// Drive DLP -> GardenerFsm -> Stage C judge -> isolated worktree rehearsal -> atomic promote (`2brain.garden-intake/v1`).
+    /// Drive DLP -> GardenerFsm -> judge/LLM cascade -> isolated worktree rehearsal -> atomic promote (`2brain.garden-intake/v1`).
     Intake {
+        #[command(flatten)]
+        common: IntakeCommonArgs,
+        /// Skip notes whose `checkpoint.jsonl` already completed on the exact same content hash.
+        #[arg(long = "resume")]
+        resume: bool,
+    },
+    /// Resume an interrupted or `--limit`-bounded gardener run from `checkpoint.jsonl` (`2brain.garden-intake/v1`).
+    Resume {
+        #[command(flatten)]
+        common: IntakeCommonArgs,
+    },
+    /// Inspect held notes (`hold.jsonl`) and stale-hash holds from a gardener stage directory (`2brain.garden-review/v1`).
+    Review {
         /// Path to the workspace directory.
         workspace: PathBuf,
-        /// Optional `2brain.gardener-policy/v1` YAML policy file.
-        #[arg(long = "policy")]
-        policy: Option<PathBuf>,
-        /// Source folder prefix inside the target repository (default: `inbox`).
-        #[arg(long = "dir")]
-        dir: Option<String>,
-        /// Optional target repository slug (defaults to the single writable workspace member).
+        /// Optional repository slug.
         #[arg(long = "repo")]
         repo: Option<String>,
-        /// Destination folder inside the target repository for promoted notes (default: `knowledge`).
-        #[arg(long = "dest", default_value = "knowledge")]
-        dest: String,
-        /// Optional maximum number of candidate notes to process.
-        #[arg(long = "limit")]
-        limit: Option<usize>,
-        /// Directory for staged outputs (`staged/`, `checkpoint.jsonl`, `hold.jsonl`).
+        /// Stage directory path (defaults to `<workspace>/.2brain/gardener-stage`).
         #[arg(long = "stage-dir")]
         stage_dir: Option<PathBuf>,
-        /// Optional loopback endpoint override (`http://127.0.0.1:...`) for local-only/loopback routing.
-        #[arg(long = "local-endpoint")]
-        local_endpoint: Option<String>,
-        /// Optional cloud HTTPS endpoint override (`https://...`) for cloud-eligible routing.
-        #[arg(long = "cloud-endpoint")]
-        cloud_endpoint: Option<String>,
-        /// Optional path to an API key file (read via `O_NOFOLLOW`).
-        #[arg(long = "api-key-file")]
-        api_key_file: Option<PathBuf>,
-        /// Apply staged promotions, MOC updates, and inbox removals after worktree rehearsal.
-        #[arg(long = "apply")]
-        apply: bool,
-        /// Preview staging and decisions without mutating the workspace.
-        #[arg(long = "dry-run")]
-        dry_run: bool,
-        /// Emit machine-readable JSON (`2brain.garden-intake/v1`).
+        /// Emit machine-readable JSON (`2brain.garden-review/v1`).
+        #[arg(long = "json")]
+        json: bool,
+    },
+    /// Benchmark calibrated decision judges head-to-head on a labelled JSON corpus (`2brain.garden-bench-judges/v1`).
+    BenchJudges {
+        /// Path to labelled JSON corpus (e.g. `labelled.json`).
+        labels: PathBuf,
+        /// One or more judge specs `<provider>:<model>[:<endpoint_url>]`.
+        #[arg(long = "judge", required = true)]
+        judges: Vec<String>,
+        /// Binary noul probability threshold in `[0.5, 1.0]`.
+        #[arg(long = "threshold", default_value_t = 0.7)]
+        threshold: f64,
+        /// Maximum concurrent requests per judge.
+        #[arg(long = "concurrency", default_value_t = 4)]
+        concurrency: usize,
+        /// Optional limit on evaluated notes.
+        #[arg(long = "limit")]
+        limit: Option<usize>,
+        /// Optional image/PDF/audio/video smoke file (requires `--allow-multimodal-cloud-egress`).
+        #[arg(long = "media-smoke")]
+        media_smoke: Option<PathBuf>,
+        /// Explicit opt-in allowing multimodal attachment egress to cloud judges.
+        #[arg(long = "allow-multimodal-cloud-egress")]
+        allow_multimodal_cloud_egress: bool,
+        /// Optional path to write the full JSON benchmark report.
+        #[arg(long = "out")]
+        out: Option<PathBuf>,
+        /// Emit machine-readable JSON (`2brain.garden-bench-judges/v1`).
         #[arg(long = "json")]
         json: bool,
     },
@@ -117,36 +228,44 @@ pub fn run_garden_command(command: GardenCommand) {
             repo,
             json,
         } => run_hygiene(&workspace, policy.as_deref(), repo.as_deref(), json),
-        GardenCommand::Intake {
+        GardenCommand::Intake { .. } | GardenCommand::Resume { .. } => dispatch_intake(command),
+        GardenCommand::Review {
             workspace,
-            policy,
-            dir,
             repo,
-            dest,
-            limit,
             stage_dir,
-            local_endpoint,
-            cloud_endpoint,
-            api_key_file,
-            apply,
-            dry_run,
             json,
-        } => run_intake(IntakeArgs {
-            workspace,
-            policy,
-            dir,
-            repo,
-            dest,
+        } => run_review(&workspace, repo.as_deref(), stage_dir.as_deref(), json),
+        GardenCommand::BenchJudges {
+            labels,
+            judges,
+            threshold,
+            concurrency,
             limit,
-            stage_dir,
-            local_endpoint,
-            cloud_endpoint,
-            api_key_file,
-            apply,
-            dry_run,
+            media_smoke,
+            allow_multimodal_cloud_egress,
+            out,
+            json,
+        } => run_bench_judges(BenchArgs {
+            labels,
+            judges,
+            threshold,
+            concurrency,
+            limit,
+            media_smoke,
+            allow_multimodal_cloud_egress,
+            out,
             as_json: json,
         }),
     }
+}
+
+fn dispatch_intake(command: GardenCommand) {
+    let args = match command {
+        GardenCommand::Intake { common, resume } => common.into_intake_args(resume),
+        GardenCommand::Resume { common } => common.into_intake_args(true),
+        _ => unreachable!(),
+    };
+    run_intake(args);
 }
 
 pub(crate) fn file_stem(rel_path: &str) -> &str {
