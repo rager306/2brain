@@ -37,3 +37,7 @@ Enforced automatically by `python3 scripts/check_layer_deps.py`:
 - Keep CLI output compact: run `codex exec` with `-o /tmp/codex-<tag>.md >/dev/null 2>&1 && cat /tmp/codex-<tag>.md`, and use `gh run watch --compact --interval 15` or `gh run view --json status,conclusion` (never bare `gh run watch`).
 - Use `ce-compound` (`mode:non-interactive`) when verified work corrects a wrong belief, `ce-noslop` for user-facing reports, and `/compact` or `ce-handoff` after closing a major milestone.
 - **No Claude models:** NEVER select or pin `claude-*` / Anthropic models (Opus, Sonnet, Haiku) for `/swarm` workers, subagents, or model switches unless the user explicitly names a Claude model; leave `model` unset so workers inherit the active Gemini model (or use `gemini-*` only).
+
+## CodeScene
+
+After changing code, run `code_health_review` on the changed files. If Code Health drops, fix the issues, run the review again, and use `code_health_score` to confirm the result. Before finishing, run `pre_commit_code_health_safeguard` and only stop when it passes.
