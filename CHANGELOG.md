@@ -2,6 +2,21 @@
 
 All notable changes to `2brain` (clean-room MIT single-binary typed knowledge graph and MCP 2.0 server) are documented in this file.
 
+## [Unreleased]
+
+### Highlights
+- **Wave 43 — Rust-Only Agentic Gardener Layer (`ADR-0013` MVP-1), Thin `tb-llm` Adapter (`--features gardener`), Modular CLI & `ADR-0014` Specification:**
+  - **Domain Core (`crates/domain/tb-gardener`, `#![forbid(unsafe_code)]`, 0 I/O, Miri-clean):**
+    - Deterministic DLP scanner (`dlp.rs`: `aho-corasick`, ASCII-mode `(?-u:\b)`/`(?i-u)` `regex-automata`, Shannon entropy outside safe code/wikilink spans) emitting compile-time egress typestates `ClassifiedNote::{HardBlocked, LocalOnly(LocalPayload), CloudEligible(CloudPayload)}`.
+    - Sans-IO meta-prompt FSM (`fsm.rs`: `GardenerFsm`, `GardenerCheckpoint`, `DecisionQuestion`, `PredicateExpr`, `normalize_expected_score` with decision token budget accounting) and split fail-closed `2brain.gardener-policy/v1` YAML loader (`policy.rs`, `policy_yaml.rs`).
+    - `InfraNodus`-aligned cognitive-state router (`cognitive.rs`: `Biased`/`Focused`/`Diversified`/`Dispersed`), volatile half-life decay (`assess_decay`), `diff_source_hashes` staleness checks, and deterministic frontmatter / `Related` / superseded-MOC sanitizers (`sanitize.rs`).
+  - **Hexagonal Ports & Pure-Rust TLS Adapter (`tb-app::llm_port`, `crates/adapters/tb-llm`, `scripts/check_layer_deps.py`):**
+    - Added zero-I/O port traits (`LlmDecisionPort`, `LlmGenerationPort`, `LlmBatchPort`) and single egress admission rule (`EgressClass::admit`) in `tb-app::llm_port`.
+    - Added thin `tb-llm` adapter over `hyper 1` + `hyper-rustls` (`ring` + `webpki-roots`, zero OpenSSL) supporting OpenAI `/v1/decisions`, `/v1/responses`, `/v1/chat/completions`, `/v1/batches`, Anthropic `/v1/messages`, and validated loopback endpoints. Extended `scripts/check_layer_deps.py` to enforce 15-crate layer boundaries (`tb-llm` isolated strictly outside domain, `tb-app`, `tb-ipc`, and `tb-mcp`).
+  - **Feature-Gated CLI & CodeScene Modularization (`crates/bin/two-brain`, `--features gardener` default OFF):**
+    - Exposed `2brain garden dlp|hygiene|intake` (`garden/{mod,dlp_hygiene,providers,rehearsal,moc,intake}.rs`) and `2brain enrich llm` (`enrich_llm.rs`, with component-by-component `O_NOFOLLOW | O_DIRECTORY` atomic writes and `ENRICH_MAX_OUTPUT_TOKENS = 2048` headroom for reasoning models) with isolated `git worktree` + `doctor --strict` rehearsal, `FsWorkspaceStore::acquire_repo_write_lock` CAS + rollback protection, Stage C judge re-sanitization/re-classification before cloud egress, and modularized `enrich.rs` (`8.78`) / `garden/*` (`8.0–10.0`) / `policy*.rs` (`8.4–9.01`).
+    - Marked [`ADR-0013`](docs/adr/ADR-0013-rust-gardener-agentic-layer.md) `Implemented (Wave 43)` (verified on `/root/vault` including live `gpt-4.1-mini` enrichment of 60 notes in commit `2ede171`), added [`ADR-0014`](docs/adr/ADR-0014-deep-research-and-aktualization-cascades.md) (`Waves 44–45` actualization & deep-research cascades), and recorded Rule #50 in [`CODING_STANDARDS.md`](CODING_STANDARDS.md).
+
 ## [v0.8.2] - 2026-12-03
 
 ### Highlights

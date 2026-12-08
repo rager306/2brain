@@ -15,6 +15,7 @@ pub mod enrich;
 #[cfg(feature = "hybrid-rerank")]
 pub mod hybrid;
 pub mod ingest;
+pub mod llm_port;
 pub mod mutations;
 pub mod overlay;
 pub mod procedures;

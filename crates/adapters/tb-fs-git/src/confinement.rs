@@ -23,7 +23,7 @@ use crate::FsError;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) struct WorkspaceWriteLock<'a> {
+pub struct WorkspaceWriteLock<'a> {
     _in_proc: std::sync::MutexGuard<'a, ()>,
     _file_lock: fs::File,
 }

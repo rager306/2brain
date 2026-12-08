@@ -582,6 +582,60 @@
         "t10_eval_cli_zero_cutoff_fails_closed_exit_2_via_aliases",
         "AE19-20"
       ]
+    },
+    {
+      "id": "U15",
+      "title": "Rust-only Agentic Gardener Layer behind optional --features gardener (ADR-0013 MVP-1)",
+      "requirements": [
+        "ADR-0013"
+      ],
+      "states": {
+        "specified": true,
+        "implemented": true,
+        "wired": true,
+        "tested": true,
+        "rehearsed": true,
+        "enabled": false
+      },
+      "limits": [
+        "Feature-gated behind `--features gardener` (default OFF on default `2brain` serving binaries); `scripts/check_layer_deps.py` keeps `tb-llm` isolated from domain, `tb-app`, `tb-ipc`, and `tb-mcp`; Miri verifies zero-regex fast DLP/FSM/cognitive/sanitize tests while heavy `regex-automata` compile/match tests are annotated `#[cfg_attr(miri, ignore)]`; `enabled` stays false until an operator builds with `--features gardener`."
+      ],
+      "paths": [
+        "crates/domain/tb-gardener/src/lib.rs",
+        "crates/domain/tb-gardener/src/dlp.rs",
+        "crates/domain/tb-gardener/src/fsm.rs",
+        "crates/domain/tb-gardener/src/policy.rs",
+        "crates/domain/tb-gardener/src/policy_yaml.rs",
+        "crates/domain/tb-gardener/src/cognitive.rs",
+        "crates/domain/tb-gardener/src/sanitize.rs",
+        "crates/app/tb-app/src/llm_port.rs",
+        "crates/adapters/tb-llm/src/lib.rs",
+        "crates/adapters/tb-llm/src/openai.rs",
+        "crates/adapters/tb-llm/src/egress.rs",
+        "crates/bin/two-brain/src/garden/mod.rs",
+        "crates/bin/two-brain/src/garden/dlp_hygiene.rs",
+        "crates/bin/two-brain/src/garden/providers.rs",
+        "crates/bin/two-brain/src/garden/rehearsal.rs",
+        "crates/bin/two-brain/src/garden/moc.rs",
+        "crates/bin/two-brain/src/garden/intake.rs",
+        "crates/bin/two-brain/src/enrich_llm.rs",
+        "scripts/check_layer_deps.py",
+        "docs/adr/ADR-0013-rust-gardener-agentic-layer.md"
+      ],
+      "tests": [
+        "miri_fast_dlp_phrases_entropy_and_typestates",
+        "happy_path_reaches_ready_for_apply",
+        "decision_usage_counts_against_token_budget",
+        "four_states_route_by_policy_thresholds",
+        "assess_decay_only_applies_to_configured_classes",
+        "moc_dedup_sees_links_with_aliases_anywhere",
+        "moc_dedup_normalizes_qualified_and_path_links",
+        "dlp_typestates_enforce_egress_boundaries_end_to_end",
+        "cloud_endpoint_refuses_local_only_payload_and_missing_key",
+        "decisions_roundtrip_parses_predicates_choices_and_scores",
+        "responses_roundtrip",
+        "files_multipart_and_batch_roundtrip"
+      ]
     }
   ]
 }

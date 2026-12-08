@@ -1,6 +1,6 @@
 # Architecture
 
-This document gives a bird's-eye map of **2brain** — its 13-crate hexagonal
+This document gives a bird's-eye map of **2brain** — its 15-crate hexagonal
 layout, core data types, negative architectural invariants, and concurrency and
 storage boundaries. Following the matklad pattern, it names crates, modules,
 and types directly rather than brittle line-number links.
@@ -32,7 +32,7 @@ application core (`tb-app`):
    skills (`tb-skills`), SEP-2663 async tasks/elicitation, and fail-closed
    write gating (`SEM-02`).
 
-## 13-Crate Hexagonal Codemap
+## 15-Crate Hexagonal Codemap
 
 Dependencies point strictly inward (`binary -> adapters -> app -> domain`) and
 are enforced mechanically in CI by `scripts/check_layer_deps.py`.
@@ -77,11 +77,21 @@ runtime, Miri-clean.
   fragility with counterfactual `F18` hub-impact (`evolution`), bounded
   investigation controller (`investigation`), and paired G5 evaluators
   (`experiment`, `experience`, `replay`).
+- **`tb-gardener`**: Pure zero-I/O `#![forbid(unsafe_code)]` Miri-clean
+  gardener core: deterministic DLP scanner (`aho-corasick` + `regex-automata`
+  + Shannon entropy) emitting egress typestates
+  (`ClassifiedNote::{HardBlocked, LocalOnly(LocalPayload), CloudEligible(CloudPayload)}`),
+  sans-IO meta-prompt `GardenerFsm` + `GardenerCheckpoint`, fail-closed
+  `2brain.gardener-policy/v1` YAML loader (`policy.rs`, `policy_yaml.rs`),
+  `InfraNodus` cognitive-state router + volatile half-life decay +
+  `diff_source_hashes` staleness (`cognitive.rs`), and frontmatter /
+  `Related`-bullet / superseded-MOC sanitizers (`sanitize.rs`).
 
 ### Application Layer (`crates/app/tb-app`)
 
 Orchestrates use cases over domain crates and defines hexagonal port traits
-(`WorkspaceStore`, `OutcomeStorePort`, `TaskStorePort`, `RunReceiptStorePort`)
+(`WorkspaceStore`, `OutcomeStorePort`, `TaskStorePort`, `RunReceiptStorePort`,
+`LlmDecisionPort`, `LlmGenerationPort`, `LlmBatchPort`)
 with zero concrete I/O dependencies.
 
 - `lib.rs` / `read_core.rs` / `write_core.rs`: `App`, immutable
@@ -118,13 +128,20 @@ with zero concrete I/O dependencies.
   Facade}` (`facade.rs`, `schemas.rs`), `EgressPolicy` (`policy.rs`),
   `ResourceUpdateHub` (`subscriptions.rs`), and modularized read/write/workflow
   handlers (`handlers_read.rs`, `handlers_write.rs`, `handlers_workflow.rs`).
+- **`tb-llm`** *(optional `--features gardener`, default OFF)*: Thin async
+  HTTP/TLS LLM adapter built on `hyper 1` + `hyper-rustls` + `ring` +
+  `webpki-roots` (zero OpenSSL) implementing `tb-app::llm_port` for OpenAI
+  `/v1/decisions`, `/v1/responses`, `/v1/chat/completions`, `/v1/batches`,
+  Anthropic `/v1/messages`, and validated loopback endpoints (`egress.rs`
+  enforces `EgressClass::admit` fail-closed before any network I/O).
 
 ### Composition Root (`crates/bin/two-brain`)
 
 Wires concrete adapters into `tb-app` and exposes the single `2brain` CLI
 (`main.rs`, `cmd_daemon.rs`, `cmd_analytics.rs`, `cmd_workflows.rs`, `init.rs`,
 `doctor.rs`, `backup.rs`, `bench.rs`, `enrich.rs`, `ingest.rs`, `ipc_cli.rs`,
-`guide.rs`, `schema_cmd.rs`, `eval_common.rs`).
+`guide.rs`, `schema_cmd.rs`, `eval_common.rs`, plus feature-gated
+`enrich_llm.rs` and `garden/{mod,dlp_hygiene,providers,rehearsal,moc,intake}.rs`).
 
 ## Explicit Negative Invariants
 
@@ -135,8 +152,12 @@ Wires concrete adapters into `tb-app` and exposes the single `2brain` CLI
   `crates/domain/*`; concrete filesystem, journal, IPC, and MCP implementations
   enter strictly through port traits wired in `crates/bin/two-brain`.
 - **Zero Python or LLM calls on the serving path:** Product Rust crates never
-  invoke `python3` or call external model APIs. Offline tooling in `scripts/`
-  and `tools/` drives the `2brain` binary, never the reverse.
+  invoke `python3`, and `scripts/check_layer_deps.py` forbids `crates/domain/*`,
+  `tb-app`, `tb-ipc`, and `tb-mcp` from depending on `tb-llm`. Default
+  (`--no-default-features` / default) builds compile zero TLS or LLM client code;
+  optional `--features gardener` exposes offline `garden` and `enrich llm` CLI
+  commands strictly outside `2brain daemon` and `2brain mcp`. Offline tooling
+  in `scripts/` and `tools/` drives the `2brain` binary, never the reverse.
 - **No pathname-after-canonicalize TOCTOU:** Confined reads, mutations,
   onboarding (`init`), backups, and journal writes never validate a path and
   reopen it by string; they traverse open directory FDs with `O_NOFOLLOW` and

@@ -13,18 +13,22 @@ path = "src/main.rs"
 [features]
 default = []
 hybrid-rerank = ["tb-search/hybrid-rerank", "tb-app/hybrid-rerank"]
+gardener = ["dep:tb-gardener", "dep:tb-llm", "dep:tb-graph"]
 
 [dependencies]
 tb-contracts = { workspace = true }
 tb-syntax = { workspace = true }
+tb-graph = { workspace = true, optional = true }
 tb-search = { workspace = true }
 tb-cognition = { workspace = true }
+tb-gardener = { workspace = true, optional = true }
 tb-app = { workspace = true }
 tb-fs-git = { workspace = true }
 tb-journal = { workspace = true }
 tb-skills = { workspace = true }
 tb-ipc = { workspace = true }
 tb-mcp = { workspace = true }
+tb-llm = { workspace = true, optional = true }
 clap = { workspace = true }
 notify = { workspace = true }
 rustix = { workspace = true }
@@ -36,6 +40,10 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 
 [dev-dependencies]
+bytes = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]

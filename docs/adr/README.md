@@ -13,3 +13,5 @@
 | [`ADR-0010`](ADR-0010-mcp-agent-friendliness.md) | Implemented (`v0.6.9`) | 2026-12-01 | Agent-Friendly MCP 2.0 Surface, Progressive Schema Discovery & Self-Healing Validation | `tb-mcp`, `tb-ipc`, `tb-app` |
 | [`ADR-0011`](ADR-0011-syntax-masked-token-matching.md) | Implemented (`v0.6.9` Adopt; `v0.7.0` Mentions) | 2026-12-01 | Syntax-Masked Token Matching & Graded Synthesis of FlashText Patterns | `tb-syntax`, `tb-search`, `tb-app`, `tb-cognition` |
 | [`ADR-0012`](ADR-0012-llm-friendly-repository.md) | Accepted | 2026-12-01 | Dual-Audience LLM-Friendly Repository Architecture | `README.md`, `docs/llms.txt`, `AGENTS.md`, `guide.rs` |
+| [`ADR-0013`](ADR-0013-rust-gardener-agentic-layer.md) | Implemented (Wave 43) | 2026-12-07 | Rust-Only Agentic Gardener Layer (`--features gardener`, Sans-IO Core & Thin `tb-llm` Adapter) | `tb-gardener`, `tb-llm`, `tb-app`, `two-brain` |
+| [`ADR-0014`](ADR-0014-deep-research-and-aktualization-cascades.md) | Proposed | 2026-12-08 | Knowledge Aktualization & Bounded Deep-Research Cascades (Waves 44–45) | `tb-cognition`, `tb-gardener`, `tb-research`, `tb-app`, `two-brain` |

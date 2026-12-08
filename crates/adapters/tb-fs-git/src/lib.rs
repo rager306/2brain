@@ -28,6 +28,7 @@ mod scanner;
 #[path = "fs_tests.rs"]
 mod tests;
 
+pub use confinement::WorkspaceWriteLock;
 pub use git_ops::load_snapshot_at_git_ref;
 pub use scanner::{
     CheckSummary, check_workspace, check_workspace_with_descriptions, load_snapshot,
@@ -94,6 +95,18 @@ impl FsWorkspaceStore {
 }
 
 impl FsWorkspaceStore {
+    /// Acquire the in-process mutex + interprocess `write.lock` for `repo`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] if `repo` escapes workspace bounds or `write.lock` cannot be locked.
+    pub fn acquire_repo_write_lock(
+        &self,
+        repo: &str,
+    ) -> Result<WorkspaceWriteLock<'_>, StoreError> {
+        let canonical_root = self.root_for(repo)?;
+        acquire_workspace_write_lock(&self.write_lock, &canonical_root)
+    }
+
     #[must_use]
     pub fn member_root(&self, repo: &str) -> Option<PathBuf> {
         self.members

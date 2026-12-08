@@ -29,6 +29,7 @@
 ## Offline Enrichment & G5 Evaluation
 - `2brain enrich plan|heuristic|evaluate|apply` backed by deterministic `(note_hash, model, prompt_version)` JSONL cache, segment-safe `--exclude-prefix` (defaulting to `templates/`, override with `--include-templates`), `--keywords-only` mode, and bilingual RU/EN wikilink-safe heuristic extraction.
 - `scripts/enrich_llm.py` (`--concurrency`, `--retries`, `--suite`) drives external OpenAI/Anthropic-compatible models strictly outside the MCP serving path and refuses `--apply` unless `2brain experiment evaluate-arm` returns `promote_candidate`.
+- Optional `--features gardener` (default OFF, strictly outside daemon/MCP serving): `2brain enrich llm` (Rust pure-TLS `tb-llm` replacement with `tb-gardener` pre-egress DLP gating) and `2brain garden <dlp|hygiene|intake>` (`HardBlocked`/`LocalOnly`/`CloudEligible` typestates, `GardenerFsm` intake with `git worktree` + `doctor --strict` rehearsal and rollback tag).
 - `2brain experiment evaluate-arm|evaluate-lesson|replay-ranker|context-eval|hybrid-eval|ppr` — fail-closed G5 paired evaluation suite (paired MRR + NDCG non-regression; build U13 bundles offline via `python3 tools/build_u13_lesson_bundle.py`).
 - `scripts/extract_error_fixes.py` extracts recurring error signatures from logs/JSONL into `2brain ingest --format error-fix` (MCP: `tb_ingest` behind `--allow-ingest`).
 

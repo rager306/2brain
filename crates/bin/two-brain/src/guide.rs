@@ -48,13 +48,16 @@ const TOPIC_ENRICH: &str = r#"# 2brain Guide: Offline Note Enrichment & G5 Gates
 
 1. Plan missing cache entries:
    `2brain enrich plan <ws> --cache <cache.jsonl> --model <m> --prompt-version v1 --only-missing [--keywords-only] [--exclude-prefix ops/] --json`
-2. Populate cache outside the serving path (deterministic bilingual heuristic or external LLM):
+2. Populate cache outside the serving path (deterministic bilingual heuristic or `--features gardener` LLM):
    `2brain enrich heuristic <ws> --cache <cache.jsonl> [--keywords-only] --json`
+   `2brain enrich llm <ws> --cache <cache.jsonl> --provider openai|anthropic|loopback --model <m> --json`
    `python3 scripts/enrich_llm.py <ws> --mode llm --concurrency 4 --suite <holdout.json> --cache <cache.jsonl>`
 3. Verify paired G5 gate (`promote_candidate` required, 0 SEM-48 critical violations):
    `2brain enrich evaluate <ws> --cache <cache.jsonl> --model <m> --prompt-version v1 --suite <holdout.json> [--keywords-only] --json`
 4. Apply atomically with round-trip frontmatter preservation (dry-run first, then real apply):
    `2brain enrich apply <ws> --cache <cache.jsonl> --model <m> --prompt-version v1 [--keywords-only] --dry-run --json`
+5. Autonomous DLP, topology hygiene, and rehearsed intake (`--features gardener`):
+   `2brain garden dlp <ws> --json` · `2brain garden hygiene <ws> --json` · `2brain garden intake <ws> --dry-run --json`
 "#;
 
 const TOPIC_INGEST: &str = r#"# 2brain Guide: Ingest & Recurring Error-Fix Atoms

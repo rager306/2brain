@@ -7,7 +7,11 @@ mod cmd_daemon;
 mod cmd_workflows;
 mod doctor;
 mod enrich;
+#[cfg(feature = "gardener")]
+mod enrich_llm;
 mod eval_common;
+#[cfg(feature = "gardener")]
+mod garden;
 mod guide;
 mod ingest;
 mod init;
@@ -376,6 +380,12 @@ enum Command {
     Enrich {
         #[command(subcommand)]
         command: enrich::EnrichCommand,
+    },
+    /// Autonomous knowledge-base gardener (`dlp`, `hygiene`, `intake`; requires `--features gardener`).
+    #[cfg(feature = "gardener")]
+    Garden {
+        #[command(subcommand)]
+        command: garden::GardenCommand,
     },
     /// Convert external sources (.md, .txt, .html, .csv, .json, .jsonl, error-fix logs) into typed Markdown notes with fail-closed schema/link/dedup validation.
     Ingest {
@@ -841,13 +851,15 @@ fn main() {
             let features: &[&str] = &[
                 #[cfg(feature = "hybrid-rerank")]
                 "hybrid-rerank",
+                #[cfg(feature = "gardener")]
+                "gardener",
             ];
             if json {
                 let payload = serde_json::json!({
                     "schema_version": "2brain.info/v1",
                     "version": env!("CARGO_PKG_VERSION"),
                     "license": "MIT",
-                    "architecture": "hexagonal/onion (13 crates, 1 binary)",
+                    "architecture": "hexagonal/onion (15 crates, 1 binary)",
                     "protocol": "MCP 2026-07-28 (stateless) + legacy + SEP-2640 skills + SEP-2663 tasks",
                     "features": features,
                     "mcp_catalog": catalog,
@@ -861,7 +873,7 @@ fn main() {
                     "2brain {} (clean-room MIT monorepo)",
                     env!("CARGO_PKG_VERSION")
                 );
-                println!("  architecture hexagonal/onion (13 crates, 1 binary)");
+                println!("  architecture hexagonal/onion (15 crates, 1 binary)");
                 println!(
                     "  protocol     MCP 2026-07-28 (stateless) + legacy + SEP-2640 skills + tasks"
                 );
@@ -1072,6 +1084,8 @@ fn main() {
             json,
         } => bench::run_bench(&path, iterations, json),
         Command::Enrich { command } => enrich::run_enrich_command(command),
+        #[cfg(feature = "gardener")]
+        Command::Garden { command } => garden::run_garden_command(command),
         Command::Ingest {
             workspace,
             source,

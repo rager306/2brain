@@ -192,15 +192,25 @@ fn schema_lists_all_commands_and_matches_live_json_outputs() {
     );
 
     // B4: Ensure README.md and docs/llms.txt stay in exact parity with live `CLI_SCHEMAS.len()`.
+    #[cfg(feature = "gardener")]
+    assert_eq!(
+        cmds.len(),
+        41,
+        "expected 41 CLI schemas under --features gardener"
+    );
+    let doc_schema_count = if cfg!(feature = "gardener") {
+        cmds.len() - 4
+    } else {
+        cmds.len()
+    };
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    let expected_phrase = format!("all {} JSON", cmds.len());
+    let expected_phrase = format!("all {} JSON", doc_schema_count);
     for rel in ["README.md", "docs/llms.txt"] {
         let doc =
             fs::read_to_string(repo_root.join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"));
         assert!(
             doc.contains(&expected_phrase),
-            "{rel} must reference '{expected_phrase}' matching live CLI_SCHEMAS.len()={}",
-            cmds.len()
+            "{rel} must reference '{expected_phrase}' matching default CLI_SCHEMAS.len()={doc_schema_count}",
         );
     }
 

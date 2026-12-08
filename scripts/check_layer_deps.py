@@ -25,19 +25,25 @@ DOMAIN_CRATES = {
     "tb-graph",
     "tb-search",
     "tb-cognition",
+    "tb-gardener",
 }
 APP_CRATES = {"tb-app"}
-ADAPTER_CRATES = {"tb-fs-git", "tb-journal", "tb-skills", "tb-ipc", "tb-mcp"}
+ADAPTER_CRATES = {"tb-fs-git", "tb-journal", "tb-skills", "tb-ipc", "tb-mcp", "tb-llm"}
 BIN_CRATES = {"two-brain"}
 
 FORBIDDEN_IN_DOMAIN = (
     APP_CRATES
     | ADAPTER_CRATES
     | BIN_CRATES
-    | {"tokio", "rmcp", "gix", "notify", "fs4", "clap"}
+    | {"tokio", "rmcp", "gix", "notify", "fs4", "clap", "hyper", "hyper-rustls", "rustls"}
 )
-FORBIDDEN_IN_APP = ADAPTER_CRATES | BIN_CRATES | {"rmcp", "gix", "notify", "fs4", "clap"}
+FORBIDDEN_IN_APP = (
+    ADAPTER_CRATES
+    | BIN_CRATES
+    | {"rmcp", "gix", "notify", "fs4", "clap", "hyper", "hyper-rustls", "rustls"}
+)
 FORBIDDEN_IN_ADAPTERS = BIN_CRATES
+FORBIDDEN_LLM_FOR_NON_LLM_ADAPTERS = {"tb-llm", "hyper-rustls", "rustls"}
 
 
 def main() -> int:
@@ -70,7 +76,8 @@ def main() -> int:
             if bad:
                 violations.append(f"app crate `{name}` illegally depends on: {bad}")
         elif name in ADAPTER_CRATES:
-            bad = sorted(normal_deps & FORBIDDEN_IN_ADAPTERS)
+            forbidden = FORBIDDEN_IN_ADAPTERS if name == "tb-llm" else (FORBIDDEN_IN_ADAPTERS | FORBIDDEN_LLM_FOR_NON_LLM_ADAPTERS)
+            bad = sorted(normal_deps & forbidden)
             if bad:
                 violations.append(f"adapter crate `{name}` illegally depends on: {bad}")
 

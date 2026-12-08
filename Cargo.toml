@@ -7,12 +7,14 @@ members = [
     "crates/domain/tb-graph",
     "crates/domain/tb-search",
     "crates/domain/tb-cognition",
+    "crates/domain/tb-gardener",
     "crates/app/tb-app",
     "crates/adapters/tb-fs-git",
     "crates/adapters/tb-journal",
     "crates/adapters/tb-skills",
     "crates/adapters/tb-ipc",
     "crates/adapters/tb-mcp",
+    "crates/adapters/tb-llm",
     "crates/bin/two-brain",
 ]
 
@@ -30,13 +32,16 @@ tb-schema = { path = "crates/domain/tb-schema" }
 tb-graph = { path = "crates/domain/tb-graph" }
 tb-search = { path = "crates/domain/tb-search" }
 tb-cognition = { path = "crates/domain/tb-cognition" }
+tb-gardener = { path = "crates/domain/tb-gardener" }
 tb-app = { path = "crates/app/tb-app" }
 tb-fs-git = { path = "crates/adapters/tb-fs-git" }
 tb-journal = { path = "crates/adapters/tb-journal" }
 tb-skills = { path = "crates/adapters/tb-skills" }
 tb-ipc = { path = "crates/adapters/tb-ipc" }
 tb-mcp = { path = "crates/adapters/tb-mcp" }
+tb-llm = { path = "crates/adapters/tb-llm" }
 
+aho-corasick = "1.1"
 arc-swap = "1.9"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
@@ -45,11 +50,14 @@ getrandom = "0.4"
 http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["ring", "http1", "http2", "webpki-roots", "tls12"] }
 hyper-util = { version = "0.1", features = ["tokio", "http1"] }
 ignore = "0.4"
 memchr = "2.8"
 notify = "8"
+regex-automata = "0.4"
 rmcp = { version = "3.9", features = ["transport-io", "transport-streamable-http-server"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustix = { version = "1.1", features = ["fs", "process"] }
 saphyr = "0.0.6"
 serde = { version = "1", features = ["derive"] }
