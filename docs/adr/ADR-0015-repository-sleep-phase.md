@@ -1,6 +1,6 @@
 # ADR-0015: Repository Sleep Phase & Authoritative Companion Harness ("Dreams") Contract (Waves 48A–48C + 47/48D)
 
-- **Status:** In Progress — Waves 48A (`C1-Topo`, `C1-FPA`, `C6`), 48B (`C2`, `C4`, Amendments #3–#5), & 48C (`C3`, `C5`) Implemented; Wave 47/48D Pending
+- **Status:** Implemented — Waves 48A (`C1-Topo`, `C1-FPA`, `C6`), 48B (`C2`, `C4`, Amendments #3–#5), 48C (`C3`, `C5`), & Wave 47/48D (`C7` `eval-sleep` + `Beta(α, β)` Thompson Bandit) Complete
 - **Date:** 2026-12-09
 - **Extends:** [`ADR-0013`](ADR-0013-rust-gardener-agentic-layer.md), [`ADR-0014`](ADR-0014-deep-research-and-aktualization-cascades.md)
 - **Normative Contract:** [`spec/04-repository-sleep-and-dreams-contract.md`](../../spec/04-repository-sleep-and-dreams-contract.md)
@@ -53,7 +53,7 @@ A codebase-grounded audit of `/root/2brain-v2` against Issue #5 uncovered **7 co
 2. **Wave 48A (`C1` + `C6` — Topology, FPA & Fast Recall) — _Implemented_:** `MemberPaths` (`memory_root` across `tb-fs-git` + watcher with zero-TOCTOU `note_root_fd`), `2brain init --in-repo`, `freshness: stale`/`aging` + orthogonal FPA serving admission + `family:` dedup (preserving Pass 1 companion poles, `SEM-09`, `as_of` parity across `claims`/`search`/`context`, and ETag), pre-extracted `VaultSnapshot::recall_index`, and bounded `wakeup --dirty-paths` over daemon IPC.
 3. **Wave 48B (`C2` + `C4` + Atomic Substrate) — _Implemented_:** `CodeAnchorRef`/`CodeAnchorCheck` + confined `WorkspaceStore::verify_code_anchors`, `ActualizationReason` code-drift variants + fingerprinting, promoted pure-domain `tb-gardener` + `rehearsal.rs` to default build, `SleepPolicy`/`SleepCycleBudget` + wiki-to-corpus cap, R12 reuse (`review-decisions.jsonl`) + CRC-32 `sleep-tombstones.jsonl` (`journals/sleep-tombstones` in `doctor`), and atomic multi-op batch commit (`FsWorkspaceStore::commit_atomic_batch` + `App::supersede_note_atomic` + `RunReceipt`).
 4. **Wave 48C (`C3` + `C5` — ACE Delta Curation & Dual-Mode `2brain sleep`) — _Implemented_:** `2brain.sleep-delta/v1` + pure-domain Miri-clean `delta_merge` + shrink/link guards, `2brain extract --format sleep-delta`, pre-egress `--delta` DLP + transcript-grounding gate, `2brain sleep run|status|review|accept|reject|rollback` (`staged` default, `safe-auto` `branch`/`live`, `audit_only_paths` hard refusal, `RunReceipt` + `2brain.sleep-cycle/v1`), and strict `2brain.cli-schema/v1` registration off MCP `TOOL_CATALOG`.
-5. **Wave 47 + 48D (`C7` + Adaptive Thompson Bandit):** `tb-cognition/src/sleep_eval.rs` (`2brain experiment eval-sleep`) + pure-Rust Miri-clean $\text{Beta}(\alpha, \beta)$ Thompson Sampling Bandit consuming unified `EpisodeObservation` trails from Waves 45A, 46, and 48C.
+5. **Wave 47 + 48D (`C7` + Adaptive Thompson Bandit) — _Implemented_:** `tb-cognition/src/sleep_eval.rs` (`2brain experiment eval-sleep`, `2brain.sleep-eval/v1`) + pure-Rust Miri-clean $\text{Beta}(\alpha, \beta)$ Thompson Sampling Bandit (`tb-cognition/src/bandit.rs`, `2brain experiment bandit`, `2brain.bandit/v1`) consuming unified `EpisodeObservation` trails from Waves 45A, 46, and 48C.
 
 ## Verification Gates
 

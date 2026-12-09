@@ -4,6 +4,7 @@ mod backup;
 mod bench;
 mod cmd_analytics;
 mod cmd_daemon;
+mod cmd_experiment_sleep;
 mod cmd_extract;
 #[cfg(feature = "research")]
 mod cmd_research;
@@ -893,6 +894,10 @@ pub(crate) enum ExperimentCommand {
         #[arg(long = "json")]
         json: bool,
     },
+    /// Evaluate a Repository Sleep consolidation cycle (`ΔP_t`, 4-gate MCCL cascade, backward-transfer forgetting veto, counterfactual `applied_op_id` attribution; `2brain.sleep-eval/v1`).
+    EvalSleep(cmd_experiment_sleep::EvalSleepArgs),
+    /// Run pure-Rust `Beta(α, β)` Thompson Sampling Bandit over `T0..T3` cascade tiers from unified `EpisodeObservation` trails (`2brain.bandit/v1`, strictly advisory-only).
+    Bandit(cmd_experiment_sleep::BanditArgs),
 }
 
 fn run_info_command(json: bool) {

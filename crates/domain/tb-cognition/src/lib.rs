@@ -22,6 +22,7 @@ use tb_search::SearchIndex;
 use tb_syntax::tokenize;
 
 pub mod actualization;
+pub mod bandit;
 pub mod cache;
 pub mod claims;
 pub mod cochange;
@@ -40,6 +41,8 @@ pub mod investigation;
 pub mod mentions;
 pub mod reasoning;
 pub mod replay;
+pub mod sleep_eval;
+mod sleep_eval_holdout;
 pub mod surprising;
 
 pub use actualization::{
@@ -69,6 +72,12 @@ pub use reasoning::{
     optimize_reasoning,
 };
 
+pub use bandit::{
+    BANDIT_SCHEMA_VERSION, BANDIT_STATE_SCHEMA_VERSION, BanditConfig, BanditError, BanditReport,
+    BanditState, BanditTrial, CascadeTier, DEFAULT_BANDIT_MC_SAMPLES, DEFAULT_COST_PENALTY,
+    DEFAULT_CRITICAL_VIOLATION_PENALTY, MAX_BANDIT_MC_SAMPLES, MAX_BANDIT_SEEN_TRIAL_IDS,
+    MAX_BANDIT_TRIALS_PER_CALL, TierPosterior, TierSummary, evaluate_bandit_update_and_select,
+};
 pub use cache::{
     CommunityUpdateMode, DEFAULT_PPR_CACHE_CAPACITY, DEFAULT_PPR_LAZY_CULL_MAX_AGE,
     IncrementalCommunityState, IncrementalCommunityUpdate, PprCacheStats, PprWalkCache,
@@ -108,6 +117,12 @@ pub use replay::{
     RankerReplaySummary, ReplayRankedItem, ReplayTaskInput, TaskReplayMetrics,
     WeightRecommendation, compute_ratio12, evaluate_ranker_replay, kendall_tau_b_rankings,
     matches_replay_spec, mrr_at_k, ndcg_at_k,
+};
+pub use sleep_eval::{
+    BackwardTransferReport, DEFAULT_MAX_BACKWARD_REGRESSION, DEFAULT_MIN_COUNTERFACTUAL_SAMPLES,
+    McclRetentionCascade, OpAttribution, SLEEP_EVAL_SCHEMA_VERSION, SequentialLiftPoint,
+    SleepEvalEpisode, SleepEvalPolicy, SleepEvalReason, SleepEvalReport,
+    evaluate_sleep_continual_learning,
 };
 pub use surprising::{
     SURPRISING_SCHEMA_VERSION, SurprisingConnection, SurprisingConnectionKind,

@@ -860,6 +860,8 @@ pub(crate) fn run_experiment_command(command: ExperimentCommand) {
             ratio12_threshold,
             as_json: json,
         }),
+        ExperimentCommand::EvalSleep(args) => crate::cmd_experiment_sleep::run_eval_sleep(args),
+        ExperimentCommand::Bandit(args) => crate::cmd_experiment_sleep::run_bandit(args),
     }
 }
 

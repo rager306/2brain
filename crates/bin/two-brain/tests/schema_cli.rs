@@ -192,7 +192,7 @@ fn schema_lists_all_commands_and_matches_live_json_outputs() {
     );
 
     // B4: Ensure README.md and docs/llms.txt stay in exact parity with live `CLI_SCHEMAS.len()`.
-    let expected_total = 46
+    let expected_total = 48
         + if cfg!(feature = "gardener") { 7 } else { 0 }
         + if cfg!(feature = "research") { 1 } else { 0 };
     assert_eq!(

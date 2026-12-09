@@ -1,6 +1,6 @@
 # ADR-0014: Knowledge Aktualization & Bounded Deep-Research Cascades (Waves 44–47)
 
-- **Status:** Partially Implemented (Wave 44 `ae760ab`, Wave 45B `8b3b641`, Wave 46 `tb-research` + `tb-web`); Wave 47 Planned (`STRATEGY.md`)
+- **Status:** Implemented (Wave 44 `ae760ab`, Wave 45B `8b3b641`, Wave 46 `79be602`, Wave 47 `tb-cognition::bandit` + `2brain experiment bandit`); Wave 45A Live Vault Swap Pending Operator Authorization
 - **Date:** 2026-12-08 (revised 2026-12-09)
 - **Extends:** [`ADR-0013`](ADR-0013-rust-gardener-agentic-layer.md)
 - **Scope:** `crates/domain/tb-cognition`, `crates/domain/tb-gardener`, `crates/domain/tb-research`, `crates/app/tb-app`, `crates/adapters/tb-web`, `crates/bin/two-brain`
