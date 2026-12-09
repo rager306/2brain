@@ -102,7 +102,7 @@ Start here when operating or contributing to this repository:
 | [`CHANGELOG.md`](CHANGELOG.md) | Versioned release history (`v0.8.2` and prior waves) |
 | [`docs/llms.txt`](docs/llms.txt) | Compact agent reference (`2brain guide llms`) |
 | [`skill/2brain/SKILL.md`](skill/2brain/SKILL.md) | `done-when` workflow checklist and `SEM-02`/`SEM-09` safety rules (`2brain guide`) |
-| `2brain schema [cmd] [--fields]` | Authoritative `2brain.cli-schema/v1` JSON contracts, nested `key_paths`, and clap flags for all 40 JSON CLI commands |
+| `2brain schema [cmd] [--fields]` | Authoritative `2brain.cli-schema/v1` JSON contracts, nested `key_paths`, and clap flags for all 46 JSON CLI commands |
 | `2brain info --json` / `2brain mcp --info` | Live version, build features, and single-source MCP tool counts |
 | [`CODING_STANDARDS.md`](CODING_STANDARDS.md) | Defect classes and structural invariants enforced during code review |
 | [`REVIEW.md`](REVIEW.md) | Adversarial review policy and evidence requirements |

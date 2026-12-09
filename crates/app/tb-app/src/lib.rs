@@ -29,6 +29,7 @@ mod read_core;
 pub mod research;
 pub mod research_port;
 pub mod search_doc;
+pub mod sleep;
 pub mod sleep_tombstones;
 mod write_core;
 
@@ -79,6 +80,11 @@ pub use research::{
 pub use research_port::{
     FetchPortRequest, FetchPortResponse, ResearchFetchPort, ResearchPortError, ResearchSearchPort,
     SearchHit, SearchPortRequest, SearchPortResponse,
+};
+pub use sleep::{
+    PlannedSleepOp, SkippedSleepOp, SleepCyclePlan, SleepExecutionMode, SleepPlanInput,
+    evaluate_sleep_ops_overlay, plan_sleep_cycle, planned_ops_to_atomic_batch,
+    validate_sleep_op_scope_and_protection, validate_writable_repo,
 };
 pub use sleep_tombstones::{
     MAX_SLEEP_TOMBSTONES, SLEEP_TOMBSTONE_SCHEMA_VERSION, SleepR12DecisionInput, SleepTombstoneKey,

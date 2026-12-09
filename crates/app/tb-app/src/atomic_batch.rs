@@ -99,12 +99,27 @@ fn canonical_protection_key(raw: &str) -> Option<String> {
     Some(segs.join("/"))
 }
 
+fn is_reserved_control_path(norm_lower: &str) -> bool {
+    matches!(
+        norm_lower,
+        ".git"
+            | ".2brain/engine"
+            | ".2brain/gardener-stage"
+            | ".2brain/research-stage"
+            | ".2brain/repo.yaml"
+            | ".2brain/sleep-policy.yaml"
+            | ".2brain/gardener-policy.yaml"
+            | ".2brain/ignore"
+            | ".2brain/.gitignore"
+            | "workspace.yaml"
+    ) || norm_lower.starts_with(".git/")
+        || norm_lower.starts_with(".2brain/engine/")
+        || norm_lower.starts_with(".2brain/gardener-stage/")
+        || norm_lower.starts_with(".2brain/research-stage/")
+}
+
 fn matches_protected_key(norm_lower: &str, custom_audit_only: &[String]) -> bool {
-    let is_reserved = norm_lower == ".git"
-        || norm_lower.starts_with(".git/")
-        || norm_lower == ".2brain/engine"
-        || norm_lower.starts_with(".2brain/engine/");
-    if is_reserved {
+    if is_reserved_control_path(norm_lower) {
         return true;
     }
     if DEFAULT_AUDIT_ONLY_PATHS

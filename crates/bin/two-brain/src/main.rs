@@ -9,6 +9,9 @@ mod cmd_extract;
 mod cmd_research;
 #[cfg(feature = "research")]
 mod cmd_research_writeback;
+mod cmd_sleep;
+mod cmd_sleep_apply;
+mod cmd_sleep_store;
 mod cmd_workflows;
 mod doctor;
 mod doctor_tombstones;
@@ -469,6 +472,11 @@ enum Command {
     Extract {
         #[command(subcommand)]
         command: cmd_extract::ExtractCommand,
+    },
+    /// Repository Sleep Phase consolidation (`run`, `status`, `review`, `accept`, `reject`, `rollback`; CLI-only).
+    Sleep {
+        #[command(subcommand)]
+        command: cmd_sleep::SleepCommand,
     },
     /// Serve MCP 2.0 (2026-07-28 stateless + legacy + SEP-2640 skills + SEP-2663 tasks) over stdio or Streamable HTTP.
     Mcp {
@@ -955,6 +963,21 @@ fn run_actualize_cmd(args: ActualizeCmd) {
     });
 }
 
+fn exit_if_nonzero(code: i32) {
+    if code != 0 {
+        std::process::exit(code);
+    }
+}
+
+fn dispatch_daemon(command: DaemonCommand) {
+    match command {
+        DaemonCommand::Start { workspace, hybrid } => {
+            cmd_daemon::run_daemon_start(&workspace, &hybrid)
+        }
+        DaemonCommand::Status { workspace } => cmd_daemon::run_daemon_status(&workspace),
+    }
+}
+
 fn main() {
     let cli = Cli::parse();
     match cli.command {
@@ -974,19 +997,14 @@ fn main() {
             force,
             in_repo,
             json,
-        } => {
-            let code = init::run_init(&init::InitCliArgs {
-                workspace,
-                name,
-                no_git,
-                force,
-                in_repo,
-                json,
-            });
-            if code != 0 {
-                std::process::exit(code);
-            }
-        }
+        } => exit_if_nonzero(init::run_init(&init::InitCliArgs {
+            workspace,
+            name,
+            no_git,
+            force,
+            in_repo,
+            json,
+        })),
         Command::Wakeup(args) => cmd_analytics::run_wakeup(&args),
         Command::Check {
             path,
@@ -1005,23 +1023,18 @@ fn main() {
             limit,
             audit_log,
             json,
-        } => {
-            let code = doctor::run_doctor(&doctor::DoctorCliArgs {
-                path,
-                repo,
-                only,
-                fix,
-                unsafe_fixes,
-                dry_run,
-                strict,
-                limit,
-                audit_log,
-                json,
-            });
-            if code != 0 {
-                std::process::exit(code);
-            }
-        }
+        } => exit_if_nonzero(doctor::run_doctor(&doctor::DoctorCliArgs {
+            path,
+            repo,
+            only,
+            fix,
+            unsafe_fixes,
+            dry_run,
+            strict,
+            limit,
+            audit_log,
+            json,
+        })),
         Command::Analyze {
             path,
             peel_top_k,
@@ -1120,12 +1133,7 @@ fn main() {
             limit,
             json,
         } => cmd_analytics::run_diff(&path, &from_ref, to_ref.as_deref(), limit, json),
-        Command::Daemon { command } => match command {
-            DaemonCommand::Start { workspace, hybrid } => {
-                cmd_daemon::run_daemon_start(&workspace, &hybrid)
-            }
-            DaemonCommand::Status { workspace } => cmd_daemon::run_daemon_status(&workspace),
-        },
+        Command::Daemon { command } => dispatch_daemon(command),
         Command::Outcomes { command } => cmd_workflows::run_outcomes_command(command),
         Command::Backup {
             workspace,
@@ -1176,6 +1184,7 @@ fn main() {
             as_json: json,
         }),
         Command::Extract { command } => cmd_extract::run_extract(command),
+        Command::Sleep { command } => cmd_sleep::run_sleep(command),
         Command::Mcp {
             socket,
             in_process,

@@ -1097,7 +1097,7 @@ pub(crate) fn postcondition_label(pc: &Postcondition) -> (&'static str, String) 
     }
 }
 
-pub(crate) fn finalize_receipt(
+pub fn finalize_receipt(
     procedure_id: &str,
     dry_run: bool,
     operation_outcome: &str,
