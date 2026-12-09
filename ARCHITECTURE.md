@@ -204,7 +204,7 @@ and `cmd_research.rs` / `cmd_research_writeback.rs`).
   OS thread with an atomic overflow flag so long-polling `tb_watch` clients can
   never starve filesystem refreshes.
 - **Interprocess coordination:** Cross-process safety relies on `fs4` file
-  locks acquired on `O_NOFOLLOW`-verified regular files: `<member>/.2brain/write.lock`
+  locks acquired on `O_NOFOLLOW`-verified regular files: `<member>/.2brain/engine/write.lock`
   for CAS + disk write + Git commit atomicity, `<ws>/.2brain/engine/runs/runs.lock`
   for `RunReceipt` persistence/pruning, and `<socket>.lock` before unlinking or
   binding any daemon Unix socket.

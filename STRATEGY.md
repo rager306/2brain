@@ -39,30 +39,28 @@ _Resist a change when:_ it weakens zero-TOCTOU confinement, couples `tb-llm` int
 
 ### Wave 45A — Live Vault Validation & Controlled Swap
 
-Validate Wave 44 (`2brain actualize`, `doctor --strict`, `garden hygiene --dry-run`) on frozen copies of `/root/vault`, then execute a controlled `/usr/local/bin/2brain` swap under the golden wire contract to accumulate real `RunReceipt` and `EpisodeObservation` trajectories.
+Merge Wave 46 (`feat/wave46-tb-research`) into `main`, validate Wave 44–46 (`2brain actualize`, `doctor --strict`, `garden hygiene --dry-run`) on frozen copies of `/root/vault`, then execute a controlled `/usr/local/bin/2brain` swap under the golden wire contract to accumulate real `RunReceipt` and `EpisodeObservation` trajectories.
 
-_Why it serves the approach:_ Real vault telemetry grounds actualization thresholds and supplies authentic trajectories before any adaptive routing is trained.
+_Why it serves the approach:_ Real vault telemetry grounds actualization thresholds and supplies authentic trajectories before continual-learning eval and adaptive bandit routing are promoted.
 
-### Wave 45B — Rust-Only Tooling & MCP 2.0 Completions
+### Waves 48A–48C — Repository Sleep Phase & Authoritative Dreams Contract (`ADR-0015`, `spec/04`)
 
-Port remaining offline Python extractors (`extract_error_fixes`, `extract_transcript_corrections`) into pure-Rust domain/CLI subcommands and implement active MCP 2.0 `completion/complete` (`enable_completions()`) plus SEP-2663 elicitation hardening in `tb-mcp`.
+Establish `2brain` as the authoritative requirement-setting center for Git-versioned in-repo agent memory (`.2brain/memory/`) and companion harnesses (`agy-dream`, IDE hooks, cron/CI):
+- **Wave 48A (`C1` + `C6`):** `MemberPaths` (`memory_root` translation across `tb-fs-git` and watcher), `2brain init --in-repo`, FPA retrieval admission + `family:` deduplication (preserving Pass 1 companion poles, `SEM-09`, `as_of`, and ETag), and fast `wakeup --dirty-paths` over daemon IPC (`~30 ms`, `0` LLM).
+- **Wave 48B (`C2` + `C4` + Atomic Substrate):** Confined `WorkspaceStore::verify_code_anchors`, code-drift `ActualizationReason` variants, pure-domain `tb-gardener` + `rehearsal.rs` in default builds (`tb-llm` strictly behind `--features gardener`), `SleepCycleBudget` + wiki-to-corpus cap, single-SSOT R12 negative memory (`review-decisions.jsonl`) + CRC-32 `sleep-tombstones.jsonl` for delta signatures, and atomic multi-file batch commits for `SupersedeNote`.
+- **Wave 48C (`C3` + `C5`):** `2brain.sleep-delta/v1` + Miri-clean `delta_merge` shrink/link guards, `2brain extract --format sleep-delta`, pre-egress DLP + transcript-grounding verifier, dual-mode `2brain sleep run|status|review|accept|reject|rollback` (`staged` default, `safe-auto` branch/live with path-scoped restoring-commit rollback, hard refusal of `audit_only_paths`), and optional LLM Reflector/Curator behind `--features gardener`.
 
-_Why it serves the approach:_ Eliminates Python drift in offline hygiene pipelines and brings active non-deprecated MCP 2.0 server compliance to full parity while keeping the serving path LLM-free.
+_Why it serves the approach:_ Turns `2brain` into the single deterministic authority for repository-scoped continual memory without database runtimes, dual-writer corruption, or serving-path LLM coupling.
 
-### Wave 46 — `tb-research` Bounded SPARC Engine
+### Wave 47 + 48D — Continual-Learning Eval & Adaptive Thompson Bandit Cascade
 
-Add zero-I/O Miri-clean `crates/domain/tb-research` with mandatory local recall, bounded `2–5` branch parallel fan-out, straggler cutoff, `ReTree` summary compression, one `(M, C, E)` refinement pass, and `EvidenceTree` e-process stopping behind feature-gated external search ports.
+Pair pure-domain `2brain experiment eval-sleep` (`ΔP_t`, 4-gate MCCL retention cascade, backward-transfer forgetting veto, counterfactual `applied_op_id` attribution delegating core G5 gates to `evaluate_experience_promotion`) with a Miri-clean `Beta(α, β)` Thompson sampling router over `T0/T1/T2/T3` strategies driven by unified `EpisodeObservation` trails from Waves 45A, 46, and 48C.
 
-_Why it serves the approach:_ Delivers multi-branch grounded deep research without polluting `TypedLinkGraph` CSR edges or breaching serving-path isolation.
-
-### Wave 47 — Adaptive Thompson Bandit Cascade
-
-Build a pure-Rust Miri-clean `Beta(α, β)` Thompson sampling router over `T0/T1/T2/T3` strategies driven by real `RunReceipt` and `EpisodeObservation` records from Waves 45A–46 and gated by paired G5 experiment promotion.
-
-_Why it serves the approach:_ Replaces static routing thresholds with auditable, non-neural adaptation verified on real vault outcomes.
+_Why it serves the approach:_ Replaces static routing thresholds with auditable, non-neural adaptation protected by strict forgetting and regression gates.
 
 ## Milestones
 
-- **2026-12-09** - Wave 44 (`ae760ab`) shipped: InfraNodus `(M, C, E)` parity, `ReTree` actualization cascades, `FileFeedbackStore`, and `tb_actualization_queue`.
-- **Wave 45A/45B** - Frozen `/root/vault` validation + Rust extractor parity + MCP 2.0 `completion/complete`.
-- **Wave 46/47** - `tb-research` SPARC engine and `Beta(α, β)` Thompson bandit gated by G5 experiments.
+- **2026-12-09** — Wave 44 (`ae760ab`): InfraNodus `(M, C, E)` parity, `ReTree` actualization cascades, `FileFeedbackStore`, `tb_actualization_queue`.
+- **2026-12-09** — Wave 45B (`8b3b641`): Pure-Rust `2brain extract error-fixes|transcript-corrections` and MCP 2.0 `completion/complete`.
+- **2026-12-09** — Wave 46 (`79be602`, `feat/wave46-tb-research`): Pure-domain `tb-research` SPARC engine, SSRF/DNS-pinned `tb-web`, `2brain research` CLI, shared `rehearsal.rs`, and `--emit-episodes`.
+- **Next** — Wave 45A (merge + frozen `/root/vault` validation + live swap), Waves 48A–48C (Repository Sleep Phase per `ADR-0015` / `spec/04`), and Wave 47 + 48D (`eval-sleep` + `Beta(α, β)` Thompson Bandit).
