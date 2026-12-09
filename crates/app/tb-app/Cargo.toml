@@ -17,6 +17,7 @@ tb-schema = { workspace = true }
 tb-graph = { workspace = true }
 tb-search = { workspace = true }
 tb-cognition = { workspace = true }
+tb-gardener = { workspace = true }
 tb-research = { workspace = true }
 arc-swap = { workspace = true }
 serde = { workspace = true }

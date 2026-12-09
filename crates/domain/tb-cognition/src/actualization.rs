@@ -18,7 +18,8 @@ use tb_contracts::{Locator, NodeId};
 use tb_graph::TypedLinkGraph;
 
 use crate::{
-    ContradictionAuditReport, SnapshotDiffReport, is_durable_kind, is_suppressive_decision,
+    CodeAnchorCheck, CodeAnchorState, ContradictionAuditReport, SnapshotDiffReport,
+    is_durable_kind, is_suppressive_decision,
 };
 
 pub const ACTUALIZATION_SCHEMA_VERSION: &str = "2brain.actualization/v1";
@@ -106,6 +107,26 @@ pub enum ActualizationReason {
         retention: f64,
         bucket: String,
     },
+    CodeAnchorMissing {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        symbol: Option<String>,
+        detail: String,
+    },
+    CodeAnchorChanged {
+        path: String,
+        commit_sha: String,
+        detail: String,
+    },
+    CodeAnchorUnreachableCommit {
+        path: String,
+        commit_sha: String,
+        detail: String,
+    },
+    TranscriptCitationUnverified {
+        citation: String,
+        detail: String,
+    },
 }
 
 /// Safe advisory or quarantine transition recommended for one note.
@@ -117,6 +138,8 @@ pub enum ActualizationAction {
     RevalidateAgainstSources,
     ResolveContradiction,
     ReviewCascadeImpact,
+    FlagCodeDrift,
+    SupersedeClaim,
 }
 
 /// One prioritized entry in the actualization work queue.
@@ -164,6 +187,7 @@ pub struct ActualizationRequest<'a> {
     pub graph: &'a TypedLinkGraph,
     pub notes: &'a [ActualizationNoteInput],
     pub source_drifts: &'a [SourceHashDrift],
+    pub code_anchor_checks: &'a [CodeAnchorCheck],
     pub contradictions: Option<&'a ContradictionAuditReport>,
     pub snapshot_diff: Option<&'a SnapshotDiffReport>,
     pub prior_decisions: &'a BTreeMap<String, (String, Option<String>)>,
@@ -264,6 +288,7 @@ pub fn build_actualization_queue(req: &ActualizationRequest<'_>) -> Actualizatio
     let mut durable_protected = 0usize;
 
     collect_source_drifts(req, &note_map, &mut accs);
+    collect_code_anchor_drifts(req, &note_map, &mut accs);
     collect_snapshot_diff(req, &note_map, &mut accs);
     collect_contradictions(req, &note_map, &mut accs);
     durable_protected += collect_transient_decay(req, &note_map, &mut accs);
@@ -315,6 +340,52 @@ fn collect_source_drifts(
                 },
                 80,
                 Some("source_hash_changed"),
+            ),
+        }
+    }
+}
+
+fn collect_code_anchor_drifts(
+    req: &ActualizationRequest<'_>,
+    note_map: &BTreeMap<&Locator, &ActualizationNoteInput>,
+    accs: &mut BTreeMap<Locator, CandidateAcc>,
+) {
+    for check in req.code_anchor_checks {
+        if !note_map.contains_key(&check.anchor.locator) {
+            continue;
+        }
+        let detail = check.detail.clone().unwrap_or_default();
+        let acc = accs.entry(check.anchor.locator.clone()).or_default();
+        match check.state {
+            CodeAnchorState::Verified => {}
+            CodeAnchorState::MissingFile
+            | CodeAnchorState::MissingSymbol
+            | CodeAnchorState::InvalidRef => acc.push_reason(
+                ActualizationReason::CodeAnchorMissing {
+                    path: check.anchor.path.clone(),
+                    symbol: check.anchor.symbol.clone(),
+                    detail,
+                },
+                95,
+                Some("code_anchor_missing"),
+            ),
+            CodeAnchorState::CommitChanged => acc.push_reason(
+                ActualizationReason::CodeAnchorChanged {
+                    path: check.anchor.path.clone(),
+                    commit_sha: check.anchor.commit_sha.clone().unwrap_or_default(),
+                    detail,
+                },
+                85,
+                Some("code_anchor_changed"),
+            ),
+            CodeAnchorState::UnreachableCommit => acc.push_reason(
+                ActualizationReason::CodeAnchorUnreachableCommit {
+                    path: check.anchor.path.clone(),
+                    commit_sha: check.anchor.commit_sha.clone().unwrap_or_default(),
+                    detail,
+                },
+                40,
+                None,
             ),
         }
     }
@@ -555,6 +626,22 @@ fn decay_or_cascade_action(
     )
 }
 
+fn has_fatal_code_drift(reasons: &[ActualizationReason]) -> bool {
+    reasons.iter().any(|r| {
+        matches!(
+            r,
+            ActualizationReason::CodeAnchorMissing { .. }
+                | ActualizationReason::CodeAnchorChanged { .. }
+        )
+    })
+}
+
+fn has_unreachable_code_commit(reasons: &[ActualizationReason]) -> bool {
+    reasons
+        .iter()
+        .any(|r| matches!(r, ActualizationReason::CodeAnchorUnreachableCommit { .. }))
+}
+
 fn classify_action_and_safety(
     reasons: &[ActualizationReason],
     durable: bool,
@@ -566,8 +653,25 @@ fn classify_action_and_safety(
     {
         return (ActualizationAction::ResolveContradiction, false);
     }
-    if has_source_drift(reasons) {
+    if has_source_drift(reasons)
+        || reasons
+            .iter()
+            .any(|r| matches!(r, ActualizationReason::TranscriptCitationUnverified { .. }))
+    {
         return (ActualizationAction::RevalidateAgainstSources, false);
+    }
+    if has_fatal_code_drift(reasons) {
+        return (ActualizationAction::FlagCodeDrift, !durable);
+    }
+    let has_decay_or_cascade = reasons.iter().any(|r| {
+        matches!(
+            r,
+            ActualizationReason::TransientDecay { .. }
+                | ActualizationReason::DependencyCascadeInvalidated { .. }
+        )
+    });
+    if !has_decay_or_cascade && has_unreachable_code_commit(reasons) {
+        return (ActualizationAction::FlagCodeDrift, false);
     }
     decay_or_cascade_action(reasons, durable, current_freshness)
 }
@@ -723,6 +827,53 @@ fn hash_decay_reason(hasher: &mut Sha256, reason: &ActualizationReason) {
     hash_field(hasher, bucket.as_bytes());
 }
 
+fn hash_code_or_citation_reason(hasher: &mut Sha256, reason: &ActualizationReason) {
+    match reason {
+        ActualizationReason::CodeAnchorMissing {
+            path,
+            symbol,
+            detail,
+        } => {
+            hash_field(hasher, b"code_anchor_missing");
+            hash_field(hasher, path.as_bytes());
+            match symbol {
+                Some(sym) => {
+                    hasher.update([1u8]);
+                    hash_field(hasher, sym.as_bytes());
+                }
+                None => hasher.update([0u8]),
+            }
+            hash_field(hasher, detail.as_bytes());
+        }
+        ActualizationReason::CodeAnchorChanged {
+            path,
+            commit_sha,
+            detail,
+        } => {
+            hash_field(hasher, b"code_anchor_changed");
+            hash_field(hasher, path.as_bytes());
+            hash_field(hasher, commit_sha.as_bytes());
+            hash_field(hasher, detail.as_bytes());
+        }
+        ActualizationReason::CodeAnchorUnreachableCommit {
+            path,
+            commit_sha,
+            detail,
+        } => {
+            hash_field(hasher, b"code_anchor_unreachable");
+            hash_field(hasher, path.as_bytes());
+            hash_field(hasher, commit_sha.as_bytes());
+            hash_field(hasher, detail.as_bytes());
+        }
+        ActualizationReason::TranscriptCitationUnverified { citation, detail } => {
+            hash_field(hasher, b"transcript_citation_unverified");
+            hash_field(hasher, citation.as_bytes());
+            hash_field(hasher, detail.as_bytes());
+        }
+        _ => {}
+    }
+}
+
 fn hash_reason(hasher: &mut Sha256, reason: &ActualizationReason) {
     match reason {
         ActualizationReason::SourceHashChanged {
@@ -766,6 +917,12 @@ fn hash_reason(hasher: &mut Sha256, reason: &ActualizationReason) {
             hash_field(hasher, root_reason.as_bytes());
         }
         ActualizationReason::TransientDecay { .. } => hash_decay_reason(hasher, reason),
+        ActualizationReason::CodeAnchorMissing { .. }
+        | ActualizationReason::CodeAnchorChanged { .. }
+        | ActualizationReason::CodeAnchorUnreachableCommit { .. }
+        | ActualizationReason::TranscriptCitationUnverified { .. } => {
+            hash_code_or_citation_reason(hasher, reason);
+        }
     }
 }
 
@@ -830,6 +987,7 @@ mod tests {
             graph,
             notes,
             source_drifts: drifts,
+            code_anchor_checks: &[],
             contradictions: None,
             snapshot_diff: None,
             prior_decisions: prior,
@@ -951,5 +1109,175 @@ mod tests {
         assert_eq!(reopened.items.len(), 1);
         assert!(reopened.items[0].reopened);
         assert_eq!(reopened.summary.reopened, 1);
+    }
+
+    fn code_anchor_fixture() -> (
+        TypedLinkGraph,
+        Vec<ActualizationNoteInput>,
+        Vec<CodeAnchorCheck>,
+    ) {
+        let fact_loc = loc("vault", "facts/auth.md");
+        let dep_loc = loc("vault", "summary.md");
+        let durable_loc = loc("vault", "principles/sec.md");
+        let graph = TypedLinkGraph::build(
+            vec![fact_loc.clone(), dep_loc.clone(), durable_loc.clone()],
+            &[(dep_loc, fact_loc.clone(), EdgeKind::Navigational)],
+        );
+        let notes = vec![
+            note("vault", "facts/auth.md", Some("fact"), None),
+            note("vault", "summary.md", Some("note"), None),
+            note("vault", "principles/sec.md", Some("principle"), None),
+        ];
+        let checks = vec![
+            CodeAnchorCheck {
+                anchor: crate::CodeAnchorRef {
+                    locator: fact_loc,
+                    path: "src/auth.rs".into(),
+                    symbol: Some("verify_jwt".into()),
+                    commit_sha: None,
+                    line_hint: None,
+                },
+                state: CodeAnchorState::MissingSymbol,
+                detail: Some("symbol 'verify_jwt' not found".into()),
+            },
+            CodeAnchorCheck {
+                anchor: crate::CodeAnchorRef {
+                    locator: durable_loc,
+                    path: "src/policy.rs".into(),
+                    symbol: None,
+                    commit_sha: Some("abcdef1".into()),
+                    line_hint: None,
+                },
+                state: CodeAnchorState::CommitChanged,
+                detail: Some("changed since abcdef1".into()),
+            },
+        ];
+        (graph, notes, checks)
+    }
+
+    #[test]
+    fn actualization_surfaces_code_anchor_drift_cascades_and_r12_fingerprint() {
+        let (graph, notes, checks) = code_anchor_fixture();
+        let fact_loc = loc("vault", "facts/auth.md");
+        let durable_loc = loc("vault", "principles/sec.md");
+        let policy = DecayPolicyParams::default();
+        let report = build_actualization_queue(&ActualizationRequest {
+            graph: &graph,
+            notes: &notes,
+            source_drifts: &[],
+            code_anchor_checks: &checks,
+            contradictions: None,
+            snapshot_diff: None,
+            prior_decisions: &BTreeMap::new(),
+            decay_policy: &policy,
+            repo_filter: Some("vault"),
+            as_of: None,
+            from_ref: None,
+            max_cascade_hops: 2,
+            limit: 50,
+        });
+        let fact_item = report.items.iter().find(|i| i.locator == fact_loc).unwrap();
+        let dur_item = report
+            .items
+            .iter()
+            .find(|i| i.locator == durable_loc)
+            .unwrap();
+        assert_eq!(
+            (fact_item.recommended_action, fact_item.safe_for_auto_apply),
+            (ActualizationAction::FlagCodeDrift, true)
+        );
+        assert_eq!(
+            (dur_item.recommended_action, dur_item.safe_for_auto_apply),
+            (ActualizationAction::FlagCodeDrift, false)
+        );
+        assert!(
+            report
+                .items
+                .iter()
+                .any(|i| i.locator == loc("vault", "summary.md"))
+        );
+
+        let prior = BTreeMap::from([(
+            "vault::facts/auth.md".to_owned(),
+            (
+                "dismiss".to_owned(),
+                Some(fact_item.evidence_fingerprint.clone()),
+            ),
+        )]);
+        let suppressed = build_actualization_queue(&ActualizationRequest {
+            graph: &graph,
+            notes: &notes,
+            source_drifts: &[],
+            code_anchor_checks: &checks,
+            contradictions: None,
+            snapshot_diff: None,
+            prior_decisions: &prior,
+            decay_policy: &policy,
+            repo_filter: Some("vault"),
+            as_of: None,
+            from_ref: None,
+            max_cascade_hops: 2,
+            limit: 50,
+        });
+        assert!(!suppressed.items.iter().any(|i| i.locator == fact_loc));
+    }
+
+    #[test]
+    fn unreachable_commit_does_not_mask_stale_decay_and_symbol_presence_is_distinct() {
+        let stale_loc = loc("vault", "daily.md");
+        let graph = TypedLinkGraph::build(vec![stale_loc.clone()], &[]);
+        let notes = vec![note("vault", "daily.md", Some("note"), Some(60.0))];
+        let checks = vec![CodeAnchorCheck {
+            anchor: crate::CodeAnchorRef {
+                locator: stale_loc.clone(),
+                path: "src/a.rs".into(),
+                symbol: None,
+                commit_sha: Some("abcdef1".into()),
+                line_hint: None,
+            },
+            state: CodeAnchorState::UnreachableCommit,
+            detail: Some("shallow clone".into()),
+        }];
+        let policy = DecayPolicyParams::default();
+        let report = build_actualization_queue(&ActualizationRequest {
+            graph: &graph,
+            notes: &notes,
+            source_drifts: &[],
+            code_anchor_checks: &checks,
+            contradictions: None,
+            snapshot_diff: None,
+            prior_decisions: &BTreeMap::new(),
+            decay_policy: &policy,
+            repo_filter: Some("vault"),
+            as_of: None,
+            from_ref: None,
+            max_cascade_hops: 2,
+            limit: 50,
+        });
+        assert_eq!(
+            report.items[0].recommended_action,
+            ActualizationAction::MarkStale
+        );
+        assert!(report.items[0].safe_for_auto_apply);
+
+        let fp_none = actualization_evidence_fingerprint(
+            &stale_loc,
+            "sha1",
+            &[ActualizationReason::CodeAnchorMissing {
+                path: "src/a.rs".into(),
+                symbol: None,
+                detail: String::new(),
+            }],
+        );
+        let fp_empty = actualization_evidence_fingerprint(
+            &stale_loc,
+            "sha1",
+            &[ActualizationReason::CodeAnchorMissing {
+                path: "src/a.rs".into(),
+                symbol: Some(String::new()),
+                detail: String::new(),
+            }],
+        );
+        assert_ne!(fp_none, fp_empty);
     }
 }

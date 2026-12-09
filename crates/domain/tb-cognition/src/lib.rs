@@ -25,6 +25,7 @@ pub mod actualization;
 pub mod cache;
 pub mod claims;
 pub mod cochange;
+pub mod code_anchors;
 pub mod criterion;
 pub mod dedup;
 pub mod discourse;
@@ -75,6 +76,11 @@ pub use cache::{
     update_communities_incremental,
 };
 pub use cochange::{CochangeConfig, CochangeEdge, compute_cochange_edges};
+pub use code_anchors::{
+    CodeAnchorCheck, CodeAnchorRef, CodeAnchorState, MAX_CODE_ANCHOR_BYTES,
+    MAX_CODE_ANCHOR_PATH_BYTES, contains_symbol_identifier, validate_code_anchor_path,
+    validate_commit_sha_hex,
+};
 pub use dedup::{
     DEFAULT_MIN_DUPLICATE_JACCARD, DUPLICATES_SCHEMA_VERSION, DuplicateAuditReport, DuplicatePair,
     MAX_DUPLICATE_PAIRS_LIMIT, MINHASH_SLOTS, MinHashDedupIndex, MinHashSignature, NearDupMatch,

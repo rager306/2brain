@@ -77,7 +77,7 @@ pub fn run_doctor(args: &DoctorCliArgs) -> i32 {
     }
 
     let mut host_fixes_applied: Vec<String> = Vec::new();
-    let host_checks = run_host_checks(&canonical, args, &mut host_fixes_applied);
+    let mut host_checks = run_host_checks(&canonical, args, &mut host_fixes_applied);
 
     let (store, snap) = match tb_fs_git::load_snapshot(&canonical) {
         Ok(pair) => pair,
@@ -86,6 +86,12 @@ pub fn run_doctor(args: &DoctorCliArgs) -> i32 {
             return 2;
         }
     };
+    crate::doctor_tombstones::maybe_push_sleep_tombstones_check(
+        &mut host_checks,
+        &store,
+        &snap,
+        (&args.only, args.repo.as_deref()),
+    );
 
     let (governance_tasks, governance_task_error) =
         load_governance_tasks(&canonical, args.repo.as_deref());
@@ -116,26 +122,13 @@ pub fn run_doctor(args: &DoctorCliArgs) -> i32 {
         if args.fix {
             match apply_doctor_fix_plan(&store, &snap, &plan, args.dry_run) {
                 Ok(res) => {
-                    // NB4: after successful workspace mutations, reload and recompute the honest
-                    // post-fix report and exit code so `2brain doctor --fix` exits 0 when clean.
-                    if res.applied
-                        && let Ok((fresh_store, fresh_snap)) = tb_fs_git::load_snapshot(&canonical)
-                    {
-                        let mut noop = Vec::new();
-                        let post_host = run_host_checks(
-                            &canonical,
-                            &DoctorCliArgs {
-                                fix: false,
-                                dry_run: true,
-                                ..args.clone()
-                            },
-                            &mut noop,
+                    if res.applied {
+                        crate::doctor_tombstones::refresh_after_doctor_fix(
+                            (&canonical, args),
+                            &opts,
+                            &mut output,
+                            run_host_checks,
                         );
-                        if let Ok(fresh_out) =
-                            run_workspace_doctor(&fresh_store, &fresh_snap, &opts, post_host)
-                        {
-                            output = fresh_out;
-                        }
                     }
                     apply_result = Some(res);
                 }

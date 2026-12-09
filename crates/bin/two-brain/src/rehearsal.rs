@@ -1,7 +1,9 @@
 //! Isolated `git worktree` rehearsal, strict doctor gate, `write.lock` CAS/absence check,
 //! and compensating rollback shared by `--features gardener` and `--features research`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(any(feature = "gardener", feature = "research"))]
+use std::collections::BTreeSet;
 use std::fs;
 #[cfg(feature = "gardener")]
 use std::io::Read;
@@ -19,6 +21,7 @@ use rustix::fs::{
 use rustix::io::Errno;
 use tb_app::VaultSnapshot;
 use tb_app::doctor::{DoctorOptions, run_workspace_doctor};
+#[cfg(any(feature = "gardener", feature = "research"))]
 use tb_app::overlay::{OverlaySpec, evaluate_overlay};
 use tb_contracts::Locator;
 use tb_fs_git::FsWorkspaceStore;

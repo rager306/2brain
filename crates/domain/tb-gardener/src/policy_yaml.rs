@@ -62,7 +62,7 @@ pub fn parse_policy_yaml(source: &str) -> Result<GardenerPolicy, PolicyError> {
 /// `saphyr` keeps the last value of a repeated mapping key, which would let a stray duplicate
 /// silently replace a DLP rule list. This line scanner rejects repeated keys in block mappings
 /// (flow `{a: 1, a: 2}` mappings are not covered).
-fn reject_duplicate_block_keys(source: &str) -> Result<(), PolicyError> {
+pub(crate) fn reject_duplicate_block_keys(source: &str) -> Result<(), PolicyError> {
     let mut stack: Vec<(usize, BTreeSet<String>)> = Vec::new();
     let mut block_scalar_parent: Option<usize> = None;
     for (line_no, line) in source.lines().enumerate() {

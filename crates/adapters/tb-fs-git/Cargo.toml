@@ -12,6 +12,7 @@ tb-syntax = { workspace = true }
 tb-schema = { workspace = true }
 tb-graph = { workspace = true }
 tb-search = { workspace = true }
+tb-cognition = { workspace = true }
 tb-app = { workspace = true }
 fs4 = { workspace = true }
 ignore = { workspace = true }

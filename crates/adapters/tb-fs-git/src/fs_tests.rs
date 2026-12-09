@@ -2385,3 +2385,164 @@ fn w48a_memory_root_roundtrip_cas_git_at_commit_cochange_and_incremental() {
         "doctor must surface invalid-repo-manifest"
     );
 }
+
+#[test]
+fn w48b_atomic_supersede_note_commits_once_under_memory_root_and_rolls_back_on_git_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let run_git = |args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.name", "test"]);
+    run_git(&["config", "user.email", "test@local"]);
+
+    fs::create_dir_all(root.join(".2brain/memory/facts")).unwrap();
+    fs::write(
+        root.join(".2brain/repo.yaml"),
+        "name: svc\nrole: primary\nmemory_root: \".2brain/memory\"\ncode_root: \".\"\n",
+    )
+    .unwrap();
+    let old_text = "---\ndescription: Old auth rule\nstatus: accepted\nfamily: auth-rule\n---\n# Auth v1\n\nLegacy token flow.\n";
+    fs::write(root.join(".2brain/memory/facts/auth-v1.md"), old_text).unwrap();
+    run_git(&["add", ".2brain"]);
+    run_git(&["commit", "-q", "-m", "seed memory"]);
+    let commits_before: usize = run_git(&["rev-list", "--count", "HEAD"]).parse().unwrap();
+
+    let (store, snap) = load_snapshot(root).unwrap();
+    let app = tb_app::App::new(store, snap);
+    let old_loc = Locator::new("svc", "facts/auth-v1.md").unwrap();
+    let new_loc = Locator::new("svc", "facts/auth-v2.md").unwrap();
+    let old_sha = app.snapshot().files.get(&old_loc).unwrap().sha256.to_hex();
+    let new_text = "---\ndescription: New auth rule\nstatus: accepted\nfamily: auth-rule\n---\n# Auth v2\n\nRotated token flow.\n";
+
+    // 1. Forced Git failure (`.git/index.lock`) must roll back BOTH files cleanly with 0 commits.
+    let index_lock = root.join(".git/index.lock");
+    fs::write(&index_lock, b"locked").unwrap();
+    let failed_receipt = app
+        .supersede_note_atomic(
+            &tb_app::SupersedeNoteRequest {
+                old_locator: &old_loc,
+                old_expected_hash: &old_sha,
+                new_locator: &new_loc,
+                new_content: new_text,
+                commit_message: None,
+                procedure_id: None,
+            },
+            Some("svc"),
+        )
+        .unwrap();
+    fs::remove_file(&index_lock).unwrap();
+    assert_eq!(failed_receipt.operation_outcome, "failed");
+    assert!(!failed_receipt.verified_success);
+    assert!(
+        !root.join(".2brain/memory/facts/auth-v2.md").exists(),
+        "new replacement note must be unlinked on rollback"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join(".2brain/memory/facts/auth-v1.md")).unwrap(),
+        old_text,
+        "old note must be restored byte-for-byte on rollback"
+    );
+    let commits_after_fail: usize = run_git(&["rev-list", "--count", "HEAD"]).parse().unwrap();
+    assert_eq!(commits_after_fail, commits_before);
+
+    // 2. Clean atomic SupersedeNote commits BOTH files in exactly ONE Git commit and verifies postconditions.
+    let ok_receipt = app
+        .supersede_note_atomic(
+            &tb_app::SupersedeNoteRequest {
+                old_locator: &old_loc,
+                old_expected_hash: &old_sha,
+                new_locator: &new_loc,
+                new_content: new_text,
+                commit_message: None,
+                procedure_id: None,
+            },
+            Some("svc"),
+        )
+        .unwrap();
+    assert_eq!(ok_receipt.operation_outcome, "committed");
+    assert_eq!(ok_receipt.postcondition_outcome, "verified");
+    assert!(ok_receipt.verified_success);
+    assert_eq!(ok_receipt.steps.len(), 2);
+    assert_eq!(ok_receipt.steps[0].commit, ok_receipt.steps[1].commit);
+    assert!(ok_receipt.steps[0].commit.is_some());
+
+    let commits_after_ok: usize = run_git(&["rev-list", "--count", "HEAD"]).parse().unwrap();
+    assert_eq!(
+        commits_after_ok,
+        commits_before + 1,
+        "SupersedeNote must execute in exactly ONE Git commit"
+    );
+    let updated_old = fs::read_to_string(root.join(".2brain/memory/facts/auth-v1.md")).unwrap();
+    assert!(updated_old.contains("status: superseded\n"));
+    assert!(updated_old.contains("superseded_by: \"[[facts/auth-v2]]\"\n"));
+}
+
+#[test]
+fn w48b_atomic_batch_preflight_symlink_and_delete_cas_rollback() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let outside = tempfile::tempdir().unwrap();
+    fs::create_dir_all(root.join("notes")).unwrap();
+    fs::write(root.join("notes/keep.md"), "# Keep\n").unwrap();
+    std::os::unix::fs::symlink(outside.path(), root.join("linked_dir")).unwrap();
+
+    let store = FsWorkspaceStore::single("vault", fs::canonicalize(root).unwrap());
+    let keep_loc = Locator::new("vault", "notes/keep.md").unwrap();
+    let keep_sha = RevisionDigest::of_bytes(b"# Keep\n").to_hex();
+
+    // Symlinked Create parent in op 1 must fail during preflight BEFORE op 0 deletes keep.md!
+    let ops = vec![
+        tb_app::AtomicWriteOp::DeleteCas {
+            locator: keep_loc.clone(),
+            expected_hash: keep_sha.clone(),
+        },
+        tb_app::AtomicWriteOp::Create {
+            locator: Locator::new("vault", "linked_dir/escape.md").unwrap(),
+            content: "# Escape\n".into(),
+        },
+    ];
+    let err = store
+        .commit_atomic_batch("vault", &ops, "preflight fail")
+        .unwrap_err();
+    assert!(matches!(err, StoreError::SymlinkEscape(_)), "got: {err:?}");
+    assert_eq!(
+        fs::read_to_string(root.join("notes/keep.md")).unwrap(),
+        "# Keep\n"
+    );
+
+    // DeleteCas rollback recreates missing parent dir if needed.
+    let root_fd = rustix::fs::open(
+        root,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .unwrap();
+    fs::remove_dir_all(root.join("notes")).unwrap();
+    let rb = rollback_applied_batch(
+        std::os::fd::AsFd::as_fd(&root_fd),
+        vec![("notes/keep.md".to_owned(), Some(b"# Keep\n".to_vec()))],
+        StoreError::Io("simulated".into()),
+    );
+    assert!(
+        matches!(rb, StoreError::Io(_)),
+        "expected clean restore, got: {rb:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("notes/keep.md")).unwrap(),
+        "# Keep\n"
+    );
+}

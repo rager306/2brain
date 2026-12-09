@@ -21,6 +21,8 @@ use tb_contracts::{
 };
 use thiserror::Error;
 
+mod atomic_batch;
+mod code_anchors;
 mod confinement;
 mod git_ops;
 mod scanner;
@@ -564,6 +566,15 @@ impl WorkspaceStore for FsWorkspaceStore {
         FsWorkspaceStore::commit_ingest_batch(self, repo, items, commit_message)
     }
 
+    fn commit_atomic_batch(
+        &self,
+        repo: &str,
+        ops: &[tb_app::AtomicWriteOp],
+        commit_message: &str,
+    ) -> Result<Vec<MutationReceipt>, StoreError> {
+        FsWorkspaceStore::commit_atomic_batch(self, repo, ops, commit_message)
+    }
+
     fn rename_file_cas(
         &self,
         from: &Locator,
@@ -955,6 +966,14 @@ impl WorkspaceStore for FsWorkspaceStore {
         max_commits: usize,
     ) -> Result<Vec<Vec<(Locator, Locator)>>, StoreError> {
         git_ops::load_git_renames_impl(self, repo_filter, max_commits)
+    }
+
+    fn verify_code_anchors(
+        &self,
+        repo: &str,
+        refs: &[tb_cognition::CodeAnchorRef],
+    ) -> Result<Vec<tb_cognition::CodeAnchorCheck>, StoreError> {
+        code_anchors::verify_code_anchors_impl(self, repo, refs)
     }
 }
 

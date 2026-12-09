@@ -18,6 +18,7 @@ pub mod policy;
 mod policy_validate;
 mod policy_yaml;
 pub mod sanitize;
+pub mod sleep_policy;
 
 pub use cognitive::{
     CognitiveAction, CognitiveRecommendation, CognitiveState, CognitiveStateReport,
@@ -42,6 +43,14 @@ pub use policy::{
 pub use sanitize::{
     SanitizeError, append_moc_entries_dedup, check_note_substance, preserve_related_bullets,
     remap_superseded_mocs, sanitize_frontmatter,
+};
+pub use sleep_policy::{
+    ApplyTarget, DEFAULT_MAX_CHURN_RATIO, DEFAULT_MAX_EDITED_NOTES_PER_CYCLE,
+    DEFAULT_MAX_INDEX_BYTES, DEFAULT_MAX_INDEX_LINES, DEFAULT_MAX_NEW_NOTES_PER_CYCLE,
+    DEFAULT_MAX_REMOVED_LINKS, DEFAULT_MAX_REPO_MEMORY_BYTES, DEFAULT_MAX_SHRINK_RATIO,
+    DEFAULT_MAX_WIKI_TO_CORPUS_RATIO, SLEEP_POLICY_SCHEMA, SleepBudgetCandidate,
+    SleepBudgetDecision, SleepBudgetDeferredReason, SleepBudgetInput, SleepPolicy,
+    evaluate_sleep_cycle_budget, parse_sleep_policy_yaml, validate_memory_index_caps,
 };
 
 #[cfg(test)]

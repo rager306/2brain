@@ -6,182 +6,38 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
-use rustix::fs::{AtFlags, Mode, OFlags, open, statat, unlinkat};
+use rustix::fs::{Mode, OFlags, open};
 use saphyr::{LoadableYamlNode, Scalar, Yaml};
 use serde_json::{Value, json};
-use tb_app::{IndexedFile, MemberMeta, MutationReceipt, StoreError, VaultSnapshot};
+use tb_app::{IndexedFile, MemberMeta, StoreError, VaultSnapshot};
 use tb_contracts::{EvidenceReceipt, Generation, Locator, RevisionDigest, WriteGuardHash};
 use tb_graph::TypedLinkGraph;
 use tb_schema::{Diagnostic, SchemaRegistry, Severity, parse_type_def};
 use tb_syntax::{EdgeKind, FrontmatterValue, parse_document};
 
-use crate::confinement::{
-    acquire_workspace_write_lock, atomic_write_in_dirfd, open_confined_parent_dir_from_dirfd,
-    reject_symlink_leaf, verify_live_cas_from_dirfd,
-};
+#[cfg(test)]
+pub(crate) use crate::atomic_batch::rollback_applied_batch;
 use crate::scanner::{
     build_rich_search_index, collect_note_edges, current_utc_epoch_days,
     parse_search_config_from_yaml,
 };
-use crate::{FsError, FsWorkspaceStore, IngestWriteOp, MAX_NOTE_BYTES};
+use crate::{FsError, FsWorkspaceStore, MAX_NOTE_BYTES};
 
-impl FsWorkspaceStore {
-    /// Atomically commit a batch of ingest writes for a single repository under one `write.lock`
-    /// and a single Git commit, with compensating rollback if any write or commit step fails.
-    pub fn commit_ingest_batch(
-        &self,
-        repo: &str,
-        items: &[IngestWriteOp],
-        commit_message: &str,
-    ) -> Result<Vec<MutationReceipt>, StoreError> {
-        if items.is_empty() {
-            return Ok(Vec::new());
-        }
-        for item in items {
-            if item.locator.repo != repo {
-                return Err(StoreError::InvalidEdit(format!(
-                    "ingest batch mixes repositories ('{}' vs '{repo}')",
-                    item.locator.repo
-                )));
-            }
-        }
-        let member_root = self.root_for(repo)?;
-        let _lock = acquire_workspace_write_lock(&self.write_lock, &member_root)?;
-        let (canonical_root, note_root, note_root_fd, mp) = self.note_root_for(repo)?;
-
-        let preflight = preflight_ingest_batch(note_root_fd.as_fd(), &note_root, items)?;
-
-        // Phase 2: Write all files via confined dirfd + O_NOFOLLOW; rollback on first error.
-        let mut applied: Vec<(String, Option<Vec<u8>>)> = Vec::with_capacity(items.len());
-        for (item, prior) in items.iter().zip(preflight) {
-            match write_ingest_item(note_root_fd.as_fd(), item) {
-                Ok(()) => applied.push((item.locator.path.clone(), prior)),
-                Err(write_err) => {
-                    return Err(rollback_applied_batch(
-                        note_root_fd.as_fd(),
-                        applied,
-                        write_err,
-                    ));
-                }
-            }
-        }
-
-        // Phase 3: Single atomic Git commit across all written paths.
-        let git_rels: Vec<String> = items
-            .iter()
-            .map(|i| mp.note_rel_to_member_rel(&i.locator.path))
-            .collect();
-        let rel_paths: Vec<&str> = git_rels.iter().map(String::as_str).collect();
-        let commit = match git_commit_paths(&canonical_root, &rel_paths, commit_message) {
-            Ok(c) => c,
-            Err(git_err) => {
-                return Err(rollback_applied_batch(
-                    note_root_fd.as_fd(),
-                    applied,
-                    git_err,
-                ));
-            }
-        };
-
-        Ok(items
-            .iter()
-            .map(|item| {
-                let bytes = item.content.as_bytes();
-                MutationReceipt {
-                    repo: item.locator.repo.clone(),
-                    path: item.locator.path.clone(),
-                    sha256: RevisionDigest::of_bytes(bytes).to_hex(),
-                    hash: WriteGuardHash::of_bytes(bytes).to_hex(),
-                    commit: commit.clone(),
-                }
-            })
-            .collect())
-    }
-}
-
-fn preflight_ingest_batch(
-    note_root_fd: BorrowedFd<'_>,
-    note_root: &Path,
-    items: &[IngestWriteOp],
-) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
-    let mut preflight = Vec::with_capacity(items.len());
-    for item in items {
-        if let Some(ref expected) = item.expected_hash {
-            let prior =
-                verify_live_cas_from_dirfd(note_root_fd, note_root, &item.locator, expected)?;
-            preflight.push(Some(prior));
-        } else {
-            if let Ok((parent_fd, file_name)) =
-                open_confined_parent_dir_from_dirfd(note_root_fd, &item.locator.path, false)
-                && statat(&parent_fd, &file_name, AtFlags::SYMLINK_NOFOLLOW).is_ok()
-            {
-                return Err(StoreError::AlreadyExists(format!(
-                    "{}/{}",
-                    item.locator.repo, item.locator.path
-                )));
-            }
-            preflight.push(None);
-        }
-    }
-    Ok(preflight)
-}
-
-fn write_ingest_item(note_root_fd: BorrowedFd<'_>, item: &IngestWriteOp) -> Result<(), StoreError> {
-    let create_parents = item.expected_hash.is_none();
-    let (parent_fd, file_name) =
-        open_confined_parent_dir_from_dirfd(note_root_fd, &item.locator.path, create_parents)?;
-    if item.expected_hash.is_none() {
-        if statat(&parent_fd, &file_name, AtFlags::SYMLINK_NOFOLLOW).is_ok() {
-            return Err(StoreError::AlreadyExists(format!(
-                "{}/{}",
-                item.locator.repo, item.locator.path
-            )));
-        }
-    } else {
-        reject_symlink_leaf(&parent_fd, &file_name)?;
-    }
-    atomic_write_in_dirfd(&parent_fd, &file_name, item.content.as_bytes())
-}
-
-pub(crate) fn rollback_applied_batch(
-    root_fd: BorrowedFd<'_>,
-    applied: Vec<(String, Option<Vec<u8>>)>,
-    cause: StoreError,
-) -> StoreError {
-    let mut rollback_failures = Vec::new();
-    for (rel_path, prior) in applied.into_iter().rev() {
-        let res = (|| -> Result<(), StoreError> {
-            let (parent_fd, file_name) =
-                open_confined_parent_dir_from_dirfd(root_fd, &rel_path, false)?;
-            // NB1 (Rule #6/#7): reject leaf symlink tampering before BOTH restore and unlink.
-            reject_symlink_leaf(&parent_fd, &file_name)?;
-            match prior {
-                Some(bytes) => atomic_write_in_dirfd(&parent_fd, &file_name, &bytes),
-                None => unlinkat(&parent_fd, &file_name, AtFlags::empty())
-                    .map_err(|e| StoreError::Io(format!("rollback unlink '{rel_path}': {e}"))),
-            }
-        })();
-        if let Err(err) = res {
-            rollback_failures.push(format!("{rel_path}: {err}"));
-        }
-    }
-    if rollback_failures.is_empty() {
-        cause
-    } else {
-        StoreError::PostEffectFailure(format!(
-            "batch failed ({cause}) and rollback had {} failure(s): {}",
-            rollback_failures.len(),
-            rollback_failures.join("; ")
-        ))
-    }
-}
+const GIT_OVERRIDE_ENV_VARS: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+];
 
 pub(crate) fn read_exact_at_git_ref_impl(
     store: &FsWorkspaceStore,
@@ -689,7 +545,7 @@ pub(crate) fn load_git_renames_impl(
     Ok(commits)
 }
 
-fn run_git_with_nul_pathspecs(
+pub(crate) fn run_git_with_nul_pathspecs(
     canonical_root: &Path,
     args: &[&str],
     rel_paths: &[&str],
@@ -1295,10 +1151,14 @@ fn map_git_blob_err(err: FsError) -> StoreError {
     }
 }
 
-/// Local-only, strictly read-only `git` command helper (B3: disables promisor lazy fetches,
-/// remote protocols, interactive prompts, and background auto-gc/maintenance).
+/// Local-only, strictly read-only `git` command helper (B3 + Rule #47/#48: clears inherited
+/// `GIT_*` overrides so `fchdir` & `GIT_CEILING_DIRECTORIES` cannot be bypassed, and disables
+/// promisor lazy fetches, remote protocols, interactive prompts, and background auto-gc).
 fn git_readonly_cmd() -> Command {
     let mut cmd = Command::new("git");
+    for var in GIT_OVERRIDE_ENV_VARS {
+        cmd.env_remove(var);
+    }
     cmd.env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_ALLOW_PROTOCOL", "")
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -1308,7 +1168,7 @@ fn git_readonly_cmd() -> Command {
 
 /// Pin a read-only `git` invocation strictly to an already-opened directory descriptor via
 /// async-signal-safe `fchdir` in `pre_exec` (zero `-C <path>` TOCTOU re-resolution).
-fn git_readonly_cmd_in_dirfd(dir_fd: &OwnedFd, git_dir_dot: bool) -> Command {
+pub(crate) fn git_readonly_cmd_in_dirfd(dir_fd: &OwnedFd, git_dir_dot: bool) -> Command {
     let mut cmd = git_readonly_cmd();
     if git_dir_dot {
         cmd.env("GIT_DIR", ".");
@@ -1326,6 +1186,58 @@ fn git_readonly_cmd_in_dirfd(dir_fd: &OwnedFd, git_dir_dot: bool) -> Command {
         cmd.pre_exec(pre_exec_cb);
     }
     cmd
+}
+
+fn is_disallowed_git_prefix(prefix: &str) -> bool {
+    prefix.starts_with('/')
+        || (!prefix.is_empty() && !prefix.ends_with('/'))
+        || prefix.split('/').any(|seg| seg == "..")
+}
+
+/// Discover and open the enclosing Git dir + member-relative prefix strictly from an
+/// `O_NOFOLLOW`-validated `member_dir_fd` with `GIT_CEILING_DIRECTORIES` stopping Git above
+/// `workspace_root`. Returns `Ok(None)` when the directory is not inside a Git repository.
+pub(crate) fn discover_pinned_git_dir(
+    workspace_root: &Path,
+    canonical_root: &Path,
+    member_dir_fd: &OwnedFd,
+) -> Result<Option<(OwnedFd, String)>, StoreError> {
+    let mut discover_cmd = git_readonly_cmd_in_dirfd(member_dir_fd, false);
+    if let Some(ceiling) = workspace_root.parent() {
+        discover_cmd.env("GIT_CEILING_DIRECTORIES", ceiling);
+    }
+    let discover_out = discover_cmd
+        .args(["rev-parse", "--absolute-git-dir", "--show-prefix"])
+        .output()
+        .map_err(|e| StoreError::Io(format!("{}: {e}", canonical_root.display())))?;
+    if !discover_out.status.success() {
+        return Ok(None);
+    }
+    let discover_stdout = std::str::from_utf8(&discover_out.stdout)
+        .map_err(|e| StoreError::Io(format!("invalid UTF-8 from git rev-parse discovery: {e}")))?;
+    let trimmed_tail = discover_stdout
+        .strip_suffix('\n')
+        .unwrap_or(discover_stdout);
+    let (git_dir_raw, prefix_raw) = trimmed_tail.split_once('\n').ok_or_else(|| {
+        StoreError::Io("malformed git rev-parse --absolute-git-dir --show-prefix output".into())
+    })?;
+    let git_dir = git_dir_raw.trim_end_matches('\r');
+    let prefix = prefix_raw.trim_end_matches('\r');
+    if git_dir.is_empty() {
+        return Ok(None);
+    }
+    if is_disallowed_git_prefix(prefix) {
+        return Err(StoreError::SymlinkEscape(format!(
+            "disallowed git member prefix '{prefix}'"
+        )));
+    }
+    let git_dir_fd = open(
+        git_dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| StoreError::Io(format!("open git dir '{git_dir}': {e}")))?;
+    Ok(Some((git_dir_fd, prefix.to_owned())))
 }
 
 fn read_git_blobs_batch(

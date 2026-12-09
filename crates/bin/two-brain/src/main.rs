@@ -11,6 +11,7 @@ mod cmd_research;
 mod cmd_research_writeback;
 mod cmd_workflows;
 mod doctor;
+mod doctor_tombstones;
 mod enrich;
 #[cfg(feature = "gardener")]
 mod enrich_llm;
@@ -21,7 +22,13 @@ mod guide;
 mod ingest;
 mod init;
 mod ipc_cli;
-#[cfg(any(feature = "gardener", feature = "research"))]
+#[cfg_attr(
+    not(any(feature = "gardener", feature = "research")),
+    expect(
+        dead_code,
+        reason = "rehearsal promoted to default build in Wave 48B for Wave 48C sleep CLI"
+    )
+)]
 mod rehearsal;
 mod schema_cmd;
 #[cfg(test)]

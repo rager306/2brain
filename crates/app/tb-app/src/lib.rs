@@ -9,6 +9,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 pub mod actualize;
 mod analytics;
+pub mod atomic_batch;
 pub mod context;
 mod dispatch;
 mod dispatch_read;
@@ -28,16 +29,21 @@ mod read_core;
 pub mod research;
 pub mod research_port;
 pub mod search_doc;
+pub mod sleep_tombstones;
 mod write_core;
 
 pub use actualize::{
     ActualizationOptions, HygieneProcedurePlan, build_hygiene_procedure_plan,
-    extract_source_hash_drifts,
+    extract_code_anchor_refs, extract_source_hash_drifts, verify_snapshot_code_anchors,
 };
 pub use analytics::{
     DetectGapsOptions, WakeupOptions, compute_snapshot_health,
     detect_unlinked_mentions_in_snapshot, extract_claims, extract_claims_scoped,
     snapshot_link_health_counts, snapshot_node_meta,
+};
+pub use atomic_batch::{
+    AtomicBatchSpec, AtomicWriteOp, SupersedeNoteRequest, is_protected_sleep_target,
+    splice_superseded_frontmatter,
 };
 pub use context::{ContextOptions, ContextStrategy};
 pub use dispatch::AppDispatcher;
@@ -73,6 +79,10 @@ pub use research::{
 pub use research_port::{
     FetchPortRequest, FetchPortResponse, ResearchFetchPort, ResearchPortError, ResearchSearchPort,
     SearchHit, SearchPortRequest, SearchPortResponse,
+};
+pub use sleep_tombstones::{
+    MAX_SLEEP_TOMBSTONES, SLEEP_TOMBSTONE_SCHEMA_VERSION, SleepR12DecisionInput, SleepTombstoneKey,
+    SleepTombstoneRecord, SleepTombstoneStorePort, build_sleep_r12_review_decision,
 };
 pub(crate) use write_core::MAX_DURABLE_RESPONSE_BYTES;
 pub use write_core::{MAX_POST_WRITE_DIAGNOSTICS, collect_post_write_diagnostics};
@@ -323,6 +333,19 @@ pub trait WorkspaceStore: Send + Sync {
         ))
     }
 
+    /// Atomically commit a heterogeneous multi-file batch (`Create` / `WriteCas` / `DeleteCas`)
+    /// under ONE `write.lock` and ONE Git commit with compensating rollback (`ADR-0015` #3).
+    fn commit_atomic_batch(
+        &self,
+        _repo: &str,
+        _ops: &[AtomicWriteOp],
+        _commit_message: &str,
+    ) -> Result<Vec<MutationReceipt>, StoreError> {
+        Err(StoreError::Unsupported(
+            "commit_atomic_batch unsupported".into(),
+        ))
+    }
+
     /// Read-only preview of files affected by reverting a Git commit (`tb_rollback_preview`).
     fn git_commit_preview(
         &self,
@@ -389,6 +412,17 @@ pub trait WorkspaceStore: Send + Sync {
         _repo_filter: Option<&str>,
         _max_commits: usize,
     ) -> Result<Vec<Vec<(Locator, Locator)>>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    /// Verify repository-confined `code_refs` anchors against `code_root` (`ADR-0015` / `spec/04` C2).
+    /// Implementations must enforce zero-TOCTOU `O_NOFOLLOW` confinement inside `code_root` and
+    /// bounded `<= 2 MiB` UTF-8 symbol scans.
+    fn verify_code_anchors(
+        &self,
+        _repo: &str,
+        _refs: &[tb_cognition::CodeAnchorRef],
+    ) -> Result<Vec<tb_cognition::CodeAnchorCheck>, StoreError> {
         Ok(Vec::new())
     }
 }
@@ -674,26 +708,7 @@ pub struct App<W: WorkspaceStore> {
 impl<W: WorkspaceStore> App<W> {
     #[must_use]
     pub fn new(store: W, initial: VaultSnapshot) -> Self {
-        let gen0 = initial.generation.0;
-        Self {
-            store,
-            snapshot: ArcSwap::from_pointee(initial),
-            outcomes: Arc::new(DisabledOutcomePort),
-            task_store: None,
-            run_receipt_store: None,
-            feedback_store: None,
-            orient_cache: Mutex::new(None),
-            topology_cache: Mutex::new(None),
-            community_cache: Mutex::new(None),
-            ppr_cache: Mutex::new(tb_cognition::PprWalkCache::default()),
-            cochange_cache: Mutex::new(None),
-            dedup_cache: Mutex::new(None),
-            feedback: Mutex::new(FeedbackLedger::new()),
-            #[cfg(feature = "hybrid-rerank")]
-            hybrid_runtime: Mutex::new(None),
-            watch_notify: (Mutex::new(gen0), Condvar::new()),
-            refresh_lock: Mutex::new(()),
-        }
+        Self::with_outcomes(store, initial, Arc::new(DisabledOutcomePort))
     }
 
     #[must_use]

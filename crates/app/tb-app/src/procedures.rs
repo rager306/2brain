@@ -765,265 +765,8 @@ impl<W: WorkspaceStore + 'static> App<W> {
                 Vec::new(),
             )
         } else {
-            let needs_snapshot = spec.postconditions.iter().any(|pc| {
-                matches!(
-                    pc,
-                    Postcondition::ZeroDiagnostics { .. } | Postcondition::LinkResolves { .. }
-                )
-            });
-            let refreshed_snap = if needs_snapshot {
-                match self.reload_full_serialized() {
-                    Ok(Some(fresh)) => Ok(fresh),
-                    Ok(None) => Err("snapshot reload unsupported by store".to_owned()),
-                    Err(e) => Err(format!("snapshot reload failed: {e}")),
-                }
-            } else {
-                Ok(self.snapshot())
-            };
-
-            let mut post_results = Vec::with_capacity(spec.postconditions.len());
-            let mut any_failed = false;
-            let mut any_unverified = false;
-            for (idx, pc) in spec.postconditions.iter().enumerate() {
-                let (kind, target) = postcondition_label(pc);
-                let (status, detail): (&str, String) = match pc {
-                    Postcondition::FileExists { repo, path } => match Locator::new(repo, path) {
-                        Ok(loc) => match self.store.read_exact(&loc) {
-                            Ok((_, rec)) => (
-                                "verified",
-                                format!("exists (sha256={})", rec.sha256.to_hex()),
-                            ),
-                            Err(e) => ("failed", format!("missing or unreadable: {e}")),
-                        },
-                        Err(e) => ("failed", e.to_string()),
-                    },
-                    Postcondition::ContainsText { repo, path, needle } => {
-                        match Locator::new(repo, path) {
-                            Ok(loc) => match self.store.read_exact(&loc) {
-                                Ok((bytes, _)) => match std::str::from_utf8(&bytes) {
-                                    Ok(txt) if txt.contains(needle.as_str()) => (
-                                        "verified",
-                                        format!(
-                                            "found required substring ({} chars)",
-                                            needle.len()
-                                        ),
-                                    ),
-                                    Ok(_) => (
-                                        "failed",
-                                        format!("required substring '{needle}' not found"),
-                                    ),
-                                    Err(_) => ("failed", "file is not valid UTF-8".to_owned()),
-                                },
-                                Err(e) => ("failed", format!("read failed: {e}")),
-                            },
-                            Err(e) => ("failed", e.to_string()),
-                        }
-                    }
-                    Postcondition::NotContainsText { repo, path, needle } => {
-                        match Locator::new(repo, path) {
-                            Ok(loc) => match self.store.read_exact(&loc) {
-                                Ok((bytes, _)) => match std::str::from_utf8(&bytes) {
-                                    Ok(txt) if !txt.contains(needle.as_str()) => {
-                                        ("verified", "forbidden substring absent".to_owned())
-                                    }
-                                    Ok(_) => (
-                                        "failed",
-                                        format!("forbidden substring '{needle}' still present"),
-                                    ),
-                                    Err(_) => ("failed", "file is not valid UTF-8".to_owned()),
-                                },
-                                Err(e) => ("failed", format!("read failed: {e}")),
-                            },
-                            Err(e) => ("failed", e.to_string()),
-                        }
-                    }
-                    Postcondition::Sha256Matches {
-                        repo,
-                        path,
-                        expected_sha256,
-                    } => match Locator::new(repo, path) {
-                        Ok(loc) => match self.store.read_exact(&loc) {
-                            Ok((_, rec)) => {
-                                let actual = rec.sha256.to_hex();
-                                if actual.eq_ignore_ascii_case(expected_sha256) {
-                                    ("verified", format!("sha256 matched {actual}"))
-                                } else {
-                                    (
-                                        "failed",
-                                        format!(
-                                            "sha256 mismatch: expected={expected_sha256} actual={actual}"
-                                        ),
-                                    )
-                                }
-                            }
-                            Err(e) => ("failed", format!("read failed: {e}")),
-                        },
-                        Err(e) => ("failed", e.to_string()),
-                    },
-                    Postcondition::ZeroDiagnostics { repo, path } => match &refreshed_snap {
-                        Err(reason) => ("unverified", reason.clone()),
-                        Ok(snap) => match Locator::new(repo, path) {
-                            Err(e) => ("failed", e.to_string()),
-                            Ok(loc) => {
-                                if !snap.files.contains_key(&loc) {
-                                    (
-                                        "failed",
-                                        format!(
-                                            "file '{}/{}' does not exist in refreshed snapshot",
-                                            loc.repo, loc.path
-                                        ),
-                                    )
-                                } else {
-                                    let count = snap
-                                        .diagnostics
-                                        .iter()
-                                        .filter(|d| d.repo == *repo && d.path == *path)
-                                        .count();
-                                    if count == 0 {
-                                        (
-                                            "verified",
-                                            "0 schema diagnostics on existing file".to_owned(),
-                                        )
-                                    } else {
-                                        (
-                                            "failed",
-                                            format!("found {count} schema diagnostic(s) on file"),
-                                        )
-                                    }
-                                }
-                            }
-                        },
-                    },
-                    Postcondition::LinkResolves { repo, path, target } => match &refreshed_snap {
-                        Err(reason) => ("unverified", reason.clone()),
-                        Ok(snap) => match Locator::new(repo, path) {
-                            Err(e) => ("failed", e.to_string()),
-                            Ok(loc) => match snap.files.get(&loc) {
-                                None => (
-                                    "failed",
-                                    format!(
-                                        "source file '{}/{}' does not exist in refreshed snapshot",
-                                        loc.repo, loc.path
-                                    ),
-                                ),
-                                Some(file) => {
-                                    let matched_link = file.doc.wikilinks.iter().find(|w| {
-                                        let qualified = match &w.repo {
-                                            Some(r) => format!("{}::{r}", w.target),
-                                            None => w.target.clone(),
-                                        };
-                                        w.target == *target || qualified == *target
-                                    });
-                                    match matched_link {
-                                        None => (
-                                            "failed",
-                                            format!(
-                                                "source file '{}/{}' does not contain wikilink to '{target}'",
-                                                loc.repo, loc.path
-                                            ),
-                                        ),
-                                        Some(wl) => {
-                                            if let Some(allowed) = scope_repo
-                                                && wl.repo.as_deref().is_some_and(|r| r != allowed)
-                                            {
-                                                (
-                                                    "failed",
-                                                    format!(
-                                                        "policy/revoked: wikilink target '{target}' resolves outside scope '{allowed}'"
-                                                    ),
-                                                )
-                                            } else {
-                                                match snap.resolve_link(
-                                                    &loc.repo,
-                                                    &wl.target,
-                                                    wl.repo.as_deref(),
-                                                ) {
-                                                    LinkResolution::Resolved(dest)
-                                                        if scope_repo.is_none_or(|allowed| {
-                                                            dest.repo == allowed
-                                                        }) =>
-                                                    {
-                                                        (
-                                                            "verified",
-                                                            format!(
-                                                                "resolved to {}/{}",
-                                                                dest.repo, dest.path
-                                                            ),
-                                                        )
-                                                    }
-                                                    LinkResolution::Resolved(_) => (
-                                                        "failed",
-                                                        format!(
-                                                            "unresolved link target '{target}'"
-                                                        ),
-                                                    ),
-                                                    LinkResolution::Ambiguous(c) => {
-                                                        let scoped: Vec<Locator> = c
-                                                            .into_iter()
-                                                            .filter(|cand| {
-                                                                scope_repo.is_none_or(|allowed| {
-                                                                    cand.repo == allowed
-                                                                })
-                                                            })
-                                                            .collect();
-                                                        match scoped.len() {
-                                                            0 => (
-                                                                "failed",
-                                                                format!(
-                                                                    "unresolved link target '{target}'"
-                                                                ),
-                                                            ),
-                                                            1 => (
-                                                                "verified",
-                                                                format!(
-                                                                    "resolved to {}/{}",
-                                                                    scoped[0].repo, scoped[0].path
-                                                                ),
-                                                            ),
-                                                            n => (
-                                                                "failed",
-                                                                format!(
-                                                                    "ambiguous link ({n} candidates)"
-                                                                ),
-                                                            ),
-                                                        }
-                                                    }
-                                                    LinkResolution::Unresolved => (
-                                                        "failed",
-                                                        format!(
-                                                            "unresolved link target '{target}'"
-                                                        ),
-                                                    ),
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            },
-                        },
-                    },
-                };
-                match status {
-                    "failed" => any_failed = true,
-                    "unverified" => any_unverified = true,
-                    _ => {}
-                }
-                post_results.push(PostconditionResult {
-                    index: idx,
-                    kind: kind.to_owned(),
-                    target,
-                    status: status.to_owned(),
-                    detail,
-                });
-            }
-
-            let post_outcome = if any_failed {
-                "failed"
-            } else if any_unverified {
-                "unverified"
-            } else {
-                "verified"
-            };
+            let (post_outcome, post_results) =
+                self.verify_postconditions_scoped(&spec.postconditions, scope_repo);
             finalize_receipt(
                 &spec.id,
                 false,
@@ -1034,30 +777,294 @@ impl<W: WorkspaceStore + 'static> App<W> {
             )
         };
 
-        // 5. Persist ALL non-dry-run RunReceipts (committed, failed, unknown).
-        //    Rule #7 / #19: never emit a pre-effect error after disk mutation; escalate to
-        //    OutcomeUnknown naming the receipt_sha256 if any step committed or went unknown.
-        if let Some(ref rs) = self.run_receipt_store {
-            let mutated = receipt
-                .steps
-                .iter()
-                .any(|s| s.status == "committed" || s.status == "unknown");
-            let op_out = receipt.operation_outcome.clone();
-            let sha = receipt.receipt_sha256.clone();
-            match rs.record_receipt(receipt) {
-                Ok(saved) => return Ok(saved),
-                Err(err) => {
-                    if mutated {
-                        return Err(AppError::OutcomeUnknown(format!(
-                            "procedure '{}' mutated workspace (operation_outcome={op_out}, receipt={sha}) but persisting RunReceipt failed: {err}",
-                            spec.id
-                        )));
+        self.persist_run_receipt(&spec.id, receipt)
+    }
+
+    /// Independently verify [`Postcondition`]s directly against disk and a freshly reloaded
+    /// snapshot (`R15`/`AE15`, Rule #18 repo-scoped).
+    pub(crate) fn verify_postconditions_scoped(
+        &self,
+        postconditions: &[Postcondition],
+        scope_repo: Option<&str>,
+    ) -> (&'static str, Vec<PostconditionResult>) {
+        if postconditions.is_empty() {
+            return ("unverified", Vec::new());
+        }
+        let needs_snapshot = postconditions.iter().any(|pc| {
+            matches!(
+                pc,
+                Postcondition::ZeroDiagnostics { .. } | Postcondition::LinkResolves { .. }
+            )
+        });
+        let refreshed_snap = if needs_snapshot {
+            match self.reload_full_serialized() {
+                Ok(Some(fresh)) => Ok(fresh),
+                Ok(None) => Err("snapshot reload unsupported by store".to_owned()),
+                Err(e) => Err(format!("snapshot reload failed: {e}")),
+            }
+        } else {
+            Ok(self.snapshot())
+        };
+
+        let mut post_results = Vec::with_capacity(postconditions.len());
+        let mut any_failed = false;
+        let mut any_unverified = false;
+        for (idx, pc) in postconditions.iter().enumerate() {
+            let (kind, target) = postcondition_label(pc);
+            let (status, detail) = self.eval_single_postcondition(pc, &refreshed_snap, scope_repo);
+            match status {
+                "failed" => any_failed = true,
+                "unverified" => any_unverified = true,
+                _ => {}
+            }
+            post_results.push(PostconditionResult {
+                index: idx,
+                kind: kind.to_owned(),
+                target,
+                status: status.to_owned(),
+                detail,
+            });
+        }
+        let post_outcome = if any_failed {
+            "failed"
+        } else if any_unverified {
+            "unverified"
+        } else {
+            "verified"
+        };
+        (post_outcome, post_results)
+    }
+
+    fn eval_single_postcondition(
+        &self,
+        pc: &Postcondition,
+        refreshed_snap: &Result<std::sync::Arc<VaultSnapshot>, String>,
+        scope_repo: Option<&str>,
+    ) -> (&'static str, String) {
+        match pc {
+            Postcondition::FileExists { repo, path } => match Locator::new(repo, path) {
+                Ok(loc) => match self.store.read_exact(&loc) {
+                    Ok((_, rec)) => (
+                        "verified",
+                        format!("exists (sha256={})", rec.sha256.to_hex()),
+                    ),
+                    Err(e) => ("failed", format!("missing or unreadable: {e}")),
+                },
+                Err(e) => ("failed", e.to_string()),
+            },
+            Postcondition::ContainsText { repo, path, needle } => {
+                self.eval_text_postcondition(repo, path, needle, true)
+            }
+            Postcondition::NotContainsText { repo, path, needle } => {
+                self.eval_text_postcondition(repo, path, needle, false)
+            }
+            Postcondition::Sha256Matches {
+                repo,
+                path,
+                expected_sha256,
+            } => match Locator::new(repo, path) {
+                Ok(loc) => match self.store.read_exact(&loc) {
+                    Ok((_, rec)) => {
+                        let actual = rec.sha256.to_hex();
+                        if actual.eq_ignore_ascii_case(expected_sha256) {
+                            ("verified", format!("sha256 matched {actual}"))
+                        } else {
+                            (
+                                "failed",
+                                format!(
+                                    "sha256 mismatch: expected={expected_sha256} actual={actual}"
+                                ),
+                            )
+                        }
                     }
-                    return Err(err);
+                    Err(e) => ("failed", format!("read failed: {e}")),
+                },
+                Err(e) => ("failed", e.to_string()),
+            },
+            Postcondition::ZeroDiagnostics { repo, path } => {
+                eval_zero_diagnostics_pc(refreshed_snap, repo, path)
+            }
+            Postcondition::LinkResolves { repo, path, target } => {
+                eval_link_resolves_pc(refreshed_snap, repo, path, target, scope_repo)
+            }
+        }
+    }
+
+    fn eval_text_postcondition(
+        &self,
+        repo: &str,
+        path: &str,
+        needle: &str,
+        expect_present: bool,
+    ) -> (&'static str, String) {
+        match Locator::new(repo, path) {
+            Ok(loc) => match self.store.read_exact(&loc) {
+                Ok((bytes, _)) => match std::str::from_utf8(&bytes) {
+                    Ok(txt) if expect_present && txt.contains(needle) => (
+                        "verified",
+                        format!("found required substring ({} chars)", needle.len()),
+                    ),
+                    Ok(_) if expect_present => {
+                        ("failed", format!("required substring '{needle}' not found"))
+                    }
+                    Ok(txt) if !txt.contains(needle) => {
+                        ("verified", "forbidden substring absent".to_owned())
+                    }
+                    Ok(_) => (
+                        "failed",
+                        format!("forbidden substring '{needle}' still present"),
+                    ),
+                    Err(_) => ("failed", "file is not valid UTF-8".to_owned()),
+                },
+                Err(e) => ("failed", format!("read failed: {e}")),
+            },
+            Err(e) => ("failed", e.to_string()),
+        }
+    }
+
+    /// Persist a non-dry-run [`RunReceipt`], escalating post-effect failures to `OutcomeUnknown`
+    /// (`Rule #7` / `#19` / `#46`).
+    pub(crate) fn persist_run_receipt(
+        &self,
+        procedure_id: &str,
+        receipt: RunReceipt,
+    ) -> Result<RunReceipt, AppError> {
+        let Some(ref rs) = self.run_receipt_store else {
+            return Ok(receipt);
+        };
+        let mutated = receipt
+            .steps
+            .iter()
+            .any(|s| s.status == "committed" || s.status == "unknown");
+        let op_out = receipt.operation_outcome.clone();
+        let sha = receipt.receipt_sha256.clone();
+        match rs.record_receipt(receipt) {
+            Ok(saved) => Ok(saved),
+            Err(err) => {
+                if mutated {
+                    Err(AppError::OutcomeUnknown(format!(
+                        "procedure '{procedure_id}' mutated workspace (operation_outcome={op_out}, receipt={sha}) but persisting RunReceipt failed: {err}"
+                    )))
+                } else {
+                    Err(err)
                 }
             }
         }
-        Ok(receipt)
+    }
+}
+
+fn eval_zero_diagnostics_pc(
+    refreshed_snap: &Result<std::sync::Arc<VaultSnapshot>, String>,
+    repo: &str,
+    path: &str,
+) -> (&'static str, String) {
+    let snap = match refreshed_snap {
+        Err(reason) => return ("unverified", reason.clone()),
+        Ok(snap) => snap,
+    };
+    let loc = match Locator::new(repo, path) {
+        Err(e) => return ("failed", e.to_string()),
+        Ok(loc) => loc,
+    };
+    if !snap.files.contains_key(&loc) {
+        return (
+            "failed",
+            format!(
+                "file '{}/{}' does not exist in refreshed snapshot",
+                loc.repo, loc.path
+            ),
+        );
+    }
+    let count = snap
+        .diagnostics
+        .iter()
+        .filter(|d| d.repo == repo && d.path == path)
+        .count();
+    if count == 0 {
+        (
+            "verified",
+            "0 schema diagnostics on existing file".to_owned(),
+        )
+    } else {
+        (
+            "failed",
+            format!("found {count} schema diagnostic(s) on file"),
+        )
+    }
+}
+
+fn eval_link_resolves_pc(
+    refreshed_snap: &Result<std::sync::Arc<VaultSnapshot>, String>,
+    repo: &str,
+    path: &str,
+    target: &str,
+    scope_repo: Option<&str>,
+) -> (&'static str, String) {
+    let snap = match refreshed_snap {
+        Err(reason) => return ("unverified", reason.clone()),
+        Ok(snap) => snap,
+    };
+    let loc = match Locator::new(repo, path) {
+        Err(e) => return ("failed", e.to_string()),
+        Ok(loc) => loc,
+    };
+    let Some(file) = snap.files.get(&loc) else {
+        return (
+            "failed",
+            format!(
+                "source file '{}/{}' does not exist in refreshed snapshot",
+                loc.repo, loc.path
+            ),
+        );
+    };
+    let matched_link = file.doc.wikilinks.iter().find(|w| {
+        let qualified = match &w.repo {
+            Some(r) => format!("{}::{r}", w.target),
+            None => w.target.clone(),
+        };
+        w.target == target || qualified == target
+    });
+    let Some(wl) = matched_link else {
+        return (
+            "failed",
+            format!(
+                "source file '{}/{}' does not contain wikilink to '{target}'",
+                loc.repo, loc.path
+            ),
+        );
+    };
+    if let Some(allowed) = scope_repo
+        && wl.repo.as_deref().is_some_and(|r| r != allowed)
+    {
+        return (
+            "failed",
+            format!(
+                "policy/revoked: wikilink target '{target}' resolves outside scope '{allowed}'"
+            ),
+        );
+    }
+    match snap.resolve_link(&loc.repo, &wl.target, wl.repo.as_deref()) {
+        LinkResolution::Resolved(dest) if scope_repo.is_none_or(|a| dest.repo == a) => (
+            "verified",
+            format!("resolved to {}/{}", dest.repo, dest.path),
+        ),
+        LinkResolution::Resolved(_) | LinkResolution::Unresolved => {
+            ("failed", format!("unresolved link target '{target}'"))
+        }
+        LinkResolution::Ambiguous(c) => {
+            let scoped: Vec<Locator> = c
+                .into_iter()
+                .filter(|cand| scope_repo.is_none_or(|a| cand.repo == a))
+                .collect();
+            match scoped.len() {
+                0 => ("failed", format!("unresolved link target '{target}'")),
+                1 => (
+                    "verified",
+                    format!("resolved to {}/{}", scoped[0].repo, scoped[0].path),
+                ),
+                n => ("failed", format!("ambiguous link ({n} candidates)")),
+            }
+        }
     }
 }
 
@@ -1069,7 +1076,7 @@ fn step_label(step: &ProcedureStep) -> (&'static str, String) {
     }
 }
 
-fn postcondition_label(pc: &Postcondition) -> (&'static str, String) {
+pub(crate) fn postcondition_label(pc: &Postcondition) -> (&'static str, String) {
     match pc {
         Postcondition::FileExists { repo, path } => ("file_exists", format!("{repo}/{path}")),
         Postcondition::ContainsText { repo, path, .. } => {
@@ -1090,7 +1097,7 @@ fn postcondition_label(pc: &Postcondition) -> (&'static str, String) {
     }
 }
 
-fn finalize_receipt(
+pub(crate) fn finalize_receipt(
     procedure_id: &str,
     dry_run: bool,
     operation_outcome: &str,

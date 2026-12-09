@@ -5,8 +5,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use tb_cognition::{
     ACTUALIZATION_SCHEMA_VERSION, ActualizationAction, ActualizationItem, ActualizationNoteInput,
-    ActualizationQueueReport, ActualizationRequest, DecayPolicyParams, SourceHashDrift,
-    audit_contradictions, build_actualization_queue, diff_snapshots, parse_iso_date_prefix,
+    ActualizationQueueReport, ActualizationRequest, CodeAnchorCheck, CodeAnchorRef,
+    DecayPolicyParams, SourceHashDrift, audit_contradictions, build_actualization_queue,
+    diff_snapshots, parse_iso_date_prefix,
 };
 use tb_contracts::{Generation, Locator};
 use tb_syntax::{FrontmatterValue, parse_document};
@@ -149,6 +150,231 @@ fn collect_single_source_drift(
         return;
     };
     check_single_recorded_hash(ctx, src_path, recorded, out);
+}
+
+fn map_trimmed_str(map: &BTreeMap<String, FrontmatterValue>, key: &str) -> Option<String> {
+    map.get(key)
+        .and_then(FrontmatterValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn map_commit_sha(map: &BTreeMap<String, FrontmatterValue>) -> Option<String> {
+    match map.get("commit_sha") {
+        Some(FrontmatterValue::String(s)) => {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_owned())
+        }
+        Some(FrontmatterValue::Int(i)) if *i >= 0 => Some(i.to_string()),
+        _ => None,
+    }
+}
+
+fn parse_code_ref_entry(loc: &Locator, item: &FrontmatterValue) -> Option<CodeAnchorRef> {
+    match item {
+        FrontmatterValue::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| CodeAnchorRef {
+                locator: loc.clone(),
+                path: trimmed.to_owned(),
+                symbol: None,
+                commit_sha: None,
+                line_hint: None,
+            })
+        }
+        FrontmatterValue::Map(map) => {
+            let path = map_trimmed_str(map, "path")?;
+            let line_hint = match map.get("line_hint").or_else(|| map.get("line")) {
+                Some(FrontmatterValue::Int(n)) if *n > 0 => u32::try_from(*n).ok(),
+                _ => None,
+            };
+            Some(CodeAnchorRef {
+                locator: loc.clone(),
+                path,
+                symbol: map_trimmed_str(map, "symbol"),
+                commit_sha: map_commit_sha(map),
+                line_hint,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn collect_note_code_anchors(
+    loc: &Locator,
+    file: &crate::IndexedFile,
+    out: &mut Vec<CodeAnchorRef>,
+) {
+    let Some(FrontmatterValue::Seq(items)) = file
+        .doc
+        .frontmatter
+        .as_ref()
+        .and_then(|fm| fm.get("code_refs"))
+    else {
+        return;
+    };
+    for item in items {
+        if let Some(anchor) = parse_code_ref_entry(loc, item) {
+            out.push(anchor);
+        }
+    }
+}
+
+/// Extract declared `code_refs` anchors from snapshot frontmatter, grouped strictly by repo
+/// and honoring `Rule #18` `repo_filter`.
+#[must_use]
+pub fn extract_code_anchor_refs(
+    snap: &VaultSnapshot,
+    repo_filter: Option<&str>,
+) -> BTreeMap<String, Vec<CodeAnchorRef>> {
+    let mut by_repo: BTreeMap<String, Vec<CodeAnchorRef>> = BTreeMap::new();
+    for (loc, file) in &snap.files {
+        if repo_filter.is_some_and(|r| loc.repo != r) {
+            continue;
+        }
+        let mut refs = Vec::new();
+        collect_note_code_anchors(loc, file, &mut refs);
+        if !refs.is_empty() {
+            by_repo.entry(loc.repo.clone()).or_default().extend(refs);
+        }
+    }
+    by_repo
+}
+
+/// Verify all extracted `code_refs` in scope through the hexagonal [`WorkspaceStore`] port.
+pub fn verify_snapshot_code_anchors<W: WorkspaceStore>(
+    store: &W,
+    snap: &VaultSnapshot,
+    repo_filter: Option<&str>,
+) -> Result<Vec<CodeAnchorCheck>, AppError> {
+    let (checks, errors) = verify_snapshot_code_anchors_detailed(store, snap, repo_filter);
+    if let Some((_, first_err)) = errors.into_iter().next() {
+        return Err(first_err);
+    }
+    Ok(checks)
+}
+
+/// Verify all extracted `code_refs` per repo without letting one repo's confinement/IO error
+/// skip verification of remaining repositories; returns `(checks, per_repo_errors)`.
+#[must_use]
+pub fn verify_snapshot_code_anchors_detailed<W: WorkspaceStore>(
+    store: &W,
+    snap: &VaultSnapshot,
+    repo_filter: Option<&str>,
+) -> (Vec<CodeAnchorCheck>, Vec<(String, AppError)>) {
+    let by_repo = extract_code_anchor_refs(snap, repo_filter);
+    let mut all = Vec::new();
+    let mut errors = Vec::new();
+    for (repo, refs) in by_repo {
+        if refs.is_empty() {
+            continue;
+        }
+        match store.verify_code_anchors(&repo, &refs) {
+            Ok(checks) => all.extend(checks),
+            Err(err) => errors.push((repo, err.into())),
+        }
+    }
+    (all, errors)
+}
+
+fn code_anchor_cause_and_label(
+    state: tb_cognition::CodeAnchorState,
+) -> Option<(&'static str, &'static str)> {
+    match state {
+        tb_cognition::CodeAnchorState::Verified => None,
+        tb_cognition::CodeAnchorState::MissingFile => Some(("code-anchor-missing", "missing file")),
+        tb_cognition::CodeAnchorState::MissingSymbol => {
+            Some(("code-anchor-missing-symbol", "missing symbol"))
+        }
+        tb_cognition::CodeAnchorState::CommitChanged => {
+            Some(("code-anchor-changed", "changed since commit"))
+        }
+        tb_cognition::CodeAnchorState::UnreachableCommit => {
+            Some(("code-anchor-unreachable-commit", "unreachable commit"))
+        }
+        tb_cognition::CodeAnchorState::InvalidRef => Some(("code-anchor-invalid", "invalid ref")),
+    }
+}
+
+fn push_code_anchor_errors(
+    errors: Vec<(String, AppError)>,
+    (redacted, cap): (bool, usize),
+    findings: &mut Vec<tb_cognition::DoctorFinding>,
+) -> usize {
+    let mut error_count = 0usize;
+    for (repo, err) in errors {
+        error_count += 1;
+        if findings.len() < cap {
+            let message = if redacted {
+                format!("code_refs verification failed confinement/read check for '{repo}'")
+            } else {
+                format!("code_refs verification failed for '{repo}': {err}")
+            };
+            findings.push(tb_cognition::DoctorFinding {
+                check_id: "content/descriptions-and-claims".to_owned(),
+                category: tb_cognition::CheckCategory::Content,
+                severity: tb_cognition::CheckStatus::Error,
+                locator: None,
+                line: None,
+                cause: "code-anchor-error".to_owned(),
+                message,
+                fix_safety: tb_cognition::FixSafety::Manual,
+                suggestions: Vec::new(),
+                fix_command: None,
+            });
+        }
+    }
+    error_count
+}
+
+fn push_code_anchor_checks(
+    checks: Vec<CodeAnchorCheck>,
+    (redacted, cap): (bool, usize),
+    findings: &mut Vec<tb_cognition::DoctorFinding>,
+) -> usize {
+    let mut warn_count = 0usize;
+    for check in checks {
+        let Some((cause, label)) = code_anchor_cause_and_label(check.state) else {
+            continue;
+        };
+        warn_count += 1;
+        if findings.len() < cap {
+            let detail = if redacted {
+                label
+            } else {
+                check.detail.as_deref().unwrap_or(label)
+            };
+            findings.push(tb_cognition::DoctorFinding {
+                check_id: "content/descriptions-and-claims".to_owned(),
+                category: tb_cognition::CheckCategory::Content,
+                severity: tb_cognition::CheckStatus::Warn,
+                locator: Some(check.anchor.locator),
+                line: check.anchor.line_hint.map(|l| l as usize),
+                cause: cause.to_owned(),
+                message: format!("code_ref '{}': {detail}", check.anchor.path),
+                fix_safety: tb_cognition::FixSafety::Manual,
+                suggestions: Vec::new(),
+                fix_command: None,
+            });
+        }
+    }
+    warn_count
+}
+
+/// Append fail-closed `code_refs` doctor findings (`(warn_count, error_count)`) while
+/// redacting host error strings under Rule #18 `repo_filter`.
+pub(crate) fn append_code_anchor_doctor_findings<W: WorkspaceStore>(
+    store: &W,
+    snap: &VaultSnapshot,
+    (repo_filter, cap): (Option<&str>, usize),
+    findings: &mut Vec<tb_cognition::DoctorFinding>,
+) -> (usize, usize) {
+    let (checks, errors) = verify_snapshot_code_anchors_detailed(store, snap, repo_filter);
+    let redacted = repo_filter.is_some();
+    let error_count = push_code_anchor_errors(errors, (redacted, cap), findings);
+    let warn_count = push_code_anchor_checks(checks, (redacted, cap), findings);
+    (warn_count, error_count)
 }
 
 fn filter_r12_actualization_decisions(
@@ -308,6 +534,7 @@ impl<W: WorkspaceStore> App<W> {
         let fb_counts = self.feedback_selection_counts();
         let notes = build_note_inputs(&snap, opts.repo_filter, &fb_counts, today_days);
         let drifts = extract_source_hash_drifts(&snap, opts.repo_filter);
+        let code_checks = verify_snapshot_code_anchors(&self.store, &snap, opts.repo_filter)?;
         let claims = crate::extract_claims_scoped(&snap, opts.repo_filter);
         let contradictions = audit_contradictions(&claims, validated_as_of, 100);
         let snap_diff =
@@ -319,6 +546,7 @@ impl<W: WorkspaceStore> App<W> {
             graph: &snap.graph,
             notes: &notes,
             source_drifts: &drifts,
+            code_anchor_checks: &code_checks,
             contradictions: Some(&contradictions),
             snapshot_diff: snap_diff.as_ref(),
             prior_decisions: &prior,

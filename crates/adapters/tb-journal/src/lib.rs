@@ -11,11 +11,13 @@ mod outcome_digest;
 mod outcome_journal;
 mod outcome_registry;
 pub mod run_receipts;
+pub mod sleep_tombstones;
 pub mod task_packets;
 
 pub use audit_log::{AuditEntryInput, AuditEvent, FileAuditLog, verify_audit_chain};
 pub use feedback_store::FileFeedbackStore;
 pub use run_receipts::{MAX_RUN_RECEIPT_FILE_BYTES, RunReceiptStore, runs_dir_for_workspace};
+pub use sleep_tombstones::FileSleepTombstoneStore;
 pub use task_packets::{FileTaskStore, tasks_dir_for_workspace};
 
 use std::io;

@@ -46,6 +46,7 @@ pub const HOST_CHECK_IDS: &[&str] = &[
     "env/stale-worktrees",
     "journals/outcome-registry",
     "journals/audit-log",
+    "journals/sleep-tombstones",
 ];
 
 /// Maximum number of Git commits inspected for rename history during doctor runs.
@@ -579,7 +580,7 @@ pub fn run_workspace_doctor<W: WorkspaceStore>(
         "content/descriptions-and-claims",
         CheckCategory::Content,
     ) {
-        checks.push(build_content_check(snap, repo_filter, cap));
+        checks.push(build_content_check(store, snap, repo_filter, cap));
     }
     if filter_matches(
         &opts.only,
@@ -1183,13 +1184,11 @@ fn build_ambiguous_and_anchors_check(
     }
 }
 
-fn build_content_check(snap: &VaultSnapshot, repo_filter: Option<&str>, cap: usize) -> DoctorCheck {
-    let desc = audit_descriptions(snap, repo_filter, cap);
-    // Rule #18 (B2): scope claims BEFORE resolving `supersedes`/`conflicts_with` and `is_claim_relevant`.
-    let claims = extract_claims_scoped(snap, repo_filter);
-    let contradictions = run_contradictions(&claims, None, cap);
-
-    let mut findings = Vec::new();
+fn push_description_findings(
+    desc: &crate::ingest::DescriptionAuditReport,
+    cap: usize,
+    findings: &mut Vec<DoctorFinding>,
+) {
     for item in &desc.findings {
         if findings.len() >= cap {
             break;
@@ -1215,6 +1214,13 @@ fn build_content_check(snap: &VaultSnapshot, repo_filter: Option<&str>, cap: usi
             fix_command: None,
         });
     }
+}
+
+fn push_contradiction_findings(
+    contradictions: &tb_cognition::ContradictionAuditReport,
+    cap: usize,
+    findings: &mut Vec<DoctorFinding>,
+) {
     for conflict in &contradictions.conflicts {
         if findings.len() >= cap {
             break;
@@ -1235,12 +1241,36 @@ fn build_content_check(snap: &VaultSnapshot, repo_filter: Option<&str>, cap: usi
             fix_command: None,
         });
     }
+}
+
+fn build_content_check<W: WorkspaceStore>(
+    store: &W,
+    snap: &VaultSnapshot,
+    repo_filter: Option<&str>,
+    cap: usize,
+) -> DoctorCheck {
+    let desc = audit_descriptions(snap, repo_filter, cap);
+    // Rule #18 (B2): scope claims BEFORE resolving `supersedes`/`conflicts_with` and `is_claim_relevant`.
+    let claims = extract_claims_scoped(snap, repo_filter);
+    let contradictions = run_contradictions(&claims, None, cap);
+
+    let mut findings = Vec::new();
+    push_description_findings(&desc, cap, &mut findings);
+    push_contradiction_findings(&contradictions, cap, &mut findings);
+    let (code_warns, code_errs) = crate::actualize::append_code_anchor_doctor_findings(
+        store,
+        snap,
+        (repo_filter, cap),
+        &mut findings,
+    );
 
     let desc_issues = desc.summary.missing + desc.summary.weak + desc.summary.stale;
     let conflict_count = contradictions.total_conflicts;
     let claims_total = contradictions.temporal_summary.total_claims;
-    let issue_count = desc_issues + conflict_count;
-    let status = if issue_count > 0 {
+    let issue_count = desc_issues + conflict_count + code_warns + code_errs;
+    let status = if code_errs > 0 {
+        CheckStatus::Error
+    } else if issue_count > 0 {
         CheckStatus::Warn
     } else {
         CheckStatus::Pass
@@ -1249,6 +1279,11 @@ fn build_content_check(snap: &VaultSnapshot, repo_filter: Option<&str>, cap: usi
         format!(
             "All {} descriptions healthy; {claims_total} claims / 0 contradictions",
             desc.summary.total
+        )
+    } else if code_warns + code_errs > 0 {
+        format!(
+            "descriptions: {} missing / {} weak / {} stale; claims: {conflict_count} contradiction(s) across {claims_total} claims; code_refs: {code_warns} drift(s), {code_errs} error(s)",
+            desc.summary.missing, desc.summary.weak, desc.summary.stale
         )
     } else {
         format!(
