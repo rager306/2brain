@@ -1409,6 +1409,7 @@ dependencies = [
  "tb-cognition",
  "tb-contracts",
  "tb-graph",
+ "tb-research",
  "tb-schema",
  "tb-search",
  "tb-syntax",
@@ -1555,6 +1556,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tb-research"
+version = "0.8.2"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "tb-cognition",
+ "tb-contracts",
+ "tb-syntax",
+ "thiserror",
+]
+
+[[package]]
 name = "tb-schema"
 version = "0.8.2"
 dependencies = [
@@ -1595,6 +1609,30 @@ dependencies = [
  "serde",
  "tb-contracts",
  "thiserror",
+]
+
+[[package]]
+name = "tb-web"
+version = "0.8.2"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rustix 1.1.6",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tb-app",
+ "tb-research",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -1768,9 +1806,11 @@ dependencies = [
  "tb-journal",
  "tb-llm",
  "tb-mcp",
+ "tb-research",
  "tb-search",
  "tb-skills",
  "tb-syntax",
+ "tb-web",
  "tempfile",
  "tokio",
  "tokio-util",

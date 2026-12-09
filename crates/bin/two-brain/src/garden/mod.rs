@@ -11,7 +11,6 @@ mod intake_glue;
 mod moc;
 mod note_runner;
 mod providers;
-mod rehearsal;
 mod review;
 mod stage_c_judge;
 mod stage_store;

@@ -127,6 +127,7 @@ fn dispatch_detect_gaps<W: WorkspaceStore + 'static>(
         mention_max_df,
         mention_min_distance,
         include_cluster_gaps,
+        repo_filter: None,
     })
 }
 

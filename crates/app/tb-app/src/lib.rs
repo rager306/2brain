@@ -21,6 +21,8 @@ pub mod mutations;
 pub mod overlay;
 pub mod procedures;
 mod read_core;
+pub mod research;
+pub mod research_port;
 pub mod search_doc;
 mod write_core;
 
@@ -50,6 +52,15 @@ pub use procedures::{
     RUN_RECEIPT_HISTORY_SCHEMA_VERSION, RUN_RECEIPT_SCHEMA_VERSION, RunReceipt, RunReceiptHistory,
     RunReceiptStorePort, TaskNextStepOptions, TaskScopeGuard, TaskStorePort,
     evaluate_task_next_step,
+};
+pub use research::{
+    ResearchWritebackOptions, ResearchWritebackPlan, build_research_episode_observation,
+    build_research_writeback_plan, collect_local_recall_witness, resolve_registry_writeback_config,
+    verify_research_postconditions,
+};
+pub use research_port::{
+    FetchPortRequest, FetchPortResponse, ResearchFetchPort, ResearchPortError, ResearchSearchPort,
+    SearchHit, SearchPortRequest, SearchPortResponse,
 };
 pub(crate) use write_core::MAX_DURABLE_RESPONSE_BYTES;
 pub use write_core::{MAX_POST_WRITE_DIAGNOSTICS, collect_post_write_diagnostics};

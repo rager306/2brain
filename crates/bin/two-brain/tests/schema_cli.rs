@@ -192,17 +192,17 @@ fn schema_lists_all_commands_and_matches_live_json_outputs() {
     );
 
     // B4: Ensure README.md and docs/llms.txt stay in exact parity with live `CLI_SCHEMAS.len()`.
-    #[cfg(feature = "gardener")]
+    let expected_total = 40
+        + if cfg!(feature = "gardener") { 7 } else { 0 }
+        + if cfg!(feature = "research") { 1 } else { 0 };
     assert_eq!(
         cmds.len(),
-        47,
-        "expected 47 CLI schemas under --features gardener"
+        expected_total,
+        "expected {expected_total} CLI schemas for active feature set"
     );
-    let doc_schema_count = if cfg!(feature = "gardener") {
-        cmds.len() - 7
-    } else {
-        cmds.len()
-    };
+    let doc_schema_count = cmds.len()
+        - if cfg!(feature = "gardener") { 7 } else { 0 }
+        - if cfg!(feature = "research") { 1 } else { 0 };
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let expected_phrase = format!("all {} JSON", doc_schema_count);
     for rel in ["README.md", "docs/llms.txt"] {
@@ -1861,4 +1861,28 @@ fn wave45b_extract_error_fixes_and_transcript_corrections_cli() {
             .unwrap()
             .contains("type: correction.open::tb-govern")
     );
+}
+
+#[cfg(feature = "research")]
+#[test]
+fn research_schema_matches_live_local_only_json() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    init_git_workspace(&ws);
+    let ws_s = ws.to_str().unwrap();
+
+    let schema = run_json(&["schema", "research", "--json"]);
+    assert_eq!(schema["command"], "research");
+    assert_eq!(schema["payload_schema_version"], "2brain.research/v1");
+    let out = run_json(&[
+        "research",
+        ws_s,
+        "--query",
+        "release waves",
+        "--local-only",
+        "--json",
+    ]);
+    assert_matches_schema(&schema, &out);
+    assert_eq!(out["schema_version"], "2brain.research/v1");
+    assert_eq!(out["external_ops"], 0);
 }

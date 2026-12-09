@@ -26,24 +26,92 @@ DOMAIN_CRATES = {
     "tb-search",
     "tb-cognition",
     "tb-gardener",
+    "tb-research",
 }
 APP_CRATES = {"tb-app"}
-ADAPTER_CRATES = {"tb-fs-git", "tb-journal", "tb-skills", "tb-ipc", "tb-mcp", "tb-llm"}
+ADAPTER_CRATES = {
+    "tb-fs-git",
+    "tb-journal",
+    "tb-skills",
+    "tb-ipc",
+    "tb-mcp",
+    "tb-llm",
+    "tb-web",
+}
 BIN_CRATES = {"two-brain"}
+
+NETWORK_ADAPTER_CRATES = {"tb-llm", "tb-web"}
+TLS_CRATES = {"hyper-rustls", "rustls", "tokio-rustls", "webpki-roots"}
+FORBIDDEN_DEFAULT_BIN_FEATURES = {
+    "gardener",
+    "research",
+    "tb-llm",
+    "tb-web",
+    "dep:tb-llm",
+    "dep:tb-web",
+}
 
 FORBIDDEN_IN_DOMAIN = (
     APP_CRATES
     | ADAPTER_CRATES
     | BIN_CRATES
-    | {"tokio", "rmcp", "gix", "notify", "fs4", "clap", "hyper", "hyper-rustls", "rustls"}
+    | TLS_CRATES
+    | {"tokio", "rmcp", "gix", "notify", "fs4", "clap", "hyper"}
 )
 FORBIDDEN_IN_APP = (
     ADAPTER_CRATES
     | BIN_CRATES
-    | {"rmcp", "gix", "notify", "fs4", "clap", "hyper", "hyper-rustls", "rustls"}
+    | TLS_CRATES
+    | {"rmcp", "gix", "notify", "fs4", "clap", "hyper"}
 )
 FORBIDDEN_IN_ADAPTERS = BIN_CRATES
-FORBIDDEN_LLM_FOR_NON_LLM_ADAPTERS = {"tb-llm", "hyper-rustls", "rustls"}
+FORBIDDEN_NETWORK_FOR_PLAIN_ADAPTERS = NETWORK_ADAPTER_CRATES | TLS_CRATES
+
+
+def check_bin_package(name: str, pkg: dict) -> list[str]:
+    issues: list[str] = []
+    for dep in pkg["dependencies"]:
+        is_normal = dep.get("kind") in (None, "normal")
+        if not is_normal or dep["name"] not in NETWORK_ADAPTER_CRATES:
+            continue
+        if not dep.get("optional", False):
+            issues.append(f"bin crate `{name}` must keep `{dep['name']}` optional = true")
+    default_feats = set(pkg.get("features", {}).get("default", []))
+    bad_feats = sorted(default_feats & FORBIDDEN_DEFAULT_BIN_FEATURES)
+    if bad_feats:
+        issues.append(
+            f"bin crate `{name}` default features must not enable network features: {bad_feats}"
+        )
+    return issues
+
+
+def check_adapter_package(name: str, normal_deps: set[str]) -> list[str]:
+    if name in NETWORK_ADAPTER_CRATES:
+        forbidden = FORBIDDEN_IN_ADAPTERS | (NETWORK_ADAPTER_CRATES - {name})
+    else:
+        forbidden = FORBIDDEN_IN_ADAPTERS | FORBIDDEN_NETWORK_FOR_PLAIN_ADAPTERS
+    bad = sorted(normal_deps & forbidden)
+    return [f"adapter crate `{name}` illegally depends on: {bad}"] if bad else []
+
+
+def check_package_layer(pkg: dict) -> list[str]:
+    name = pkg["name"]
+    normal_deps = {
+        dep["name"]
+        for dep in pkg["dependencies"]
+        if dep.get("kind") in (None, "normal")
+    }
+    if name in DOMAIN_CRATES:
+        bad = sorted(normal_deps & FORBIDDEN_IN_DOMAIN)
+        return [f"domain crate `{name}` illegally depends on: {bad}"] if bad else []
+    if name in APP_CRATES:
+        bad = sorted(normal_deps & FORBIDDEN_IN_APP)
+        return [f"app crate `{name}` illegally depends on: {bad}"] if bad else []
+    if name in ADAPTER_CRATES:
+        return check_adapter_package(name, normal_deps)
+    if name in BIN_CRATES:
+        return check_bin_package(name, pkg)
+    return []
 
 
 def main() -> int:
@@ -60,26 +128,8 @@ def main() -> int:
     seen = set()
 
     for pkg in meta["packages"]:
-        name = pkg["name"]
-        seen.add(name)
-        normal_deps = {
-            dep["name"]
-            for dep in pkg["dependencies"]
-            if dep.get("kind") in (None, "normal")
-        }
-        if name in DOMAIN_CRATES:
-            bad = sorted(normal_deps & FORBIDDEN_IN_DOMAIN)
-            if bad:
-                violations.append(f"domain crate `{name}` illegally depends on: {bad}")
-        elif name in APP_CRATES:
-            bad = sorted(normal_deps & FORBIDDEN_IN_APP)
-            if bad:
-                violations.append(f"app crate `{name}` illegally depends on: {bad}")
-        elif name in ADAPTER_CRATES:
-            forbidden = FORBIDDEN_IN_ADAPTERS if name == "tb-llm" else (FORBIDDEN_IN_ADAPTERS | FORBIDDEN_LLM_FOR_NON_LLM_ADAPTERS)
-            bad = sorted(normal_deps & forbidden)
-            if bad:
-                violations.append(f"adapter crate `{name}` illegally depends on: {bad}")
+        seen.add(pkg["name"])
+        violations.extend(check_package_layer(pkg))
 
     expected = DOMAIN_CRATES | APP_CRATES | ADAPTER_CRATES | BIN_CRATES
     missing = sorted(expected - seen)

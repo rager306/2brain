@@ -765,6 +765,29 @@ pub fn detect_structural_gaps_with_evidence<'a>(
     prior_decisions: &BTreeMap<String, (String, Option<String>)>,
     limit: usize,
 ) -> GapReport {
+    detect_structural_gaps_with_evidence_scoped(
+        graph,
+        search,
+        docs,
+        doc_digests,
+        caller_suppressed_ids,
+        prior_decisions,
+        (None, limit),
+    )
+}
+
+/// Rule #18 repository-scoped Dual-Layer Discrepancy: masks out-of-scope intermediate graph
+/// nodes during shortest-path BFS and confines Anti-Tautology bridge search to `repo_filter`.
+#[must_use]
+pub fn detect_structural_gaps_with_evidence_scoped<'a>(
+    graph: &TypedLinkGraph,
+    search: &SearchIndex,
+    docs: impl IntoIterator<Item = (&'a Locator, &'a str)>,
+    doc_digests: &BTreeMap<Locator, String>,
+    caller_suppressed_ids: &HashSet<String>,
+    prior_decisions: &BTreeMap<String, (String, Option<String>)>,
+    (repo_filter, limit): (Option<&str>, usize),
+) -> GapReport {
     let mut doc_list: Vec<(&Locator, &str)> = docs.into_iter().collect();
     doc_list.sort_by(|a, b| a.0.cmp(b.0));
     let n_docs = doc_list.len();
@@ -961,7 +984,7 @@ pub fn detect_structural_gaps_with_evidence<'a>(
         let loc_a = doc_list[i].0;
         let loc_b = doc_list[j].0;
 
-        let dist = shortest_undirected_distance(graph, loc_a, loc_b, 3);
+        let dist = shortest_undirected_distance_scoped(graph, loc_a, loc_b, 3, repo_filter);
         if dist.is_some_and(|d| d <= 2) {
             continue;
         }
@@ -1022,7 +1045,7 @@ pub fn detect_structural_gaps_with_evidence<'a>(
             .copied()
             .collect::<Vec<_>>()
             .join(" ");
-        let existing_bridges = search.query(&probe_query, true, None, None, 5);
+        let existing_bridges = search.query(&probe_query, true, None, repo_filter, 5);
         let already_bridged = existing_bridges
             .iter()
             .take(3)
@@ -1348,40 +1371,6 @@ fn is_template_token(term: &str) -> bool {
             | "status"
             | "description"
     ) || term.chars().all(|c| c.is_ascii_digit())
-}
-
-fn shortest_undirected_distance(
-    graph: &TypedLinkGraph,
-    from: &Locator,
-    to: &Locator,
-    max_hops: usize,
-) -> Option<usize> {
-    if from == to {
-        return Some(0);
-    }
-    let start = graph.node_id(from)?;
-    let goal = graph.node_id(to)?;
-    let mut visited = vec![false; graph.node_count()];
-    let mut queue = VecDeque::new();
-    visited[start.0 as usize] = true;
-    queue.push_back((start, 0usize));
-
-    while let Some((u, d)) = queue.pop_front() {
-        if d >= max_hops {
-            continue;
-        }
-        for &v in graph.undirected_neighbors(u) {
-            if v == goal {
-                return Some(d + 1);
-            }
-            let vi = v.0 as usize;
-            if !visited[vi] {
-                visited[vi] = true;
-                queue.push_back((v, d + 1));
-            }
-        }
-    }
-    None
 }
 
 // === Internal CSR Adjacency, Leiden-Connected Modularity, NMI & Null Model ===

@@ -615,7 +615,7 @@
         "crates/bin/two-brain/src/garden/mod.rs",
         "crates/bin/two-brain/src/garden/dlp_hygiene.rs",
         "crates/bin/two-brain/src/garden/providers.rs",
-        "crates/bin/two-brain/src/garden/rehearsal.rs",
+        "crates/bin/two-brain/src/rehearsal.rs",
         "crates/bin/two-brain/src/garden/moc.rs",
         "crates/bin/two-brain/src/garden/intake.rs",
         "crates/bin/two-brain/src/enrich_llm.rs",
@@ -635,6 +635,65 @@
         "decisions_roundtrip_parses_predicates_choices_and_scores",
         "responses_roundtrip",
         "files_multipart_and_batch_roundtrip"
+      ]
+    },
+    {
+      "id": "U16",
+      "title": "ADR-0014 Wave 46 pure-domain SPARC deep-research engine (`tb-research`), SSRF/DNS-pinned HTTPS adapter (`tb-web`), and feature-gated `2brain research` CLI",
+      "requirements": [
+        "ADR-0014"
+      ],
+      "states": {
+        "specified": true,
+        "implemented": true,
+        "wired": true,
+        "tested": true,
+        "rehearsed": true,
+        "enabled": false
+      },
+      "limits": [
+        "Feature-gated behind `--features research` (default OFF on default `2brain` serving binaries); `scripts/check_layer_deps.py` keeps `tb-web` isolated from domain, `tb-app`, `tb-fs-git`, `tb-journal`, `tb-skills`, `tb-ipc`, `tb-mcp`, and `tb-llm`; `2brain research` runs strictly outside `2brain daemon` and `2brain mcp` (MCP catalog frozen); `enabled` stays false until an operator builds with `--features research`."
+      ],
+      "paths": [
+        "crates/domain/tb-research/src/lib.rs",
+        "crates/domain/tb-research/src/spec.rs",
+        "crates/domain/tb-research/src/retree.rs",
+        "crates/domain/tb-research/src/evidence.rs",
+        "crates/domain/tb-research/src/writeback.rs",
+        "crates/domain/tb-research/src/sparc.rs",
+        "crates/app/tb-app/src/research_port.rs",
+        "crates/app/tb-app/src/research.rs",
+        "crates/adapters/tb-web/src/lib.rs",
+        "crates/adapters/tb-web/src/ssrf.rs",
+        "crates/adapters/tb-web/src/connector.rs",
+        "crates/adapters/tb-web/src/search.rs",
+        "crates/adapters/tb-web/src/fixture.rs",
+        "crates/bin/two-brain/src/rehearsal.rs",
+        "crates/bin/two-brain/src/cmd_research.rs",
+        "crates/bin/two-brain/src/cmd_research_writeback.rs",
+        "crates/bin/two-brain/tests/research_cli.rs",
+        "scripts/check_layer_deps.py",
+        "docs/adr/ADR-0014-deep-research-and-aktualization-cascades.md"
+      ],
+      "tests": [
+        "spec_rejects_fewer_than_three_criteria_and_bad_budget_bounds",
+        "local_recall_short_circuits_when_all_criteria_met_and_refuses_when_truncated",
+        "straggler_cutoff_blocks_false_sufficiency_and_preserves_partial_flag",
+        "duplicate_anti_inflation_conflict_preservation_and_arrival_order_invariance",
+        "untrusted_html_wikilinks_forged_anchors_and_long_text_are_sanitized_and_parse_cleanly",
+        "dlp_taint_gate_excludes_non_cloud_local_notes_from_refinement_and_blocks_secret_queries",
+        "local_recall_enforces_rule18_repo_scope_and_dlp_eligibility",
+        "registry_config_rejects_dependency_repo_and_unknown_type",
+        "writeback_plan_passes_overlay_and_detects_collision_or_idempotency",
+        "ssrf_blocks_all_private_loopback_imds_mapped_ipv6_and_non_443_urls",
+        "search_parsers_handle_searxng_and_brave_and_reject_malformed",
+        "mock_http_enforces_no_redirects_identity_cap_and_secret_scrubbing",
+        "fixture_port_supports_deterministic_search_fetch_and_straggler_timeout",
+        "local_recall_short_circuits_with_zero_external_ops",
+        "three_branch_fixture_fanout_with_straggler_cutoff_yields_unknown",
+        "mirrored_duplicate_and_refuting_evidence_preserve_conflicts",
+        "dlp_blocks_secret_queries_and_ssrf_blocks_loopback_endpoint",
+        "staged_dry_run_then_rehearsed_apply_emits_receipt_and_episodes_and_fails_closed_when_dirty"
       ]
     }
   ]

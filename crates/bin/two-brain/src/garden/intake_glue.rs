@@ -20,8 +20,8 @@ use tb_journal::RunReceiptStore;
 use super::dlp_hygiene::build_scoped_graph;
 use super::hygiene_apply::{sanitize_slug, short_hex8};
 use super::intake::IntakeItemReport;
-use super::rehearsal::PlannedPromotion;
 use crate::enrich::{append_bytes_nofollow, write_file_atomic_nofollow};
+use crate::rehearsal::PlannedPromotion;
 
 static EPISODE_RUN_SEQ: AtomicU64 = AtomicU64::new(1);
 

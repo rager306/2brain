@@ -30,6 +30,7 @@ pub struct DetectGapsOptions<'a> {
     pub mention_max_df: usize,
     pub mention_min_distance: usize,
     pub include_cluster_gaps: bool,
+    pub repo_filter: Option<&'a str>,
 }
 
 impl<W: WorkspaceStore> App<W> {
@@ -532,6 +533,7 @@ impl<W: WorkspaceStore> App<W> {
             mention_max_df,
             mention_min_distance,
             include_cluster_gaps: false,
+            repo_filter: None,
         })
     }
 
@@ -546,16 +548,20 @@ impl<W: WorkspaceStore> App<W> {
         let doc_digests: BTreeMap<Locator, String> = snap
             .files
             .iter()
+            .filter(|(loc, _)| opts.repo_filter.is_none_or(|r| loc.repo == r))
             .map(|(loc, f)| (loc.clone(), f.sha256.to_hex()))
             .collect();
-        let report = tb_cognition::detect_structural_gaps_with_evidence(
+        let report = tb_cognition::detect_structural_gaps_with_evidence_scoped(
             &snap.graph,
             &snap.search,
-            snap.files.iter().map(|(loc, f)| (loc, f.body())),
+            snap.files
+                .iter()
+                .filter(|(loc, _)| opts.repo_filter.is_none_or(|r| loc.repo == r))
+                .map(|(loc, f)| (loc, f.body())),
             &doc_digests,
             opts.suppressed_question_ids,
             &prior_decisions,
-            clamped_limit,
+            (opts.repo_filter, clamped_limit),
         );
         let mentions_report = mention_cfg
             .as_ref()
@@ -570,7 +576,7 @@ impl<W: WorkspaceStore> App<W> {
             .transpose()?;
         let cluster_gaps = opts
             .include_cluster_gaps
-            .then(|| detect_cluster_gaps(&snap.graph, None, clamped_limit));
+            .then(|| detect_cluster_gaps(&snap.graph, opts.repo_filter, clamped_limit));
         if self.snapshot.load().generation != gen_before {
             return Err(AppError::SnapshotStale);
         }
@@ -948,7 +954,7 @@ fn build_mention_config_if_enabled(
         )));
     }
     Ok(Some(tb_cognition::UnlinkedMentionConfig {
-        repo_filter: None,
+        repo_filter: opts.repo_filter.map(str::to_owned),
         max_df: opts.mention_max_df,
         min_graph_distance: opts.mention_min_distance,
         limit: clamped_limit,

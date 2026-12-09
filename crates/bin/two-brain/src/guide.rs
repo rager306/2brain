@@ -88,6 +88,8 @@ const TOPIC_WORKFLOWS: &str = r#"# 2brain Guide: Durable Workflows (D08/D09/D10/
 - Extract recurring agent friction from AGY transcripts into `correction.open::tb-govern` drafts (native Rust):
   `2brain extract transcript-corrections <transcript_or_dir> [--out-dir <dir>] [--existing-dir <dir>] --json`
   (legacy script: `python3 tools/extract_transcript_corrections.py --transcript <path>`).
+- Run bounded 5-phase SPARC deep research with mandatory local recall, two-layer DLP query screening, and rehearsed writeback (`--features research`, outside `daemon`/`mcp`):
+  `2brain research <ws> --query <topic> [--local-only | --fixtures <json> | --search-endpoint <https://...>] [--apply] [--emit-episodes <jsonl>] --json` (`2brain.research/v1`).
 "#;
 
 const TOPIC_EVAL: &str = r#"# 2brain Guide: G5 Paired Evaluation & Semantic Suite

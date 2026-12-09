@@ -1,8 +1,11 @@
-//! Isolated `git worktree` rehearsal, strict doctor gate, `write.lock` CAS, and compensating rollback.
+//! Isolated `git worktree` rehearsal, strict doctor gate, `write.lock` CAS/absence check,
+//! and compensating rollback shared by `--features gardener` and `--features research`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{Read, Write};
+#[cfg(feature = "gardener")]
+use std::io::Read;
+use std::io::Write;
 use std::os::fd::{BorrowedFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -32,25 +35,50 @@ const GIT_OVERRIDE_ENV_VARS: &[&str] = &[
 
 static ATOMIC_SEQ: AtomicU64 = AtomicU64::new(1);
 
-pub(super) struct PlannedPromotion {
-    pub(super) src_loc: Locator,
-    pub(super) dst_loc: Locator,
-    pub(super) new_content: String,
-    pub(super) stem: String,
-    pub(super) description: String,
-    pub(super) topics: Vec<String>,
+#[cfg(feature = "gardener")]
+pub(crate) struct PlannedPromotion {
+    pub(crate) src_loc: Locator,
+    pub(crate) dst_loc: Locator,
+    pub(crate) new_content: String,
+    pub(crate) stem: String,
+    pub(crate) description: String,
+    pub(crate) topics: Vec<String>,
 }
 
-pub(super) struct RehearsalApplyContext<'a> {
-    pub(super) canonical_ws: &'a Path,
-    pub(super) repo_root: &'a Path,
-    pub(super) git_toplevel: &'a Path,
-    pub(super) member_prefix: &'a str,
-    pub(super) target_repo: &'a str,
-    pub(super) store: &'a FsWorkspaceStore,
-    pub(super) snap: &'a VaultSnapshot,
-    pub(super) promotions: &'a [PlannedPromotion],
-    pub(super) moc_updates: &'a [(Locator, String)],
+#[cfg(feature = "gardener")]
+pub(crate) struct RehearsalApplyContext<'a> {
+    pub(crate) canonical_ws: &'a Path,
+    pub(crate) repo_root: &'a Path,
+    pub(crate) git_toplevel: &'a Path,
+    pub(crate) member_prefix: &'a str,
+    pub(crate) target_repo: &'a str,
+    pub(crate) store: &'a FsWorkspaceStore,
+    pub(crate) snap: &'a VaultSnapshot,
+    pub(crate) promotions: &'a [PlannedPromotion],
+    pub(crate) moc_updates: &'a [(Locator, String)],
+}
+
+#[cfg(feature = "research")]
+pub(crate) struct RehearsalCreateContext<'a> {
+    pub(crate) canonical_ws: &'a Path,
+    pub(crate) repo_root: &'a Path,
+    pub(crate) git_toplevel: &'a Path,
+    pub(crate) member_prefix: &'a str,
+    pub(crate) target_repo: &'a str,
+    pub(crate) store: &'a FsWorkspaceStore,
+    pub(crate) snap: &'a VaultSnapshot,
+    pub(crate) creates: &'a [(Locator, String)],
+    pub(crate) commit_message: &'a str,
+    pub(crate) tag_prefix: &'a str,
+}
+
+struct WorktreeRehearsalEnv<'a> {
+    canonical_ws: &'a Path,
+    git_toplevel: &'a Path,
+    member_prefix: &'a str,
+    target_repo: &'a str,
+    store: &'a FsWorkspaceStore,
+    snap: &'a VaultSnapshot,
 }
 
 struct RehearsalTempDir(PathBuf);
@@ -61,7 +89,7 @@ impl RehearsalTempDir {
         let pid = std::process::id();
         for _ in 0..64 {
             let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
-            let dir = base.join(format!("2brain-gardener-rehearsal-{pid}-{seq}"));
+            let dir = base.join(format!("2brain-rehearsal-{pid}-{seq}"));
             match mkdir(&dir, Mode::from_raw_mode(0o700)) {
                 Ok(()) => return Ok(Self(dir)),
                 Err(Errno::EXIST) => continue,
@@ -143,7 +171,7 @@ fn git_cmd_clean_env(repo_root: &Path) -> Command {
     cmd
 }
 
-pub(super) fn resolve_git_toplevel_and_prefix(
+pub(crate) fn resolve_git_toplevel_and_prefix(
     repo_root: &Path,
 ) -> Result<(PathBuf, String), String> {
     let top_out = git_cmd_clean_env(repo_root)
@@ -175,11 +203,12 @@ pub(super) fn resolve_git_toplevel_and_prefix(
     Ok((git_toplevel, member_prefix))
 }
 
-pub(super) fn check_git_clean_excluding_stage(
+pub(crate) fn check_git_clean_excluding_stage(
     git_toplevel: &Path,
     member_prefix: &str,
 ) -> Result<(), String> {
-    let stage_excl = format!(":!{member_prefix}.2brain/gardener-stage");
+    let gardener_stage_excl = format!(":!{member_prefix}.2brain/gardener-stage");
+    let research_stage_excl = format!(":!{member_prefix}.2brain/research-stage");
     let engine_excl = format!(":!{member_prefix}.2brain/engine");
     let scope = if member_prefix.is_empty() {
         "."
@@ -193,8 +222,10 @@ pub(super) fn check_git_clean_excluding_stage(
             "--",
             scope,
             ":!.2brain/gardener-stage",
+            ":!.2brain/research-stage",
             ":!.2brain/engine",
-            &stage_excl,
+            &gardener_stage_excl,
+            &research_stage_excl,
             &engine_excl,
         ])
         .output()
@@ -208,31 +239,92 @@ pub(super) fn check_git_clean_excluding_stage(
     let dirty = String::from_utf8_lossy(&out.stdout);
     if !dirty.trim().is_empty() {
         return Err(format!(
-            "working tree has uncommitted changes; commit or stash before `garden intake --apply`:\n{}",
+            "working tree has uncommitted changes; commit or stash before --apply:\n{}",
             dirty.trim()
         ));
     }
     Ok(())
 }
 
-pub(super) fn rehearse_and_apply_promotions(ctx: &RehearsalApplyContext<'_>) -> (String, String) {
-    ensure_unique_destinations(ctx.promotions);
-    let (overlay_schema_errs, overlay_broken) = run_overlay_gate(ctx);
+#[cfg(feature = "gardener")]
+pub(crate) fn rehearse_and_apply_promotions(
+    ctx: &RehearsalApplyContext<'_>,
+) -> Result<(String, String), String> {
+    ensure_unique_destinations(ctx.promotions)?;
+    let (overlay_schema_errs, overlay_broken) = run_overlay_gate(ctx)?;
     let (planned_writes, planned_deletes) = build_planned_ops(ctx.promotions, ctx.moc_updates);
-
-    run_isolated_worktree_doctor(&WorktreeDoctorParams {
-        ctx,
-        planned_writes: &planned_writes,
-        planned_deletes: &planned_deletes,
-        overlay_schema_errs,
-        overlay_broken,
-    });
-
+    let env = WorktreeRehearsalEnv {
+        canonical_ws: ctx.canonical_ws,
+        git_toplevel: ctx.git_toplevel,
+        member_prefix: ctx.member_prefix,
+        target_repo: ctx.target_repo,
+        store: ctx.store,
+        snap: ctx.snap,
+    };
+    run_isolated_worktree_doctor(
+        &env,
+        &planned_writes,
+        &planned_deletes,
+        (overlay_schema_errs, overlay_broken),
+    )?;
     commit_promotions_under_lock(ctx, &planned_writes, &planned_deletes)
 }
 
-/// Split out any duplicate destination paths (keeping first occurrence in deterministic order).
-pub(super) fn partition_destination_collisions(
+#[cfg(feature = "research")]
+pub(crate) fn rehearse_and_apply_creates(
+    ctx: &RehearsalCreateContext<'_>,
+) -> Result<(String, String), String> {
+    if ctx.creates.is_empty() {
+        return Err("no research artifacts to apply".to_owned());
+    }
+    let mut seen = BTreeSet::new();
+    let mut overlay = OverlaySpec::default();
+    let mut planned_writes = Vec::with_capacity(ctx.creates.len());
+    for (loc, content) in ctx.creates {
+        if loc.repo != ctx.target_repo {
+            return Err(format!(
+                "refusing cross-repo create target '{}' (expected '{}')",
+                loc.repo, ctx.target_repo
+            ));
+        }
+        Locator::new(&loc.repo, &loc.path)
+            .map_err(|e| format!("invalid create locator '{}': {e}", loc.path))?;
+        if !seen.insert(loc.path.clone()) {
+            return Err(format!("duplicate create destination '{}'", loc.path));
+        }
+        let doc = parse_overlay_doc(loc, content)?;
+        overlay.replaced.insert(loc.clone(), doc);
+        planned_writes.push((loc.path.clone(), content.clone()));
+    }
+    let report = evaluate_overlay(ctx.snap, &overlay, Some(ctx.target_repo), 50);
+    if report.net_schema_errors_delta > 0 || report.newly_broken_links_total > 0 {
+        return Err(format!(
+            "research rehearsal failed SpeculativeOverlay gate (net_schema_errors_delta={}, newly_broken_links={})",
+            report.net_schema_errors_delta, report.newly_broken_links_total
+        ));
+    }
+    let env = WorktreeRehearsalEnv {
+        canonical_ws: ctx.canonical_ws,
+        git_toplevel: ctx.git_toplevel,
+        member_prefix: ctx.member_prefix,
+        target_repo: ctx.target_repo,
+        store: ctx.store,
+        snap: ctx.snap,
+    };
+    run_isolated_worktree_doctor(
+        &env,
+        &planned_writes,
+        &[],
+        (
+            usize::try_from(report.net_schema_errors_delta.max(0)).unwrap_or(0),
+            report.newly_broken_links_total,
+        ),
+    )?;
+    commit_creates_under_lock(ctx, &planned_writes)
+}
+
+#[cfg(feature = "gardener")]
+pub(crate) fn partition_destination_collisions(
     promotions: Vec<PlannedPromotion>,
 ) -> (Vec<PlannedPromotion>, Vec<PlannedPromotion>) {
     let mut seen_dests = BTreeSet::new();
@@ -248,38 +340,38 @@ pub(super) fn partition_destination_collisions(
     (unique, collided)
 }
 
-fn ensure_unique_destinations(promotions: &[PlannedPromotion]) {
+#[cfg(feature = "gardener")]
+fn ensure_unique_destinations(promotions: &[PlannedPromotion]) -> Result<(), String> {
     let mut seen_dests = BTreeSet::new();
     for p in promotions {
         if !seen_dests.insert(p.dst_loc.path.clone()) {
-            eprintln!(
-                "error: duplicate promotion destination '{}' in intake batch",
+            return Err(format!(
+                "duplicate promotion destination '{}' in intake batch",
                 p.dst_loc.path
-            );
-            std::process::exit(1);
+            ));
         }
     }
+    Ok(())
 }
 
-fn parse_overlay_doc_or_exit(loc: &Locator, text: &str) -> tb_syntax::ParsedDocument {
-    let doc = parse_document(text.as_bytes()).unwrap_or_else(|err| {
-        eprintln!(
-            "error: intake rehearsal failed parsing staged markdown '{}': {err}",
+fn parse_overlay_doc(loc: &Locator, text: &str) -> Result<tb_syntax::ParsedDocument, String> {
+    let doc = parse_document(text.as_bytes()).map_err(|err| {
+        format!(
+            "rehearsal failed parsing staged markdown '{}': {err}",
             loc.path
-        );
-        std::process::exit(1);
-    });
+        )
+    })?;
     if let Some(fm_err) = &doc.frontmatter_error {
-        eprintln!(
-            "error: intake rehearsal staged frontmatter error in '{}': {fm_err}",
+        return Err(format!(
+            "rehearsal staged frontmatter error in '{}': {fm_err}",
             loc.path
-        );
-        std::process::exit(1);
+        ));
     }
-    doc
+    Ok(doc)
 }
 
-fn run_overlay_gate(ctx: &RehearsalApplyContext<'_>) -> (usize, usize) {
+#[cfg(feature = "gardener")]
+fn run_overlay_gate(ctx: &RehearsalApplyContext<'_>) -> Result<(usize, usize), String> {
     let mut overlay = OverlaySpec::default();
     for p in ctx.promotions {
         if p.dst_loc != p.src_loc {
@@ -288,24 +380,24 @@ fn run_overlay_gate(ctx: &RehearsalApplyContext<'_>) -> (usize, usize) {
                 .renamed_from
                 .insert(p.dst_loc.clone(), p.src_loc.clone());
         }
-        let doc = parse_overlay_doc_or_exit(&p.dst_loc, &p.new_content);
+        let doc = parse_overlay_doc(&p.dst_loc, &p.new_content)?;
         overlay.replaced.insert(p.dst_loc.clone(), doc);
     }
     for (moc_loc, moc_text) in ctx.moc_updates {
-        let doc = parse_overlay_doc_or_exit(moc_loc, moc_text);
+        let doc = parse_overlay_doc(moc_loc, moc_text)?;
         overlay.replaced.insert(moc_loc.clone(), doc);
     }
     let report = evaluate_overlay(ctx.snap, &overlay, Some(ctx.target_repo), 50);
     if report.schema_errors_after > 0 || report.newly_broken_links_total > 0 {
-        eprintln!(
-            "error: intake rehearsal failed SpeculativeOverlay gate (schema_errors_after={}, newly_broken_links={})",
+        return Err(format!(
+            "intake rehearsal failed SpeculativeOverlay gate (schema_errors_after={}, newly_broken_links={})",
             report.schema_errors_after, report.newly_broken_links_total
-        );
-        std::process::exit(1);
+        ));
     }
-    (report.schema_errors_after, report.newly_broken_links_total)
+    Ok((report.schema_errors_after, report.newly_broken_links_total))
 }
 
+#[cfg(feature = "gardener")]
 fn build_planned_ops(
     promotions: &[PlannedPromotion],
     moc_updates: &[(Locator, String)],
@@ -324,250 +416,288 @@ fn build_planned_ops(
     (writes, deletes)
 }
 
-struct WorktreeDoctorParams<'a> {
-    ctx: &'a RehearsalApplyContext<'a>,
-    planned_writes: &'a [(String, String)],
-    planned_deletes: &'a [String],
-    overlay_schema_errs: usize,
-    overlay_broken: usize,
-}
-
-fn run_isolated_worktree_doctor(params: &WorktreeDoctorParams<'_>) {
-    let ctx = params.ctx;
-    let rehearsal_tmp = RehearsalTempDir::create().unwrap_or_else(|e| {
-        eprintln!("error creating rehearsal tempdir: {e}");
-        std::process::exit(1);
-    });
+fn run_isolated_worktree_doctor(
+    env: &WorktreeRehearsalEnv<'_>,
+    planned_writes: &[(String, String)],
+    planned_deletes: &[String],
+    (overlay_schema_errs, overlay_broken): (usize, usize),
+) -> Result<(), String> {
+    let rehearsal_tmp = RehearsalTempDir::create()?;
     let rehearsal_wt = rehearsal_tmp.path().join("worktree");
-    let mut wt_guard = RehearsalWorktreeGuard::create(ctx.git_toplevel, rehearsal_wt.clone())
-        .unwrap_or_else(|e| {
-            eprintln!("error creating rehearsal worktree: {e}");
-            std::process::exit(1);
-        });
-    let member_root = if ctx.member_prefix.is_empty() {
+    let mut wt_guard = RehearsalWorktreeGuard::create(env.git_toplevel, rehearsal_wt.clone())?;
+    let member_root = if env.member_prefix.is_empty() {
         rehearsal_wt.clone()
     } else {
-        rehearsal_wt.join(ctx.member_prefix.trim_end_matches('/'))
+        rehearsal_wt.join(env.member_prefix.trim_end_matches('/'))
     };
-    if let Err(err) =
-        apply_plan_to_root(&member_root, params.planned_writes, params.planned_deletes)
-    {
+    if let Err(err) = apply_plan_to_root(&member_root, planned_writes, planned_deletes) {
         wt_guard.cleanup();
-        eprintln!("error applying plan to rehearsal worktree: {err}");
-        std::process::exit(1);
+        return Err(format!("applying plan to rehearsal worktree: {err}"));
     }
-    let rehearsal_ws_root = stage_rehearsal_workspace(
-        ctx,
-        &rehearsal_wt,
-        &member_root,
-        rehearsal_tmp.path(),
-        &mut wt_guard,
-    );
-    let (r_store, r_snap) = tb_fs_git::load_snapshot(&rehearsal_ws_root).unwrap_or_else(|err| {
-        wt_guard.cleanup();
-        eprintln!("error loading rehearsal worktree snapshot: {err}");
-        std::process::exit(1);
-    });
+    let rehearsal_ws_root =
+        stage_rehearsal_workspace(env, &rehearsal_wt, &member_root, rehearsal_tmp.path())?;
+    let (r_store, r_snap) = tb_fs_git::load_snapshot(&rehearsal_ws_root)
+        .map_err(|err| format!("loading rehearsal worktree snapshot: {err}"))?;
     let doc_opts = DoctorOptions {
-        repo_filter: Some(ctx.target_repo.to_owned()),
+        repo_filter: Some(env.target_repo.to_owned()),
         strict: true,
         include_git_renames: false,
         ..DoctorOptions::default()
     };
-    let base_warned = run_workspace_doctor(ctx.store, ctx.snap, &doc_opts, Vec::new())
+    let base_warned = run_workspace_doctor(env.store, env.snap, &doc_opts, Vec::new())
         .map_or(0, |d| d.report.summary.warned);
-    let doc_out =
-        run_workspace_doctor(&r_store, &r_snap, &doc_opts, Vec::new()).unwrap_or_else(|err| {
-            wt_guard.cleanup();
-            eprintln!("error running doctor in rehearsal worktree: {err}");
-            std::process::exit(1);
-        });
+    let doc_out = run_workspace_doctor(&r_store, &r_snap, &doc_opts, Vec::new())
+        .map_err(|err| format!("running doctor in rehearsal worktree: {err}"))?;
     wt_guard.cleanup();
-    assert_rehearsal_healthy(params, &doc_out, base_warned, &r_snap);
+    assert_rehearsal_healthy(
+        env,
+        &doc_out,
+        base_warned,
+        (&r_snap, overlay_schema_errs, overlay_broken),
+    )
 }
 
 fn assert_rehearsal_healthy(
-    params: &WorktreeDoctorParams<'_>,
+    env: &WorktreeRehearsalEnv<'_>,
     doc_out: &tb_app::doctor::DoctorRunOutput,
     base_warned: usize,
-    r_snap: &VaultSnapshot,
-) {
-    let ctx = params.ctx;
-    let (base_broken, _, _) = tb_app::snapshot_link_health_counts(ctx.snap, Some(ctx.target_repo));
-    let (reh_broken, _, _) = tb_app::snapshot_link_health_counts(r_snap, Some(ctx.target_repo));
+    (r_snap, overlay_schema_errs, overlay_broken): (&VaultSnapshot, usize, usize),
+) -> Result<(), String> {
+    let (base_broken, _, _) = tb_app::snapshot_link_health_counts(env.snap, Some(env.target_repo));
+    let (reh_broken, _, _) = tb_app::snapshot_link_health_counts(r_snap, Some(env.target_repo));
     let doctor_regressed =
         doc_out.report.summary.errored > 0 || doc_out.report.summary.warned > base_warned;
-    let overlay_failed =
-        params.overlay_schema_errs > 0 || params.overlay_broken > 0 || reh_broken > base_broken;
+    let overlay_failed = overlay_schema_errs > 0 || overlay_broken > 0 || reh_broken > base_broken;
     if doctor_regressed || overlay_failed {
-        eprintln!(
-            "error: rehearsal doctor gate failed (errored={}, warned={} -> {}, broken_links={} -> {})",
+        return Err(format!(
+            "rehearsal doctor gate failed (errored={}, warned={} -> {}, broken_links={} -> {})",
             doc_out.report.summary.errored,
             base_warned,
             doc_out.report.summary.warned,
             base_broken,
             reh_broken
-        );
-        std::process::exit(1);
+        ));
     }
+    Ok(())
 }
 
 fn stage_rehearsal_workspace(
-    ctx: &RehearsalApplyContext<'_>,
+    env: &WorktreeRehearsalEnv<'_>,
     rehearsal_wt: &Path,
     member_root: &Path,
     rehearsal_tmp: &Path,
-    wt_guard: &mut RehearsalWorktreeGuard,
-) -> PathBuf {
-    if !ctx.canonical_ws.join("workspace.yaml").exists() {
-        return member_root.to_path_buf();
+) -> Result<PathBuf, String> {
+    if !env.canonical_ws.join("workspace.yaml").exists() {
+        return Ok(member_root.to_path_buf());
     }
-    let all_inside_git = ctx.snap.members.keys().all(|m| {
-        ctx.store
+    let all_inside_git = env.snap.members.keys().all(|m| {
+        env.store
             .member_root(m)
             .and_then(|p| fs::canonicalize(p).ok())
-            .is_some_and(|p| p.starts_with(ctx.git_toplevel))
+            .is_some_and(|p| p.starts_with(env.git_toplevel))
     });
     if all_inside_git {
-        let ws_rel = ctx
+        let ws_rel = env
             .canonical_ws
-            .strip_prefix(ctx.git_toplevel)
+            .strip_prefix(env.git_toplevel)
             .unwrap_or_else(|_| Path::new(""));
-        return if ws_rel.as_os_str().is_empty() {
+        return Ok(if ws_rel.as_os_str().is_empty() {
             rehearsal_wt.to_path_buf()
         } else {
             rehearsal_wt.join(ws_rel)
-        };
+        });
     }
-    write_multi_repo_rehearsal_manifest(ctx, rehearsal_tmp, wt_guard);
-    rehearsal_tmp.to_path_buf()
+    write_multi_repo_rehearsal_manifest(env, rehearsal_tmp)?;
+    Ok(rehearsal_tmp.to_path_buf())
 }
 
 fn write_multi_repo_rehearsal_manifest(
-    ctx: &RehearsalApplyContext<'_>,
+    env: &WorktreeRehearsalEnv<'_>,
     rehearsal_tmp: &Path,
-    wt_guard: &mut RehearsalWorktreeGuard,
-) {
+) -> Result<(), String> {
     let mut yaml = String::from("members:\n");
-    let target_rel = if ctx.member_prefix.is_empty() {
+    let target_rel = if env.member_prefix.is_empty() {
         "worktree".to_owned()
     } else {
-        format!("worktree/{}", ctx.member_prefix.trim_end_matches('/'))
+        format!("worktree/{}", env.member_prefix.trim_end_matches('/'))
     };
-    for (name, meta) in ctx.snap.members.as_ref() {
-        if name == ctx.target_repo {
+    for (name, meta) in env.snap.members.as_ref() {
+        if name == env.target_repo {
             yaml.push_str(&format!(
                 "  - name: {name}\n    path: {target_rel}\n    role: {}\n",
                 meta.role
             ));
-        } else if let Some(mroot) = ctx.store.member_root(name) {
+        } else if let Some(mroot) = env.store.member_root(name) {
             let dst = rehearsal_tmp.join("members").join(name);
-            if let Err(err) = copy_member_tree_for_rehearsal(&mroot, &dst) {
-                wt_guard.cleanup();
-                eprintln!("error staging dependency '{name}' for rehearsal: {err}");
-                std::process::exit(1);
-            }
+            copy_member_tree_for_rehearsal(&mroot, &dst)
+                .map_err(|err| format!("staging dependency '{name}' for rehearsal: {err}"))?;
             yaml.push_str(&format!(
                 "  - name: {name}\n    path: members/{name}\n    role: {}\n",
                 meta.role
             ));
         }
     }
-    if let Err(err) = fs::write(rehearsal_tmp.join("workspace.yaml"), yaml) {
-        wt_guard.cleanup();
-        eprintln!("error writing rehearsal workspace.yaml: {err}");
-        std::process::exit(1);
-    }
+    fs::write(rehearsal_tmp.join("workspace.yaml"), yaml)
+        .map_err(|err| format!("writing rehearsal workspace.yaml: {err}"))
 }
 
+#[cfg(feature = "gardener")]
 fn commit_promotions_under_lock(
     ctx: &RehearsalApplyContext<'_>,
     planned_writes: &[(String, String)],
     planned_deletes: &[String],
-) -> (String, String) {
+) -> Result<(String, String), String> {
     let _write_lock = ctx
         .store
         .acquire_repo_write_lock(ctx.target_repo)
-        .unwrap_or_else(|err| {
-            eprintln!("error acquiring workspace write lock: {err}");
-            std::process::exit(1);
-        });
-    let prior_state = verify_cas_and_capture_prior(ctx);
-    let tag = create_rollback_tag(ctx.git_toplevel).unwrap_or_else(|err| {
-        eprintln!("error creating rollback tag: {err}");
-        std::process::exit(1);
-    });
-    if let Err(err) = apply_plan_to_root(ctx.repo_root, planned_writes, planned_deletes) {
-        rollback_live_paths(ctx.repo_root, &prior_state);
-        delete_git_tag(ctx.git_toplevel, &tag);
-        eprintln!("error applying live gardener changes (rolled back): {err}");
-        std::process::exit(1);
-    }
-    let git_writes: Vec<String> = planned_writes
-        .iter()
-        .map(|(p, _)| format!("{}{p}", ctx.member_prefix))
-        .collect();
-    let git_deletes: Vec<String> = planned_deletes
-        .iter()
-        .map(|p| format!("{}{p}", ctx.member_prefix))
-        .collect();
-    let write_refs: Vec<&str> = git_writes.iter().map(String::as_str).collect();
-    let delete_refs: Vec<&str> = git_deletes.iter().map(String::as_str).collect();
+        .map_err(|err| format!("acquiring workspace write lock: {err}"))?;
+    let prior_state = verify_cas_and_capture_prior(ctx)?;
     let msg = format!(
         "2brain: garden intake promoted {} note(s), updated {} MOC(s)",
         ctx.promotions.len(),
         ctx.moc_updates.len()
     );
-    let commit = commit_manifest_paths(ctx.git_toplevel, &write_refs, &delete_refs, &msg)
-        .unwrap_or_else(|err| {
-            rollback_live_paths(ctx.repo_root, &prior_state);
-            delete_git_tag(ctx.git_toplevel, &tag);
-            eprintln!("error committing gardener manifest paths (rolled back): {err}");
-            std::process::exit(1);
-        });
-    (tag, commit)
+    commit_with_rollback_tag(
+        (ctx.repo_root, ctx.git_toplevel, ctx.member_prefix),
+        (planned_writes, planned_deletes),
+        &prior_state,
+        ("pre-gardener", &msg),
+    )
 }
 
+#[cfg(feature = "research")]
+fn commit_creates_under_lock(
+    ctx: &RehearsalCreateContext<'_>,
+    planned_writes: &[(String, String)],
+) -> Result<(String, String), String> {
+    let _write_lock = ctx
+        .store
+        .acquire_repo_write_lock(ctx.target_repo)
+        .map_err(|err| format!("acquiring workspace write lock: {err}"))?;
+    let mut prior_state = BTreeMap::new();
+    for (rel_path, _) in planned_writes {
+        check_absent_rel_nofollow(ctx.repo_root, rel_path)?;
+        prior_state.insert(rel_path.clone(), None);
+    }
+    commit_with_rollback_tag(
+        (ctx.repo_root, ctx.git_toplevel, ctx.member_prefix),
+        (planned_writes, &[]),
+        &prior_state,
+        (ctx.tag_prefix, ctx.commit_message),
+    )
+}
+
+enum CommitPathsOutcome {
+    Committed(String),
+    PostCommitRevParseFailed(String),
+    PreCommitFailed(String),
+}
+
+fn handle_commit_failure(
+    (repo_root, git_toplevel): (&Path, &Path),
+    prior_state: &BTreeMap<String, Option<Vec<u8>>>,
+    staged_paths: &[&str],
+    (tag, err): (&str, String),
+) -> String {
+    let unstage_err = unstage_git_paths(git_toplevel, staged_paths).err();
+    let failed_paths = rollback_live_paths(repo_root, prior_state);
+    if failed_paths.is_empty() && unstage_err.is_none() {
+        delete_git_tag(git_toplevel, tag);
+        format!("committing manifest paths (rolled back): {err}")
+    } else {
+        format!(
+            "outcome_unknown: commit failed ({err}); incomplete rollback (tag={tag}, uncompensated={failed_paths:?}, unstage_err={unstage_err:?})"
+        )
+    }
+}
+
+fn commit_with_rollback_tag(
+    (repo_root, git_toplevel, member_prefix): (&Path, &Path, &str),
+    (planned_writes, planned_deletes): (&[(String, String)], &[String]),
+    prior_state: &BTreeMap<String, Option<Vec<u8>>>,
+    (tag_prefix, commit_msg): (&str, &str),
+) -> Result<(String, String), String> {
+    let tag = create_rollback_tag(git_toplevel, tag_prefix)?;
+    if let Err(err) = apply_plan_to_root(repo_root, planned_writes, planned_deletes) {
+        let failed = rollback_live_paths(repo_root, prior_state);
+        if failed.is_empty() {
+            delete_git_tag(git_toplevel, &tag);
+            return Err(format!("applying live changes (rolled back): {err}"));
+        }
+        return Err(format!(
+            "outcome_unknown: applying live changes failed ({err}); incomplete rollback (tag={tag}, uncompensated={failed:?})"
+        ));
+    }
+    let git_writes: Vec<String> = planned_writes
+        .iter()
+        .map(|(p, _)| format!("{member_prefix}{p}"))
+        .collect();
+    let git_deletes: Vec<String> = planned_deletes
+        .iter()
+        .map(|p| format!("{member_prefix}{p}"))
+        .collect();
+    let write_refs: Vec<&str> = git_writes.iter().map(String::as_str).collect();
+    let delete_refs: Vec<&str> = git_deletes.iter().map(String::as_str).collect();
+    let all_staged: Vec<&str> = write_refs
+        .iter()
+        .chain(delete_refs.iter())
+        .copied()
+        .collect();
+    match commit_manifest_paths(git_toplevel, &write_refs, &delete_refs, commit_msg) {
+        CommitPathsOutcome::Committed(sha) => Ok((tag, sha)),
+        CommitPathsOutcome::PostCommitRevParseFailed(err) => Err(format!(
+            "outcome_unknown: git commit succeeded (rollback tag '{tag}' preserved) but reading HEAD SHA failed: {err}"
+        )),
+        CommitPathsOutcome::PreCommitFailed(err) => Err(handle_commit_failure(
+            (repo_root, git_toplevel),
+            prior_state,
+            &all_staged,
+            (&tag, err),
+        )),
+    }
+}
+
+#[cfg(feature = "gardener")]
 fn verify_cas_and_capture_prior(
     ctx: &RehearsalApplyContext<'_>,
-) -> BTreeMap<String, Option<Vec<u8>>> {
+) -> Result<BTreeMap<String, Option<Vec<u8>>>, String> {
     let mut prior = BTreeMap::new();
     for p in ctx.promotions {
-        let live_src = verify_expected_bytes(ctx.repo_root, &p.src_loc, ctx.snap);
+        let live_src = verify_expected_bytes(ctx.repo_root, &p.src_loc, ctx.snap)?;
         prior.insert(p.src_loc.path.clone(), Some(live_src));
         if p.dst_loc != p.src_loc {
-            if let Err(err) = check_absent_rel_nofollow(ctx.repo_root, &p.dst_loc.path) {
-                eprintln!("error: destination conflict: {err}");
-                std::process::exit(1);
-            }
+            check_absent_rel_nofollow(ctx.repo_root, &p.dst_loc.path)
+                .map_err(|err| format!("destination conflict: {err}"))?;
             prior.insert(p.dst_loc.path.clone(), None);
         }
     }
     for (moc_loc, _) in ctx.moc_updates {
-        let live_moc = verify_expected_bytes(ctx.repo_root, moc_loc, ctx.snap);
+        let live_moc = verify_expected_bytes(ctx.repo_root, moc_loc, ctx.snap)?;
         prior.insert(moc_loc.path.clone(), Some(live_moc));
     }
-    prior
+    Ok(prior)
 }
 
-fn verify_expected_bytes(root: &Path, loc: &Locator, snap: &VaultSnapshot) -> Vec<u8> {
-    let live = read_rel_nofollow(root, &loc.path).unwrap_or_else(|err| {
-        eprintln!("error reading live '{}' for CAS check: {err}", loc.path);
-        std::process::exit(1);
-    });
+#[cfg(feature = "gardener")]
+fn verify_expected_bytes(
+    root: &Path,
+    loc: &Locator,
+    snap: &VaultSnapshot,
+) -> Result<Vec<u8>, String> {
+    let live = read_rel_nofollow(root, &loc.path)
+        .map_err(|err| format!("reading live '{}' for CAS check: {err}", loc.path))?;
     let expected = snap
         .files
         .get(loc)
         .map(|f| f.raw_text.as_bytes())
         .unwrap_or(&[]);
     if live != expected {
-        eprintln!(
-            "error: live CAS mismatch for '{}' (modified concurrently since snapshot)",
+        return Err(format!(
+            "live CAS mismatch for '{}' (modified concurrently since snapshot)",
             loc.path
-        );
-        std::process::exit(1);
+        ));
     }
-    live
+    Ok(live)
 }
 
 fn parse_confined_rel_segments(rel_path: &str) -> Result<(Vec<String>, String), String> {
@@ -650,7 +780,7 @@ fn check_not_symlink_leaf(parent_fd: BorrowedFd<'_>, file_name: &str) -> Result<
 fn atomic_write_in_dirfd(parent_fd: &OwnedFd, file_name: &str, bytes: &[u8]) -> Result<(), String> {
     check_not_symlink_leaf(std::os::fd::AsFd::as_fd(parent_fd), file_name)?;
     let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = format!(".2brain-garden-{}-{seq}.tmp", std::process::id());
+    let tmp = format!(".2brain-rehearsal-{}-{seq}.tmp", std::process::id());
     let fd = openat(
         parent_fd,
         tmp.as_str(),
@@ -673,6 +803,7 @@ fn atomic_write_in_dirfd(parent_fd: &OwnedFd, file_name: &str, bytes: &[u8]) -> 
     Ok(())
 }
 
+#[cfg(feature = "gardener")]
 fn read_rel_nofollow(root: &Path, rel_path: &str) -> Result<Vec<u8>, String> {
     let (parent_fd, file_name) = open_confined_parent_in_root(root, rel_path, false)?;
     let fd = openat(
@@ -744,23 +875,76 @@ fn unlink_rel_nofollow(root: &Path, rel_path: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn rollback_live_paths(root: &Path, prior_state: &BTreeMap<String, Option<Vec<u8>>>) {
+fn rollback_live_paths(
+    root: &Path,
+    prior_state: &BTreeMap<String, Option<Vec<u8>>>,
+) -> Vec<String> {
+    let mut failed = Vec::new();
     for (rel_path, maybe_bytes) in prior_state {
-        match maybe_bytes {
-            Some(bytes) => {
-                let _ = write_rel_nofollow(root, rel_path, bytes, true);
-            }
-            None => {
-                let _ = unlink_rel_nofollow(root, rel_path);
-            }
+        let res = match maybe_bytes {
+            Some(bytes) => write_rel_nofollow(root, rel_path, bytes, true),
+            None => unlink_rel_nofollow(root, rel_path),
+        };
+        if let Err(err) = res {
+            failed.push(format!("{rel_path} ({err})"));
         }
     }
+    failed
+}
+
+fn unstage_git_paths(git_toplevel: &Path, paths: &[&str]) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut reset = git_cmd_clean_env(git_toplevel);
+    reset.args(["reset", "-q", "HEAD", "--"]);
+    for p in paths {
+        reset.arg(p);
+    }
+    let out = reset
+        .output()
+        .map_err(|e| format!("git reset failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git reset failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
 }
 
 fn delete_git_tag(git_toplevel: &Path, tag: &str) {
     let _ = git_cmd_clean_env(git_toplevel)
         .args(["tag", "-d", tag])
         .output();
+}
+
+fn copy_rehearsal_entry(
+    src_root: &Path,
+    entry: &fs::DirEntry,
+    dst_root: &Path,
+) -> Result<(), String> {
+    let name = entry.file_name();
+    let name_str = name.to_string_lossy();
+    let ft = entry
+        .file_type()
+        .map_err(|e| format!("file_type '{}': {e}", entry.path().display()))?;
+    if name_str == ".git" || ft.is_symlink() {
+        return Ok(());
+    }
+    let dst_path = dst_root.join(&name);
+    if ft.is_dir() {
+        let is_engine_dir =
+            src_root.file_name().is_some_and(|p| p == ".2brain") && name_str == "engine";
+        if !is_engine_dir {
+            copy_member_tree_for_rehearsal(&entry.path(), &dst_path)?;
+        }
+    } else if ft.is_file() {
+        let bytes = fs::read(entry.path())
+            .map_err(|e| format!("read '{}': {e}", entry.path().display()))?;
+        fs::write(&dst_path, bytes).map_err(|e| format!("write '{}': {e}", dst_path.display()))?;
+    }
+    Ok(())
 }
 
 fn copy_member_tree_for_rehearsal(src_root: &Path, dst_root: &Path) -> Result<(), String> {
@@ -770,26 +954,7 @@ fn copy_member_tree_for_rehearsal(src_root: &Path, dst_root: &Path) -> Result<()
         fs::read_dir(src_root).map_err(|e| format!("read_dir '{}': {e}", src_root.display()))?
     {
         let entry = entry.map_err(|e| format!("read_dir entry: {e}"))?;
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        let ft = entry
-            .file_type()
-            .map_err(|e| format!("file_type '{}': {e}", entry.path().display()))?;
-        if name_str == ".git" || ft.is_symlink() {
-            continue;
-        }
-        let dst_path = dst_root.join(&name);
-        if ft.is_dir() {
-            if src_root.file_name().is_some_and(|p| p == ".2brain") && name_str == "engine" {
-                continue;
-            }
-            copy_member_tree_for_rehearsal(&entry.path(), &dst_path)?;
-        } else if ft.is_file() {
-            let bytes = fs::read(entry.path())
-                .map_err(|e| format!("read '{}': {e}", entry.path().display()))?;
-            fs::write(&dst_path, bytes)
-                .map_err(|e| format!("write '{}': {e}", dst_path.display()))?;
-        }
+        copy_rehearsal_entry(src_root, &entry, dst_root)?;
     }
     Ok(())
 }
@@ -808,12 +973,12 @@ fn apply_plan_to_root(
     Ok(())
 }
 
-fn create_rollback_tag(repo_root: &Path) -> Result<String, String> {
+fn create_rollback_tag(repo_root: &Path, prefix: &str) -> Result<String, String> {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let base = format!("pre-gardener-{secs}");
+    let base = format!("{prefix}-{secs}");
     for suffix in [String::new(), format!("-{}", std::process::id())] {
         let candidate = format!("{base}{suffix}");
         let exists = git_cmd_clean_env(repo_root)
@@ -837,7 +1002,7 @@ fn create_rollback_tag(repo_root: &Path) -> Result<String, String> {
             return Ok(candidate);
         }
     }
-    Err("failed to create unique pre-gardener rollback tag".to_owned())
+    Err(format!("failed to create unique {prefix} rollback tag"))
 }
 
 fn commit_manifest_paths(
@@ -845,9 +1010,13 @@ fn commit_manifest_paths(
     writes: &[&str],
     deletes: &[&str],
     message: &str,
-) -> Result<String, String> {
-    stage_git_adds(repo_root, writes)?;
-    stage_git_deletes(repo_root, deletes)?;
+) -> CommitPathsOutcome {
+    if let Err(err) = stage_git_adds(repo_root, writes) {
+        return CommitPathsOutcome::PreCommitFailed(err);
+    }
+    if let Err(err) = stage_git_deletes(repo_root, deletes) {
+        return CommitPathsOutcome::PreCommitFailed(err);
+    }
     let mut commit = git_cmd_clean_env(repo_root);
     commit.args([
         "-c",
@@ -863,20 +1032,28 @@ fn commit_manifest_paths(
     for p in writes.iter().chain(deletes.iter()) {
         commit.arg(p);
     }
-    let out = commit
-        .output()
-        .map_err(|e| format!("git commit failed: {e}"))?;
+    let out = match commit.output() {
+        Ok(o) => o,
+        Err(e) => return CommitPathsOutcome::PreCommitFailed(format!("git commit failed: {e}")),
+    };
     if !out.status.success() {
-        return Err(format!(
+        return CommitPathsOutcome::PreCommitFailed(format!(
             "git commit failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    let rev = git_cmd_clean_env(repo_root)
+    match git_cmd_clean_env(repo_root)
         .args(["rev-parse", "--short=12", "HEAD"])
         .output()
-        .map_err(|e| format!("git rev-parse failed: {e}"))?;
-    Ok(String::from_utf8_lossy(&rev.stdout).trim().to_owned())
+    {
+        Ok(rev) if rev.status.success() => {
+            CommitPathsOutcome::Committed(String::from_utf8_lossy(&rev.stdout).trim().to_owned())
+        }
+        Ok(rev) => CommitPathsOutcome::PostCommitRevParseFailed(
+            String::from_utf8_lossy(&rev.stderr).trim().to_owned(),
+        ),
+        Err(e) => CommitPathsOutcome::PostCommitRevParseFailed(e.to_string()),
+    }
 }
 
 fn stage_git_adds(repo_root: &Path, writes: &[&str]) -> Result<(), String> {

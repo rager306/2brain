@@ -8,7 +8,7 @@ use tb_gardener::append_moc_entries_dedup;
 use tb_syntax::FrontmatterValue;
 
 use super::file_stem;
-use super::rehearsal::PlannedPromotion;
+use crate::rehearsal::PlannedPromotion;
 
 pub(super) fn extract_topics_from_fm(
     fm: Option<&BTreeMap<String, FrontmatterValue>>,

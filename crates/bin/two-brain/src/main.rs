@@ -5,6 +5,10 @@ mod bench;
 mod cmd_analytics;
 mod cmd_daemon;
 mod cmd_extract;
+#[cfg(feature = "research")]
+mod cmd_research;
+#[cfg(feature = "research")]
+mod cmd_research_writeback;
 mod cmd_workflows;
 mod doctor;
 mod enrich;
@@ -17,6 +21,8 @@ mod guide;
 mod ingest;
 mod init;
 mod ipc_cli;
+#[cfg(any(feature = "gardener", feature = "research"))]
+mod rehearsal;
 mod schema_cmd;
 #[cfg(test)]
 #[path = "main_tests.rs"]
@@ -421,6 +427,9 @@ enum Command {
         #[command(subcommand)]
         command: garden::GardenCommand,
     },
+    /// Bounded 5-phase SPARC deep research with mandatory local recall, ReTree compression, and EvidenceTree e-process (requires `--features research`).
+    #[cfg(feature = "research")]
+    Research(cmd_research::ResearchCmd),
     /// Convert external sources (.md, .txt, .html, .csv, .json, .jsonl, error-fix logs) into typed Markdown notes with fail-closed schema/link/dedup validation.
     Ingest {
         /// Path to the target workspace directory.
@@ -890,13 +899,15 @@ fn run_info_command(json: bool) {
         "hybrid-rerank",
         #[cfg(feature = "gardener")]
         "gardener",
+        #[cfg(feature = "research")]
+        "research",
     ];
     if json {
         let payload = serde_json::json!({
             "schema_version": "2brain.info/v1",
             "version": env!("CARGO_PKG_VERSION"),
             "license": "MIT",
-            "architecture": "hexagonal/onion (15 crates, 1 binary)",
+            "architecture": "hexagonal/onion (17 crates, 1 binary)",
             "protocol": "MCP 2026-07-28 (stateless) + legacy + SEP-2640 skills + SEP-2663 tasks",
             "features": features,
             "mcp_catalog": catalog,
@@ -910,7 +921,7 @@ fn run_info_command(json: bool) {
             "2brain {} (clean-room MIT monorepo)",
             env!("CARGO_PKG_VERSION")
         );
-        println!("  architecture hexagonal/onion (15 crates, 1 binary)");
+        println!("  architecture hexagonal/onion (17 crates, 1 binary)");
         println!("  protocol     MCP 2026-07-28 (stateless) + legacy + SEP-2640 skills + tasks");
         println!("  layers       domain (0 I/O) -> app (ports) -> adapters -> cli");
         println!(
@@ -934,6 +945,19 @@ fn run_guide_command(topic: Option<String>, list: bool) {
             std::process::exit(2);
         }
     }
+}
+
+fn run_actualize_cmd(args: ActualizeCmd) {
+    cmd_analytics::run_actualize(cmd_analytics::ActualizeCliArgs {
+        path: &args.path,
+        repo: args.repo.as_deref(),
+        as_of: args.as_of.as_deref(),
+        from_ref: args.from_ref.as_deref(),
+        limit: args.limit,
+        max_cascade_hops: args.max_cascade_hops,
+        json_out: args.json,
+        in_process: args.in_process,
+    });
 }
 
 fn main() {
@@ -1097,18 +1121,7 @@ fn main() {
             json,
             in_process,
         ),
-        Command::Actualize { args } => {
-            cmd_analytics::run_actualize(cmd_analytics::ActualizeCliArgs {
-                path: &args.path,
-                repo: args.repo.as_deref(),
-                as_of: args.as_of.as_deref(),
-                from_ref: args.from_ref.as_deref(),
-                limit: args.limit,
-                max_cascade_hops: args.max_cascade_hops,
-                json_out: args.json,
-                in_process: args.in_process,
-            })
-        }
+        Command::Actualize { args } => run_actualize_cmd(args),
         Command::Diff {
             path,
             from_ref,
@@ -1140,6 +1153,8 @@ fn main() {
         Command::Enrich { command } => enrich::run_enrich_command(command),
         #[cfg(feature = "gardener")]
         Command::Garden { command } => garden::run_garden_command(command),
+        #[cfg(feature = "research")]
+        Command::Research(cmd) => cmd_research::run_research(cmd),
         Command::Ingest {
             workspace,
             source,

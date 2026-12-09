@@ -501,7 +501,7 @@ pub(crate) fn write_file_atomic_nofollow(path: &Path, bytes: &[u8]) -> Result<()
     Ok(())
 }
 
-#[cfg(feature = "gardener")]
+#[cfg(any(feature = "gardener", feature = "research"))]
 pub(crate) fn append_bytes_nofollow(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use fs4::fs_std::FileExt;
     use rustix::fs::{AtFlags, FileType, Mode, OFlags, fstat, fsync, openat, statat};

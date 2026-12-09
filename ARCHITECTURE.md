@@ -1,6 +1,6 @@
 # Architecture
 
-This document gives a bird's-eye map of **2brain** — its 15-crate hexagonal
+This document gives a bird's-eye map of **2brain** — its 17-crate hexagonal
 layout, core data types, negative architectural invariants, and concurrency and
 storage boundaries. Following the matklad pattern, it names crates, modules,
 and types directly rather than brittle line-number links.
@@ -32,7 +32,7 @@ application core (`tb-app`):
    skills (`tb-skills`), SEP-2663 async tasks/elicitation, and fail-closed
    write gating (`SEM-02`).
 
-## 15-Crate Hexagonal Codemap
+## 17-Crate Hexagonal Codemap
 
 Dependencies point strictly inward (`binary -> adapters -> app -> domain`) and
 are enforced mechanically in CI by `scripts/check_layer_deps.py`.
@@ -84,21 +84,32 @@ runtime, Miri-clean.
   `InfraNodus` cognitive-state router + volatile half-life decay +
   `diff_source_hashes` staleness (`cognitive.rs`), and frontmatter /
   `Related`-bullet / superseded-MOC sanitizers (`sanitize.rs`).
+- **`tb-research`**: Pure zero-I/O `#![forbid(unsafe_code)]` Miri-clean
+  5-phase SPARC deep-research engine (`ADR-0014`): compile-time typestate
+  controller (`sparc.rs`), `>= 3` conjunctive acceptance criteria +
+  DLP-screened `ScreenedQuery` token (`spec.rs`), bounded `<= 140`-word
+  `ReTree` compression + untrusted-content sanitizer (`retree.rs`),
+  canonical two-sided log-space `EvidenceTree` e-process with dual
+  `(canonical_url, content_sha256)` + `content_sha256` deduplication and
+  mandatory conflict preservation (`evidence.rs`), and Evidence/Synthesis
+  Markdown draft compiler with verified `Support(s)` links (`writeback.rs`).
 
 ### Application Layer (`crates/app/tb-app`)
 
 Orchestrates use cases over domain crates and defines hexagonal port traits
 (`WorkspaceStore`, `OutcomeStorePort`, `TaskStorePort`, `RunReceiptStorePort`,
-`LlmDecisionPort`, `LlmGenerationPort`, `LlmBatchPort`)
+`LlmDecisionPort`, `LlmGenerationPort`, `LlmBatchPort`,
+`ResearchSearchPort`, `ResearchFetchPort`)
 with zero concrete I/O dependencies.
 
 - `lib.rs` / `read_core.rs` / `write_core.rs`: `App`, immutable
   `VaultSnapshot` (`ArcSwap`), `SpeculativeOverlay`, post-write bounded
   diagnostics, and release-admitted `tb_context` assembly (`context.rs`).
-- `analytics.rs` / `actualize.rs` / `doctor.rs` / `enrich.rs` / `ingest.rs` / `procedures.rs`:
+- `analytics.rs` / `actualize.rs` / `doctor.rs` / `enrich.rs` / `ingest.rs` / `procedures.rs` / `research.rs`:
   Generation-fenced topology, fragility, dedup, actualization, and PPR caches; workspace
-  doctor orchestration and fix planning; offline enrichment and ingest
-  pipelines; D09/D10 procedure execution and postcondition verification.
+  doctor orchestration and fix planning; offline enrichment, ingest, and
+  Rule #18 local-recall / `SpeculativeOverlay` research writeback pipelines;
+  D09/D10 procedure execution and independent postcondition verification.
 - `dispatch.rs`: Unified `AppDispatcher` verb router consumed identically by
   in-process callers, `tb-ipc`, and `tb-mcp`.
 
@@ -132,14 +143,25 @@ with zero concrete I/O dependencies.
   `/v1/decisions`, `/v1/responses`, `/v1/chat/completions`, `/v1/batches`,
   Anthropic `/v1/messages`, and validated loopback endpoints (`egress.rs`
   enforces `EgressClass::admit` fail-closed before any network I/O).
+- **`tb-web`** *(optional `--features research`, default OFF)*: Pure-Rust
+  SSRF-hardened HTTPS research adapter (`tokio-rustls` + `webpki-roots` +
+  `hyper 1`, `#![forbid(unsafe_code)]`, zero OpenSSL) implementing
+  `tb-app::research_port` with DNS-pinned `SocketAddr` connection
+  (`connector.rs`), strict IPv4/IPv6 special-use blocking (`ssrf.rs`),
+  port-443-only zero-redirect `Accept-Encoding: identity` `<= 2 MiB`
+  fetches, SearXNG/Brave JSON search (`search.rs`), header-only
+  `RedactedSecret`, and zero-socket offline `FixtureResearchPort`
+  (`fixture.rs`).
 
 ### Composition Root (`crates/bin/two-brain`)
 
 Wires concrete adapters into `tb-app` and exposes the single `2brain` CLI
-(`main.rs`, `cmd_daemon.rs`, `cmd_analytics.rs`, `cmd_workflows.rs`, `init.rs`,
-`doctor.rs`, `backup.rs`, `bench.rs`, `enrich.rs`, `ingest.rs`, `ipc_cli.rs`,
-`guide.rs`, `schema_cmd.rs`, `eval_common.rs`, plus feature-gated
-`enrich_llm.rs` and `garden/{mod,dlp_hygiene,hygiene_apply,providers,rehearsal,moc,intake,intake_glue}.rs`).
+(`main.rs`, `cmd_daemon.rs`, `cmd_analytics.rs`, `cmd_extract.rs`,
+`cmd_workflows.rs`, `init.rs`, `doctor.rs`, `backup.rs`, `bench.rs`,
+`enrich.rs`, `ingest.rs`, `ipc_cli.rs`, `guide.rs`, `schema_cmd.rs`,
+`eval_common.rs`, plus shared `rehearsal.rs` and feature-gated
+`enrich_llm.rs`, `garden/{mod,dlp_hygiene,hygiene_apply,providers,moc,intake,intake_glue}.rs`,
+and `cmd_research.rs` / `cmd_research_writeback.rs`).
 
 ## Explicit Negative Invariants
 
@@ -149,13 +171,15 @@ Wires concrete adapters into `tb-app` and exposes the single `2brain` CLI
 - **`tb-app` never depends on concrete adapters:** `tb-app` imports only
   `crates/domain/*`; concrete filesystem, journal, IPC, and MCP implementations
   enter strictly through port traits wired in `crates/bin/two-brain`.
-- **Zero Python or LLM calls on the serving path:** Product Rust crates never
-  invoke `python3`, and `scripts/check_layer_deps.py` forbids `crates/domain/*`,
-  `tb-app`, `tb-ipc`, and `tb-mcp` from depending on `tb-llm`. Default
-  (`--no-default-features` / default) builds compile zero TLS or LLM client code;
-  optional `--features gardener` exposes offline `garden` and `enrich llm` CLI
-  commands strictly outside `2brain daemon` and `2brain mcp`. Offline tooling
-  in `scripts/` and `tools/` drives the `2brain` binary, never the reverse.
+- **Zero Python, LLM, or external web calls on the serving path:** Product Rust
+  crates never invoke `python3`, and `scripts/check_layer_deps.py` forbids
+  `crates/domain/*`, `tb-app`, `tb-ipc`, `tb-mcp`, `tb-fs-git`, `tb-journal`,
+  and `tb-skills` from depending on `tb-llm` or `tb-web` (and forbids
+  `tb-web <-> tb-llm` cross-coupling). Default builds compile zero TLS, LLM, or
+  external-web client code; optional `--features gardener` (`garden`,
+  `enrich llm`) and `--features research` (`research`) run strictly outside
+  `2brain daemon` and `2brain mcp`. Offline tooling in `scripts/` and `tools/`
+  drives the `2brain` binary, never the reverse.
 - **No pathname-after-canonicalize TOCTOU:** Confined reads, mutations,
   onboarding (`init`), backups, and journal writes never validate a path and
   reopen it by string; they traverse open directory FDs with `O_NOFOLLOW` and

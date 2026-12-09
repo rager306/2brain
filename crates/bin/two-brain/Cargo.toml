@@ -14,6 +14,7 @@ path = "src/main.rs"
 default = []
 hybrid-rerank = ["tb-search/hybrid-rerank", "tb-app/hybrid-rerank"]
 gardener = ["dep:tb-gardener", "dep:tb-llm", "dep:tb-graph"]
+research = ["dep:tb-research", "dep:tb-web", "dep:tb-gardener"]
 
 [dependencies]
 tb-contracts = { workspace = true }
@@ -22,6 +23,7 @@ tb-graph = { workspace = true, optional = true }
 tb-search = { workspace = true }
 tb-cognition = { workspace = true }
 tb-gardener = { workspace = true, optional = true }
+tb-research = { workspace = true, optional = true }
 tb-app = { workspace = true }
 tb-fs-git = { workspace = true }
 tb-journal = { workspace = true }
@@ -29,6 +31,7 @@ tb-skills = { workspace = true }
 tb-ipc = { workspace = true }
 tb-mcp = { workspace = true }
 tb-llm = { workspace = true, optional = true }
+tb-web = { workspace = true, optional = true }
 clap = { workspace = true }
 fs4 = { workspace = true }
 notify = { workspace = true }

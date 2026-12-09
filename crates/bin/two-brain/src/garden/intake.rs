@@ -32,11 +32,6 @@ use super::note_runner::{FsmRunOutput, NoteRunCtx, run_note_with_mode};
 use super::providers::{
     EgressPayloadRef, IntakeProviders, ProviderClients, ResolvedProvider, resolve_intake_providers,
 };
-use super::rehearsal::{
-    PlannedPromotion, RehearsalApplyContext, check_git_clean_excluding_stage,
-    partition_destination_collisions, rehearse_and_apply_promotions,
-    resolve_git_toplevel_and_prefix,
-};
 use super::stage_store::{can_skip_on_resume, load_checkpoint_map, merge_and_write_stage_logs};
 use super::{
     FinishKindLabel, compile_dlp_or_exit, file_stem, load_gardener_policy_or_exit,
@@ -44,6 +39,11 @@ use super::{
 };
 use crate::cmd_analytics::reject_empty_repo_flag;
 use crate::enrich::write_file_atomic_nofollow;
+use crate::rehearsal::{
+    PlannedPromotion, RehearsalApplyContext, check_git_clean_excluding_stage,
+    partition_destination_collisions, rehearse_and_apply_promotions,
+    resolve_git_toplevel_and_prefix,
+};
 
 pub(super) struct IntakeArgs {
     pub(super) workspace: PathBuf,
@@ -418,6 +418,10 @@ fn finalize_intake_batch(ctx: FinalizeBatchCtx<'_>, run: &mut StageRunState) {
                 snap: ctx.snap,
                 promotions: &run.promotions,
                 moc_updates: &moc_updates,
+            })
+            .unwrap_or_else(|err| {
+                eprintln!("error: {err}");
+                std::process::exit(1);
             });
             (Some(tag), Some(commit), true)
         } else {
