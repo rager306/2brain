@@ -11,9 +11,12 @@ pub mod actualize;
 mod analytics;
 pub mod context;
 mod dispatch;
+mod dispatch_read;
 pub mod doctor;
 pub mod enrich;
 pub mod fpa;
+#[cfg(test)]
+mod fpa_tests;
 #[cfg(feature = "hybrid-rerank")]
 pub mod hybrid;
 pub mod ingest;
@@ -32,8 +35,9 @@ pub use actualize::{
     extract_source_hash_drifts,
 };
 pub use analytics::{
-    DetectGapsOptions, compute_snapshot_health, detect_unlinked_mentions_in_snapshot,
-    extract_claims, extract_claims_scoped, snapshot_link_health_counts, snapshot_node_meta,
+    DetectGapsOptions, WakeupOptions, compute_snapshot_health,
+    detect_unlinked_mentions_in_snapshot, extract_claims, extract_claims_scoped,
+    snapshot_link_health_counts, snapshot_node_meta,
 };
 pub use context::{ContextOptions, ContextStrategy};
 pub use dispatch::AppDispatcher;
@@ -43,9 +47,11 @@ pub use doctor::{
     filter_governance_tasks, filter_matches, run_workspace_doctor, validate_only_filters,
 };
 pub use fpa::{
-    DEFAULT_AUDIT_ONLY_PATHS, FpaOptions, MemberPaths, NoteRecallMeta, collapse_family_hits,
-    extract_note_recall_meta, fpa_authority_rank, is_fpa_excluded, match_module_prefix,
-    match_path_glob, normalize_member_subpath, validate_dirty_path,
+    DEFAULT_AUDIT_ONLY_PATHS, DEFAULT_WAKEUP_RECALL_BYTES, DEFAULT_WAKEUP_RECALL_ITEMS, FpaOptions,
+    MAX_WAKEUP_RECALL_BYTES, MAX_WAKEUP_RECALL_ITEMS, MemberPaths, NoteRecallMeta,
+    WakeupRecallMatch, collapse_family_hits, extract_note_recall_meta, fpa_authority_rank,
+    is_fpa_excluded, match_module_prefix, match_path_glob, normalize_member_subpath,
+    validate_dirty_path,
 };
 pub use mutations::{
     BlockTarget, PromoteSource, WorkspaceMemberAction, validate_block_id, validate_member_role,

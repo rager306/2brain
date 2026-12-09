@@ -193,7 +193,7 @@ pub static CLI_SCHEMAS: &[CliCommandSchema] = &[
             "git_initialized",
             "overwritten",
         ],
-        optional_top_level_keys: &[],
+        optional_top_level_keys: &["in_repo"],
         key_paths: &[
             CliFieldSpec {
                 path: "schema_version",
@@ -230,6 +230,12 @@ pub static CLI_SCHEMAS: &[CliCommandSchema] = &[
                 kind: "boolean",
                 optional: false,
                 description: "Whether existing scaffold files were overwritten under `--force`",
+            },
+            CliFieldSpec {
+                path: "in_repo",
+                kind: "boolean",
+                optional: true,
+                description: "Present and true when initialized via `--in-repo` under `.2brain/memory/`",
             },
         ],
         example_jq: "2brain init ./my-vault --json | jq '{workspace, member_slug, git_initialized}'",
@@ -288,6 +294,12 @@ pub static CLI_SCHEMAS: &[CliCommandSchema] = &[
                 kind: "array",
                 optional: true,
                 description: "Top open tb-govern correction.open summaries (present only when governance items exist)",
+            },
+            CliFieldSpec {
+                path: "wakeup.matched_notes",
+                kind: "array",
+                optional: true,
+                description: "FPA-filtered path-matched recall entries for `--dirty-paths` (omitted when `--dirty-paths` is absent)",
             },
         ],
         example_jq: "2brain wakeup /path/to/vault --json | jq -r '.wakeup.digest'",

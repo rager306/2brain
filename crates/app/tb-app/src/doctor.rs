@@ -651,6 +651,8 @@ fn build_config_check(
             d.code.as_str(),
             "invalid-workspace-manifest"
                 | "invalid-workspace-member"
+                | "invalid-repo-manifest"
+                | "invalid-memory-root"
                 | "invalid-ignore"
                 | "invalid-ignore-pattern"
                 | "invalid-search-config"

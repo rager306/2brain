@@ -782,14 +782,20 @@ impl FreshnessMeta {
         rel_path: &str,
         date_str: Option<&str>,
     ) -> Self {
-        let status_mult = match status.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-            Some("aging" | "draft" | "review") => 0.7,
-            Some("stale" | "deprecated") => 0.3,
-            Some("superseded" | "archived" | "rejected") => 0.05,
+        let explicit_freshness = freshness.map(|s| s.trim().to_ascii_lowercase());
+        let freshness_state_mult = match explicit_freshness.as_deref() {
+            Some("stale") => 0.3,
+            Some("aging") => 0.7,
             _ => 1.0,
         };
+        let status_mult = match status.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("aging" | "draft" | "review") => 0.7_f64,
+            Some("stale" | "deprecated") => 0.3_f64,
+            Some("superseded" | "archived" | "rejected") => 0.05_f64,
+            _ => 1.0_f64,
+        }
+        .min(freshness_state_mult);
 
-        let explicit_freshness = freshness.map(|s| s.trim().to_ascii_lowercase());
         let is_transient = match explicit_freshness.as_deref() {
             Some("durable" | "evergreen" | "permanent") => false,
             Some("transient" | "ephemeral" | "daily") => true,

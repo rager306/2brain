@@ -2,7 +2,7 @@
 //! strict UTF-8 decode reporting (SEM-04), and `.2brain/ignore` filtering.
 
 use std::collections::BTreeMap;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -38,13 +38,14 @@ pub use tb_app::ingest::IngestWriteOp;
 
 use confinement::{
     acquire_workspace_write_lock, atomic_write_in_dirfd, confined_read_bytes,
-    open_confined_parent_dir, reject_symlink_leaf, verify_live_cas,
+    confined_read_bytes_from_dirfd, open_confined_parent_dir, open_confined_parent_dir_from_dirfd,
+    open_confined_subdir_nofollow, reject_symlink_leaf, verify_live_cas_from_dirfd,
 };
 use git_ops::git_commit_paths;
 use scanner::{
     WorkspaceManifestEntry, load_snapshot_inner, parse_workspace_yaml_entries,
-    resolve_confined_member_path, splice_repo_yaml_deps, splice_yaml_top_level_section,
-    validate_rendered_yaml_mapping, yaml_safe_scalar,
+    refresh_snapshot_incremental_with_flag, resolve_confined_member_path, splice_repo_yaml_deps,
+    splice_yaml_top_level_section, validate_rendered_yaml_mapping, yaml_safe_scalar,
 };
 
 /// Maximum single-note blob size (8 MiB) hydrated from Git object storage (`tb_content(at_commit=...)`).
@@ -143,45 +144,91 @@ impl FsWorkspaceStore {
     }
 
     /// Revalidate `workspace_root -> member_root -> note_root` component-by-component with
-    /// `O_DIRECTORY | O_NOFOLLOW` and return `(member_root, note_root, MemberPaths)`.
+    /// `O_DIRECTORY | O_NOFOLLOW` and return `(member_root, note_root_display, note_root_fd, MemberPaths)`.
     pub(crate) fn note_root_for(
         &self,
         repo: &str,
-    ) -> Result<(PathBuf, PathBuf, MemberPaths), StoreError> {
-        let (member_root, mut dir_fd) = self.root_for_dirfd(repo)?;
+    ) -> Result<(PathBuf, PathBuf, OwnedFd, MemberPaths), StoreError> {
+        let (member_root, member_fd) = self.root_for_dirfd(repo)?;
         let mp = self.member_paths_for(repo);
         let Some(rel) = mp.note_root_prefix() else {
-            return Ok((member_root.clone(), member_root, mp));
+            return Ok((member_root.clone(), member_root, member_fd, mp));
         };
-        for seg in rel.split('/') {
-            if seg.is_empty() || seg == "." {
-                continue;
-            }
-            if seg == ".." {
-                return Err(StoreError::SymlinkEscape(format!(
-                    "member '{repo}' memory_root '{rel}' escapes member root"
+        let note_fd = match open_confined_subdir_nofollow(member_fd.as_fd(), rel, &member_root) {
+            Ok(Some(fd)) => fd,
+            Ok(None) => {
+                return Err(StoreError::NotFound(format!(
+                    "member '{repo}' memory_root '{rel}' not found"
                 )));
             }
-            dir_fd = openat(
-                &dir_fd,
-                seg,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(|errno| {
-                if errno == Errno::LOOP || errno == Errno::NOTDIR {
-                    StoreError::SymlinkEscape(format!(
-                        "member '{repo}' memory_root segment '{seg}' is a symlink or non-directory"
-                    ))
-                } else {
-                    StoreError::Io(format!(
-                        "openat member '{repo}' memory_root segment '{seg}': {errno}"
-                    ))
-                }
-            })?;
-        }
+            Err(FsError::SymlinkEscape(p)) => {
+                return Err(StoreError::SymlinkEscape(p.display().to_string()));
+            }
+            Err(FsError::Io { path, source }) => {
+                return Err(StoreError::Io(format!("{}: {source}", path.display())));
+            }
+            Err(FsError::InvalidGitRef(msg)) => return Err(StoreError::InvalidEdit(msg)),
+        };
         let note_root = member_root.join(rel);
-        Ok((member_root, note_root, mp))
+        Ok((member_root, note_root, note_fd, mp))
+    }
+
+    fn sync_members_from(&self, fresh_store: &FsWorkspaceStore) {
+        let fresh_members = fresh_store
+            .members
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let fresh_paths = fresh_store
+            .member_paths
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        *self
+            .members
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = fresh_members;
+        *self
+            .member_paths
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = fresh_paths;
+    }
+
+    /// Watcher reload entry point: keeps `FsWorkspaceStore.members` and `member_paths`
+    /// synchronized whenever a full reload executes (explicitly or via incremental fallback).
+    pub fn refresh_for_watcher(
+        &self,
+        prev: &VaultSnapshot,
+        changed_paths: &[PathBuf],
+        force_full: bool,
+        next_generation: Generation,
+    ) -> Result<VaultSnapshot, FsError> {
+        if force_full {
+            let (fresh_store, snap) = load_snapshot_inner(&self.workspace_root, next_generation)?;
+            self.sync_members_from(&fresh_store);
+            return Ok(snap);
+        }
+        let (snap, did_full) = refresh_snapshot_incremental_with_flag(
+            &self.workspace_root,
+            prev,
+            changed_paths,
+            next_generation,
+        )?;
+        if did_full {
+            let mut next_members = BTreeMap::new();
+            for (repo, meta) in snap.members.iter() {
+                next_members.insert(repo.clone(), PathBuf::from(&meta.root));
+            }
+            *self
+                .members
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = next_members;
+            *self
+                .member_paths
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = (*snap.member_paths).clone();
+        }
+        Ok(snap)
     }
 
     pub(crate) fn root_for_dirfd(&self, repo: &str) -> Result<(PathBuf, OwnedFd), StoreError> {
@@ -236,9 +283,14 @@ impl FsWorkspaceStore {
 
 impl WorkspaceStore for FsWorkspaceStore {
     fn read_exact(&self, locator: &Locator) -> Result<(Vec<u8>, EvidenceReceipt), StoreError> {
-        let (_member_root, note_root, _mp) = self.note_root_for(&locator.repo)?;
+        let (_member_root, note_root, note_root_fd, _mp) = self.note_root_for(&locator.repo)?;
         let candidate = note_root.join(&locator.path);
-        let bytes = match confined_read_bytes(&note_root, &candidate) {
+        let bytes = match confined_read_bytes_from_dirfd(
+            note_root_fd.as_fd(),
+            &note_root,
+            Path::new(&locator.path),
+            &candidate,
+        ) {
             Ok(Some(b)) => b,
             Ok(None) => {
                 return Err(StoreError::NotFound(format!(
@@ -288,24 +340,7 @@ impl WorkspaceStore for FsWorkspaceStore {
     ) -> Result<Option<VaultSnapshot>, StoreError> {
         let (fresh_store, snap) = load_snapshot_inner(&self.workspace_root, next_generation)
             .map_err(|e| StoreError::Io(e.to_string()))?;
-        let fresh_members = fresh_store
-            .members
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let fresh_paths = fresh_store
-            .member_paths
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        *self
-            .members
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = fresh_members;
-        *self
-            .member_paths
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = fresh_paths;
+        self.sync_members_from(&fresh_store);
         Ok(Some(snap))
     }
 
@@ -331,14 +366,14 @@ impl WorkspaceStore for FsWorkspaceStore {
             {
                 return self.reload_snapshot(next_generation);
             }
-            let Ok((_mroot, note_root, _mp)) = self.note_root_for(&loc.repo) else {
+            let Ok((_mroot, note_root, _fd, _mp)) = self.note_root_for(&loc.repo) else {
                 return self.reload_snapshot(next_generation);
             };
             paths.push(note_root.join(&loc.path));
         }
-        let snap =
-            refresh_snapshot_incremental(&self.workspace_root, prev, &paths, next_generation)
-                .map_err(|e| StoreError::Io(e.to_string()))?;
+        let snap = self
+            .refresh_for_watcher(prev, &paths, false, next_generation)
+            .map_err(|e| StoreError::Io(e.to_string()))?;
         Ok(Some(snap))
     }
 
@@ -373,9 +408,11 @@ impl WorkspaceStore for FsWorkspaceStore {
         content: &str,
         commit_message: &str,
     ) -> Result<MutationReceipt, StoreError> {
-        let (canonical_root, note_root, mp) = self.note_root_for(&locator.repo)?;
-        let _lock = acquire_workspace_write_lock(&self.write_lock, &canonical_root)?;
-        let (parent_fd, file_name) = open_confined_parent_dir(&note_root, &locator.path, true)?;
+        let member_root = self.root_for(&locator.repo)?;
+        let _lock = acquire_workspace_write_lock(&self.write_lock, &member_root)?;
+        let (canonical_root, _note_root, note_root_fd, mp) = self.note_root_for(&locator.repo)?;
+        let (parent_fd, file_name) =
+            open_confined_parent_dir_from_dirfd(note_root_fd.as_fd(), &locator.path, true)?;
         if statat(&parent_fd, &file_name, AtFlags::SYMLINK_NOFOLLOW).is_ok() {
             return Err(StoreError::AlreadyExists(format!(
                 "{}/{}",
@@ -412,11 +449,13 @@ impl WorkspaceStore for FsWorkspaceStore {
         content: &str,
         commit_message: &str,
     ) -> Result<MutationReceipt, StoreError> {
-        let (canonical_root, note_root, mp) = self.note_root_for(&locator.repo)?;
-        let _lock = acquire_workspace_write_lock(&self.write_lock, &canonical_root)?;
-        let target = note_root.join(&locator.path);
-        let prior_bytes = verify_live_cas(&note_root, &target, locator, expected_hash)?;
-        let (parent_fd, file_name) = open_confined_parent_dir(&note_root, &locator.path, false)?;
+        let member_root = self.root_for(&locator.repo)?;
+        let _lock = acquire_workspace_write_lock(&self.write_lock, &member_root)?;
+        let (canonical_root, note_root, note_root_fd, mp) = self.note_root_for(&locator.repo)?;
+        let prior_bytes =
+            verify_live_cas_from_dirfd(note_root_fd.as_fd(), &note_root, locator, expected_hash)?;
+        let (parent_fd, file_name) =
+            open_confined_parent_dir_from_dirfd(note_root_fd.as_fd(), &locator.path, false)?;
         reject_symlink_leaf(&parent_fd, &file_name)?;
         atomic_write_in_dirfd(&parent_fd, &file_name, content.as_bytes())?;
         let git_rel = mp.note_rel_to_member_rel(&locator.path);
@@ -449,10 +488,11 @@ impl WorkspaceStore for FsWorkspaceStore {
         new_str: &str,
         commit_message: &str,
     ) -> Result<MutationReceipt, StoreError> {
-        let (canonical_root, note_root, mp) = self.note_root_for(&locator.repo)?;
-        let _lock = acquire_workspace_write_lock(&self.write_lock, &canonical_root)?;
-        let target = note_root.join(&locator.path);
-        let live_bytes = verify_live_cas(&note_root, &target, locator, expected_hash)?;
+        let member_root = self.root_for(&locator.repo)?;
+        let _lock = acquire_workspace_write_lock(&self.write_lock, &member_root)?;
+        let (canonical_root, note_root, note_root_fd, mp) = self.note_root_for(&locator.repo)?;
+        let live_bytes =
+            verify_live_cas_from_dirfd(note_root_fd.as_fd(), &note_root, locator, expected_hash)?;
         let live_text = std::str::from_utf8(&live_bytes)
             .map_err(|_| StoreError::InvalidUtf8(format!("{}/{}", locator.repo, locator.path)))?;
         if old_str.is_empty() || !live_text.contains(old_str) {
@@ -461,7 +501,8 @@ impl WorkspaceStore for FsWorkspaceStore {
             ));
         }
         let updated = live_text.replacen(old_str, new_str, 1);
-        let (parent_fd, file_name) = open_confined_parent_dir(&note_root, &locator.path, false)?;
+        let (parent_fd, file_name) =
+            open_confined_parent_dir_from_dirfd(note_root_fd.as_fd(), &locator.path, false)?;
         reject_symlink_leaf(&parent_fd, &file_name)?;
         atomic_write_in_dirfd(&parent_fd, &file_name, updated.as_bytes())?;
         let git_rel = mp.note_rel_to_member_rel(&locator.path);
@@ -492,11 +533,13 @@ impl WorkspaceStore for FsWorkspaceStore {
         expected_hash: &str,
         commit_message: &str,
     ) -> Result<Option<String>, StoreError> {
-        let (canonical_root, note_root, mp) = self.note_root_for(&locator.repo)?;
-        let _lock = acquire_workspace_write_lock(&self.write_lock, &canonical_root)?;
-        let target = note_root.join(&locator.path);
-        let prior_bytes = verify_live_cas(&note_root, &target, locator, expected_hash)?;
-        let (parent_fd, file_name) = open_confined_parent_dir(&note_root, &locator.path, false)?;
+        let member_root = self.root_for(&locator.repo)?;
+        let _lock = acquire_workspace_write_lock(&self.write_lock, &member_root)?;
+        let (canonical_root, note_root, note_root_fd, mp) = self.note_root_for(&locator.repo)?;
+        let prior_bytes =
+            verify_live_cas_from_dirfd(note_root_fd.as_fd(), &note_root, locator, expected_hash)?;
+        let (parent_fd, file_name) =
+            open_confined_parent_dir_from_dirfd(note_root_fd.as_fd(), &locator.path, false)?;
         reject_symlink_leaf(&parent_fd, &file_name)?;
         unlinkat(&parent_fd, &file_name, AtFlags::empty())
             .map_err(|e| StoreError::Io(format!("unlinkat {}: {e}", locator.path)))?;
@@ -533,13 +576,16 @@ impl WorkspaceStore for FsWorkspaceStore {
                 "rename must stay within the same repository".to_owned(),
             ));
         }
-        let (canonical_root, note_root, mp) = self.note_root_for(&from.repo)?;
-        let _lock = acquire_workspace_write_lock(&self.write_lock, &canonical_root)?;
-        let src = note_root.join(&from.path);
-        let live_bytes = verify_live_cas(&note_root, &src, from, expected_hash)?;
-        let (src_parent_fd, src_name) = open_confined_parent_dir(&note_root, &from.path, false)?;
+        let member_root = self.root_for(&from.repo)?;
+        let _lock = acquire_workspace_write_lock(&self.write_lock, &member_root)?;
+        let (canonical_root, note_root, note_root_fd, mp) = self.note_root_for(&from.repo)?;
+        let live_bytes =
+            verify_live_cas_from_dirfd(note_root_fd.as_fd(), &note_root, from, expected_hash)?;
+        let (src_parent_fd, src_name) =
+            open_confined_parent_dir_from_dirfd(note_root_fd.as_fd(), &from.path, false)?;
         reject_symlink_leaf(&src_parent_fd, &src_name)?;
-        let (dst_parent_fd, dst_name) = open_confined_parent_dir(&note_root, &to.path, true)?;
+        let (dst_parent_fd, dst_name) =
+            open_confined_parent_dir_from_dirfd(note_root_fd.as_fd(), &to.path, true)?;
         if statat(&dst_parent_fd, &dst_name, AtFlags::SYMLINK_NOFOLLOW).is_ok() {
             return Err(StoreError::AlreadyExists(format!(
                 "{}/{}",

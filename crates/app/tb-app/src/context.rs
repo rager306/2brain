@@ -90,6 +90,51 @@ struct PprTelemetry {
     cochange_edges_used: usize,
 }
 
+#[derive(Copy, Clone)]
+struct ContextFpaGate<'a> {
+    fpa: crate::FpaOptions,
+    active_as_of_locs: &'a BTreeSet<Locator>,
+}
+
+struct ContextSelectionInput<'a> {
+    query: &'a str,
+    repo: Option<&'a str>,
+    as_of_days: Option<i64>,
+    not_yet_known_locs: &'a BTreeSet<Locator>,
+    gate: ContextFpaGate<'a>,
+    max_notes: usize,
+    profile: tb_search::QueryChannelProfile,
+    use_cochange: bool,
+}
+
+struct ContextEtagInput<'a> {
+    generation: Generation,
+    feedback_rev: u64,
+    query: &'a str,
+    repo: Option<&'a str>,
+    strategy: ContextStrategy,
+    fpa: crate::FpaOptions,
+    max_notes: usize,
+    max_chars: usize,
+    max_tokens: Option<usize>,
+    criterion_sha256: Option<&'a str>,
+    as_of: Option<&'a str>,
+    frags: &'a [(String, String, String, &'static str, &'static str)],
+    conflicts: &'a [String],
+    supersessions: &'a [String],
+    rationale_keys: &'a [String],
+}
+
+type ContextSelectionResult = (
+    Vec<SelectedCandidate>,
+    bool,
+    Option<f64>,
+    bool,
+    PprTelemetry,
+    u64,
+    usize,
+);
+
 impl<W: WorkspaceStore> App<W> {
     /// `tb_context` (Issue #7 D01–D06, KTD5 Release Admission Gate, KTD9 Honest Uncertainty,
     /// CPU-Memorilla++ v2 default).
@@ -116,6 +161,15 @@ impl<W: WorkspaceStore> App<W> {
     /// `tb_context` with full v2 controls (`max_tokens`, `if_none_match` ETag delta, `strategy`,
     /// optional caller-supplied `criterion`, and optional `as_of` ISO-8601 date for `R14`).
     pub fn context_with_options(&self, opts: ContextOptions<'_>) -> Result<Value, AppError> {
+        self.context_with_fpa(opts, crate::FpaOptions::default())
+    }
+
+    /// `tb_context` with explicit FPA serving admission controls (`ADR-0015` / `spec/04` C1-FPA).
+    pub fn context_with_fpa(
+        &self,
+        opts: ContextOptions<'_>,
+        fpa: crate::FpaOptions,
+    ) -> Result<Value, AppError> {
         let started = std::time::Instant::now();
         // Fail closed on invalid caller-supplied criterion BEFORE touching snapshots or disk (U4/R7).
         if let Some(spec) = opts.criterion {
@@ -133,11 +187,11 @@ impl<W: WorkspaceStore> App<W> {
                 }
             },
         };
-        match self.assemble_context_once(&opts, validated_as_of, started) {
+        match self.assemble_context_once(&opts, fpa, validated_as_of, started) {
             Ok(v) => Ok(v),
             Err(AppError::SnapshotStale) => {
                 if self.reload_full_serialized()?.is_some() {
-                    self.assemble_context_once(&opts, validated_as_of, started)
+                    self.assemble_context_once(&opts, fpa, validated_as_of, started)
                 } else {
                     Err(AppError::SnapshotStale)
                 }
@@ -231,6 +285,7 @@ impl<W: WorkspaceStore> App<W> {
     fn assemble_context_once(
         &self,
         opts: &ContextOptions<'_>,
+        fpa: crate::FpaOptions,
         validated_as_of: Option<&str>,
         started: std::time::Instant,
     ) -> Result<Value, AppError> {
@@ -265,85 +320,36 @@ impl<W: WorkspaceStore> App<W> {
         // `related_neighbors`, Pass 1 claim companions, or `supersession_summaries`, while still
         // preserving `relevant_claims` for `run_contradictions` `temporal_summary`.
         let scoped_claims: Vec<ClaimRecord> = extract_claims_scoped(&snap, repo);
-        let not_yet_known_locs: BTreeSet<Locator> = match validated_as_of {
-            Some(as_of) => scoped_claims
-                .iter()
-                .filter(|c| {
-                    c.observed_at
-                        .as_deref()
-                        .and_then(tb_cognition::parse_iso_date_prefix)
-                        .is_some_and(|obs| obs > as_of)
-                })
-                .map(|c| c.locator.clone())
-                .collect(),
-            None => BTreeSet::new(),
+        let (not_yet_known_locs, active_as_of_locs) =
+            crate::fpa::compute_as_of_sets(&scoped_claims, validated_as_of);
+        let gate = ContextFpaGate {
+            fpa,
+            active_as_of_locs: &active_as_of_locs,
         };
-
-        let (selected, truncated_by_limit, ratio12, low_confidence, ppr_info, feedback_rev) =
-            match opts.strategy {
-                ContextStrategy::Baseline => {
-                    let fetch_limit = if not_yet_known_locs.is_empty() {
-                        max_notes + 1
-                    } else {
-                        (max_notes + not_yet_known_locs.len() + 1).min(snap.files.len().max(1))
-                    };
-                    let all_hits: Vec<SearchHit> = snap
-                        .search
-                        .query_with_options(query, false, None, repo, as_of_days, true, fetch_limit)
-                        .into_iter()
-                        .filter(|h| !not_yet_known_locs.contains(&h.locator))
-                        .collect();
-                    let trunc = all_hits.len() > max_notes;
-                    let (r12, low_conf) = compute_confidence(&all_hits);
-                    let picks: Vec<SelectedCandidate> = all_hits
-                        .into_iter()
-                        .take(max_notes)
-                        .map(|h| SelectedCandidate {
-                            locator: h.locator,
-                            score: h.score,
-                            weak: h.weak,
-                            role: "primary",
-                            origin: "lexical",
-                            community_id: None,
-                            marginal_gain: None,
-                        })
-                        .collect();
-                    (
-                        picks,
-                        trunc,
-                        r12,
-                        low_conf,
-                        PprTelemetry {
-                            used: false,
-                            tau_iqr: None,
-                            iterations: 0,
-                            bridges_added: 0,
-                            cochange_edges_used: 0,
-                        },
-                        0u64,
-                    )
-                }
-                ContextStrategy::V2 => self.select_context_v2(
-                    &snap,
-                    query,
-                    repo,
-                    as_of_days,
-                    &not_yet_known_locs,
-                    max_notes,
-                    profile,
-                    false,
-                ),
-                ContextStrategy::V2Cochange => self.select_context_v2(
-                    &snap,
-                    query,
-                    repo,
-                    as_of_days,
-                    &not_yet_known_locs,
-                    max_notes,
-                    profile,
-                    true,
-                ),
-            };
+        let sel_in = ContextSelectionInput {
+            query,
+            repo,
+            as_of_days,
+            not_yet_known_locs: &not_yet_known_locs,
+            gate,
+            max_notes,
+            profile,
+            use_cochange: matches!(opts.strategy, ContextStrategy::V2Cochange),
+        };
+        let (
+            selected,
+            truncated_by_limit,
+            ratio12,
+            low_confidence,
+            ppr_info,
+            feedback_rev,
+            collapsed_family_count,
+        ) = match opts.strategy {
+            ContextStrategy::Baseline => select_context_baseline(&snap, &sel_in),
+            ContextStrategy::V2 | ContextStrategy::V2Cochange => {
+                self.select_context_v2(&snap, &sel_in)
+            }
+        };
 
         let mut any_note_truncated = truncated_by_limit;
         let mut fragments: Vec<Value> = Vec::new();
@@ -415,6 +421,7 @@ impl<W: WorkspaceStore> App<W> {
                             loc != &cand.locator
                                 && repo.is_none_or(|r| loc.repo == r)
                                 && !not_yet_known_locs.contains(loc)
+                                && !is_context_fpa_excluded(&snap, loc, gate)
                         })
                         .take(6)
                     {
@@ -726,27 +733,33 @@ impl<W: WorkspaceStore> App<W> {
         // notes (live-disk SHA-256 verified, Rule #2) plus (when unrestricted) persisted
         // `review-decisions.jsonl` rationales (AE8 typed `why.rationale_decisions` on corrupt
         // JSONL without coercing to `[]` or aborting primary context retrieval).
-        let (rationale_hints, rationale_etag_keys, rationale_decisions_assessment) =
-            self.project_rationale_hints(&snap, &selected_locators, repo, &not_yet_known_locs)?;
+        let (rationale_hints, rationale_etag_keys, rationale_decisions_assessment) = self
+            .project_rationale_hints(
+                &snap,
+                &selected_locators,
+                repo,
+                (&not_yet_known_locs, gate),
+            )?;
 
         let estimated_tokens = used_utf8_bytes.div_ceil(4);
         let criterion_sha256 = opts.criterion.map(CriterionSpec::canonical_sha256);
-        let etag = compute_context_etag(
-            gen_before,
+        let etag = compute_context_etag(&ContextEtagInput {
+            generation: gen_before,
             feedback_rev,
             query,
             repo,
-            opts.strategy,
+            strategy: opts.strategy,
+            fpa,
             max_notes,
             max_chars,
-            max_tokens_clamped,
-            criterion_sha256.as_deref(),
-            validated_as_of,
-            &etag_frags,
-            &conflict_summaries,
-            &supersession_summaries,
-            &rationale_etag_keys,
-        );
+            max_tokens: max_tokens_clamped,
+            criterion_sha256: criterion_sha256.as_deref(),
+            as_of: validated_as_of,
+            frags: &etag_frags,
+            conflicts: &conflict_summaries,
+            supersessions: &supersession_summaries,
+            rationale_keys: &rationale_etag_keys,
+        });
 
         // KTD5 / U5 / Rule #18 Release Admission Gate: final generation check immediately before
         // returning either a full pack or a compact `not_modified: true` ETag delta.
@@ -924,6 +937,21 @@ impl<W: WorkspaceStore> App<W> {
                 "omitted_companions": omitted_companions,
             }),
         };
+        let mut why_obj = serde_json::Map::new();
+        why_obj.insert("support".into(), json!(support_assessment));
+        why_obj.insert("missingness".into(), json!(missingness_assessment));
+        why_obj.insert("conflicts".into(), json!(conflicts_assessment));
+        why_obj.insert("supersession".into(), json!(supersession_assessment));
+        why_obj.insert(
+            "rationale_decisions".into(),
+            json!(rationale_decisions_assessment),
+        );
+        if collapsed_family_count > 0 {
+            why_obj.insert(
+                "collapsed_family_count".into(),
+                json!(collapsed_family_count),
+            );
+        }
         Ok(json!({
             "context": {
                 "query": query,
@@ -970,13 +998,7 @@ impl<W: WorkspaceStore> App<W> {
                 "fragments": fragments,
                 "related_neighbors": neighbor_set.into_iter().take(10).collect::<Vec<_>>(),
                 "rationale_hints": rationale_hints,
-                "why": {
-                    "support": support_assessment,
-                    "missingness": missingness_assessment,
-                    "conflicts": conflicts_assessment,
-                    "supersession": supersession_assessment,
-                    "rationale_decisions": rationale_decisions_assessment,
-                },
+                "why": Value::Object(why_obj),
                 "retention": { "retained": false },
             }
         }))
@@ -987,7 +1009,7 @@ impl<W: WorkspaceStore> App<W> {
         snap: &VaultSnapshot,
         selected: &BTreeSet<Locator>,
         repo: Option<&str>,
-        not_yet_known_locs: &BTreeSet<Locator>,
+        (not_yet_known_locs, gate): (&BTreeSet<Locator>, ContextFpaGate<'_>),
     ) -> Result<RationaleProjection, AppError> {
         if selected.is_empty() {
             return Ok((Vec::new(), Vec::new(), Assessment::Unassessed));
@@ -1015,6 +1037,7 @@ impl<W: WorkspaceStore> App<W> {
                     && loc != sel
                     && !selected.contains(loc)
                     && !not_yet_known_locs.contains(loc)
+                    && !is_context_fpa_excluded(snap, loc, gate)
                     && repo.is_none_or(|r| loc.repo == r)
                 {
                     scoped_neighbors.insert(loc.clone());
@@ -1174,43 +1197,30 @@ impl<W: WorkspaceStore> App<W> {
         Ok((hints, etag_keys, rationale_decisions_assessment))
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "context v2 selection passes scoped search/date/budget/channel parameters explicitly"
-    )]
     fn select_context_v2(
         &self,
         snap: &VaultSnapshot,
-        query: &str,
-        repo: Option<&str>,
-        as_of_days: Option<i64>,
-        not_yet_known_locs: &BTreeSet<Locator>,
-        max_notes: usize,
-        profile: tb_search::QueryChannelProfile,
-        use_cochange: bool,
-    ) -> (
-        Vec<SelectedCandidate>,
-        bool,
-        Option<f64>,
-        bool,
-        PprTelemetry,
-        u64,
-    ) {
+        input: &ContextSelectionInput<'_>,
+    ) -> ContextSelectionResult {
+        let query = input.query;
+        let repo = input.repo;
+        let as_of_days = input.as_of_days;
+        let not_yet_known_locs = input.not_yet_known_locs;
+        let gate = input.gate;
+        let max_notes = input.max_notes;
+        let profile = input.profile;
+        let use_cochange = input.use_cochange;
+
         let pool_limit = (max_notes.saturating_mul(4)).clamp(16, 48);
-        let lex_fetch_limit = if not_yet_known_locs.is_empty() {
-            pool_limit
-        } else {
-            pool_limit
-                .saturating_add(not_yet_known_locs.len())
-                .min(snap.files.len().max(1))
-        };
-        let lexical_hits: Vec<SearchHit> = snap
+        let lex_fetch_limit = snap.files.len().max(1);
+        let raw_lexical: Vec<SearchHit> = snap
             .search
             .query_with_options(query, false, None, repo, as_of_days, true, lex_fetch_limit)
             .into_iter()
             .filter(|h| !not_yet_known_locs.contains(&h.locator))
-            .take(pool_limit)
             .collect();
+        let (fpa_lexical, lex_collapsed) = filter_fpa_search_hits(snap, raw_lexical, gate);
+        let lexical_hits: Vec<SearchHit> = fpa_lexical.into_iter().take(pool_limit).collect();
         let (ratio12, low_confidence) = compute_confidence(&lexical_hits);
 
         let fb_snapshot = self.feedback.lock().ok().and_then(|fb| {
@@ -1229,7 +1239,11 @@ impl<W: WorkspaceStore> App<W> {
                 fb.force_inject_candidates(query, repo, tb_search::MAX_FORCE_INJECT)
                     .into_iter()
                     .map(|(loc, _)| loc)
-                    .filter(|loc| snap.files.contains_key(loc) && !not_yet_known_locs.contains(loc))
+                    .filter(|loc| {
+                        snap.files.contains_key(loc)
+                            && !not_yet_known_locs.contains(loc)
+                            && !is_context_fpa_excluded(snap, loc, gate)
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -1248,6 +1262,7 @@ impl<W: WorkspaceStore> App<W> {
                     cochange_edges_used: 0,
                 },
                 feedback_rev,
+                lex_collapsed,
             );
         }
 
@@ -1285,12 +1300,21 @@ impl<W: WorkspaceStore> App<W> {
         let mut cochange_edges_used = 0usize;
 
         if !scored_seeds.is_empty() && snap.graph.node_count() > 1 {
+            let fpa_excluded_count = snap
+                .files
+                .keys()
+                .filter(|loc| {
+                    repo.is_none_or(|r| loc.repo == r) && is_context_fpa_excluded(snap, loc, gate)
+                })
+                .count();
             let ppr_cfg = PprConfig {
                 damping: 0.85,
                 tolerance: 1e-5,
                 max_iterations: 40,
                 deduplicate_origins: true,
-                top_k: pool_limit.saturating_add(not_yet_known_locs.len()),
+                top_k: pool_limit
+                    .saturating_add(not_yet_known_locs.len())
+                    .saturating_add(fpa_excluded_count),
             };
             let cochange_arc = if use_cochange {
                 Some(self.cochange_edges_cached(snap, repo))
@@ -1298,11 +1322,14 @@ impl<W: WorkspaceStore> App<W> {
                 None
             };
             let cochange_filtered: Option<Vec<CochangeEdge>> = match cochange_arc.as_deref() {
-                Some(edges) if !not_yet_known_locs.is_empty() => Some(
+                Some(edges) if !not_yet_known_locs.is_empty() || fpa_excluded_count > 0 => Some(
                     edges
                         .iter()
                         .filter(|e| {
-                            !not_yet_known_locs.contains(&e.a) && !not_yet_known_locs.contains(&e.b)
+                            !not_yet_known_locs.contains(&e.a)
+                                && !not_yet_known_locs.contains(&e.b)
+                                && !is_context_fpa_excluded(snap, &e.a, gate)
+                                && !is_context_fpa_excluded(snap, &e.b, gate)
                         })
                         .cloned()
                         .collect(),
@@ -1379,6 +1406,7 @@ impl<W: WorkspaceStore> App<W> {
                     .filter(|r| {
                         repo.is_none_or(|allowed| r.locator.repo == allowed)
                             && !not_yet_known_locs.contains(&r.locator)
+                            && !is_context_fpa_excluded(snap, &r.locator, gate)
                             && r.score.is_finite()
                     })
                     .take(pool_limit)
@@ -1403,7 +1431,7 @@ impl<W: WorkspaceStore> App<W> {
             union_locs.insert(h.locator.clone());
         }
         for loc in ppr_scores.keys() {
-            if snap.files.contains_key(loc) {
+            if snap.files.contains_key(loc) && !is_context_fpa_excluded(snap, loc, gate) {
                 union_locs.insert(loc.clone());
             }
         }
@@ -1439,6 +1467,17 @@ impl<W: WorkspaceStore> App<W> {
             });
         }
 
+        let (slot_candidates, slot_collapsed) = if gate.fpa.include_historical {
+            (slot_candidates, 0usize)
+        } else {
+            crate::collapse_family_hits(
+                slot_candidates,
+                |c| &c.locator,
+                |c| c.relevance_score,
+                |loc| snap.recall_meta_for(loc),
+            )
+        };
+        let total_collapsed = lex_collapsed + slot_collapsed;
         let total_candidates = slot_candidates.len();
         let diversity_lambda = match profile.class {
             QueryClass::Concept => 0.55,
@@ -1498,8 +1537,85 @@ impl<W: WorkspaceStore> App<W> {
                 cochange_edges_used,
             },
             feedback_rev,
+            total_collapsed,
         )
     }
+}
+
+fn select_context_baseline(
+    snap: &VaultSnapshot,
+    input: &ContextSelectionInput<'_>,
+) -> ContextSelectionResult {
+    let fetch_limit = snap.files.len().max(1);
+    let raw_hits: Vec<SearchHit> = snap
+        .search
+        .query_with_options(
+            input.query,
+            false,
+            None,
+            input.repo,
+            input.as_of_days,
+            true,
+            fetch_limit,
+        )
+        .into_iter()
+        .filter(|h| !input.not_yet_known_locs.contains(&h.locator))
+        .collect();
+    let (all_hits, collapsed) = filter_fpa_search_hits(snap, raw_hits, input.gate);
+    let trunc = all_hits.len() > input.max_notes;
+    let (r12, low_conf) = compute_confidence(&all_hits);
+    let picks: Vec<SelectedCandidate> = all_hits
+        .into_iter()
+        .take(input.max_notes)
+        .map(|h| SelectedCandidate {
+            locator: h.locator,
+            score: h.score,
+            weak: h.weak,
+            role: "primary",
+            origin: "lexical",
+            community_id: None,
+            marginal_gain: None,
+        })
+        .collect();
+    (
+        picks,
+        trunc,
+        r12,
+        low_conf,
+        PprTelemetry {
+            used: false,
+            tau_iqr: None,
+            iterations: 0,
+            bridges_added: 0,
+            cochange_edges_used: 0,
+        },
+        0u64,
+        collapsed,
+    )
+}
+
+fn is_context_fpa_excluded(snap: &VaultSnapshot, loc: &Locator, gate: ContextFpaGate<'_>) -> bool {
+    crate::fpa::is_note_fpa_excluded(snap, loc, gate.fpa, gate.active_as_of_locs)
+}
+
+fn filter_fpa_search_hits(
+    snap: &VaultSnapshot,
+    hits: Vec<SearchHit>,
+    gate: ContextFpaGate<'_>,
+) -> (Vec<SearchHit>, usize) {
+    let admitted: Vec<SearchHit> = hits
+        .into_iter()
+        .filter(|h| !is_context_fpa_excluded(snap, &h.locator, gate))
+        .collect();
+    if gate.fpa.include_historical {
+        return (admitted, 0);
+    }
+    crate::collapse_family_hits(
+        admitted,
+        |h| &h.locator,
+        |h| h.score,
+        |loc| snap.recall_meta_for(loc),
+    )
 }
 
 pub(crate) fn excerpt_terms_for_query(query: &str, class: QueryClass) -> Vec<String> {
@@ -1639,89 +1755,58 @@ fn pack_fragment_graded(
     ("L2", packed, was_trunc)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn compute_context_etag(
-    generation: Generation,
-    feedback_rev: u64,
-    query: &str,
-    repo: Option<&str>,
-    strategy: ContextStrategy,
-    max_notes: usize,
-    max_chars: usize,
-    max_tokens: Option<usize>,
-    criterion_sha256: Option<&str>,
-    as_of: Option<&str>,
-    frags: &[(String, String, String, &str, &str)],
-    conflicts: &[String],
-    supersessions: &[String],
-    rationale_keys: &[String],
-) -> String {
+fn compute_context_etag(input: &ContextEtagInput<'_>) -> String {
     let mut buf = Vec::with_capacity(512);
     let push_lp = |out: &mut Vec<u8>, s: &str| {
         let bytes = s.as_bytes();
         out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
         out.extend_from_slice(bytes);
     };
-    buf.extend_from_slice(&generation.0.to_le_bytes());
-    buf.extend_from_slice(&feedback_rev.to_le_bytes());
-    push_lp(&mut buf, query);
-    match repo {
-        Some(r) => {
-            buf.push(1);
-            push_lp(&mut buf, r);
+    let push_opt = |out: &mut Vec<u8>, opt: Option<&str>| match opt {
+        Some(v) => {
+            out.push(1);
+            push_lp(out, v);
         }
-        None => buf.push(0),
-    }
-    push_lp(&mut buf, strategy.as_str());
-    buf.extend_from_slice(&(max_notes as u64).to_le_bytes());
-    buf.extend_from_slice(&(max_chars as u64).to_le_bytes());
-    match max_tokens {
+        None => out.push(0),
+    };
+    buf.extend_from_slice(&input.generation.0.to_le_bytes());
+    buf.extend_from_slice(&input.feedback_rev.to_le_bytes());
+    push_lp(&mut buf, input.query);
+    push_opt(&mut buf, input.repo);
+    push_lp(&mut buf, input.strategy.as_str());
+    buf.push(u8::from(input.fpa.include_historical));
+    buf.push(u8::from(input.fpa.exclude_proposed));
+    buf.extend_from_slice(&(input.max_notes as u64).to_le_bytes());
+    buf.extend_from_slice(&(input.max_chars as u64).to_le_bytes());
+    match input.max_tokens {
         Some(mt) => {
             buf.push(1);
             buf.extend_from_slice(&(mt as u64).to_le_bytes());
         }
         None => buf.push(0),
     }
-    match criterion_sha256 {
-        Some(sha) => {
-            buf.push(1);
-            push_lp(&mut buf, sha);
-        }
-        None => buf.push(0),
-    }
-    match as_of {
-        Some(d) => {
-            buf.push(1);
-            push_lp(&mut buf, d);
-        }
-        None => buf.push(0),
-    }
-    buf.extend_from_slice(&(frags.len() as u64).to_le_bytes());
-    for (r, p, sha, tier, role) in frags {
+    push_opt(&mut buf, input.criterion_sha256);
+    push_opt(&mut buf, input.as_of);
+    buf.extend_from_slice(&(input.frags.len() as u64).to_le_bytes());
+    for (r, p, sha, tier, role) in input.frags {
         push_lp(&mut buf, r);
         push_lp(&mut buf, p);
         push_lp(&mut buf, sha);
         push_lp(&mut buf, tier);
         push_lp(&mut buf, role);
     }
-    buf.extend_from_slice(&(conflicts.len() as u64).to_le_bytes());
-    for c in conflicts {
-        push_lp(&mut buf, c);
-    }
-    buf.extend_from_slice(&(supersessions.len() as u64).to_le_bytes());
-    for s in supersessions {
-        push_lp(&mut buf, s);
-    }
-    buf.extend_from_slice(&(rationale_keys.len() as u64).to_le_bytes());
-    for rk in rationale_keys {
-        push_lp(&mut buf, rk);
+    for list in [input.conflicts, input.supersessions, input.rationale_keys] {
+        buf.extend_from_slice(&(list.len() as u64).to_le_bytes());
+        for s in list {
+            push_lp(&mut buf, s);
+        }
     }
     let hex = RevisionDigest::of_bytes(&buf).to_hex();
-    format!("\"g{}-{}\"", generation.0, &hex[..16])
+    format!("\"g{}-{}\"", input.generation.0, &hex[..16])
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Mutex;
 
     use tb_contracts::{CasVerified, EvidenceReceipt, WriteGuardHash, WriteIntent};
@@ -1733,7 +1818,7 @@ mod tests {
     use super::*;
     use crate::{MemberMeta, StoreError};
 
-    struct MemStore {
+    pub(crate) struct MemStore {
         files: Mutex<BTreeMap<Locator, Vec<u8>>>,
         decisions: Mutex<Result<Vec<crate::ReviewDecision>, String>>,
         commits: Mutex<Vec<Vec<Locator>>>,
@@ -1741,7 +1826,7 @@ mod tests {
     }
 
     impl MemStore {
-        fn new(entries: Vec<(Locator, String)>) -> Self {
+        pub(crate) fn new(entries: Vec<(Locator, String)>) -> Self {
             let map = entries
                 .into_iter()
                 .map(|(l, s)| (l, s.into_bytes()))
@@ -1754,12 +1839,13 @@ mod tests {
             }
         }
 
-        fn build_snapshot(&self, generation: Generation) -> VaultSnapshot {
+        pub(crate) fn build_snapshot(&self, generation: Generation) -> VaultSnapshot {
             let guard = self.files.lock().unwrap();
             let mut members = BTreeMap::new();
             let mut files = BTreeMap::new();
             let mut path_index = BTreeMap::new();
             let mut stem_index: BTreeMap<(String, String), Vec<Locator>> = BTreeMap::new();
+            let mut recall_index = BTreeMap::new();
             let mut nodes = Vec::new();
             for (loc, bytes) in guard.iter() {
                 members
@@ -1776,7 +1862,11 @@ mod tests {
                 let short_hash = WriteGuardHash::of_bytes(bytes).to_hex();
                 let description = doc.description.clone();
                 let declared_type = doc.declared_type.clone();
+                recall_index.insert(loc.clone(), crate::extract_note_recall_meta(&doc));
                 path_index.insert((loc.repo.clone(), loc.path.clone()), loc.clone());
+                if let Some(no_ext) = loc.path.strip_suffix(".md") {
+                    path_index.insert((loc.repo.clone(), no_ext.to_owned()), loc.clone());
+                }
                 stem_index
                     .entry((loc.repo.clone(), file_stem(&loc.path).to_ascii_lowercase()))
                     .or_default()
@@ -1826,7 +1916,7 @@ mod tests {
                 stem_index,
                 indexed_symlinks: BTreeSet::new(),
                 member_paths: Arc::new(BTreeMap::new()),
-                recall_index: Arc::new(BTreeMap::new()),
+                recall_index: Arc::new(recall_index),
             }
         }
     }

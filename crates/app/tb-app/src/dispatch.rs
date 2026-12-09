@@ -7,12 +7,12 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use tb_contracts::Locator;
 
+use crate::dispatch_read::{dispatch_context, dispatch_search, dispatch_wakeup};
 use crate::{
     ActualizationOptions, App, AppError, BlockTarget, CLI_IPC_PROTOCOL_VERSION, ContentQuery,
-    ContextOptions, ContextStrategy, DetectGapsOptions, DoctorOptions, IdempotentOutcome,
-    ProcedureSpec, PromoteSource, TaskNextStepOptions, VaultSnapshot, WorkspaceMemberAction,
-    WorkspaceStore, evaluate_task_next_step, filter_governance_tasks, validate_member_role,
-    validate_slug,
+    DetectGapsOptions, DoctorOptions, IdempotentOutcome, ProcedureSpec, PromoteSource,
+    TaskNextStepOptions, VaultSnapshot, WorkspaceMemberAction, WorkspaceStore,
+    evaluate_task_next_step, filter_governance_tasks, validate_member_role, validate_slug,
 };
 
 /// Uniform command dispatcher shared by in-process [`App<W>`] and remote Unix-socket `tb-ipc` clients.
@@ -329,20 +329,7 @@ impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
                     opt_usize("offset", 0),
                 )
             }
-            "search" => self.search_with_options(
-                req_str("query")?,
-                opt_str("repo"),
-                args.get("exact").and_then(Value::as_bool).unwrap_or(false),
-                args.get("min_should_match")
-                    .and_then(Value::as_u64)
-                    .map(|n| n as usize),
-                opt_str("as_of"),
-                args.get("ignore_freshness")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                opt_usize("limit", 20).clamp(1, 200),
-                opt_usize("offset", 0),
-            ),
+            "search" => dispatch_search(self, args),
             "grep" => Ok(self.grep(
                 req_str("pattern").or_else(|_| req_str("query"))?,
                 opt_str("repo"),
@@ -377,33 +364,7 @@ impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
                 opt_usize("limit", 30).clamp(1, 200),
                 opt_str("scope_repo"),
             ),
-            "context" => {
-                let strategy = match opt_str("strategy") {
-                    Some(raw) => ContextStrategy::parse(raw)?,
-                    None => ContextStrategy::V2,
-                };
-                let parsed_criterion: Option<tb_cognition::CriterionSpec> =
-                    match args.get("criterion") {
-                        None | Some(Value::Null) => None,
-                        Some(raw) => Some(serde_json::from_value(raw.clone()).map_err(|e| {
-                            AppError::InvalidArguments(format!("invalid 'criterion' object: {e}"))
-                        })?),
-                    };
-                self.context_with_options(ContextOptions {
-                    query: req_str("query")?,
-                    repo: opt_str("repo"),
-                    max_notes: opt_usize("max_notes", 5),
-                    max_chars_per_note: opt_usize("max_chars_per_note", 1200),
-                    max_tokens: args
-                        .get("max_tokens")
-                        .and_then(Value::as_u64)
-                        .map(|n| n as usize),
-                    if_none_match: opt_str("if_none_match"),
-                    strategy,
-                    criterion: parsed_criterion.as_ref(),
-                    as_of: opt_str("as_of"),
-                })
-            }
+            "context" => dispatch_context(self, args),
             "mutation_outcome" => self.mutation_outcome(req_str("request_id")?),
             "orient" => {
                 let suppressed = string_set_arg(args, "suppressed_question_ids");
@@ -585,10 +546,7 @@ impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
                     .unwrap_or(5_000);
                 self.watch(since, timeout_ms)
             }
-            "wakeup" => {
-                let max_tokens = opt_usize("max_tokens", 500).clamp(128, 4_000);
-                self.wakeup_scoped(max_tokens, opt_str("repo"))
-            }
+            "wakeup" => dispatch_wakeup(self, args),
             "record_feedback" => {
                 let query = req_str("query")?;
                 let selected = self.parse_locator_arg(args)?;

@@ -56,6 +56,7 @@ pub struct InitCliArgs {
     pub name: Option<String>,
     pub no_git: bool,
     pub force: bool,
+    pub in_repo: bool,
     pub json: bool,
 }
 
@@ -67,6 +68,8 @@ pub struct InitSummary {
     pub created_files: Vec<String>,
     pub git_initialized: bool,
     pub overwritten: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub in_repo: bool,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -580,6 +583,361 @@ fn run_git_init_in_dirfd(root_fd: &OwnedFd) -> Result<(), InitError> {
     Ok(())
 }
 
+const IN_REPO_GITIGNORE_CONTENT: &str = "engine/\ngardener-stage/\nresearch-stage/\n";
+
+const IN_REPO_NOTE_TYPE_YAML: &str = "\
+fields:
+  description: String
+  tags?: String[]
+  keywords?: String[]
+  search_questions?: String[]
+  status?: \"[active, current, accepted, proposed, draft, review, aging, stale, deprecated, superseded, archived, rejected]\"
+  freshness?: \"[fresh, aging, stale, durable, evergreen, permanent, transient, ephemeral, daily]\"
+  family?: String
+  module?: String
+  path_globs?: String[]
+";
+
+const IN_REPO_FACT_TYPE_YAML: &str = "\
+extends: note
+fields:
+  provenance?: String
+  observed_at?: String
+  valid_from?: String
+  valid_to?: String
+  code_refs?: code_ref*[]
+";
+
+const IN_REPO_DECISION_TYPE_YAML: &str = "\
+extends: note
+fields:
+  status: \"[proposed, accepted, superseded, deprecated, archived, rejected]\"
+  supersedes?: String[]
+  conflicts_with?: String[]
+";
+
+const IN_REPO_PLAYBOOK_TYPE_YAML: &str = "\
+extends: note
+fields:
+  applies_when?: String[]
+";
+
+fn render_in_repo_manifest_yaml(slug: &str) -> String {
+    format!(
+        concat!(
+            "type: 2brain.repo\n",
+            "name: \"{slug}\"\n",
+            "memory_root: \".2brain/memory\"\n",
+            "code_root: \".\"\n",
+            "audit_only_paths:\n",
+            "  - \"AGENTS.md\"\n",
+            "  - \"CODING_STANDARDS.md\"\n",
+            "  - \"REVIEW.md\"\n",
+            "  - \"CLAUDE.md\"\n",
+        ),
+        slug = slug
+    )
+}
+
+fn render_in_repo_memory_md(slug: &str) -> String {
+    format!(
+        concat!(
+            "---\n",
+            "type: note\n",
+            "status: active\n",
+            "freshness: durable\n",
+            "description: \"Progressive-disclosure memory index for repository {slug} linking code-anchored facts, decisions, and playbooks.\"\n",
+            "tags:\n",
+            "  - memory-index\n",
+            "  - onboarding\n",
+            "---\n",
+            "\n",
+            "# {slug} Repository Memory\n",
+            "\n",
+            "Git-tracked repository memory scoped to `.2brain/memory/` (`spec/04`).\n",
+            "\n",
+            "## Index\n",
+            "\n",
+            "- [[facts/repository-memory-layout]] — topology, FPA serving rules, and strict doctor verification.\n",
+        ),
+        slug = slug
+    )
+}
+
+const IN_REPO_LAYOUT_FACT_MD: &str = "\
+---
+type: fact
+status: active
+freshness: durable
+family: repository-memory-layout
+description: Repository memory lives under .2brain/memory with runtime engine state gitignored under .2brain/engine.
+tags:
+  - memory-layout
+  - onboarding
+---
+
+# Repository Memory Layout
+
+This repository stores versioned agent memory under `.2brain/memory/` while `.2brain/engine/` stays gitignored.
+
+## Related
+
+- Entry index: [[MEMORY]]
+";
+
+fn check_optional_dir_nofollow(parent_fd: BorrowedFd<'_>, name: &str) -> Result<bool, InitError> {
+    match statat(parent_fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => {
+            let ftype = FileType::from_raw_mode(st.st_mode);
+            if ftype == FileType::Symlink {
+                return Err(InitError::SymlinkEscape(format!(
+                    "refusing symlink directory '{name}'"
+                )));
+            }
+            if ftype != FileType::Directory {
+                return Err(InitError::Io(format!(
+                    "'{name}' exists and is not a directory"
+                )));
+            }
+            Ok(true)
+        }
+        Err(Errno::NOENT) => Ok(false),
+        Err(e) => Err(InitError::Io(format!("statat '{name}': {e}"))),
+    }
+}
+
+fn preflight_in_repo_memory_leaves(mem_fd: BorrowedFd<'_>, force: bool) -> Result<(), InitError> {
+    let _ = check_leaf_nofollow(mem_fd, ".2brain/memory/MEMORY.md", "MEMORY.md", force)?;
+    for sub in ["type", "facts", "decisions", "playbooks", "inbox"] {
+        let _ = check_optional_dir_nofollow(mem_fd, sub)?;
+    }
+    if check_optional_dir_nofollow(mem_fd, "facts")? {
+        let facts_fd = openat(mem_fd, "facts", DIR_OPEN_FLAGS, Mode::empty())
+            .map_err(|e| map_dir_open_err(mem_fd, Path::new("facts"), "facts", e))?;
+        let _ = check_leaf_nofollow(
+            facts_fd.as_fd(),
+            ".2brain/memory/facts/repository-memory-layout.md",
+            "repository-memory-layout.md",
+            force,
+        )?;
+    }
+    if check_optional_dir_nofollow(mem_fd, "type")? {
+        let type_fd = openat(mem_fd, "type", DIR_OPEN_FLAGS, Mode::empty())
+            .map_err(|e| map_dir_open_err(mem_fd, Path::new("type"), "type", e))?;
+        for &(rel, fname, _) in IN_REPO_TYPE_SPECS {
+            let _ = check_leaf_nofollow(type_fd.as_fd(), rel, fname, force)?;
+        }
+    }
+    Ok(())
+}
+
+fn preflight_in_repo_sentinels(
+    root_fd: BorrowedFd<'_>,
+    workspace: &Path,
+    force: bool,
+) -> Result<(), InitError> {
+    if !check_optional_dir_nofollow(root_fd, ".2brain")? {
+        return Ok(());
+    }
+    let dot2brain_fd = openat(root_fd, ".2brain", DIR_OPEN_FLAGS, Mode::empty())
+        .map_err(|e| map_dir_open_err(root_fd, Path::new(".2brain"), ".2brain", e))?;
+    let mut already_init = check_leaf_nofollow(
+        dot2brain_fd.as_fd(),
+        ".2brain/repo.yaml",
+        "repo.yaml",
+        force,
+    )?;
+    let _ = check_leaf_nofollow(
+        dot2brain_fd.as_fd(),
+        ".2brain/.gitignore",
+        ".gitignore",
+        force,
+    )?;
+    let _ = check_leaf_nofollow(dot2brain_fd.as_fd(), ".2brain/ignore", "ignore", force)?;
+    if check_optional_dir_nofollow(dot2brain_fd.as_fd(), "memory")? {
+        already_init = true;
+        let mem_fd =
+            openat(&dot2brain_fd, "memory", DIR_OPEN_FLAGS, Mode::empty()).map_err(|e| {
+                map_dir_open_err(dot2brain_fd.as_fd(), Path::new("memory"), "memory", e)
+            })?;
+        preflight_in_repo_memory_leaves(mem_fd.as_fd(), force)?;
+    }
+    if already_init && !force {
+        return Err(InitError::AlreadyExists(format!(
+            "repository '{}' already has `.2brain/repo.yaml` or `.2brain/memory/`; pass --force to overwrite scaffold files",
+            workspace.display()
+        )));
+    }
+    Ok(())
+}
+
+struct InRepoScaffoldDirs {
+    dot2brain: OwnedFd,
+    memory: OwnedFd,
+    types: OwnedFd,
+    facts: OwnedFd,
+}
+
+fn open_in_repo_scaffold_dirs(root_fd: BorrowedFd<'_>) -> Result<InRepoScaffoldDirs, InitError> {
+    let dot2brain = mkdir_and_open_subdir_nofollow(root_fd, ".2brain")?;
+    let memory = mkdir_and_open_subdir_nofollow(dot2brain.as_fd(), "memory")?;
+    let types = mkdir_and_open_subdir_nofollow(memory.as_fd(), "type")?;
+    let facts = mkdir_and_open_subdir_nofollow(memory.as_fd(), "facts")?;
+    for extra in ["decisions", "playbooks", "inbox"] {
+        let _ = mkdir_and_open_subdir_nofollow(memory.as_fd(), extra)?;
+    }
+    Ok(InRepoScaffoldDirs {
+        dot2brain,
+        memory,
+        types,
+        facts,
+    })
+}
+
+const IN_REPO_TYPE_SPECS: &[(&str, &str, &[u8])] = &[
+    (
+        ".2brain/memory/type/decision.type.yaml",
+        "decision.type.yaml",
+        IN_REPO_DECISION_TYPE_YAML.as_bytes(),
+    ),
+    (
+        ".2brain/memory/type/fact.type.yaml",
+        "fact.type.yaml",
+        IN_REPO_FACT_TYPE_YAML.as_bytes(),
+    ),
+    (
+        ".2brain/memory/type/note.type.yaml",
+        "note.type.yaml",
+        IN_REPO_NOTE_TYPE_YAML.as_bytes(),
+    ),
+    (
+        ".2brain/memory/type/playbook.type.yaml",
+        "playbook.type.yaml",
+        IN_REPO_PLAYBOOK_TYPE_YAML.as_bytes(),
+    ),
+];
+
+fn write_in_repo_scaffold(
+    root_fd: BorrowedFd<'_>,
+    member_slug: &str,
+    force: bool,
+) -> Result<(Vec<String>, bool), InitError> {
+    let repo_yaml = render_in_repo_manifest_yaml(member_slug);
+    let memory_md = render_in_repo_memory_md(member_slug);
+    let d = open_in_repo_scaffold_dirs(root_fd)?;
+    let (b, m, f, t) = (
+        d.dot2brain.as_fd(),
+        d.memory.as_fd(),
+        d.facts.as_fd(),
+        d.types.as_fd(),
+    );
+    let mut specs: Vec<(&str, BorrowedFd<'_>, &str, &[u8])> = vec![
+        (
+            ".2brain/.gitignore",
+            b,
+            ".gitignore",
+            IN_REPO_GITIGNORE_CONTENT.as_bytes(),
+        ),
+        (".2brain/ignore", b, "ignore", IGNORE_CONTENT.as_bytes()),
+        (
+            ".2brain/memory/MEMORY.md",
+            m,
+            "MEMORY.md",
+            memory_md.as_bytes(),
+        ),
+        (
+            ".2brain/memory/facts/repository-memory-layout.md",
+            f,
+            "repository-memory-layout.md",
+            IN_REPO_LAYOUT_FACT_MD.as_bytes(),
+        ),
+        (".2brain/repo.yaml", b, "repo.yaml", repo_yaml.as_bytes()),
+    ];
+    for &(rel, fname, content) in IN_REPO_TYPE_SPECS {
+        specs.push((rel, t, fname, content));
+    }
+    specs.sort_by_key(|&(rel, _, _, _)| rel);
+    for &(rel, parent_fd, fname, _) in &specs {
+        let _ = check_leaf_nofollow(parent_fd, rel, fname, force)?;
+    }
+    let mut created_files = Vec::with_capacity(specs.len());
+    let mut overwritten = false;
+    for &(rel, parent_fd, fname, content) in &specs {
+        if atomic_write_file_nofollow(parent_fd, rel, fname, content, force)? {
+            overwritten = true;
+        }
+        created_files.push(rel.to_owned());
+    }
+    let _ = fsync(root_fd);
+    Ok((created_files, overwritten))
+}
+
+fn init_in_repo_workspace(
+    args: &InitCliArgs,
+    root_fd: OwnedFd,
+    display_workspace: String,
+    member_slug: String,
+) -> Result<InitSummary, InitError> {
+    preflight_in_repo_sentinels(root_fd.as_fd(), &args.workspace, args.force)?;
+    let git_already_exists = match statat(&root_fd, ".git", AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::Symlink => {
+            return Err(InitError::SymlinkEscape(
+                "refusing symlink '.git'".to_owned(),
+            ));
+        }
+        Ok(_) => true,
+        Err(Errno::NOENT) => false,
+        Err(e) => return Err(InitError::Io(format!("statat '.git': {e}"))),
+    };
+    let will_run_git_init = !args.no_git && !git_already_exists;
+    if will_run_git_init {
+        preflight_git_available()?;
+    }
+
+    let (created_files, overwritten) =
+        write_in_repo_scaffold(root_fd.as_fd(), &member_slug, args.force)?;
+    let git_initialized = if will_run_git_init {
+        run_git_init_in_dirfd(&root_fd)?;
+        true
+    } else {
+        false
+    };
+
+    Ok(InitSummary {
+        schema_version: INIT_SCHEMA_VERSION.to_owned(),
+        workspace: display_workspace,
+        member_slug,
+        created_files,
+        git_initialized,
+        overwritten,
+        in_repo: true,
+    })
+}
+
+fn resolve_member_slug(args: &InitCliArgs, cleaned: &Path) -> Result<String, InitError> {
+    match args.name.as_deref() {
+        Some(raw) => {
+            if !is_valid_member_slug(raw) {
+                return Err(InitError::InvalidArgument(format!(
+                    "invalid --name slug '{raw}' (expected [a-z0-9][a-z0-9_-]*, max {MAX_SLUG_LEN} chars)"
+                )));
+            }
+            Ok(raw.to_owned())
+        }
+        None => {
+            let derived = derive_member_slug(cleaned);
+            if derived == "vault"
+                && (cleaned == Path::new(".") || cleaned == Path::new("./"))
+                && let Ok(cwd) = std::env::current_dir()
+            {
+                Ok(derive_member_slug(&cwd))
+            } else {
+                Ok(derived)
+            }
+        }
+    }
+}
+
 /// Core `2brain init` logic returning a structured [`InitSummary`] or typed [`InitError`].
 pub fn init_workspace(args: &InitCliArgs) -> Result<InitSummary, InitError> {
     if args.workspace.as_os_str().is_empty()
@@ -591,27 +949,7 @@ pub fn init_workspace(args: &InitCliArgs) -> Result<InitSummary, InitError> {
     }
 
     let cleaned = strip_trailing_slashes(&args.workspace);
-    let member_slug = match args.name.as_deref() {
-        Some(raw) => {
-            if !is_valid_member_slug(raw) {
-                return Err(InitError::InvalidArgument(format!(
-                    "invalid --name slug '{raw}' (expected [a-z0-9][a-z0-9_-]*, max {MAX_SLUG_LEN} chars)"
-                )));
-            }
-            raw.to_owned()
-        }
-        None => {
-            let derived = derive_member_slug(&cleaned);
-            if derived == "vault"
-                && (cleaned == Path::new(".") || cleaned == Path::new("./"))
-                && let Ok(cwd) = std::env::current_dir()
-            {
-                derive_member_slug(&cwd)
-            } else {
-                derived
-            }
-        }
-    };
+    let member_slug = resolve_member_slug(args, &cleaned)?;
 
     // Walk/create workspace root component-by-component with strict `O_NOFOLLOW`.
     let root_fd = open_or_create_workspace_root(&args.workspace)?;
@@ -621,6 +959,10 @@ pub fn init_workspace(args: &InitCliArgs) -> Result<InitSummary, InitError> {
         .unwrap_or_else(|_| cleaned.clone())
         .display()
         .to_string();
+
+    if args.in_repo {
+        return init_in_repo_workspace(args, root_fd, display_workspace, member_slug);
+    }
 
     // Check existing vault sentinels (`workspace.yaml` and `.2brain/`) BEFORE writing anything.
     let mut existing_vault_sentinel = false;
@@ -813,6 +1155,7 @@ pub fn init_workspace(args: &InitCliArgs) -> Result<InitSummary, InitError> {
         created_files,
         git_initialized,
         overwritten,
+        in_repo: false,
     })
 }
 
@@ -897,6 +1240,7 @@ mod tests {
                 name: Some(slug.to_owned()),
                 no_git: true,
                 force: false,
+                in_repo: false,
                 json: true,
             })
             .expect("init must succeed");
@@ -945,19 +1289,29 @@ mod tests {
         }
     }
 
+    fn test_init_args(
+        workspace: PathBuf,
+        name: Option<&str>,
+        no_git: bool,
+        force: bool,
+    ) -> InitCliArgs {
+        InitCliArgs {
+            workspace,
+            name: name.map(str::to_owned),
+            no_git,
+            force,
+            in_repo: false,
+            json: true,
+        }
+    }
+
     #[test]
     fn init_workspace_creates_valid_vault_refuses_overwrite_and_rejects_symlinks() {
         let tmp = tempfile::tempdir().unwrap();
         let ws = tmp.path().join("my-vault");
 
-        let summary = init_workspace(&InitCliArgs {
-            workspace: ws.clone(),
-            name: None,
-            no_git: false,
-            force: false,
-            json: true,
-        })
-        .expect("fresh init must succeed");
+        let summary = init_workspace(&test_init_args(ws.clone(), None, false, false))
+            .expect("fresh init must succeed");
 
         assert_eq!(summary.schema_version, INIT_SCHEMA_VERSION);
         assert_eq!(summary.member_slug, "my-vault");
@@ -973,14 +1327,8 @@ mod tests {
         // Re-running without `--force` fails closed with exit code 2 and leaves files untouched.
         let orig_index = fs::read_to_string(ws.join("index.md")).unwrap();
         fs::write(ws.join("index.md"), format!("{orig_index}\nCustom line.\n")).unwrap();
-        let err = init_workspace(&InitCliArgs {
-            workspace: ws.clone(),
-            name: None,
-            no_git: false,
-            force: false,
-            json: true,
-        })
-        .expect_err("re-init without --force must fail closed");
+        let err = init_workspace(&test_init_args(ws.clone(), None, false, false))
+            .expect_err("re-init without --force must fail closed");
         assert_eq!(err.exit_code(), 2);
         assert!(
             fs::read_to_string(ws.join("index.md"))
@@ -990,19 +1338,15 @@ mod tests {
         );
 
         // Re-running with `--force` succeeds, reports `overwritten: true`, preserves `.git/` & `.2brain/engine/`.
-        let forced = init_workspace(&InitCliArgs {
-            workspace: ws.clone(),
-            name: Some("custom_slug".to_owned()),
-            no_git: false,
-            force: true,
-            json: true,
-        })
+        let forced = init_workspace(&test_init_args(
+            ws.clone(),
+            Some("custom_slug"),
+            false,
+            true,
+        ))
         .expect("--force init must succeed");
         assert_eq!(forced.member_slug, "custom_slug");
-        assert!(
-            !forced.git_initialized,
-            "existing .git must not be re-initialized"
-        );
+        assert!(!forced.git_initialized);
         assert!(forced.overwritten);
         assert_eq!(
             fs::read_to_string(ws.join(".2brain/engine/keep.txt")).unwrap(),
@@ -1014,14 +1358,8 @@ mod tests {
         fs::write(&outside, "version: 1\n").unwrap();
         fs::remove_file(ws.join("workspace.yaml")).unwrap();
         symlink(&outside, ws.join("workspace.yaml")).unwrap();
-        let sym_file_err = init_workspace(&InitCliArgs {
-            workspace: ws.clone(),
-            name: None,
-            no_git: true,
-            force: true,
-            json: true,
-        })
-        .expect_err("symlinked workspace.yaml must fail closed even with --force");
+        let sym_file_err = init_workspace(&test_init_args(ws.clone(), None, true, true))
+            .expect_err("symlinked workspace.yaml must fail closed even with --force");
         assert!(matches!(sym_file_err, InitError::SymlinkEscape(_)));
 
         // Symlinked target workspace directory fails closed (even with trailing slash).
@@ -1029,78 +1367,152 @@ mod tests {
         fs::create_dir_all(&real_dir).unwrap();
         let sym_dir = tmp.path().join("sym-dir");
         symlink(&real_dir, &sym_dir).unwrap();
-        let sym_dir_err = init_workspace(&InitCliArgs {
-            workspace: PathBuf::from(format!("{}/", sym_dir.display())),
-            name: None,
-            no_git: true,
-            force: false,
-            json: true,
-        })
+        let sym_dir_err = init_workspace(&test_init_args(
+            PathBuf::from(format!("{}/", sym_dir.display())),
+            None,
+            true,
+            false,
+        ))
         .expect_err("symlinked target directory must fail closed");
         assert!(matches!(sym_dir_err, InitError::SymlinkEscape(_)));
 
-        // B2: Intermediate symlink components MUST fail closed for BOTH
-        // `sym_mid/existing_sub` AND `sym_mid/existing_sub/new_child` with 0 files created outside.
+        // B2: Intermediate symlink components MUST fail closed with 0 files created outside.
         let outside_dir = tmp.path().join("outside-tree");
         let existing_sub = outside_dir.join("existing_sub");
         fs::create_dir_all(&existing_sub).unwrap();
         let sym_mid = tmp.path().join("sym_mid");
         symlink(&outside_dir, &sym_mid).unwrap();
 
-        let mid_existing_err = init_workspace(&InitCliArgs {
-            workspace: sym_mid.join("existing_sub"),
-            name: None,
-            no_git: true,
-            force: false,
-            json: true,
-        })
+        let mid_existing_err = init_workspace(&test_init_args(
+            sym_mid.join("existing_sub"),
+            None,
+            true,
+            false,
+        ))
         .expect_err("intermediate symlink sym_mid/existing_sub must fail closed");
-        assert!(
-            matches!(mid_existing_err, InitError::SymlinkEscape(_)),
-            "expected SymlinkEscape, got {mid_existing_err:?}"
-        );
-        assert!(
-            fs::read_dir(&existing_sub).unwrap().next().is_none(),
-            "0 files may be created in outside/existing_sub"
-        );
+        assert!(matches!(mid_existing_err, InitError::SymlinkEscape(_)));
+        assert!(fs::read_dir(&existing_sub).unwrap().next().is_none());
 
-        let mid_child_err = init_workspace(&InitCliArgs {
-            workspace: sym_mid.join("existing_sub").join("new_child"),
-            name: None,
-            no_git: true,
-            force: false,
-            json: true,
-        })
+        let mid_child_err = init_workspace(&test_init_args(
+            sym_mid.join("existing_sub").join("new_child"),
+            None,
+            true,
+            false,
+        ))
         .expect_err("intermediate symlink sym_mid/existing_sub/new_child must fail closed");
-        assert!(
-            matches!(mid_child_err, InitError::SymlinkEscape(_)),
-            "expected SymlinkEscape, got {mid_child_err:?}"
-        );
-        assert!(
-            !existing_sub.join("new_child").exists(),
-            "0 directories/files may be created under outside/existing_sub"
-        );
+        assert!(matches!(mid_child_err, InitError::SymlinkEscape(_)));
+        assert!(!existing_sub.join("new_child").exists());
 
         // Empty workspace path & invalid `--name` slugs fail closed with exit code 2.
         for bad_name in ["", "../evil", "UPPER", "-dash"] {
-            let e = init_workspace(&InitCliArgs {
-                workspace: tmp.path().join("fresh-bad"),
-                name: Some(bad_name.to_owned()),
-                no_git: true,
-                force: false,
-                json: true,
-            })
+            let e = init_workspace(&test_init_args(
+                tmp.path().join("fresh-bad"),
+                Some(bad_name),
+                true,
+                false,
+            ))
             .expect_err("invalid slug must fail closed");
             assert_eq!(e.exit_code(), 2);
         }
-        let empty_err = init_workspace(&InitCliArgs {
-            workspace: PathBuf::from(""),
+        let empty_err = init_workspace(&test_init_args(PathBuf::from(""), None, true, false))
+            .expect_err("empty workspace path must fail closed");
+        assert_eq!(empty_err.exit_code(), 2);
+    }
+
+    fn setup_existing_git_repo(tmp: &tempfile::TempDir) -> PathBuf {
+        let repo = tmp.path().join("my-service");
+        fs::create_dir_all(&repo).unwrap();
+        assert!(
+            git_clean_cmd()
+                .arg("-C")
+                .arg(&repo)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(repo.join("README.md"), "# My Service\nOriginal README.\n").unwrap();
+        fs::write(repo.join("AGENTS.md"), "# Human Agent Policy\n").unwrap();
+        fs::write(repo.join(".gitignore"), "target/\n").unwrap();
+        repo
+    }
+
+    fn assert_existing_repo_files_preserved(repo: &Path) {
+        let readme = fs::read_to_string(repo.join("README.md")).unwrap();
+        let agents = fs::read_to_string(repo.join("AGENTS.md")).unwrap();
+        let gitignore = fs::read_to_string(repo.join(".gitignore")).unwrap();
+        assert_eq!(readme, "# My Service\nOriginal README.\n");
+        assert_eq!(agents, "# Human Agent Policy\n");
+        assert_eq!(gitignore, "target/\n");
+    }
+
+    #[test]
+    fn init_in_repo_preserves_existing_repo_files_and_refuses_duplicate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = setup_existing_git_repo(&tmp);
+        let summary = init_workspace(&InitCliArgs {
+            workspace: repo.clone(),
+            name: None,
+            no_git: false,
+            force: false,
+            in_repo: true,
+            json: true,
+        })
+        .expect("init --in-repo must succeed on existing git repo");
+
+        assert!(summary.in_repo && !summary.git_initialized && !summary.overwritten);
+        assert_eq!(summary.member_slug, "my-service");
+        assert_existing_repo_files_preserved(&repo);
+
+        let dot_gitignore = fs::read_to_string(repo.join(".2brain/.gitignore")).unwrap();
+        assert!(!repo.join("workspace.yaml").exists());
+        assert!(dot_gitignore.contains("engine/"));
+
+        let dup = init_workspace(&InitCliArgs {
+            workspace: repo,
             name: None,
             no_git: true,
             force: false,
+            in_repo: true,
             json: true,
         })
-        .expect_err("empty workspace path must fail closed");
-        assert_eq!(empty_err.exit_code(), 2);
+        .expect_err("re-init --in-repo without --force must fail closed");
+        assert_eq!(dup.exit_code(), 2);
+    }
+
+    #[test]
+    fn init_in_repo_loads_memory_root_and_passes_strict_doctor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = setup_existing_git_repo(&tmp);
+        init_workspace(&InitCliArgs {
+            workspace: repo.clone(),
+            name: None,
+            no_git: true,
+            force: false,
+            in_repo: true,
+            json: true,
+        })
+        .expect("init --in-repo must succeed");
+
+        let (store, snap) = tb_fs_git::load_snapshot(&repo).expect("load in-repo snapshot");
+        assert_eq!(snap.files.len(), 2, "only .2brain/memory notes indexed");
+        assert!(snap.diagnostics.is_empty(), "diags: {:?}", snap.diagnostics);
+        assert_eq!(
+            snap.member_paths_for("my-service").note_root_rel.as_deref(),
+            Some(".2brain/memory")
+        );
+
+        let doc_out = tb_app::run_workspace_doctor(
+            &store,
+            &snap,
+            &tb_app::DoctorOptions {
+                strict: true,
+                ..tb_app::DoctorOptions::default()
+            },
+            Vec::new(),
+        )
+        .expect("doctor must run cleanly");
+        assert_eq!(doc_out.report.summary.errored, 0, "doctor: {doc_out:?}");
+        assert_eq!(doc_out.report.summary.warned, 0, "doctor: {doc_out:?}");
     }
 }

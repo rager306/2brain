@@ -228,6 +228,14 @@ fn type_aware_freshness_and_enrichment_fields_rank_correctly() {
             .iter()
             .all(|h| (h.freshness_multiplier - 1.0).abs() < 1e-12)
     );
+
+    // Wave 48A: `freshness: stale` and `freshness: aging` apply explicit degradation multipliers.
+    let stale_fresh =
+        FreshnessMeta::from_fields(None, Some("stale"), Some("pattern"), "a.md", None);
+    let aging_fresh =
+        FreshnessMeta::from_fields(None, Some("aging"), Some("pattern"), "a.md", None);
+    assert!((stale_fresh.multiplier_as_of(None) - 0.3).abs() < 1e-12);
+    assert!((aging_fresh.multiplier_as_of(None) - 0.7).abs() < 1e-12);
 }
 
 #[test]

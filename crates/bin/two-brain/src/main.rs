@@ -117,27 +117,15 @@ enum Command {
         /// Overwrite existing scaffold files if `workspace.yaml` or `.2brain/` already exists (never follows symlinks or touches `.git/` or `.2brain/engine/`).
         #[arg(long = "force")]
         force: bool,
+        /// Initialize in-repo memory under `.2brain/memory/` inside an existing code repository without modifying existing repository files or re-running `git init`.
+        #[arg(long = "in-repo")]
+        in_repo: bool,
         /// Emit machine-readable JSON output (`2brain.init/v1`).
         #[arg(long = "json")]
         json: bool,
     },
     /// Emit a deterministic ~500-token Markdown digest of a workspace (scale, active governance, top communities, hubs, diagnostics).
-    Wakeup {
-        /// Path to the workspace directory.
-        path: PathBuf,
-        /// Optional repository slug to scope the wakeup digest (Rule #18 isolation).
-        #[arg(long = "repo")]
-        repo: Option<String>,
-        /// Token budget ceiling (default: 500).
-        #[arg(long = "max-tokens", default_value_t = 500)]
-        max_tokens: usize,
-        /// Emit machine-readable JSON output.
-        #[arg(long = "json")]
-        json: bool,
-        /// Bypass any running workspace daemon and load the workspace directly in-process.
-        #[arg(long = "in-process")]
-        in_process: bool,
-    },
+    Wakeup(cmd_analytics::WakeupCliArgs),
     /// Read-only parse, schema validation, CSR graph health, and description quality check on a workspace.
     Check {
         /// Path to the workspace directory.
@@ -977,6 +965,7 @@ fn main() {
             name,
             no_git,
             force,
+            in_repo,
             json,
         } => {
             let code = init::run_init(&init::InitCliArgs {
@@ -984,19 +973,14 @@ fn main() {
                 name,
                 no_git,
                 force,
+                in_repo,
                 json,
             });
             if code != 0 {
                 std::process::exit(code);
             }
         }
-        Command::Wakeup {
-            path,
-            repo,
-            max_tokens,
-            json,
-            in_process,
-        } => cmd_analytics::run_wakeup(&path, repo.as_deref(), max_tokens, json, in_process),
+        Command::Wakeup(args) => cmd_analytics::run_wakeup(&args),
         Command::Check {
             path,
             audit_descriptions,

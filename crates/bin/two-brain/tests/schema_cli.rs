@@ -1886,3 +1886,31 @@ fn research_schema_matches_live_local_only_json() {
     assert_eq!(out["schema_version"], "2brain.research/v1");
     assert_eq!(out["external_ops"], 0);
 }
+
+#[test]
+fn w48a_schema_in_repo_init_and_wakeup_dirty_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_dir = tmp.path().join("in-repo-schema-ws");
+    let init_schema = run_json(&["schema", "init", "--json"]);
+    let init_out = run_json(&[
+        "init",
+        repo_dir.to_str().unwrap(),
+        "--in-repo",
+        "--no-git",
+        "--json",
+    ]);
+    assert_matches_schema(&init_schema, &init_out);
+    assert_eq!(init_out["in_repo"], serde_json::json!(true));
+
+    let wakeup_schema = run_json(&["schema", "wakeup", "--json"]);
+    let wakeup_out = run_json(&[
+        "wakeup",
+        repo_dir.to_str().unwrap(),
+        "--dirty-paths",
+        "src/lib.rs",
+        "--in-process",
+        "--json",
+    ]);
+    assert_matches_schema(&wakeup_schema, &wakeup_out);
+    assert!(wakeup_out["wakeup"]["matched_notes"].is_array());
+}

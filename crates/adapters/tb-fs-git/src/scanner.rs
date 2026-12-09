@@ -5,10 +5,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use rustix::fs::{Mode, OFlags, open};
 use saphyr::{LoadableYamlNode, Scalar, Yaml};
 use tb_app::search_doc::{extract_enrichment_fields, extract_freshness_meta};
 use tb_app::{
@@ -24,8 +26,8 @@ use tb_search::{
 use tb_syntax::{EdgeKind, FrontmatterValue, ParsedDocument, parse_document};
 
 use crate::confinement::{
-    confined_dir, confined_read_bytes, confined_read_bytes_with_symlink, is_confined,
-    rel_posix_path,
+    confined_dir, confined_read_bytes, confined_read_bytes_from_dirfd_with_symlink, is_confined,
+    open_confined_subdir_nofollow, rel_posix_path,
 };
 use crate::{FsError, FsWorkspaceStore};
 
@@ -44,16 +46,72 @@ pub fn load_snapshot_with_generation(
 
 /// Incrementally refresh a [`VaultSnapshot`] when a bounded set of `.md` files changed on disk,
 /// avoiding re-reading untouched notes. Automatically falls back to a full reload if any
-/// schema (`*.type.yaml`), manifest (`workspace.yaml`, `repo.yaml`, `ignore`), directory, or
-/// large batch (> 16 paths) changed.
+/// schema (`*.type.yaml`), manifest (`workspace.yaml`, `.2brain/repo.yaml`, `.2brain/ignore`),
+/// directory, or large batch (> 16 paths) changed.
 pub fn refresh_snapshot_incremental(
     root: &Path,
     prev: &VaultSnapshot,
     changed_paths: &[PathBuf],
     generation: Generation,
 ) -> Result<VaultSnapshot, FsError> {
+    refresh_snapshot_incremental_with_flag(root, prev, changed_paths, generation)
+        .map(|(snap, _)| snap)
+}
+
+fn is_structural_manifest_or_schema_path(path: &Path) -> bool {
+    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if fname == "workspace.yaml" || fname.ends_with(".type.yaml") || path.is_dir() {
+        return true;
+    }
+    matches!(fname, "repo.yaml" | "ignore")
+        && path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            == Some(".2brain")
+}
+
+fn open_member_note_root_nofollow(
+    workspace_root: &Path,
+    member_root: &Path,
+    mp: &MemberPaths,
+) -> Result<Option<OwnedFd>, FsError> {
+    let canonical_ws = fs::canonicalize(workspace_root).map_err(|source| FsError::Io {
+        path: workspace_root.to_path_buf(),
+        source,
+    })?;
+    let Ok(member_rel) = member_root.strip_prefix(&canonical_ws) else {
+        return Err(FsError::SymlinkEscape(member_root.to_path_buf()));
+    };
+    let ws_fd = open(
+        &canonical_ws,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|errno| FsError::Io {
+        path: canonical_ws.clone(),
+        source: std::io::Error::from_raw_os_error(errno.raw_os_error()),
+    })?;
+    let member_rel_s = member_rel.to_string_lossy().replace('\\', "/");
+    let Some(member_fd) =
+        open_confined_subdir_nofollow(ws_fd.as_fd(), &member_rel_s, &canonical_ws)?
+    else {
+        return Ok(None);
+    };
+    let Some(note_rel) = mp.note_root_prefix() else {
+        return Ok(Some(member_fd));
+    };
+    open_confined_subdir_nofollow(member_fd.as_fd(), note_rel, member_root)
+}
+
+pub(crate) fn refresh_snapshot_incremental_with_flag(
+    root: &Path,
+    prev: &VaultSnapshot,
+    changed_paths: &[PathBuf],
+    generation: Generation,
+) -> Result<(VaultSnapshot, bool), FsError> {
     if changed_paths.is_empty() || changed_paths.len() > 16 || prev.members.is_empty() {
-        return load_snapshot_with_generation(root, generation);
+        return Ok((load_snapshot_with_generation(root, generation)?, true));
     }
 
     // Deduplicate and classify every changed path; any non-markdown or structural path
@@ -78,13 +136,8 @@ pub fn refresh_snapshot_incremental(
 
     for raw_path in changed_paths {
         let fname = raw_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if fname == "workspace.yaml"
-            || fname == "repo.yaml"
-            || fname == "ignore"
-            || fname.ends_with(".type.yaml")
-            || raw_path.is_dir()
-        {
-            return load_snapshot_with_generation(root, generation);
+        if is_structural_manifest_or_schema_path(raw_path) {
+            return Ok((load_snapshot_with_generation(root, generation)?, true));
         }
         if !fname.ends_with(".md") {
             continue;
@@ -102,12 +155,12 @@ pub fn refresh_snapshot_incremental(
             {
                 continue;
             }
-            return load_snapshot_with_generation(root, generation);
+            return Ok((load_snapshot_with_generation(root, generation)?, true));
         }
         // Refresh EVERY containing member when member roots overlap (nested members).
         for (repo, member_root, note_root) in matching_members {
             let Ok(rel) = raw_path.strip_prefix(note_root) else {
-                return load_snapshot_with_generation(root, generation);
+                return Ok((load_snapshot_with_generation(root, generation)?, true));
             };
             let rel_posix = rel.to_string_lossy().replace('\\', "/");
             if rel_posix.starts_with(".git/") || rel_posix.starts_with(".2brain/engine/") {
@@ -144,7 +197,7 @@ pub fn refresh_snapshot_incremental(
     if targets.is_empty() {
         let mut unchanged = prev.clone();
         unchanged.generation = generation;
-        return Ok(unchanged);
+        return Ok((unchanged, false));
     }
 
     enum TargetDiskState {
@@ -156,9 +209,9 @@ pub fn refresh_snapshot_incremental(
         },
     }
 
-    // Load ignore matchers per touched member and inspect live disk state ONCE so unchanged
-    // watcher bursts (e.g. 60 ms after an MCP mutation) return an O(1) shared-Arc clone.
+    // Load ignore matchers and validate O_NOFOLLOW note_root dirfds per touched member ONCE.
     let mut ignore_by_repo: HashMap<String, Gitignore> = HashMap::new();
+    let mut note_root_fds: HashMap<String, Option<OwnedFd>> = HashMap::new();
     let mut utf8_errors = 0usize;
     let mut changed_entries: Vec<(String, String, Locator, TargetDiskState)> = Vec::new();
 
@@ -174,6 +227,15 @@ pub fn refresh_snapshot_incremental(
             ignore_by_repo.insert(repo.clone(), ig);
             &ignore_by_repo[repo]
         };
+        if !note_root_fds.contains_key(repo) {
+            let mp = prev.member_paths_for(repo);
+            let fd_opt = match open_member_note_root_nofollow(root, member_root, &mp) {
+                Ok(fd_opt) => fd_opt,
+                Err(FsError::SymlinkEscape(_)) => None,
+                Err(err) => return Err(err),
+            };
+            note_root_fds.insert(repo.clone(), fd_opt);
+        }
 
         let full_path = note_root.join(rel_posix);
         let disk_state = if gitignore
@@ -181,8 +243,13 @@ pub fn refresh_snapshot_incremental(
             .is_ignore()
         {
             TargetDiskState::Absent
-        } else {
-            match confined_read_bytes_with_symlink(note_root, &full_path) {
+        } else if let Some(Some(nroot_fd)) = note_root_fds.get(repo) {
+            match confined_read_bytes_from_dirfd_with_symlink(
+                nroot_fd.as_fd(),
+                note_root,
+                Path::new(rel_posix),
+                &full_path,
+            ) {
                 Ok(Some((bytes, is_symlink))) if !bytes.iter().take(8192).any(|&b| b == 0) => {
                     let sha256 = RevisionDigest::of_bytes(&bytes);
                     TargetDiskState::Present {
@@ -194,6 +261,8 @@ pub fn refresh_snapshot_incremental(
                 Ok(_) | Err(FsError::SymlinkEscape(_)) => TargetDiskState::Absent,
                 Err(err) => return Err(err),
             }
+        } else {
+            TargetDiskState::Absent
         };
 
         let is_unchanged = match &disk_state {
@@ -220,7 +289,7 @@ pub fn refresh_snapshot_incremental(
     if changed_entries.is_empty() {
         let mut unchanged = prev.clone();
         unchanged.generation = generation;
-        return Ok(unchanged);
+        return Ok((unchanged, false));
     }
 
     let mut files = prev.files.clone();
@@ -369,20 +438,23 @@ pub fn refresh_snapshot_incremental(
 
     let graph = Arc::new(TypedLinkGraph::build(locators, &edges));
 
-    Ok(VaultSnapshot {
-        generation,
-        members: Arc::clone(&prev.members),
-        files,
-        registry: Arc::clone(&prev.registry),
-        graph,
-        search: search_arc,
-        diagnostics: Arc::new(all_diags),
-        path_index,
-        stem_index,
-        indexed_symlinks,
-        member_paths: Arc::clone(&prev.member_paths),
-        recall_index: recall_arc,
-    })
+    Ok((
+        VaultSnapshot {
+            generation,
+            members: Arc::clone(&prev.members),
+            files,
+            registry: Arc::clone(&prev.registry),
+            graph,
+            search: search_arc,
+            diagnostics: Arc::new(all_diags),
+            path_index,
+            stem_index,
+            indexed_symlinks,
+            member_paths: Arc::clone(&prev.member_paths),
+            recall_index: recall_arc,
+        },
+        false,
+    ))
 }
 
 #[derive(Clone, Debug)]
@@ -475,14 +547,28 @@ pub(crate) fn resolve_confined_member_path(
     Ok(canonical)
 }
 
+pub(crate) struct ParsedRepoPaths {
+    pub paths: MemberPaths,
+    pub memory_root_valid: bool,
+}
+
+impl Default for ParsedRepoPaths {
+    fn default() -> Self {
+        Self {
+            paths: MemberPaths::default(),
+            memory_root_valid: true,
+        }
+    }
+}
+
 /// Parse optional `memory_root`, `code_root`, and `audit_only_paths` from `.2brain/repo.yaml`
 /// (`ADR-0015` / `spec/04`), emitting fail-closed `Diagnostic` entries on invalid values.
 pub(crate) fn parse_repo_manifest_paths_from_str(
     repo_name: &str,
     raw_yaml: &str,
     diags: &mut Vec<Diagnostic>,
-) -> MemberPaths {
-    let mut out = MemberPaths::default();
+) -> ParsedRepoPaths {
+    let mut out = ParsedRepoPaths::default();
     let Ok(docs) = Yaml::load_from_str(raw_yaml) else {
         return out;
     };
@@ -495,12 +581,19 @@ pub(crate) fn parse_repo_manifest_paths_from_str(
         };
         match key.as_ref() {
             "memory_root" => {
-                apply_manifest_subpath((repo_name, "memory_root"), v, &mut out.note_root_rel, diags)
+                if !apply_manifest_subpath(
+                    (repo_name, "memory_root"),
+                    v,
+                    &mut out.paths.note_root_rel,
+                    diags,
+                ) {
+                    out.memory_root_valid = false;
+                }
             }
             "code_root" => {
                 let mut parsed: Option<String> = None;
-                apply_manifest_subpath((repo_name, "code_root"), v, &mut parsed, diags);
-                out.code_root_rel = parsed.unwrap_or_else(|| ".".to_owned());
+                let _ = apply_manifest_subpath((repo_name, "code_root"), v, &mut parsed, diags);
+                out.paths.code_root_rel = parsed.unwrap_or_else(|| ".".to_owned());
             }
             "audit_only_paths" => {
                 if let Yaml::Sequence(seq) = v {
@@ -514,7 +607,7 @@ pub(crate) fn parse_repo_manifest_paths_from_str(
                         }
                     }
                     if !paths.is_empty() {
-                        out.audit_only_paths = paths;
+                        out.paths.audit_only_paths = paths;
                     }
                 }
             }
@@ -529,7 +622,7 @@ fn apply_manifest_subpath(
     val: &Yaml<'_>,
     dest: &mut Option<String>,
     diags: &mut Vec<Diagnostic>,
-) {
+) -> bool {
     let Yaml::Value(Scalar::String(raw)) = val else {
         diags.push(Diagnostic {
             repo: repo_name.to_owned(),
@@ -539,18 +632,24 @@ fn apply_manifest_subpath(
             severity: Severity::Error,
             message: format!("{field} in .2brain/repo.yaml must be a string"),
         });
-        return;
+        return false;
     };
     match normalize_member_subpath(raw.as_ref(), field) {
-        Ok(norm) => *dest = norm,
-        Err(msg) => diags.push(Diagnostic {
-            repo: repo_name.to_owned(),
-            path: ".2brain/repo.yaml".to_owned(),
-            byte_start: 0,
-            code: "invalid-repo-manifest".to_owned(),
-            severity: Severity::Error,
-            message: msg,
-        }),
+        Ok(norm) => {
+            *dest = norm;
+            true
+        }
+        Err(msg) => {
+            diags.push(Diagnostic {
+                repo: repo_name.to_owned(),
+                path: ".2brain/repo.yaml".to_owned(),
+                byte_start: 0,
+                code: "invalid-repo-manifest".to_owned(),
+                severity: Severity::Error,
+                message: msg,
+            });
+            false
+        }
     }
 }
 
@@ -558,13 +657,13 @@ fn read_repo_manifest_paths(
     canonical_root: &Path,
     repo_name: &str,
     diags: &mut Vec<Diagnostic>,
-) -> MemberPaths {
+) -> ParsedRepoPaths {
     let manifest = canonical_root.join(".2brain/repo.yaml");
     let Ok(Some(bytes)) = confined_read_bytes(canonical_root, &manifest) else {
-        return MemberPaths::default();
+        return ParsedRepoPaths::default();
     };
     let Ok(text) = std::str::from_utf8(&bytes) else {
-        return MemberPaths::default();
+        return ParsedRepoPaths::default();
     };
     parse_repo_manifest_paths_from_str(repo_name, text, diags)
 }
@@ -572,16 +671,27 @@ fn read_repo_manifest_paths(
 fn resolve_scoped_note_root(
     member_root: &Path,
     repo_name: &str,
-    mp: &MemberPaths,
+    parsed: &ParsedRepoPaths,
     diags: &mut Vec<Diagnostic>,
 ) -> Result<Option<PathBuf>, FsError> {
-    let Some(rel) = mp.note_root_prefix() else {
+    if !parsed.memory_root_valid {
+        return Ok(None);
+    }
+    let Some(rel) = parsed.paths.note_root_prefix() else {
         return Ok(Some(member_root.to_path_buf()));
     };
-    let candidate = member_root.join(rel);
-    match confined_dir(member_root, &candidate)? {
-        Some(real) => Ok(Some(real)),
-        None => {
+    let member_fd = open(
+        member_root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|errno| FsError::Io {
+        path: member_root.to_path_buf(),
+        source: std::io::Error::from_raw_os_error(errno.raw_os_error()),
+    })?;
+    match open_confined_subdir_nofollow(member_fd.as_fd(), rel, member_root) {
+        Ok(Some(_dir_fd)) => Ok(Some(member_root.join(rel))),
+        Ok(None) | Err(FsError::SymlinkEscape(_)) => {
             diags.push(Diagnostic {
                 repo: repo_name.to_owned(),
                 path: rel.to_owned(),
@@ -589,11 +699,12 @@ fn resolve_scoped_note_root(
                 code: "invalid-memory-root".to_owned(),
                 severity: Severity::Error,
                 message: format!(
-                    "memory_root '{rel}' is missing, not a directory, or escapes member root"
+                    "memory_root '{rel}' is missing, not a directory, or contains a symlink"
                 ),
             });
             Ok(None)
         }
+        Err(err) => Err(err),
     }
 }
 
@@ -751,10 +862,10 @@ pub(crate) fn load_snapshot_inner(
         store_members.insert(repo_name.clone(), member_root.clone());
         let gitignore =
             load_ignore_rules(&member_root, &repo_name, &mut all_diags, &mut utf8_errors)?;
-        let mp = read_repo_manifest_paths(&member_root, &repo_name, &mut all_diags);
-        member_paths_map.insert(repo_name.clone(), mp.clone());
+        let parsed_paths = read_repo_manifest_paths(&member_root, &repo_name, &mut all_diags);
+        member_paths_map.insert(repo_name.clone(), parsed_paths.paths.clone());
         let Some(note_root) =
-            resolve_scoped_note_root(&member_root, &repo_name, &mp, &mut all_diags)?
+            resolve_scoped_note_root(&member_root, &repo_name, &parsed_paths, &mut all_diags)?
         else {
             let deps = read_repo_deps(&member_root);
             members.insert(
@@ -1256,9 +1367,37 @@ fn check_workspace_inner(
         &mut all_diags,
         &mut utf8_errors,
     )?;
-    let mp = read_repo_manifest_paths(&canonical_root, &repo_name, &mut all_diags);
-    let note_root = resolve_scoped_note_root(&canonical_root, &repo_name, &mp, &mut all_diags)?
-        .unwrap_or_else(|| canonical_root.clone());
+    let parsed_paths = read_repo_manifest_paths(&canonical_root, &repo_name, &mut all_diags);
+    let Some(note_root) =
+        resolve_scoped_note_root(&canonical_root, &repo_name, &parsed_paths, &mut all_diags)?
+    else {
+        all_diags.sort();
+        let empty_graph = TypedLinkGraph::build(Vec::new(), &[]);
+        let desc_report = description_limit.map(|desc_limit| {
+            tb_app::ingest::audit_descriptions_iter(
+                std::iter::empty::<(&Locator, Option<&str>, &str)>(),
+                desc_limit,
+            )
+        });
+        return Ok((
+            CheckSummary {
+                repo_name,
+                types_loaded: 0,
+                markdown_files: 0,
+                schema_diagnostics: 0,
+                broken_links: 0,
+                ambiguous_links: 0,
+                unresolved_qualified_links: 0,
+                utf8_errors,
+                symlink_refusals,
+                diagnostics: all_diags,
+                shape: empty_graph.shape(),
+                health: empty_graph.health(),
+                top_hubs: Vec::new(),
+            },
+            desc_report,
+        ));
+    };
 
     // 1. Load type/*.type.yaml (confined, strict UTF-8, explicit schema diagnostics on failure).
     let mut registry = SchemaRegistry::new();

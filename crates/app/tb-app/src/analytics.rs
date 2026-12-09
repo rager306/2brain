@@ -21,6 +21,17 @@ use crate::{
     doctor, search_doc,
 };
 
+/// Parameters for [`App::wakeup_with_options`] (`C6`: fast path-matched recall).
+#[derive(Clone, Debug)]
+pub struct WakeupOptions<'a> {
+    pub max_tokens: usize,
+    pub repo_filter: Option<&'a str>,
+    pub dirty_paths: &'a [String],
+    pub max_recall_items: usize,
+    pub max_recall_bytes: usize,
+    pub include_historical: bool,
+}
+
 /// Options for [`App::detect_gaps_full`] combining pair gaps, unlinked mentions, and cluster gaps.
 #[derive(Clone, Debug)]
 pub struct DetectGapsOptions<'a> {
@@ -152,6 +163,22 @@ impl<W: WorkspaceStore> App<W> {
         max_tokens: usize,
         repo_filter: Option<&str>,
     ) -> Result<Value, AppError> {
+        self.wakeup_with_options(WakeupOptions {
+            max_tokens,
+            repo_filter,
+            dirty_paths: &[],
+            max_recall_items: crate::DEFAULT_WAKEUP_RECALL_ITEMS,
+            max_recall_bytes: crate::DEFAULT_WAKEUP_RECALL_BYTES,
+            include_historical: false,
+        })
+    }
+
+    /// Full `tb_wakeup` with optional path-matched `dirty_paths` recall (`ADR-0015` / `spec/04` C6).
+    pub fn wakeup_with_options(&self, opts: WakeupOptions<'_>) -> Result<Value, AppError> {
+        let normalized_dirty = crate::fpa::normalize_dirty_paths(opts.dirty_paths)
+            .map_err(AppError::InvalidArguments)?;
+        let max_tokens = opts.max_tokens;
+        let repo_filter = opts.repo_filter;
         let snap = self.snapshot();
         let gen_before = snap.generation;
 
@@ -379,6 +406,9 @@ impl<W: WorkspaceStore> App<W> {
         };
         let estimated_tokens = digest.chars().count().div_ceil(4);
 
+        let matched_notes = (!normalized_dirty.is_empty())
+            .then(|| crate::fpa::collect_wakeup_matched_notes(&snap, &normalized_dirty, &opts));
+
         if self.snapshot.load().generation != gen_before {
             return Err(AppError::SnapshotStale);
         }
@@ -388,6 +418,9 @@ impl<W: WorkspaceStore> App<W> {
         wakeup_obj.insert("estimated_tokens".into(), json!(estimated_tokens));
         wakeup_obj.insert("truncated".into(), json!(truncated));
         wakeup_obj.insert("digest".into(), json!(digest));
+        if let Some(matches) = matched_notes {
+            wakeup_obj.insert("matched_notes".into(), json!(matches));
+        }
         if has_governance {
             let top_corrections: Vec<Value> = open_corrections
                 .iter()

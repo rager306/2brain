@@ -1319,6 +1319,21 @@ pub(crate) fn is_mutating_fs_event(kind: &notify::EventKind) -> bool {
     }
 }
 
+fn is_manifest_file_path(path: &std::path::Path) -> bool {
+    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if fname == "workspace.yaml" {
+        return true;
+    }
+    if matches!(fname, "repo.yaml" | "ignore") {
+        return path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            == Some(".2brain");
+    }
+    false
+}
+
 fn is_relevant_watch_path(path: &std::path::Path) -> bool {
     if path.components().any(|c| c.as_os_str() == ".git") {
         return false;
@@ -1330,9 +1345,7 @@ fn is_relevant_watch_path(path: &std::path::Path) -> bool {
     let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     fname.ends_with(".md")
         || fname.ends_with(".type.yaml")
-        || fname == "repo.yaml"
-        || fname == "ignore"
-        || fname == "workspace.yaml"
+        || is_manifest_file_path(path)
         || path.is_dir()
 }
 
@@ -1343,8 +1356,7 @@ fn is_relevant_watch_path_for_snapshot(
     if !is_relevant_watch_path(path) {
         return false;
     }
-    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    if matches!(fname, "workspace.yaml" | "repo.yaml" | "ignore") {
+    if is_manifest_file_path(path) {
         return true;
     }
     if snap.members.is_empty() {
@@ -1361,7 +1373,11 @@ fn is_relevant_watch_path_for_snapshot(
         let note_root = mp
             .note_root_prefix()
             .map_or_else(|| mroot.to_path_buf(), |rel| mroot.join(rel));
-        if path.starts_with(&note_root) || note_root.starts_with(path) {
+        if path.starts_with(&note_root) {
+            return true;
+        }
+        let is_scoped_dot2brain = mp.note_root_prefix().is_some() && path == mroot.join(".2brain");
+        if is_scoped_dot2brain && path.is_dir() {
             return true;
         }
     }
@@ -1470,7 +1486,7 @@ pub(crate) fn spawn_watcher(
     // long-polling `tb_watch` calls can NEVER starve filesystem watcher reloads (Rule #2/#45).
     type ReloadJob = (bool, Vec<PathBuf>, tokio::sync::oneshot::Sender<()>);
     let (reload_tx, reload_rx) = std::sync::mpsc::channel::<ReloadJob>();
-    let worker_root = watch_root.clone();
+    let _worker_root = watch_root.clone();
     let worker_app = Arc::clone(&app);
     let worker_cb = on_locator_changed;
     if let Err(err) = std::thread::Builder::new()
@@ -1478,16 +1494,9 @@ pub(crate) fn spawn_watcher(
         .spawn(move || {
             while let Ok((force_full, changed, done_tx)) = reload_rx.recv() {
                 let res = worker_app.refresh_snapshot_serialized(|prev, next_gen| {
-                    if force_full {
-                        tb_fs_git::load_snapshot_with_generation(&worker_root, next_gen)
-                    } else {
-                        tb_fs_git::refresh_snapshot_incremental(
-                            &worker_root,
-                            prev,
-                            &changed,
-                            next_gen,
-                        )
-                    }
+                    worker_app
+                        .store()
+                        .refresh_for_watcher(prev, &changed, force_full, next_gen)
                 });
                 if let Ok((prev, fresh)) = res
                     && let Some(ref notify_cb) = worker_cb

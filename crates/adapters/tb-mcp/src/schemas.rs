@@ -263,6 +263,20 @@ pub fn has_explicit_schema(name: &str) -> bool {
     explicit_schema_for(name).is_some()
 }
 
+fn tb_wakeup_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "max_tokens": { "type": "integer", "minimum": 128, "maximum": 4000, "default": 500 },
+            "repo": { "type": "string", "description": "Optional repository filter (required under --policy repository restrictions)." },
+            "dirty_paths": { "type": "array", "maxItems": 256, "items": { "type": "string" }, "description": "Optional repo-relative dirty source paths for fast FPA-filtered code_refs/path_globs/module recall." },
+            "max_recall_items": { "type": "integer", "minimum": 1, "maximum": 10, "default": 5 },
+            "max_recall_bytes": { "type": "integer", "minimum": 128, "maximum": 4096, "default": 1200 },
+            "include_historical": { "type": "boolean", "default": false }
+        }
+    })
+}
+
 fn detect_gaps_schema() -> Value {
     json!({
         "type": "object",
@@ -427,6 +441,8 @@ fn explicit_schema_for(name: &str) -> Option<Value> {
                 "min_should_match": { "type": "integer", "minimum": 1 },
                 "as_of": { "type": "string", "description": "Optional YYYY-MM-DD reference date for transient freshness decay" },
                 "ignore_freshness": { "type": "boolean", "default": false, "description": "Disable type-aware freshness multipliers to inspect raw lexical BM25" },
+                "include_historical": { "type": "boolean", "default": false, "description": "Include superseded, archived, rejected, deprecated, and stale notes normally filtered by FPA admission" },
+                "exclude_proposed": { "type": "boolean", "default": false, "description": "Exclude status=proposed notes from default conceptual retrieval" },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
                 "offset": { "type": "integer", "minimum": 0 }
             }
@@ -501,6 +517,8 @@ fn explicit_schema_for(name: &str) -> Option<Value> {
                     "if_none_match": { "type": "string", "description": "Optional ETag from a prior tb_context call; returns compact not_modified delta when unchanged" },
                     "strategy": { "type": "string", "enum": ["v2", "v2_cochange", "baseline"], "default": "v2", "description": "v2 (kernel-seeded PPR + orthogonal slots + graded fidelity), v2_cochange (adds offline Git co-change edges), or baseline (lexical only)" },
                     "as_of": { "type": "string", "description": "Optional ISO-8601 date YYYY-MM-DD for R14 temporal claim validity and transient freshness decay" },
+                    "include_historical": { "type": "boolean", "default": false, "description": "Include superseded, archived, rejected, deprecated, and stale notes normally filtered by FPA admission" },
+                    "exclude_proposed": { "type": "boolean", "default": false, "description": "Exclude status=proposed notes from primary retrieval admission" },
                     "criterion": criterion_schema
                 }
             })
@@ -767,13 +785,7 @@ fn explicit_schema_for(name: &str) -> Option<Value> {
                 "async_task": { "type": "boolean" }
             }
         }),
-        "tb_wakeup" => json!({
-            "type": "object",
-            "properties": {
-                "max_tokens": { "type": "integer", "minimum": 128, "maximum": 4000, "default": 500 },
-                "repo": { "type": "string", "description": "Optional repository filter (required under --policy repository restrictions)." }
-            }
-        }),
+        "tb_wakeup" => tb_wakeup_schema(),
         "tb_analyze_topology" => json!({
             "type": "object",
             "properties": {

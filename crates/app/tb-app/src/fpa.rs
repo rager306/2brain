@@ -15,6 +15,27 @@ use tb_syntax::{FrontmatterValue, ParsedDocument};
 pub const DEFAULT_AUDIT_ONLY_PATHS: &[&str] =
     &["AGENTS.md", "CODING_STANDARDS.md", "REVIEW.md", "CLAUDE.md"];
 
+pub const DEFAULT_WAKEUP_RECALL_ITEMS: usize = 5;
+pub const MAX_WAKEUP_RECALL_ITEMS: usize = 10;
+pub const DEFAULT_WAKEUP_RECALL_BYTES: usize = 1_200;
+pub const MAX_WAKEUP_RECALL_BYTES: usize = 4_096;
+pub const MAX_DIRTY_PATHS: usize = 256;
+pub const MAX_DIRTY_PATH_BYTES: usize = 4_096;
+const MAX_GLOB_SEG_CHARS: usize = 256;
+
+/// One FPA-filtered path-matched note emitted under `wakeup.matched_notes` (`C6`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct WakeupRecallMatch {
+    pub locator: String,
+    pub repo: String,
+    pub path: String,
+    pub kind: Option<String>,
+    pub title: String,
+    pub tldr: String,
+    pub matched_by: &'static str,
+    pub freshness: Option<String>,
+}
+
 /// Per-member repository path topology declared in `.2brain/repo.yaml` (`C1-Topo`).
 ///
 /// `Locator.path` is always canonical relative to `note_root` (`<member_root>/<note_root_rel>`).
@@ -52,15 +73,15 @@ impl MemberPaths {
     #[must_use]
     pub fn note_rel_to_member_rel(&self, note_rel: &str) -> String {
         let trimmed = note_rel.trim_start_matches('/');
-        match self.note_root_rel.as_deref() {
-            Some(prefix) if !prefix.is_empty() && prefix != "." => {
+        match self.note_root_prefix() {
+            Some(prefix) => {
                 if trimmed.is_empty() {
                     prefix.to_owned()
                 } else {
                     format!("{prefix}/{trimmed}")
                 }
             }
-            _ => trimmed.to_owned(),
+            None => trimmed.to_owned(),
         }
     }
 
@@ -69,13 +90,13 @@ impl MemberPaths {
     #[must_use]
     pub fn member_rel_to_note_rel<'a>(&self, member_rel: &'a str) -> Option<&'a str> {
         let trimmed = member_rel.trim_start_matches('/');
-        match self.note_root_rel.as_deref() {
-            Some(prefix) if !prefix.is_empty() && prefix != "." => {
+        match self.note_root_prefix() {
+            Some(prefix) => {
                 let rest = trimmed.strip_prefix(prefix)?;
                 let rest = rest.strip_prefix('/')?;
                 (!rest.is_empty()).then_some(rest)
             }
-            _ => (!trimmed.is_empty()).then_some(trimmed),
+            None => (!trimmed.is_empty()).then_some(trimmed),
         }
     }
 
@@ -84,8 +105,45 @@ impl MemberPaths {
     pub fn note_root_prefix(&self) -> Option<&str> {
         self.note_root_rel
             .as_deref()
+            .map(|s| s.trim().trim_start_matches("./").trim_matches('/'))
             .filter(|s| !s.is_empty() && *s != ".")
     }
+}
+
+fn has_forbidden_path_chars(raw: &str) -> bool {
+    raw.starts_with('/') || raw.contains('\\') || raw.contains('\0')
+}
+
+fn parse_safe_relative_segments<'a>(
+    trimmed: &'a str,
+    label: &str,
+    raw: &str,
+) -> Result<Vec<&'a str>, String> {
+    if has_forbidden_path_chars(trimmed) {
+        return Err(format!(
+            "{label} '{raw}' must be a relative POSIX path without backslashes or NUL"
+        ));
+    }
+    let mut segs = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(format!(
+                "{label} '{raw}' must not contain parent '..' segments"
+            ));
+        }
+        segs.push(seg);
+    }
+    Ok(segs)
+}
+
+fn is_reserved_memory_root(normalized: &str) -> bool {
+    let overlaps_git = normalized == ".git" || normalized.starts_with(".git/");
+    let overlaps_engine =
+        normalized == ".2brain/engine" || normalized.starts_with(".2brain/engine/");
+    overlaps_git || overlaps_engine
 }
 
 /// Validate a member-relative path config value (`memory_root` or `code_root`).
@@ -95,36 +153,15 @@ impl MemberPaths {
 /// escaping (`..`), containing backslashes/NUL, or colliding with `.git` / `.2brain/engine`.
 pub fn normalize_member_subpath(raw: &str, field_name: &str) -> Result<Option<String>, String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "." || trimmed == "./" {
+    if matches!(trimmed, "" | "." | "./") {
         return Ok(None);
     }
-    if trimmed.starts_with('/') || trimmed.contains('\\') || trimmed.contains('\0') {
-        return Err(format!(
-            "{field_name} '{raw}' must be a relative POSIX path without backslashes or NUL"
-        ));
-    }
-    let mut segs: Vec<&str> = Vec::new();
-    for seg in trimmed.split('/') {
-        if seg.is_empty() || seg == "." {
-            continue;
-        }
-        if seg == ".." {
-            return Err(format!(
-                "{field_name} '{raw}' must not contain parent '..' segments"
-            ));
-        }
-        segs.push(seg);
-    }
+    let segs = parse_safe_relative_segments(trimmed, field_name, raw)?;
     if segs.is_empty() {
         return Ok(None);
     }
     let normalized = segs.join("/");
-    if field_name == "memory_root"
-        && (normalized == ".git"
-            || normalized.starts_with(".git/")
-            || normalized == ".2brain/engine"
-            || normalized.starts_with(".2brain/engine/"))
-    {
+    if field_name == "memory_root" && is_reserved_memory_root(&normalized) {
         return Err(format!(
             "memory_root '{raw}' must not overlap '.git' or '.2brain/engine'"
         ));
@@ -228,9 +265,16 @@ pub struct FpaOptions {
     pub exclude_proposed: bool,
 }
 
-/// Return `true` when a note is excluded from default conceptual retrieval under FPA rules.
+/// Return `true` when a note is excluded from conceptual retrieval under FPA rules.
+///
+/// `exclude_proposed` is evaluated orthogonally to `include_historical`: setting
+/// `{ include_historical: true, exclude_proposed: true }` admits historical records
+/// while still filtering `status: proposed`.
 #[must_use]
 pub fn is_fpa_excluded(meta: &NoteRecallMeta, opts: FpaOptions) -> bool {
+    if opts.exclude_proposed && meta.status.as_deref() == Some("proposed") {
+        return true;
+    }
     if opts.include_historical {
         return false;
     }
@@ -239,8 +283,82 @@ pub fn is_fpa_excluded(meta: &NoteRecallMeta, opts: FpaOptions) -> bool {
         Some("superseded" | "archived" | "rejected" | "deprecated" | "stale")
     );
     let excluded_freshness = matches!(meta.freshness.as_deref(), Some("stale"));
-    let excluded_proposed = opts.exclude_proposed && meta.status.as_deref() == Some("proposed");
-    excluded_status || excluded_freshness || excluded_proposed
+    excluded_status || excluded_freshness
+}
+
+/// Evaluate FPA exclusion for a snapshot note, respecting point-in-time `active_as_of_locs`
+/// restoration (claims whose only superseders were `NotYetKnown` as of `as_of`).
+#[must_use]
+pub(crate) fn is_note_fpa_excluded(
+    snap: &crate::VaultSnapshot,
+    loc: &Locator,
+    fpa: FpaOptions,
+    active_as_of_locs: &std::collections::BTreeSet<Locator>,
+) -> bool {
+    let mut meta = snap.recall_meta_for(loc);
+    if active_as_of_locs.contains(loc) && meta.status.as_deref() == Some("superseded") {
+        meta.status = None;
+    }
+    is_fpa_excluded(&meta, fpa)
+}
+
+/// Compute `(not_yet_known_locs, active_as_of_locs)` for point-in-time `as_of` retrieval parity
+/// across `tb_search` and `tb_context` (`spec/04` §3.1.3).
+#[must_use]
+pub(crate) fn compute_as_of_sets(
+    scoped_claims: &[tb_cognition::ClaimRecord],
+    validated_as_of: Option<&str>,
+) -> (
+    std::collections::BTreeSet<Locator>,
+    std::collections::BTreeSet<Locator>,
+) {
+    let Some(as_of) = validated_as_of else {
+        return (
+            std::collections::BTreeSet::new(),
+            std::collections::BTreeSet::new(),
+        );
+    };
+    let not_yet_known: std::collections::BTreeSet<Locator> = scoped_claims
+        .iter()
+        .filter(|c| {
+            c.observed_at
+                .as_deref()
+                .and_then(tb_cognition::parse_iso_date_prefix)
+                .is_some_and(|obs| obs > as_of)
+        })
+        .map(|c| c.locator.clone())
+        .collect();
+    if not_yet_known.is_empty() {
+        return (not_yet_known, std::collections::BTreeSet::new());
+    }
+    let mut future_superseded = std::collections::BTreeSet::new();
+    let mut known_superseded = std::collections::BTreeSet::new();
+    for c in scoped_claims {
+        let is_future = not_yet_known.contains(&c.locator);
+        let is_known_active = !is_future
+            && !c
+                .valid_from
+                .as_deref()
+                .and_then(tb_cognition::parse_iso_date_prefix)
+                .is_some_and(|vf| vf > as_of)
+            && !c
+                .valid_to
+                .as_deref()
+                .and_then(tb_cognition::parse_iso_date_prefix)
+                .is_some_and(|vt| vt < as_of);
+        for target in &c.supersedes {
+            if is_future {
+                future_superseded.insert(target.clone());
+            } else if is_known_active {
+                known_superseded.insert(target.clone());
+            }
+        }
+    }
+    let active_as_of = future_superseded
+        .into_iter()
+        .filter(|loc| !known_superseded.contains(loc))
+        .collect();
+    (not_yet_known, active_as_of)
 }
 
 /// Authority precedence tuple `(status_rank, freshness_rank)` for FPA `family:` deduplication.
@@ -333,25 +451,19 @@ pub fn validate_dirty_path(raw: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Err("dirty_paths entries must not be empty".to_owned());
     }
-    if trimmed.starts_with('/') || trimmed.contains('\\') || trimmed.contains('\0') {
+    if trimmed.len() > MAX_DIRTY_PATH_BYTES {
         return Err(format!(
-            "dirty path '{raw}' must be a repo-relative POSIX path without backslashes or NUL"
+            "dirty path exceeds maximum length ({MAX_DIRTY_PATH_BYTES} bytes)"
         ));
     }
-    let mut segs: Vec<&str> = Vec::new();
-    for seg in trimmed.split('/') {
-        if seg.is_empty() || seg == "." {
-            continue;
-        }
-        if seg == ".." {
-            return Err(format!(
-                "dirty path '{raw}' must not contain parent '..' segments"
-            ));
-        }
-        segs.push(seg);
-    }
+    let segs = parse_safe_relative_segments(trimmed, "dirty path", raw)?;
     if segs.is_empty() {
         return Err(format!("dirty path '{raw}' resolved to an empty path"));
+    }
+    if segs.len() > 64 || segs.iter().any(|s| s.chars().count() > MAX_GLOB_SEG_CHARS) {
+        return Err(format!(
+            "dirty path '{raw}' exceeds segment depth (64) or segment length ({MAX_GLOB_SEG_CHARS})"
+        ));
     }
     Ok(segs.join("/"))
 }
@@ -373,51 +485,71 @@ pub fn match_path_glob(pattern: &str, path: &str) -> bool {
 }
 
 fn match_segments(pat: &[&str], path: &[&str]) -> bool {
-    let (m, n) = (pat.len(), path.len());
-    let mut dp = vec![vec![false; n + 1]; m + 1];
-    dp[0][0] = true;
-    for i in 1..=m {
-        if pat[i - 1] == "**" {
-            dp[i][0] = dp[i - 1][0];
-        }
+    let mut prev = vec![false; path.len() + 1];
+    let mut curr = vec![false; path.len() + 1];
+    prev[0] = true;
+    for &p in pat {
+        advance_segment_row(p, path, &prev, &mut curr);
+        std::mem::swap(&mut prev, &mut curr);
     }
-    for i in 1..=m {
-        for j in 1..=n {
-            if pat[i - 1] == "**" {
-                dp[i][j] = dp[i - 1][j] || dp[i][j - 1];
-            } else if dp[i - 1][j - 1] && match_single_segment(pat[i - 1], path[j - 1]) {
-                dp[i][j] = true;
-            }
+    prev[path.len()]
+}
+
+fn advance_segment_row(pat_seg: &str, path: &[&str], prev: &[bool], curr: &mut [bool]) {
+    curr.fill(false);
+    if pat_seg == "**" {
+        curr[0] = prev[0];
+        for j in 1..=path.len() {
+            curr[j] = prev[j] || curr[j - 1];
         }
+        return;
     }
-    dp[m][n]
+    for (j, &seg) in path.iter().enumerate() {
+        curr[j + 1] = prev[j] && match_single_segment(pat_seg, seg);
+    }
 }
 
 fn match_single_segment(pat: &str, seg: &str) -> bool {
-    let p: Vec<char> = pat.chars().collect();
+    if !pat.contains(['*', '?']) {
+        return pat == seg;
+    }
     let s: Vec<char> = seg.chars().collect();
-    let (mut pi, mut si) = (0usize, 0usize);
-    let (mut star_pi, mut star_si) = (None, 0usize);
-    while si < s.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == s[si]) {
-            pi += 1;
-            si += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star_pi = Some(pi);
-            star_si = si;
-            pi += 1;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_si += 1;
-            si = star_si;
-        } else {
+    if s.len() > MAX_GLOB_SEG_CHARS {
+        return false;
+    }
+    let mut pat_chars: Vec<char> = Vec::with_capacity(pat.len().min(MAX_GLOB_SEG_CHARS));
+    for ch in pat.chars() {
+        if ch == '*' && pat_chars.last() == Some(&'*') {
+            continue;
+        }
+        if pat_chars.len() >= MAX_GLOB_SEG_CHARS {
             return false;
         }
+        pat_chars.push(ch);
     }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
+    let mut prev = vec![false; s.len() + 1];
+    let mut curr = vec![false; s.len() + 1];
+    prev[0] = true;
+    for pc in pat_chars {
+        advance_char_row(pc, &s, &prev, &mut curr);
+        std::mem::swap(&mut prev, &mut curr);
     }
-    pi == p.len()
+    prev[s.len()]
+}
+
+fn advance_char_row(pc: char, seg: &[char], prev: &[bool], curr: &mut [bool]) {
+    curr.fill(false);
+    if pc == '*' {
+        curr[0] = prev[0];
+        for j in 1..=seg.len() {
+            curr[j] = prev[j] || curr[j - 1];
+        }
+        return;
+    }
+    for (j, &sc) in seg.iter().enumerate() {
+        let char_ok = pc == '?' || pc == sc;
+        curr[j + 1] = prev[j] && char_ok;
+    }
 }
 
 /// Check if a repo-relative dirty path falls inside a note's declared `module` prefix.
@@ -427,11 +559,189 @@ pub fn match_module_prefix(module: &str, dirty_path: &str) -> bool {
     if m.is_empty() {
         return false;
     }
-    if dirty_path == m || dirty_path.starts_with(&format!("{m}/")) {
+    if dirty_path == m
+        || dirty_path
+            .strip_prefix(m)
+            .is_some_and(|r| r.starts_with('/'))
+    {
         return true;
     }
     // Segment match (e.g. `module: tb-cognition` matches `crates/domain/tb-cognition/src/lib.rs`).
     dirty_path.split('/').any(|seg| seg == m)
+}
+
+/// Validate and deduplicate a slice of caller-supplied dirty paths (`C6`, Rule #18 fail-closed).
+pub fn normalize_dirty_paths(raw_paths: &[String]) -> Result<Vec<String>, String> {
+    if raw_paths.len() > MAX_DIRTY_PATHS {
+        return Err(format!(
+            "dirty_paths exceeds maximum count ({MAX_DIRTY_PATHS})"
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut normalized = Vec::with_capacity(raw_paths.len());
+    for raw in raw_paths {
+        let clean = validate_dirty_path(raw)?;
+        if seen.insert(clean.clone()) {
+            normalized.push(clean);
+        }
+    }
+    Ok(normalized)
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum DirtyPathMatchKind {
+    CodeRef,
+    PathGlob,
+    Module,
+}
+
+impl DirtyPathMatchKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::CodeRef => "code_ref",
+            Self::PathGlob => "path_glob",
+            Self::Module => "module",
+        }
+    }
+
+    const fn score(self) -> f64 {
+        match self {
+            Self::CodeRef => 3.0,
+            Self::PathGlob => 2.0,
+            Self::Module => 1.0,
+        }
+    }
+}
+
+/// Collect bounded, FPA-filtered path-matched notes for `wakeup --dirty-paths` (`C6`).
+#[must_use]
+pub(crate) fn collect_wakeup_matched_notes(
+    snap: &crate::VaultSnapshot,
+    dirty_paths: &[String],
+    opts: &crate::WakeupOptions<'_>,
+) -> Vec<WakeupRecallMatch> {
+    let fpa = FpaOptions {
+        include_historical: opts.include_historical,
+        exclude_proposed: false,
+    };
+    let mut candidates: Vec<(Locator, f64, (u8, u8), DirtyPathMatchKind)> = snap
+        .files
+        .keys()
+        .filter(|loc| opts.repo_filter.is_none_or(|r| loc.repo == r))
+        .filter_map(|loc| {
+            let meta = snap.recall_meta_for(loc);
+            if is_fpa_excluded(&meta, fpa) {
+                return None;
+            }
+            let kind = best_dirty_path_match(&meta, dirty_paths)?;
+            Some((loc.clone(), kind.score(), fpa_authority_rank(&meta), kind))
+        })
+        .collect();
+    candidates.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    if !opts.include_historical {
+        candidates = collapse_family_hits(
+            candidates,
+            |(loc, _, _, _)| loc,
+            |(_, score, _, _)| *score,
+            |loc| snap.recall_meta_for(loc),
+        )
+        .0;
+    }
+    pack_recall_matches(
+        snap,
+        candidates,
+        opts.max_recall_items,
+        opts.max_recall_bytes,
+    )
+}
+
+fn pack_recall_matches(
+    snap: &crate::VaultSnapshot,
+    candidates: Vec<(Locator, f64, (u8, u8), DirtyPathMatchKind)>,
+    max_recall_items: usize,
+    max_recall_bytes: usize,
+) -> Vec<WakeupRecallMatch> {
+    let max_items = max_recall_items.clamp(1, MAX_WAKEUP_RECALL_ITEMS);
+    let max_bytes = max_recall_bytes.clamp(128, MAX_WAKEUP_RECALL_BYTES);
+    let mut out = Vec::new();
+    let mut used_bytes = 2usize;
+    for (loc, _, _, kind) in candidates.into_iter().take(max_items) {
+        let Some(file) = snap.files.get(&loc) else {
+            continue;
+        };
+        let item = build_recall_match_item(snap, file, kind);
+        let item_bytes = serde_json::to_vec(&item).map_or(0, |b| b.len() + 1);
+        if used_bytes.saturating_add(item_bytes) > max_bytes {
+            break;
+        }
+        used_bytes += item_bytes;
+        out.push(item);
+    }
+    out
+}
+
+fn best_dirty_path_match(
+    meta: &NoteRecallMeta,
+    dirty_paths: &[String],
+) -> Option<DirtyPathMatchKind> {
+    if dirty_paths
+        .iter()
+        .any(|dp| meta.code_ref_paths.iter().any(|cr| cr == dp))
+    {
+        return Some(DirtyPathMatchKind::CodeRef);
+    }
+    if dirty_paths
+        .iter()
+        .any(|dp| meta.path_globs.iter().any(|g| match_path_glob(g, dp)))
+    {
+        return Some(DirtyPathMatchKind::PathGlob);
+    }
+    let module = meta.module.as_deref()?;
+    dirty_paths
+        .iter()
+        .any(|dp| match_module_prefix(module, dp))
+        .then_some(DirtyPathMatchKind::Module)
+}
+
+fn build_recall_match_item(
+    snap: &crate::VaultSnapshot,
+    file: &crate::IndexedFile,
+    kind: DirtyPathMatchKind,
+) -> WakeupRecallMatch {
+    let meta = snap.recall_meta_for(&file.locator);
+    let title = meta
+        .title
+        .clone()
+        .unwrap_or_else(|| crate::file_stem(&file.locator.path).to_owned());
+    let raw_tldr = file.description.as_deref().unwrap_or_else(|| {
+        file.body()
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with('#'))
+            .unwrap_or("")
+    });
+    let collapsed: String = raw_tldr.split_whitespace().collect::<Vec<_>>().join(" ");
+    let tldr = if collapsed.chars().count() > 160 {
+        let mut s: String = collapsed.chars().take(159).collect();
+        s.push('…');
+        s
+    } else {
+        collapsed
+    };
+    WakeupRecallMatch {
+        locator: format!("{}::{}", file.locator.repo, file.locator.path),
+        repo: file.locator.repo.clone(),
+        path: file.locator.path.clone(),
+        kind: file.declared_type.clone(),
+        title,
+        tldr,
+        matched_by: kind.as_str(),
+        freshness: meta.freshness,
+    }
 }
 
 #[cfg(test)]

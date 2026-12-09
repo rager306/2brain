@@ -17,61 +17,156 @@ pub(crate) fn reject_empty_repo_flag(flag: &str, value: Option<&str>) {
     }
 }
 
-pub(crate) fn run_wakeup(
-    path: &std::path::Path,
-    repo: Option<&str>,
-    max_tokens: usize,
-    json_out: bool,
-    in_process: bool,
-) {
-    reject_empty_repo_flag("--repo", repo);
-    let clamped_tokens = max_tokens.clamp(128, 4_000);
-    let mut ipc_args = serde_json::Map::new();
-    ipc_args.insert("max_tokens".into(), serde_json::json!(clamped_tokens));
-    if let Some(r) = repo {
-        ipc_args.insert("repo".into(), serde_json::json!(r));
+#[derive(Clone, Debug, clap::Args)]
+pub(crate) struct WakeupCliArgs {
+    /// Path to the workspace directory.
+    pub path: std::path::PathBuf,
+    /// Optional repository slug to scope the wakeup digest (Rule #18 isolation).
+    #[arg(long = "repo")]
+    pub repo: Option<String>,
+    /// Token budget ceiling (default: 500).
+    #[arg(long = "max-tokens", default_value_t = 500)]
+    pub max_tokens: usize,
+    /// Optional repo-relative dirty source paths for fast FPA-filtered recall (repeatable or comma-separated).
+    #[arg(long = "dirty-paths", value_delimiter = ',')]
+    pub dirty_paths: Vec<String>,
+    /// Maximum matched notes returned for `--dirty-paths` (default: 5, cap: 10).
+    #[arg(long = "max-recall-items", default_value_t = 5)]
+    pub max_recall_items: usize,
+    /// Maximum serialized UTF-8 bytes for `--dirty-paths` matched notes (default: 1200, cap: 4096).
+    #[arg(long = "max-recall-bytes", default_value_t = 1200)]
+    pub max_recall_bytes: usize,
+    /// Include historical/superseded/stale notes in `--dirty-paths` recall.
+    #[arg(long = "include-historical")]
+    pub include_historical: bool,
+    /// Emit machine-readable JSON output.
+    #[arg(long = "json")]
+    pub json_out: bool,
+    /// Bypass any running workspace daemon and load the workspace directly in-process.
+    #[arg(long = "in-process")]
+    pub in_process: bool,
+}
+
+pub(crate) fn run_wakeup(args: &WakeupCliArgs) {
+    reject_empty_repo_flag("--repo", args.repo.as_deref());
+    for raw in &args.dirty_paths {
+        if let Err(err) = tb_app::validate_dirty_path(raw) {
+            eprintln!("error: {err}");
+            std::process::exit(2);
+        }
     }
-    let out = match ipc_cli::call_read_over_ipc(path, in_process, "wakeup", &ipc_args) {
-        ipc_cli::IpcReadOutcome::Ok(val) if val.get("wakeup").is_some() => val,
+    let clamped_tokens = args.max_tokens.clamp(128, 4_000);
+    let ipc_args = build_wakeup_ipc_args(args, clamped_tokens);
+    let out = match ipc_cli::call_read_over_ipc(&args.path, args.in_process, "wakeup", &ipc_args) {
+        ipc_cli::IpcReadOutcome::Ok(val)
+            if val.get("wakeup").is_some_and(|w| {
+                args.dirty_paths.is_empty() || w.get("matched_notes").is_some()
+            }) =>
+        {
+            val
+        }
         ipc_cli::IpcReadOutcome::ClientError(err) => {
             eprintln!("error: {err}");
             std::process::exit(2);
         }
         ipc_cli::IpcReadOutcome::Ok(_) | ipc_cli::IpcReadOutcome::Fallback => {
-            let (store, snapshot) = match tb_fs_git::load_snapshot(path) {
-                Ok(v) => v,
-                Err(err) => {
-                    eprintln!("error loading workspace '{}': {err}", path.display());
-                    std::process::exit(1);
-                }
-            };
-            let app = App::new(store, snapshot);
-            match app.wakeup_scoped(clamped_tokens, repo) {
-                Ok(v) => v,
-                Err(
-                    err @ (tb_app::AppError::InvalidArguments(_) | tb_app::AppError::NotFound(_)),
-                ) => {
-                    eprintln!("error: {err}");
-                    std::process::exit(2);
-                }
-                Err(err) => {
-                    eprintln!("error building wakeup digest: {err}");
-                    std::process::exit(1);
-                }
-            }
+            run_wakeup_in_process(args, clamped_tokens)
         }
     };
-    if json_out {
+    print_wakeup_output(args, &out);
+}
+
+fn build_wakeup_ipc_args(
+    args: &WakeupCliArgs,
+    clamped_tokens: usize,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut ipc_args = serde_json::Map::new();
+    ipc_args.insert("max_tokens".into(), serde_json::json!(clamped_tokens));
+    if let Some(ref r) = args.repo {
+        ipc_args.insert("repo".into(), serde_json::json!(r));
+    }
+    if !args.dirty_paths.is_empty() {
+        ipc_args.insert("dirty_paths".into(), serde_json::json!(args.dirty_paths));
+        ipc_args.insert(
+            "max_recall_items".into(),
+            serde_json::json!(args.max_recall_items),
+        );
+        ipc_args.insert(
+            "max_recall_bytes".into(),
+            serde_json::json!(args.max_recall_bytes),
+        );
+        if args.include_historical {
+            ipc_args.insert("include_historical".into(), serde_json::json!(true));
+        }
+    }
+    ipc_args
+}
+
+fn run_wakeup_in_process(args: &WakeupCliArgs, clamped_tokens: usize) -> serde_json::Value {
+    let (store, snapshot) = match tb_fs_git::load_snapshot(&args.path) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("error loading workspace '{}': {err}", args.path.display());
+            std::process::exit(1);
+        }
+    };
+    let app = App::new(store, snapshot);
+    match app.wakeup_with_options(tb_app::WakeupOptions {
+        max_tokens: clamped_tokens,
+        repo_filter: args.repo.as_deref(),
+        dirty_paths: &args.dirty_paths,
+        max_recall_items: args.max_recall_items,
+        max_recall_bytes: args.max_recall_bytes,
+        include_historical: args.include_historical,
+    }) {
+        Ok(v) => v,
+        Err(err @ (tb_app::AppError::InvalidArguments(_) | tb_app::AppError::NotFound(_))) => {
+            eprintln!("error: {err}");
+            std::process::exit(2);
+        }
+        Err(err) => {
+            eprintln!("error building wakeup digest: {err}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn print_wakeup_output(args: &WakeupCliArgs, out: &serde_json::Value) {
+    if args.json_out {
         println!(
             "{}",
-            serde_json::to_string_pretty(&out).expect("json serialization")
+            serde_json::to_string_pretty(out).expect("json serialization")
         );
-    } else if let Some(md) = out
-        .get("wakeup")
-        .and_then(|w| w.get("digest"))
-        .and_then(serde_json::Value::as_str)
-    {
+        return;
+    }
+    let Some(wakeup) = out.get("wakeup") else {
+        return;
+    };
+    if let Some(md) = wakeup.get("digest").and_then(serde_json::Value::as_str) {
         print!("{md}");
+    }
+    let Some(matches) = wakeup
+        .get("matched_notes")
+        .and_then(serde_json::Value::as_array)
+        .filter(|arr| !arr.is_empty())
+    else {
+        return;
+    };
+    println!("\n## Matched Notes (Dirty Paths)");
+    for m in matches {
+        let loc = m
+            .get("locator")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let by = m
+            .get("matched_by")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let tldr = m
+            .get("tldr")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        println!("- [{by}] `{loc}` — {tldr}");
     }
 }
 

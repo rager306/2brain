@@ -350,6 +350,10 @@ pub fn audit_contradictions(
         }
     }
 
+    // R14 point-in-time parity: if `as_of` is active and a claim is marked `status: superseded`
+    // solely by superseding claims that were `NotYetKnown` as of `as_of`, keep it `Active` as of `as_of`.
+    restore_future_superseded_claims(valid_as_of.is_some(), claims, &by_loc, &mut base_status);
+
     // Second pass: active supersession edges mark targets as Superseded, while tracking anomalies.
     let mut effective_status = base_status.clone();
     let mut supersedes_pairs: FxHashSet<(usize, usize)> = fx_hash_set();
@@ -672,26 +676,7 @@ pub fn audit_contradictions(
             .then_with(|| a.conflict_id.cmp(&b.conflict_id))
     });
 
-    let mut summary = TemporalSummary {
-        total_claims: claims.len(),
-        active: 0,
-        expired: 0,
-        not_yet_valid: 0,
-        not_yet_known: 0,
-        superseded: 0,
-        unknown_window: 0,
-        as_of: valid_as_of.map(str::to_owned),
-    };
-    for st in &effective_status {
-        match st {
-            TemporalStatus::Active => summary.active += 1,
-            TemporalStatus::Expired => summary.expired += 1,
-            TemporalStatus::NotYetValid => summary.not_yet_valid += 1,
-            TemporalStatus::NotYetKnown => summary.not_yet_known += 1,
-            TemporalStatus::Superseded => summary.superseded += 1,
-            TemporalStatus::UnknownWindow => summary.unknown_window += 1,
-        }
-    }
+    let summary = build_temporal_summary(&effective_status, valid_as_of);
 
     let total_conflicts = conflicts.len();
     conflicts.truncate(limit.clamp(1, 200));
@@ -701,6 +686,33 @@ pub fn audit_contradictions(
         total_conflicts,
         conflicts,
     }
+}
+
+fn build_temporal_summary(
+    effective_status: &[TemporalStatus],
+    valid_as_of: Option<&str>,
+) -> TemporalSummary {
+    let mut summary = TemporalSummary {
+        total_claims: effective_status.len(),
+        active: 0,
+        expired: 0,
+        not_yet_valid: 0,
+        not_yet_known: 0,
+        superseded: 0,
+        unknown_window: 0,
+        as_of: valid_as_of.map(str::to_owned),
+    };
+    for st in effective_status {
+        match st {
+            TemporalStatus::Active => summary.active += 1,
+            TemporalStatus::Expired => summary.expired += 1,
+            TemporalStatus::NotYetValid => summary.not_yet_valid += 1,
+            TemporalStatus::NotYetKnown => summary.not_yet_known += 1,
+            TemporalStatus::Superseded => summary.superseded += 1,
+            TemporalStatus::UnknownWindow => summary.unknown_window += 1,
+        }
+    }
+    summary
 }
 
 /// Canonical provenance origin key for a claim pole (`AE14` ten-copy deduplication).
@@ -713,6 +725,47 @@ pub fn canonical_pole_origin(pole: &ContradictionPole) -> String {
         }
     }
     format!("content_sha256:{}", pole.sha256.trim().to_ascii_lowercase())
+}
+
+fn restore_future_superseded_claims(
+    has_as_of: bool,
+    claims: &[ClaimRecord],
+    by_loc: &BTreeMap<&Locator, usize>,
+    base_status: &mut [TemporalStatus],
+) {
+    if !has_as_of {
+        return;
+    }
+    let (has_future, has_known) = collect_superseder_presence(claims, by_loc, base_status);
+    for (idx, status) in base_status.iter_mut().enumerate() {
+        let only_future = has_future[idx] && !has_known[idx];
+        if *status == TemporalStatus::Superseded && only_future {
+            *status = TemporalStatus::Active;
+        }
+    }
+}
+
+fn collect_superseder_presence(
+    claims: &[ClaimRecord],
+    by_loc: &BTreeMap<&Locator, usize>,
+    base_status: &[TemporalStatus],
+) -> (Vec<bool>, Vec<bool>) {
+    let mut has_future = vec![false; claims.len()];
+    let mut has_known = vec![false; claims.len()];
+    let resolved_edges = claims.iter().enumerate().flat_map(|(src_idx, c)| {
+        let src_status = base_status[src_idx];
+        c.supersedes
+            .iter()
+            .filter_map(move |t| by_loc.get(t).map(|&dst| (src_status, dst)))
+    });
+    for (src_status, dst_idx) in resolved_edges {
+        match src_status {
+            TemporalStatus::NotYetKnown => has_future[dst_idx] = true,
+            TemporalStatus::Active | TemporalStatus::Superseded => has_known[dst_idx] = true,
+            _ => {}
+        }
+    }
+    (has_future, has_known)
 }
 
 fn summarize_pole_origins(poles: &[ContradictionPole]) -> (usize, BTreeMap<String, usize>) {
@@ -1078,5 +1131,63 @@ mod tests {
             "NotYetKnown claim must not trigger cycles or overwrite NotYetKnown status: {:?}",
             as_of_early.conflicts
         );
+    }
+
+    #[test]
+    fn w48a_restore_future_superseded_distinguishes_future_not_yet_valid_and_known_active() {
+        let mk = |path: &str, status: &str, obs: &str, vf: Option<&str>, sup: Vec<Locator>| {
+            ClaimRecord {
+                locator: loc(path),
+                sha256: path.to_owned(),
+                kind: Some("decision".into()),
+                status: Some(status.into()),
+                claim_key: Some("auth-mode".into()),
+                polarity: Polarity::Positive,
+                modality: Modality::Fact,
+                valid_from: vf.map(str::to_owned),
+                valid_to: None,
+                observed_at: Some(obs.into()),
+                origin: None,
+                supersedes: sup,
+                conflicts_with: vec![],
+                ambiguous_references: vec![],
+                summary: None,
+            }
+        };
+        let old = mk("decisions/v1.md", "superseded", "2026-01-10", None, vec![]);
+        let future_sup = mk(
+            "decisions/v2.md",
+            "accepted",
+            "2026-06-15",
+            None,
+            vec![loc("decisions/v1.md")],
+        );
+        let not_yet_valid_sup = mk(
+            "decisions/v2-scheduled.md",
+            "accepted",
+            "2026-02-01",
+            Some("2026-05-01"),
+            vec![loc("decisions/v1.md")],
+        );
+        // Future + NotYetValid superseders must NOT block restoration of v1 as of 2026-03-01.
+        let r_restored = audit_contradictions(
+            &[old.clone(), future_sup.clone(), not_yet_valid_sup],
+            Some("2026-03-01"),
+            25,
+        );
+        assert_eq!(r_restored.temporal_summary.active, 1);
+        assert_eq!(r_restored.temporal_summary.superseded, 0);
+
+        // Once a known active superseder exists as of 2026-03-01, v1 stays Superseded.
+        let known_active = mk(
+            "decisions/v1b.md",
+            "accepted",
+            "2026-02-15",
+            Some("2026-02-15"),
+            vec![loc("decisions/v1.md")],
+        );
+        let r_sup = audit_contradictions(&[old, future_sup, known_active], Some("2026-03-01"), 25);
+        assert_eq!(r_sup.temporal_summary.active, 1);
+        assert_eq!(r_sup.temporal_summary.superseded, 1);
     }
 }

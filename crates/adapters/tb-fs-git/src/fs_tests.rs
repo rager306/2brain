@@ -1055,8 +1055,14 @@ fn commit_ingest_batch_handles_1200_notes_with_o1_fds_and_nul_pathspecs_and_roll
     fs::write(&outside_file, "outside").unwrap();
     let tampered = root.join("dir-00/tampered-link.md");
     std::os::unix::fs::symlink(&outside_file, &tampered).unwrap();
-    let rb_err = rollback_applied_batch(
+    let root_fd = rustix::fs::open(
         root,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .unwrap();
+    let rb_err = rollback_applied_batch(
+        std::os::fd::AsFd::as_fd(&root_fd),
         vec![("dir-00/tampered-link.md".to_owned(), None)],
         StoreError::Io("simulated git failure".to_owned()),
     );
@@ -2222,5 +2228,160 @@ fn w40_b1_b2_b3_historical_member_confinement_worktree_dir_and_no_lazy_fetch() {
     assert_eq!(
         objs_before, objs_after,
         "B3: read_exact_at_git_ref must never write new objects to .git/objects"
+    );
+}
+
+#[test]
+fn w48a_memory_root_roundtrip_cas_git_at_commit_cochange_and_incremental() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join(".2brain/memory/type")).unwrap();
+    fs::create_dir_all(root.join(".2brain/memory/facts")).unwrap();
+    fs::write(
+        root.join(".2brain/repo.yaml"),
+        "type: 2brain.repo\nname: svc\nmemory_root: \".2brain/memory\"\ncode_root: \".\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join(".2brain/memory/type/fact.type.yaml"),
+        "fields:\n  description: String\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join(".2brain/memory/facts/a.md"),
+        "---\ntype: fact\nfamily: auth\ndescription: Auth flow v1\ncode_refs:\n  - path: src/auth.rs\n---\n# Auth v1\nSee [[facts/b]]\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join(".2brain/memory/facts/b.md"),
+        "---\ntype: fact\ndescription: Session helper\n---\n# Session\nBack to [[facts/a]]\n",
+    )
+    .unwrap();
+    // Outside `memory_root`: must NEVER be indexed as a vault note.
+    fs::write(root.join("README.md"), "# Code Repo README\n").unwrap();
+
+    let run_git = |args: &[&str]| -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+    run_git(&["add", "-A"]);
+    run_git(&["commit", "-q", "-m", "v1"]);
+    let rev1 = run_git(&["rev-parse", "HEAD"]);
+
+    let (store, snap1) = load_snapshot(root).expect("load memory_root snapshot");
+    assert_eq!(snap1.files.len(), 2, "README.md must be excluded");
+    let loc_a = Locator::new("svc", "facts/a.md").unwrap();
+    assert!(snap1.files.contains_key(&loc_a));
+    assert_eq!(
+        snap1.recall_meta_for(&loc_a).family.as_deref(),
+        Some("auth")
+    );
+    assert_eq!(
+        snap1.recall_meta_for(&loc_a).code_ref_paths,
+        vec!["src/auth.rs".to_owned()]
+    );
+
+    // CAS edit commits `.2brain/memory/facts/a.md` cleanly and preserves `at_commit` v1.
+    let hash_a = snap1.files[&loc_a].short_hash.clone();
+    store
+        .edit_file_cas(&loc_a, &hash_a, "Auth v1", "Auth v2", "update a")
+        .expect("edit under memory_root");
+    let (v1_bytes, _, _) = store
+        .read_exact_at_git_ref(&loc_a, &rev1)
+        .expect("at_commit v1 under memory_root");
+    assert!(std::str::from_utf8(&v1_bytes).unwrap().contains("Auth v1"));
+
+    let hist_snap = load_snapshot_at_git_ref(root, &rev1).expect("hist snap");
+    assert_eq!(hist_snap.files.len(), 2);
+    assert!(hist_snap.files[&loc_a].raw_text.contains("Auth v1"));
+
+    // Incremental refresh ignores README.md outside `memory_root`, refreshes edited note inside it.
+    fs::write(root.join("README.md"), "# Code Repo README v2\n").unwrap();
+    let inc_ignored =
+        refresh_snapshot_incremental(root, &snap1, &[root.join("README.md")], Generation(2))
+            .expect("incremental ignore outside memory_root");
+    assert!(Arc::ptr_eq(
+        &snap1.files[&loc_a],
+        &inc_ignored.files[&loc_a]
+    ));
+
+    let inc_updated = refresh_snapshot_incremental(
+        root,
+        &snap1,
+        &[root.join(".2brain/memory/facts/a.md")],
+        Generation(3),
+    )
+    .expect("incremental update inside memory_root");
+    assert!(inc_updated.files[&loc_a].raw_text.contains("Auth v2"));
+
+    // Co-change & rename history strip `.2brain/memory/` back to canonical Locator paths.
+    let cochange = store.load_cochange_commits(Some("svc"), 10).unwrap();
+    assert!(cochange.iter().flatten().any(|l| l == &loc_a));
+
+    let loc_b = Locator::new("svc", "facts/b.md").unwrap();
+    let loc_c = Locator::new("svc", "facts/c.md").unwrap();
+    let hash_b = snap1.files[&loc_b].short_hash.clone();
+    store
+        .rename_file_cas(&loc_b, &loc_c, &hash_b, "rename b to c")
+        .expect("rename under memory_root");
+    let renames = store.load_git_renames(Some("svc"), 10).unwrap();
+    assert!(
+        renames
+            .iter()
+            .flatten()
+            .any(|(old_l, new_l)| old_l == &loc_b && new_l == &loc_c),
+        "expected rename {loc_b:?} -> {loc_c:?}, got {renames:?}"
+    );
+
+    // Single-pass `check_workspace_with_descriptions` also scopes to `memory_root`.
+    let (check, _) = check_workspace_with_descriptions(root, 10).expect("check under memory_root");
+    assert_eq!(check.markdown_files, 2);
+
+    // Invalid escaping `memory_root` fails closed (zero files indexed across load, check, and doctor).
+    let bad_dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(bad_dir.path().join(".2brain")).unwrap();
+    fs::write(bad_dir.path().join("README.md"), "# Must not be indexed\n").unwrap();
+    fs::write(
+        bad_dir.path().join(".2brain/repo.yaml"),
+        "name: bad\nmemory_root: \"../escape\"\n",
+    )
+    .unwrap();
+    let (bad_store, bad_snap) = load_snapshot(bad_dir.path()).expect("load bad manifest");
+    assert!(
+        bad_snap.files.is_empty(),
+        "invalid memory_root must fail closed"
+    );
+    assert!(
+        bad_snap
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "invalid-repo-manifest")
+    );
+    let (bad_check, _) = check_workspace_with_descriptions(bad_dir.path(), 10).unwrap();
+    assert_eq!(bad_check.markdown_files, 0);
+    let doc = tb_app::run_workspace_doctor(
+        &bad_store,
+        &bad_snap,
+        &tb_app::DoctorOptions::default(),
+        Vec::new(),
+    )
+    .unwrap();
+    assert!(
+        doc.report.summary.errored > 0,
+        "doctor must surface invalid-repo-manifest"
     );
 }

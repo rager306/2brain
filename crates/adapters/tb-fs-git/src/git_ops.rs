@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -23,8 +23,8 @@ use tb_schema::{Diagnostic, SchemaRegistry, Severity, parse_type_def};
 use tb_syntax::{EdgeKind, FrontmatterValue, parse_document};
 
 use crate::confinement::{
-    acquire_workspace_write_lock, atomic_write_in_dirfd, open_confined_parent_dir,
-    reject_symlink_leaf, verify_live_cas,
+    acquire_workspace_write_lock, atomic_write_in_dirfd, open_confined_parent_dir_from_dirfd,
+    reject_symlink_leaf, verify_live_cas_from_dirfd,
 };
 use crate::scanner::{
     build_rich_search_index, collect_note_edges, current_utc_epoch_days,
@@ -52,57 +52,23 @@ impl FsWorkspaceStore {
                 )));
             }
         }
-        let (canonical_root, note_root, mp) = self.note_root_for(repo)?;
-        let _lock = acquire_workspace_write_lock(&self.write_lock, &canonical_root)?;
+        let member_root = self.root_for(repo)?;
+        let _lock = acquire_workspace_write_lock(&self.write_lock, &member_root)?;
+        let (canonical_root, note_root, note_root_fd, mp) = self.note_root_for(repo)?;
 
-        // Phase 1: Full pre-flight verification under write.lock (zero disk writes yet).
-        // Captures prior bytes for refresh targets so any failure can roll back cleanly.
-        let mut preflight: Vec<Option<Vec<u8>>> = Vec::with_capacity(items.len());
-        for item in items {
-            let target = note_root.join(&item.locator.path);
-            if let Some(ref expected) = item.expected_hash {
-                let prior = verify_live_cas(&note_root, &target, &item.locator, expected)?;
-                preflight.push(Some(prior));
-            } else {
-                if let Ok((parent_fd, file_name)) =
-                    open_confined_parent_dir(&note_root, &item.locator.path, false)
-                    && statat(&parent_fd, &file_name, AtFlags::SYMLINK_NOFOLLOW).is_ok()
-                {
-                    return Err(StoreError::AlreadyExists(format!(
-                        "{}/{}",
-                        item.locator.repo, item.locator.path
-                    )));
-                }
-                preflight.push(None);
-            }
-        }
+        let preflight = preflight_ingest_batch(note_root_fd.as_fd(), &note_root, items)?;
 
         // Phase 2: Write all files via confined dirfd + O_NOFOLLOW; rollback on first error.
-        // Drop each parent dirfd immediately after writing so large batches (>1,024 notes) keep
-        // strictly O(1) open file descriptors (preventing EMFILE / os error 24).
         let mut applied: Vec<(String, Option<Vec<u8>>)> = Vec::with_capacity(items.len());
         for (item, prior) in items.iter().zip(preflight) {
-            let write_res: Result<(), StoreError> = (|| {
-                let create_parents = item.expected_hash.is_none();
-                let (parent_fd, file_name) =
-                    open_confined_parent_dir(&note_root, &item.locator.path, create_parents)?;
-                if item.expected_hash.is_none() {
-                    if statat(&parent_fd, &file_name, AtFlags::SYMLINK_NOFOLLOW).is_ok() {
-                        return Err(StoreError::AlreadyExists(format!(
-                            "{}/{}",
-                            item.locator.repo, item.locator.path
-                        )));
-                    }
-                } else {
-                    reject_symlink_leaf(&parent_fd, &file_name)?;
-                }
-                atomic_write_in_dirfd(&parent_fd, &file_name, item.content.as_bytes())?;
-                Ok(())
-            })();
-            match write_res {
+            match write_ingest_item(note_root_fd.as_fd(), item) {
                 Ok(()) => applied.push((item.locator.path.clone(), prior)),
                 Err(write_err) => {
-                    return Err(rollback_applied_batch(&note_root, applied, write_err));
+                    return Err(rollback_applied_batch(
+                        note_root_fd.as_fd(),
+                        applied,
+                        write_err,
+                    ));
                 }
             }
         }
@@ -116,7 +82,11 @@ impl FsWorkspaceStore {
         let commit = match git_commit_paths(&canonical_root, &rel_paths, commit_message) {
             Ok(c) => c,
             Err(git_err) => {
-                return Err(rollback_applied_batch(&note_root, applied, git_err));
+                return Err(rollback_applied_batch(
+                    note_root_fd.as_fd(),
+                    applied,
+                    git_err,
+                ));
             }
         };
 
@@ -136,8 +106,52 @@ impl FsWorkspaceStore {
     }
 }
 
+fn preflight_ingest_batch(
+    note_root_fd: BorrowedFd<'_>,
+    note_root: &Path,
+    items: &[IngestWriteOp],
+) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+    let mut preflight = Vec::with_capacity(items.len());
+    for item in items {
+        if let Some(ref expected) = item.expected_hash {
+            let prior =
+                verify_live_cas_from_dirfd(note_root_fd, note_root, &item.locator, expected)?;
+            preflight.push(Some(prior));
+        } else {
+            if let Ok((parent_fd, file_name)) =
+                open_confined_parent_dir_from_dirfd(note_root_fd, &item.locator.path, false)
+                && statat(&parent_fd, &file_name, AtFlags::SYMLINK_NOFOLLOW).is_ok()
+            {
+                return Err(StoreError::AlreadyExists(format!(
+                    "{}/{}",
+                    item.locator.repo, item.locator.path
+                )));
+            }
+            preflight.push(None);
+        }
+    }
+    Ok(preflight)
+}
+
+fn write_ingest_item(note_root_fd: BorrowedFd<'_>, item: &IngestWriteOp) -> Result<(), StoreError> {
+    let create_parents = item.expected_hash.is_none();
+    let (parent_fd, file_name) =
+        open_confined_parent_dir_from_dirfd(note_root_fd, &item.locator.path, create_parents)?;
+    if item.expected_hash.is_none() {
+        if statat(&parent_fd, &file_name, AtFlags::SYMLINK_NOFOLLOW).is_ok() {
+            return Err(StoreError::AlreadyExists(format!(
+                "{}/{}",
+                item.locator.repo, item.locator.path
+            )));
+        }
+    } else {
+        reject_symlink_leaf(&parent_fd, &file_name)?;
+    }
+    atomic_write_in_dirfd(&parent_fd, &file_name, item.content.as_bytes())
+}
+
 pub(crate) fn rollback_applied_batch(
-    canonical_root: &Path,
+    root_fd: BorrowedFd<'_>,
     applied: Vec<(String, Option<Vec<u8>>)>,
     cause: StoreError,
 ) -> StoreError {
@@ -145,7 +159,7 @@ pub(crate) fn rollback_applied_batch(
     for (rel_path, prior) in applied.into_iter().rev() {
         let res = (|| -> Result<(), StoreError> {
             let (parent_fd, file_name) =
-                open_confined_parent_dir(canonical_root, &rel_path, false)?;
+                open_confined_parent_dir_from_dirfd(root_fd, &rel_path, false)?;
             // NB1 (Rule #6/#7): reject leaf symlink tampering before BOTH restore and unlink.
             reject_symlink_leaf(&parent_fd, &file_name)?;
             match prior {
@@ -525,6 +539,7 @@ pub(crate) fn load_cochange_commits_impl(
             .arg("-C")
             .arg(&canonical_root)
             .args([
+                "--literal-pathspecs",
                 "-c",
                 "core.quotepath=false",
                 "log",
@@ -602,6 +617,7 @@ pub(crate) fn load_git_renames_impl(
             .arg("-C")
             .arg(&canonical_root)
             .args([
+                "--literal-pathspecs",
                 "-c",
                 "core.quotepath=false",
                 "log",
@@ -740,70 +756,14 @@ pub(crate) fn git_commit_paths(
         return Ok(None);
     }
     let use_pathspec_stdin = rel_paths.len() > 256;
-    let add_out = if use_pathspec_stdin {
-        run_git_with_nul_pathspecs(
-            canonical_root,
-            &["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"],
-            rel_paths,
-            "add",
-        )?
-    } else {
-        let mut add = Command::new("git");
-        add.arg("-C")
-            .arg(canonical_root)
-            .arg("add")
-            .arg("-A")
-            .arg("--");
-        for p in rel_paths {
-            add.arg(p);
-        }
-        add.output()
-            .map_err(|e| StoreError::Io(format!("git add failed to spawn: {e}")))?
-    };
+    let add_out = run_git_add_paths(canonical_root, rel_paths, use_pathspec_stdin)?;
     if !add_out.status.success() {
         return Err(StoreError::Io(format!(
             "git add failed: {}",
             String::from_utf8_lossy(&add_out.stderr)
         )));
     }
-    let commit_out = if use_pathspec_stdin {
-        run_git_with_nul_pathspecs(
-            canonical_root,
-            &[
-                "-c",
-                "user.name=2brain",
-                "-c",
-                "user.email=2brain@local",
-                "commit",
-                "-q",
-                "-m",
-                message,
-                "--pathspec-from-file=-",
-                "--pathspec-file-nul",
-            ],
-            rel_paths,
-            "commit",
-        )?
-    } else {
-        let mut commit = Command::new("git");
-        commit.arg("-C").arg(canonical_root).args([
-            "-c",
-            "user.name=2brain",
-            "-c",
-            "user.email=2brain@local",
-            "commit",
-            "-q",
-            "-m",
-            message,
-            "--",
-        ]);
-        for p in rel_paths {
-            commit.arg(p);
-        }
-        commit
-            .output()
-            .map_err(|e| StoreError::Io(format!("git commit failed to spawn: {e}")))?
-    };
+    let commit_out = run_git_commit_staged(canonical_root, rel_paths, message, use_pathspec_stdin)?;
     if !commit_out.status.success() {
         let stderr = String::from_utf8_lossy(&commit_out.stderr);
         let stdout = String::from_utf8_lossy(&commit_out.stdout);
@@ -822,6 +782,83 @@ pub(crate) fn git_commit_paths(
     } else {
         Ok(None)
     }
+}
+
+fn run_git_add_paths(
+    canonical_root: &Path,
+    rel_paths: &[&str],
+    use_pathspec_stdin: bool,
+) -> Result<std::process::Output, StoreError> {
+    if use_pathspec_stdin {
+        return run_git_with_nul_pathspecs(
+            canonical_root,
+            &[
+                "--literal-pathspecs",
+                "add",
+                "-A",
+                "--pathspec-from-file=-",
+                "--pathspec-file-nul",
+            ],
+            rel_paths,
+            "add",
+        );
+    }
+    let mut add = Command::new("git");
+    add.arg("-C")
+        .arg(canonical_root)
+        .args(["--literal-pathspecs", "add", "-A", "--"]);
+    for p in rel_paths {
+        add.arg(p);
+    }
+    add.output()
+        .map_err(|e| StoreError::Io(format!("git add failed to spawn: {e}")))
+}
+
+fn run_git_commit_staged(
+    canonical_root: &Path,
+    rel_paths: &[&str],
+    message: &str,
+    use_pathspec_stdin: bool,
+) -> Result<std::process::Output, StoreError> {
+    if use_pathspec_stdin {
+        return run_git_with_nul_pathspecs(
+            canonical_root,
+            &[
+                "--literal-pathspecs",
+                "-c",
+                "user.name=2brain",
+                "-c",
+                "user.email=2brain@local",
+                "commit",
+                "-q",
+                "-m",
+                message,
+                "--pathspec-from-file=-",
+                "--pathspec-file-nul",
+            ],
+            rel_paths,
+            "commit",
+        );
+    }
+    let mut commit = Command::new("git");
+    commit.arg("-C").arg(canonical_root).args([
+        "--literal-pathspecs",
+        "-c",
+        "user.name=2brain",
+        "-c",
+        "user.email=2brain@local",
+        "commit",
+        "-q",
+        "-m",
+        message,
+        "--",
+    ]);
+    for p in rel_paths {
+        commit.arg(p);
+    }
+    commit
+        .output()
+        .map_err(|e| StoreError::Io(format!("git commit failed to spawn: {e}")))
 }
 
 pub(crate) fn validate_git_ref(git_ref: &str) -> Result<(), FsError> {
@@ -1000,13 +1037,19 @@ pub fn load_snapshot_at_git_ref(root: &Path, git_ref: &str) -> Result<VaultSnaps
 
     // Apply `.2brain/ignore` from the selected commit with identical path+parent rules to live scans.
     let mut all_diags: Vec<Diagnostic> = Vec::new();
-    let mp = blobs
+    let parsed_paths = blobs
         .get(".2brain/repo.yaml")
         .and_then(|b| std::str::from_utf8(b).ok())
         .map(|raw| {
             crate::scanner::parse_repo_manifest_paths_from_str(&repo_name, raw, &mut all_diags)
         })
         .unwrap_or_default();
+    let mp = parsed_paths.paths;
+    let blobs = if parsed_paths.memory_root_valid {
+        blobs
+    } else {
+        BTreeMap::new()
+    };
     let mut ignore_builder = GitignoreBuilder::new(&canonical_root);
     if let Some(ignore_bytes) = blobs.get(".2brain/ignore") {
         match std::str::from_utf8(ignore_bytes) {

@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
@@ -60,13 +60,19 @@ pub(crate) fn acquire_workspace_write_lock<'a>(
     })
 }
 
-pub(crate) fn verify_live_cas(
+pub(crate) fn verify_live_cas_from_dirfd(
+    root_fd: BorrowedFd<'_>,
     canonical_root: &Path,
-    target: &Path,
     locator: &Locator,
     expected_hash: &str,
 ) -> Result<Vec<u8>, StoreError> {
-    let bytes = match confined_read_bytes(canonical_root, target) {
+    let target = canonical_root.join(&locator.path);
+    let bytes = match confined_read_bytes_from_dirfd(
+        root_fd,
+        canonical_root,
+        Path::new(&locator.path),
+        &target,
+    ) {
         Ok(Some(b)) => b,
         Ok(None) => {
             return Err(StoreError::NotFound(format!(
@@ -97,10 +103,57 @@ pub(crate) fn verify_live_cas(
     Ok(bytes)
 }
 
+/// Walk `rel` component-by-component from `root_fd` with strict `O_DIRECTORY | O_NOFOLLOW`.
+/// Returns `Ok(None)` when a component does not exist (`ENOENT`), or `Err(SymlinkEscape)`
+/// on symlink/non-directory/parent-traversal components.
+pub(crate) fn open_confined_subdir_nofollow(
+    root_fd: BorrowedFd<'_>,
+    rel: &str,
+    display_root: &Path,
+) -> Result<Option<OwnedFd>, FsError> {
+    let mut cur_fd = openat(
+        root_fd,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|errno| FsError::Io {
+        path: display_root.to_path_buf(),
+        source: std::io::Error::from_raw_os_error(errno.raw_os_error()),
+    })?;
+    for comp in Path::new(rel).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                match openat(
+                    &cur_fd,
+                    seg,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                ) {
+                    Ok(next) => cur_fd = next,
+                    Err(Errno::NOENT) => return Ok(None),
+                    Err(Errno::LOOP | Errno::NOTDIR) => {
+                        return Err(FsError::SymlinkEscape(display_root.join(rel)));
+                    }
+                    Err(errno) => {
+                        return Err(FsError::Io {
+                            path: display_root.join(rel),
+                            source: std::io::Error::from_raw_os_error(errno.raw_os_error()),
+                        });
+                    }
+                }
+            }
+            _ => return Err(FsError::SymlinkEscape(display_root.join(rel))),
+        }
+    }
+    Ok(Some(cur_fd))
+}
+
 /// Open the parent directory of `rel_path` strictly via `openat(..., O_NOFOLLOW | O_DIRECTORY)`
-/// starting from `canonical_root`, optionally creating missing subdirectories via `mkdirat`.
-pub(crate) fn open_confined_parent_dir(
-    canonical_root: &Path,
+/// starting from an already-validated `root_fd` (zero pathname re-resolution TOCTOU).
+pub(crate) fn open_confined_parent_dir_from_dirfd(
+    root_fd: BorrowedFd<'_>,
     rel_path: &str,
     create_parents: bool,
 ) -> Result<(OwnedFd, OsString), StoreError> {
@@ -117,65 +170,83 @@ pub(crate) fn open_confined_parent_dir(
     let Some(file_name) = comps.pop() else {
         return Err(StoreError::InvalidEdit("empty target path".to_owned()));
     };
-    let mut cur_fd: OwnedFd = open(
+    let mut cur_fd: OwnedFd = openat(
+        root_fd,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| StoreError::Io(format!("dup root dirfd: {e}")))?;
+
+    for dir_seg in comps {
+        cur_fd = step_confined_dir(&cur_fd, dir_seg.as_os_str(), rel_path, create_parents)?;
+    }
+    Ok((cur_fd, file_name))
+}
+
+fn step_confined_dir(
+    cur_fd: &OwnedFd,
+    dir_seg: &std::ffi::OsStr,
+    rel_path: &str,
+    create_parents: bool,
+) -> Result<OwnedFd, StoreError> {
+    match openat(
+        cur_fd,
+        dir_seg,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(next_fd) => Ok(next_fd),
+        Err(Errno::NOENT) if create_parents => {
+            match mkdirat(cur_fd, dir_seg, Mode::from_bits_truncate(0o755)) {
+                Ok(()) | Err(Errno::EXIST) => {}
+                Err(e) => {
+                    return Err(StoreError::Io(format!(
+                        "mkdirat {}: {e}",
+                        dir_seg.to_string_lossy()
+                    )));
+                }
+            }
+            openat(
+                cur_fd,
+                dir_seg,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|errno| {
+                if matches!(errno, Errno::LOOP | Errno::NOTDIR) {
+                    StoreError::SymlinkEscape(rel_path.to_owned())
+                } else {
+                    StoreError::Io(format!(
+                        "openat created dir {}: {errno}",
+                        dir_seg.to_string_lossy()
+                    ))
+                }
+            })
+        }
+        Err(Errno::LOOP | Errno::NOTDIR) => Err(StoreError::SymlinkEscape(rel_path.to_owned())),
+        Err(Errno::NOENT) => Err(StoreError::NotFound(rel_path.to_owned())),
+        Err(errno) => Err(StoreError::Io(format!(
+            "openat dir {}: {errno}",
+            dir_seg.to_string_lossy()
+        ))),
+    }
+}
+
+/// Open the parent directory of `rel_path` strictly via `openat(..., O_NOFOLLOW | O_DIRECTORY)`
+/// starting from `canonical_root`, optionally creating missing subdirectories via `mkdirat`.
+pub(crate) fn open_confined_parent_dir(
+    canonical_root: &Path,
+    rel_path: &str,
+    create_parents: bool,
+) -> Result<(OwnedFd, OsString), StoreError> {
+    let root_fd: OwnedFd = open(
         canonical_root,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )
     .map_err(|e| StoreError::Io(format!("open root {}: {e}", canonical_root.display())))?;
-
-    for dir_seg in comps {
-        match openat(
-            &cur_fd,
-            dir_seg.as_os_str(),
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
-            Ok(next_fd) => cur_fd = next_fd,
-            Err(Errno::NOENT) if create_parents => {
-                match mkdirat(
-                    &cur_fd,
-                    dir_seg.as_os_str(),
-                    Mode::from_bits_truncate(0o755),
-                ) {
-                    Ok(()) | Err(Errno::EXIST) => {}
-                    Err(e) => {
-                        return Err(StoreError::Io(format!(
-                            "mkdirat {}: {e}",
-                            dir_seg.to_string_lossy()
-                        )));
-                    }
-                }
-                cur_fd = openat(
-                    &cur_fd,
-                    dir_seg.as_os_str(),
-                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                    Mode::empty(),
-                )
-                .map_err(|errno| {
-                    if matches!(errno, Errno::LOOP | Errno::NOTDIR) {
-                        StoreError::SymlinkEscape(rel_path.to_owned())
-                    } else {
-                        StoreError::Io(format!(
-                            "openat created dir {}: {errno}",
-                            dir_seg.to_string_lossy()
-                        ))
-                    }
-                })?;
-            }
-            Err(Errno::LOOP | Errno::NOTDIR) => {
-                return Err(StoreError::SymlinkEscape(rel_path.to_owned()));
-            }
-            Err(Errno::NOENT) => return Err(StoreError::NotFound(rel_path.to_owned())),
-            Err(errno) => {
-                return Err(StoreError::Io(format!(
-                    "openat dir {}: {errno}",
-                    dir_seg.to_string_lossy()
-                )));
-            }
-        }
-    }
-    Ok((cur_fd, file_name))
+    open_confined_parent_dir_from_dirfd(root_fd.as_fd(), rel_path, create_parents)
 }
 
 pub(crate) fn reject_symlink_leaf(
@@ -275,14 +346,26 @@ pub(crate) fn confined_read_bytes(
     Ok(confined_read_bytes_with_symlink(canonical_root, path)?.map(|(bytes, _)| bytes))
 }
 
+/// Read a file via dirfd-relative `openat(..., O_NOFOLLOW)` starting from an already-validated
+/// `root_fd` (zero pathname re-resolution TOCTOU).
+pub(crate) fn confined_read_bytes_from_dirfd(
+    root_fd: BorrowedFd<'_>,
+    canonical_root: &Path,
+    rel_path: &Path,
+    orig_path: &Path,
+) -> Result<Option<Vec<u8>>, FsError> {
+    Ok(
+        confined_read_bytes_from_dirfd_with_symlink(root_fd, canonical_root, rel_path, orig_path)?
+            .map(|(bytes, _)| bytes),
+    )
+}
+
 /// Same as [`confined_read_bytes`], also returning `true` iff any symlink hop was traversed during
 /// the confined dirfd walk (zero extra pathname `lstat` syscall or TOCTOU window, Rule #1).
 pub(crate) fn confined_read_bytes_with_symlink(
     canonical_root: &Path,
     path: &Path,
 ) -> Result<Option<(Vec<u8>, bool)>, FsError> {
-    const MAX_SYMLINK_HOPS: usize = 16;
-
     let Ok(rel) = path.strip_prefix(canonical_root) else {
         return Err(FsError::SymlinkEscape(path.to_path_buf()));
     };
@@ -295,6 +378,18 @@ pub(crate) fn confined_read_bytes_with_symlink(
         path: canonical_root.to_path_buf(),
         source: std::io::Error::from_raw_os_error(errno.raw_os_error()),
     })?;
+    confined_read_bytes_from_dirfd_with_symlink(root_fd.as_fd(), canonical_root, rel, path)
+}
+
+/// Read a file starting strictly from an already-opened `root_fd` (`O_DIRECTORY | O_NOFOLLOW`),
+/// returning `(bytes, traversed_symlink)` without re-opening `canonical_root` by pathname.
+pub(crate) fn confined_read_bytes_from_dirfd_with_symlink(
+    root_fd: BorrowedFd<'_>,
+    canonical_root: &Path,
+    rel: &Path,
+    path: &Path,
+) -> Result<Option<(Vec<u8>, bool)>, FsError> {
+    const MAX_SYMLINK_HOPS: usize = 16;
 
     let mut queue: VecDeque<OsString> = VecDeque::new();
     for comp in rel.components() {
@@ -323,7 +418,7 @@ pub(crate) fn confined_read_bytes_with_symlink(
             }
             continue;
         }
-        let cur_fd = dir_stack.last().map_or(root_fd.as_fd(), OwnedFd::as_fd);
+        let cur_fd = dir_stack.last().map_or(root_fd, OwnedFd::as_fd);
         let is_last = queue.is_empty();
 
         if !is_last {

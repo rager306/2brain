@@ -71,7 +71,14 @@ impl<W: WorkspaceStore> App<W> {
                 let prefix = format!("{}/", m.root.trim_end_matches('/'));
                 let member_rel = path.strip_prefix(&prefix).unwrap_or("");
                 let mp = snap.member_paths_for(&m.repo);
-                let relative = mp.member_rel_to_note_rel(member_rel).unwrap_or(member_rel);
+                let relative = if mp.note_root_prefix().is_some() && !member_rel.is_empty() {
+                    let Some(note_rel) = mp.member_rel_to_note_rel(member_rel) else {
+                        return json!({ "resolve_member": { "found": false } });
+                    };
+                    note_rel
+                } else {
+                    member_rel
+                };
                 json!({
                     "resolve_member": {
                         "repo": m.repo,
@@ -890,6 +897,37 @@ impl<W: WorkspaceStore> App<W> {
         limit: usize,
         offset: usize,
     ) -> Result<Value, AppError> {
+        self.search_with_fpa_options(
+            query,
+            repo,
+            exact,
+            min_should_match,
+            as_of,
+            ignore_freshness,
+            crate::FpaOptions::default(),
+            limit,
+            offset,
+        )
+    }
+
+    /// `tb_search` with explicit `as_of`, `ignore_freshness`, and FPA serving admission controls
+    /// (`ADR-0015` / `spec/04` C1-FPA).
+    ///
+    /// `exact: true` (`SEM-09`) and `fpa.include_historical == true` bypass FPA exclusion and
+    /// `family:` deduplication so literal audits and historical queries remain exact.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_with_fpa_options(
+        &self,
+        query: &str,
+        repo: Option<&str>,
+        exact: bool,
+        min_should_match: Option<usize>,
+        as_of: Option<&str>,
+        ignore_freshness: bool,
+        fpa: crate::FpaOptions,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Value, AppError> {
         let ref_days = match as_of {
             Some(raw) => Some(parse_iso_date_exact(raw).ok_or_else(|| {
                 AppError::InvalidArguments(format!(
@@ -903,6 +941,12 @@ impl<W: WorkspaceStore> App<W> {
         };
         let snap = self.snapshot();
         let profile = query_channel_profile(query, true);
+        let (not_yet_known_locs, active_as_of_locs) = if !exact && as_of.is_some() {
+            let scoped_claims = crate::extract_claims_scoped(&snap, repo);
+            crate::fpa::compute_as_of_sets(&scoped_claims, as_of)
+        } else {
+            (BTreeSet::new(), BTreeSet::new())
+        };
         let all_hits = snap.search.query_with_options(
             query,
             exact,
@@ -912,78 +956,62 @@ impl<W: WorkspaceStore> App<W> {
             !ignore_freshness,
             usize::MAX,
         );
+        let pre_hits = filter_search_hits_pre_rerank(
+            &snap,
+            all_hits,
+            exact,
+            (fpa, &not_yet_known_locs, &active_as_of_locs),
+        );
         // Optional hybrid static-embedding reranker & first-stage semantic recall (U14): strictly
         // bypassed for `exact = true` (SEM-09), `QueryClass::Locator` (Rule #26/#33 exact-path
         // priority), and when unconfigured (single-lock fast exit preserving bit-exact BM25 parity).
         #[cfg(feature = "hybrid-rerank")]
-        let all_hits = if !exact && profile.class != tb_search::QueryClass::Locator {
+        let pre_hits = if !exact && profile.class != tb_search::QueryClass::Locator {
             self.try_hybrid_rerank_hits_on_snapshot(
                 &snap,
                 query,
-                &all_hits,
+                &pre_hits,
                 repo,
                 ref_days,
                 !ignore_freshness,
             )
-            .unwrap_or(all_hits)
+            .unwrap_or(pre_hits)
         } else {
-            all_hits
+            pre_hits
         };
+        let (all_hits, collapsed_family_count) = apply_fpa_to_search_hits(
+            &snap,
+            pre_hits,
+            exact,
+            (fpa, &not_yet_known_locs, &active_as_of_locs),
+        );
         let total = all_hits.len();
-        let mut terms = if !exact && min_should_match.is_none() {
-            context::excerpt_terms_for_query(query, profile.class)
-        } else {
-            distinct_terms(query)
-        };
-        if !exact {
-            for tok in snap.search.excerpt_terms_for(query, false, profile.class) {
-                if !terms.contains(&tok) {
-                    terms.push(tok);
-                }
-            }
-        }
-        let matches: Vec<Value> = all_hits
-            .into_iter()
-            .skip(offset)
-            .take(limit)
-            .map(|hit| {
-                let file = snap.files.get(&hit.locator);
-                let snip = file
-                    .map(|f| {
-                        let body_snip = excerpt(f.body(), &terms, EXCERPT_CHARS);
-                        if body_snip.is_empty() {
-                            f.description
-                                .as_deref()
-                                .map(|d| excerpt(d, &terms, EXCERPT_CHARS))
-                                .unwrap_or_default()
-                        } else {
-                            body_snip
-                        }
-                    })
-                    .unwrap_or_default();
-                json!({
-                    "repo": hit.locator.repo,
-                    "path": hit.locator.path,
-                    "score": hit.score,
-                    "freshness_multiplier": hit.freshness_multiplier,
-                    "matched_terms": hit.matched_terms,
-                    "weak": hit.weak,
-                    "description": file.and_then(|f| f.description.as_deref()),
-                    "excerpt": snip,
-                })
-            })
-            .collect();
+        let terms = collect_search_excerpt_terms(
+            &snap,
+            query,
+            (exact, min_should_match.is_none()),
+            profile.class,
+        );
+        let matches = render_search_matches(&snap, all_hits, &terms, (offset, limit));
         let next_offset = (offset + matches.len() < total).then_some(offset + matches.len());
+        let mut search_obj = serde_json::Map::new();
+        search_obj.insert("query".into(), json!(query));
+        search_obj.insert("query_class".into(), json!(profile.class));
+        search_obj.insert("alpha".into(), json!(profile.alpha));
+        search_obj.insert("exact".into(), json!(exact));
+        search_obj.insert("as_of".into(), json!(as_of));
+        search_obj.insert("ignore_freshness".into(), json!(ignore_freshness));
+        search_obj.insert("include_historical".into(), json!(fpa.include_historical));
+        search_obj.insert("exclude_proposed".into(), json!(fpa.exclude_proposed));
+        if collapsed_family_count > 0 {
+            search_obj.insert(
+                "collapsed_family_count".into(),
+                json!(collapsed_family_count),
+            );
+        }
+        search_obj.insert("matches".into(), json!(matches));
         Ok(json!({
-            "search": {
-                "query": query,
-                "query_class": profile.class,
-                "alpha": profile.alpha,
-                "exact": exact,
-                "as_of": as_of,
-                "ignore_freshness": ignore_freshness,
-                "matches": matches,
-            },
+            "search": Value::Object(search_obj),
             "total": total,
             "offset": offset,
             "next_offset": next_offset,
@@ -1427,4 +1455,103 @@ pub(crate) fn json_to_fm_value(v: &Value) -> FrontmatterValue {
             FrontmatterValue::Map(m)
         }
     }
+}
+
+fn filter_search_hits_pre_rerank(
+    snap: &VaultSnapshot,
+    hits: Vec<tb_search::SearchHit>,
+    exact: bool,
+    (fpa, not_yet_known, active_as_of): (crate::FpaOptions, &BTreeSet<Locator>, &BTreeSet<Locator>),
+) -> Vec<tb_search::SearchHit> {
+    if exact {
+        return hits;
+    }
+    hits.into_iter()
+        .filter(|h| {
+            !not_yet_known.contains(&h.locator)
+                && !crate::fpa::is_note_fpa_excluded(snap, &h.locator, fpa, active_as_of)
+        })
+        .collect()
+}
+
+fn apply_fpa_to_search_hits(
+    snap: &VaultSnapshot,
+    hits: Vec<tb_search::SearchHit>,
+    exact: bool,
+    (fpa, not_yet_known, active_as_of): (crate::FpaOptions, &BTreeSet<Locator>, &BTreeSet<Locator>),
+) -> (Vec<tb_search::SearchHit>, usize) {
+    if exact {
+        return (hits, 0);
+    }
+    let admitted =
+        filter_search_hits_pre_rerank(snap, hits, false, (fpa, not_yet_known, active_as_of));
+    if fpa.include_historical {
+        return (admitted, 0);
+    }
+    crate::collapse_family_hits(
+        admitted,
+        |h| &h.locator,
+        |h| h.score,
+        |loc| snap.recall_meta_for(loc),
+    )
+}
+
+fn collect_search_excerpt_terms(
+    snap: &VaultSnapshot,
+    query: &str,
+    (exact, no_msm): (bool, bool),
+    class: tb_search::QueryClass,
+) -> Vec<String> {
+    let mut terms = if !exact && no_msm {
+        context::excerpt_terms_for_query(query, class)
+    } else {
+        distinct_terms(query)
+    };
+    if !exact {
+        for tok in snap.search.excerpt_terms_for(query, false, class) {
+            if !terms.contains(&tok) {
+                terms.push(tok);
+            }
+        }
+    }
+    terms
+}
+
+fn render_search_matches(
+    snap: &VaultSnapshot,
+    all_hits: Vec<tb_search::SearchHit>,
+    terms: &[String],
+    (offset, limit): (usize, usize),
+) -> Vec<Value> {
+    all_hits
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .map(|hit| {
+            let file = snap.files.get(&hit.locator);
+            let snip = file
+                .map(|f| {
+                    let body_snip = excerpt(f.body(), terms, EXCERPT_CHARS);
+                    if body_snip.is_empty() {
+                        f.description
+                            .as_deref()
+                            .map(|d| excerpt(d, terms, EXCERPT_CHARS))
+                            .unwrap_or_default()
+                    } else {
+                        body_snip
+                    }
+                })
+                .unwrap_or_default();
+            json!({
+                "repo": hit.locator.repo,
+                "path": hit.locator.path,
+                "score": hit.score,
+                "freshness_multiplier": hit.freshness_multiplier,
+                "matched_terms": hit.matched_terms,
+                "weak": hit.weak,
+                "description": file.and_then(|f| f.description.as_deref()),
+                "excerpt": snip,
+            })
+        })
+        .collect()
 }
