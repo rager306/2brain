@@ -2228,6 +2228,8 @@ mod tests {
             path_index: BTreeMap::new(),
             stem_index: BTreeMap::new(),
             indexed_symlinks: std::collections::BTreeSet::new(),
+            member_paths: std::sync::Arc::new(std::collections::BTreeMap::new()),
+            recall_index: std::sync::Arc::new(std::collections::BTreeMap::new()),
         };
 
         let sim = build_simulated_enriched_index_with_options(
@@ -2297,6 +2299,8 @@ mod tests {
             path_index: BTreeMap::new(),
             stem_index: BTreeMap::new(),
             indexed_symlinks: std::collections::BTreeSet::new(),
+            member_paths: std::sync::Arc::new(std::collections::BTreeMap::new()),
+            recall_index: std::sync::Arc::new(std::collections::BTreeMap::new()),
         };
 
         let sim = build_simulated_enriched_index_with_options(

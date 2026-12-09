@@ -1336,6 +1336,38 @@ fn is_relevant_watch_path(path: &std::path::Path) -> bool {
         || path.is_dir()
 }
 
+fn is_relevant_watch_path_for_snapshot(
+    path: &std::path::Path,
+    snap: &tb_app::VaultSnapshot,
+) -> bool {
+    if !is_relevant_watch_path(path) {
+        return false;
+    }
+    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if matches!(fname, "workspace.yaml" | "repo.yaml" | "ignore") {
+        return true;
+    }
+    if snap.members.is_empty() {
+        return true;
+    }
+    let mut matched_any_member = false;
+    for (repo, meta) in snap.members.iter() {
+        let mroot = std::path::Path::new(&meta.root);
+        if !path.starts_with(mroot) {
+            continue;
+        }
+        matched_any_member = true;
+        let mp = snap.member_paths_for(repo);
+        let note_root = mp
+            .note_root_prefix()
+            .map_or_else(|| mroot.to_path_buf(), |rel| mroot.join(rel));
+        if path.starts_with(&note_root) || note_root.starts_with(path) {
+            return true;
+        }
+    }
+    !matched_any_member
+}
+
 pub(crate) fn diff_changed_locators(
     prev: &tb_app::VaultSnapshot,
     fresh: &tb_app::VaultSnapshot,
@@ -1392,16 +1424,18 @@ pub(crate) fn spawn_watcher(
     let wake = Arc::new(tokio::sync::Notify::new());
     let overflowed_cb = Arc::clone(&overflowed);
     let wake_cb = Arc::clone(&wake);
+    let watch_app = Arc::clone(&app);
     let mut watcher =
         match notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             if let Ok(ev) = res {
                 if !is_mutating_fs_event(&ev.kind) {
                     return;
                 }
+                let snap = watch_app.snapshot();
                 let relevant: Vec<PathBuf> = ev
                     .paths
                     .into_iter()
-                    .filter(|p| is_relevant_watch_path(p))
+                    .filter(|p| is_relevant_watch_path_for_snapshot(p, &snap))
                     .collect();
                 if !relevant.is_empty() {
                     match tx.try_send(relevant) {

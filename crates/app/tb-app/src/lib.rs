@@ -13,6 +13,7 @@ pub mod context;
 mod dispatch;
 pub mod doctor;
 pub mod enrich;
+pub mod fpa;
 #[cfg(feature = "hybrid-rerank")]
 pub mod hybrid;
 pub mod ingest;
@@ -40,6 +41,11 @@ pub use doctor::{
     DoctorApplyResult, DoctorFixEdit, DoctorFixPlan, DoctorOptions, DoctorRunOutput,
     HOST_CHECK_IDS, WORKSPACE_CHECK_IDS, apply_doctor_fix_plan, build_doctor_fix_plan,
     filter_governance_tasks, filter_matches, run_workspace_doctor, validate_only_filters,
+};
+pub use fpa::{
+    DEFAULT_AUDIT_ONLY_PATHS, FpaOptions, MemberPaths, NoteRecallMeta, collapse_family_hits,
+    extract_note_recall_meta, fpa_authority_rank, is_fpa_excluded, match_module_prefix,
+    match_path_glob, normalize_member_subpath, validate_dirty_path,
 };
 pub use mutations::{
     BlockTarget, PromoteSource, WorkspaceMemberAction, validate_block_id, validate_member_role,
@@ -503,6 +509,8 @@ pub struct VaultSnapshot {
     pub path_index: BTreeMap<(String, String), Locator>,
     pub stem_index: BTreeMap<(String, String), Vec<Locator>>,
     pub indexed_symlinks: BTreeSet<Locator>,
+    pub member_paths: Arc<BTreeMap<String, MemberPaths>>,
+    pub recall_index: Arc<BTreeMap<Locator, NoteRecallMeta>>,
 }
 
 impl VaultSnapshot {
@@ -519,7 +527,28 @@ impl VaultSnapshot {
             path_index: BTreeMap::new(),
             stem_index: BTreeMap::new(),
             indexed_symlinks: BTreeSet::new(),
+            member_paths: Arc::new(BTreeMap::new()),
+            recall_index: Arc::new(BTreeMap::new()),
         }
+    }
+
+    /// Return the configured [`MemberPaths`] for `repo`, falling back to legacy repo-root defaults.
+    #[must_use]
+    pub fn member_paths_for(&self, repo: &str) -> MemberPaths {
+        self.member_paths.get(repo).cloned().unwrap_or_default()
+    }
+
+    /// Return pre-extracted [`NoteRecallMeta`] for `loc` in O(log N), falling back to on-demand
+    /// frontmatter extraction for hand-constructed snapshots without a populated `recall_index`.
+    #[must_use]
+    pub fn recall_meta_for(&self, loc: &Locator) -> NoteRecallMeta {
+        if let Some(meta) = self.recall_index.get(loc) {
+            return meta.clone();
+        }
+        self.files
+            .get(loc)
+            .map(|f| extract_note_recall_meta(&f.doc))
+            .unwrap_or_default()
     }
 
     /// Resolve a wikilink target from `from_repo`.

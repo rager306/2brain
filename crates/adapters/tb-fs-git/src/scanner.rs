@@ -11,7 +11,10 @@ use std::sync::Arc;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use saphyr::{LoadableYamlNode, Scalar, Yaml};
 use tb_app::search_doc::{extract_enrichment_fields, extract_freshness_meta};
-use tb_app::{IndexedFile, MemberMeta, StoreError, VaultSnapshot};
+use tb_app::{
+    IndexedFile, MemberMeta, MemberPaths, NoteRecallMeta, StoreError, VaultSnapshot,
+    extract_note_recall_meta, normalize_member_subpath,
+};
 use tb_contracts::{Generation, Locator, RevisionDigest, WriteGuardHash};
 use tb_graph::{GraphHealth, GraphShape, HubRow, TypedLinkGraph};
 use tb_schema::{Diagnostic, SchemaRegistry, Severity, parse_type_def};
@@ -55,15 +58,22 @@ pub fn refresh_snapshot_incremental(
 
     // Deduplicate and classify every changed path; any non-markdown or structural path
     // triggers a full reload for exactness.
-    let mut member_roots: Vec<(String, PathBuf)> = prev
+    let mut member_roots: Vec<(String, PathBuf, PathBuf)> = prev
         .members
         .iter()
-        .map(|(repo, meta)| (repo.clone(), PathBuf::from(&meta.root)))
+        .map(|(repo, meta)| {
+            let mroot = PathBuf::from(&meta.root);
+            let mp = prev.member_paths_for(repo);
+            let nroot = mp
+                .note_root_prefix()
+                .map_or_else(|| mroot.clone(), |p| mroot.join(p));
+            (repo.clone(), mroot, nroot)
+        })
         .collect();
     // Longest-prefix match first in case a member root is nested under workspace_root.
-    member_roots.sort_by_key(|(_, p)| std::cmp::Reverse(p.as_os_str().len()));
+    member_roots.sort_by_key(|(_, _, nr)| std::cmp::Reverse(nr.as_os_str().len()));
 
-    let mut targets: Vec<(String, PathBuf, String)> = Vec::new(); // (repo, member_root, rel_posix)
+    let mut targets: Vec<(String, PathBuf, PathBuf, String)> = Vec::new(); // (repo, member_root, note_root, rel_posix)
     let mut seen: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
 
     for raw_path in changed_paths {
@@ -79,16 +89,24 @@ pub fn refresh_snapshot_incremental(
         if !fname.ends_with(".md") {
             continue;
         }
-        let matching_members: Vec<&(String, PathBuf)> = member_roots
+        let matching_members: Vec<&(String, PathBuf, PathBuf)> = member_roots
             .iter()
-            .filter(|(_, mroot)| raw_path.starts_with(mroot))
+            .filter(|(_, _, nroot)| raw_path.starts_with(nroot))
             .collect();
         if matching_members.is_empty() {
+            // If the path is inside a member with a scoped `memory_root` (e.g. code repo README.md),
+            // ignore it cleanly; otherwise fall back to full reload.
+            if member_roots
+                .iter()
+                .any(|(_, mr, _)| raw_path.starts_with(mr))
+            {
+                continue;
+            }
             return load_snapshot_with_generation(root, generation);
         }
         // Refresh EVERY containing member when member roots overlap (nested members).
-        for (repo, member_root) in matching_members {
-            let Ok(rel) = raw_path.strip_prefix(member_root) else {
+        for (repo, member_root, note_root) in matching_members {
+            let Ok(rel) = raw_path.strip_prefix(note_root) else {
                 return load_snapshot_with_generation(root, generation);
             };
             let rel_posix = rel.to_string_lossy().replace('\\', "/");
@@ -96,7 +114,12 @@ pub fn refresh_snapshot_incremental(
                 continue;
             }
             if seen.insert((repo.clone(), rel_posix.clone())) {
-                targets.push((repo.clone(), member_root.clone(), rel_posix));
+                targets.push((
+                    repo.clone(),
+                    member_root.clone(),
+                    note_root.clone(),
+                    rel_posix,
+                ));
             }
         }
     }
@@ -107,8 +130,12 @@ pub fn refresh_snapshot_incremental(
         for sym_loc in &prev.indexed_symlinks {
             if let Some(meta) = prev.members.get(&sym_loc.repo) {
                 let mroot = PathBuf::from(&meta.root);
+                let mp = prev.member_paths_for(&sym_loc.repo);
+                let nroot = mp
+                    .note_root_prefix()
+                    .map_or_else(|| mroot.clone(), |p| mroot.join(p));
                 if seen.insert((sym_loc.repo.clone(), sym_loc.path.clone())) {
-                    targets.push((sym_loc.repo.clone(), mroot, sym_loc.path.clone()));
+                    targets.push((sym_loc.repo.clone(), mroot, nroot, sym_loc.path.clone()));
                 }
             }
         }
@@ -135,7 +162,7 @@ pub fn refresh_snapshot_incremental(
     let mut utf8_errors = 0usize;
     let mut changed_entries: Vec<(String, String, Locator, TargetDiskState)> = Vec::new();
 
-    for (repo, member_root, rel_posix) in &targets {
+    for (repo, member_root, note_root, rel_posix) in &targets {
         let Ok(loc) = Locator::new(repo, rel_posix) else {
             continue;
         };
@@ -148,14 +175,14 @@ pub fn refresh_snapshot_incremental(
             &ignore_by_repo[repo]
         };
 
-        let full_path = member_root.join(rel_posix);
+        let full_path = note_root.join(rel_posix);
         let disk_state = if gitignore
             .matched_path_or_any_parents(&full_path, false)
             .is_ignore()
         {
             TargetDiskState::Absent
         } else {
-            match confined_read_bytes_with_symlink(member_root, &full_path) {
+            match confined_read_bytes_with_symlink(note_root, &full_path) {
                 Ok(Some((bytes, is_symlink))) if !bytes.iter().take(8192).any(|&b| b == 0) => {
                     let sha256 = RevisionDigest::of_bytes(&bytes);
                     TargetDiskState::Present {
@@ -201,12 +228,15 @@ pub fn refresh_snapshot_incremental(
     let mut stem_index = prev.stem_index.clone();
     let mut all_diags = (*prev.diagnostics).clone();
     let mut indexed_symlinks = prev.indexed_symlinks.clone();
+    let mut recall_arc = Arc::clone(&prev.recall_index);
+    let recall_index = Arc::make_mut(&mut recall_arc);
     let mut search_arc = Arc::clone(&prev.search);
     let search = Arc::make_mut(&mut search_arc);
 
     for (repo, rel_posix, loc, disk_state) in changed_entries {
         // Remove stale entries for this locator before applying the updated disk state.
         files.remove(&loc);
+        recall_index.remove(&loc);
         indexed_symlinks.remove(&loc);
         search.remove_document(&loc);
         path_index.remove(&(repo.clone(), rel_posix.clone()));
@@ -290,6 +320,8 @@ pub fn refresh_snapshot_incremental(
                     search_questions: &sq,
                     freshness: fresh,
                 });
+                let recall_meta = extract_note_recall_meta(&indexed.doc);
+                recall_index.insert(loc.clone(), recall_meta);
                 files.insert(loc, indexed);
             }
             Err(_) => {
@@ -348,6 +380,8 @@ pub fn refresh_snapshot_incremental(
         path_index,
         stem_index,
         indexed_symlinks,
+        member_paths: Arc::clone(&prev.member_paths),
+        recall_index: recall_arc,
     })
 }
 
@@ -439,6 +473,128 @@ pub(crate) fn resolve_confined_member_path(
         )));
     }
     Ok(canonical)
+}
+
+/// Parse optional `memory_root`, `code_root`, and `audit_only_paths` from `.2brain/repo.yaml`
+/// (`ADR-0015` / `spec/04`), emitting fail-closed `Diagnostic` entries on invalid values.
+pub(crate) fn parse_repo_manifest_paths_from_str(
+    repo_name: &str,
+    raw_yaml: &str,
+    diags: &mut Vec<Diagnostic>,
+) -> MemberPaths {
+    let mut out = MemberPaths::default();
+    let Ok(docs) = Yaml::load_from_str(raw_yaml) else {
+        return out;
+    };
+    let Some(Yaml::Mapping(map)) = docs.first() else {
+        return out;
+    };
+    for (k, v) in map {
+        let Yaml::Value(Scalar::String(key)) = k else {
+            continue;
+        };
+        match key.as_ref() {
+            "memory_root" => {
+                apply_manifest_subpath((repo_name, "memory_root"), v, &mut out.note_root_rel, diags)
+            }
+            "code_root" => {
+                let mut parsed: Option<String> = None;
+                apply_manifest_subpath((repo_name, "code_root"), v, &mut parsed, diags);
+                out.code_root_rel = parsed.unwrap_or_else(|| ".".to_owned());
+            }
+            "audit_only_paths" => {
+                if let Yaml::Sequence(seq) = v {
+                    let mut paths = Vec::new();
+                    for item in seq {
+                        if let Yaml::Value(Scalar::String(s)) = item {
+                            let trimmed = s.trim().trim_start_matches("./");
+                            if !trimmed.is_empty() {
+                                paths.push(trimmed.to_owned());
+                            }
+                        }
+                    }
+                    if !paths.is_empty() {
+                        out.audit_only_paths = paths;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn apply_manifest_subpath(
+    (repo_name, field): (&str, &str),
+    val: &Yaml<'_>,
+    dest: &mut Option<String>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let Yaml::Value(Scalar::String(raw)) = val else {
+        diags.push(Diagnostic {
+            repo: repo_name.to_owned(),
+            path: ".2brain/repo.yaml".to_owned(),
+            byte_start: 0,
+            code: "invalid-repo-manifest".to_owned(),
+            severity: Severity::Error,
+            message: format!("{field} in .2brain/repo.yaml must be a string"),
+        });
+        return;
+    };
+    match normalize_member_subpath(raw.as_ref(), field) {
+        Ok(norm) => *dest = norm,
+        Err(msg) => diags.push(Diagnostic {
+            repo: repo_name.to_owned(),
+            path: ".2brain/repo.yaml".to_owned(),
+            byte_start: 0,
+            code: "invalid-repo-manifest".to_owned(),
+            severity: Severity::Error,
+            message: msg,
+        }),
+    }
+}
+
+fn read_repo_manifest_paths(
+    canonical_root: &Path,
+    repo_name: &str,
+    diags: &mut Vec<Diagnostic>,
+) -> MemberPaths {
+    let manifest = canonical_root.join(".2brain/repo.yaml");
+    let Ok(Some(bytes)) = confined_read_bytes(canonical_root, &manifest) else {
+        return MemberPaths::default();
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return MemberPaths::default();
+    };
+    parse_repo_manifest_paths_from_str(repo_name, text, diags)
+}
+
+fn resolve_scoped_note_root(
+    member_root: &Path,
+    repo_name: &str,
+    mp: &MemberPaths,
+    diags: &mut Vec<Diagnostic>,
+) -> Result<Option<PathBuf>, FsError> {
+    let Some(rel) = mp.note_root_prefix() else {
+        return Ok(Some(member_root.to_path_buf()));
+    };
+    let candidate = member_root.join(rel);
+    match confined_dir(member_root, &candidate)? {
+        Some(real) => Ok(Some(real)),
+        None => {
+            diags.push(Diagnostic {
+                repo: repo_name.to_owned(),
+                path: rel.to_owned(),
+                byte_start: 0,
+                code: "invalid-memory-root".to_owned(),
+                severity: Severity::Error,
+                message: format!(
+                    "memory_root '{rel}' is missing, not a directory, or escapes member root"
+                ),
+            });
+            Ok(None)
+        }
+    }
 }
 
 fn read_repo_deps(canonical_root: &Path) -> Vec<String> {
@@ -587,15 +743,34 @@ pub(crate) fn load_snapshot_inner(
     let mut indexed_symlinks: std::collections::BTreeSet<Locator> =
         std::collections::BTreeSet::new();
     let mut members: BTreeMap<String, MemberMeta> = BTreeMap::new();
+    let mut member_paths_map: BTreeMap<String, MemberPaths> = BTreeMap::new();
+    let mut recall_index: BTreeMap<Locator, NoteRecallMeta> = BTreeMap::new();
     let mut store_members: BTreeMap<String, PathBuf> = BTreeMap::new();
 
     for (repo_name, member_root, role) in member_specs {
         store_members.insert(repo_name.clone(), member_root.clone());
         let gitignore =
             load_ignore_rules(&member_root, &repo_name, &mut all_diags, &mut utf8_errors)?;
+        let mp = read_repo_manifest_paths(&member_root, &repo_name, &mut all_diags);
+        member_paths_map.insert(repo_name.clone(), mp.clone());
+        let Some(note_root) =
+            resolve_scoped_note_root(&member_root, &repo_name, &mp, &mut all_diags)?
+        else {
+            let deps = read_repo_deps(&member_root);
+            members.insert(
+                repo_name.clone(),
+                MemberMeta {
+                    repo: repo_name,
+                    root: member_root.display().to_string(),
+                    role,
+                    deps,
+                },
+            );
+            continue;
+        };
 
-        let type_dir = member_root.join("type");
-        if let Some(real_type_dir) = confined_dir(&member_root, &type_dir)? {
+        let type_dir = note_root.join("type");
+        if let Some(real_type_dir) = confined_dir(&note_root, &type_dir)? {
             let mut type_entries: Vec<PathBuf> = fs::read_dir(&real_type_dir)
                 .map_err(|source| FsError::Io {
                     path: real_type_dir.clone(),
@@ -618,8 +793,8 @@ pub(crate) fn load_snapshot_inner(
                 {
                     continue;
                 }
-                let rel_posix = rel_posix_path(&member_root, &path);
-                match confined_read_bytes(&member_root, &path) {
+                let rel_posix = rel_posix_path(&note_root, &path);
+                match confined_read_bytes(&note_root, &path) {
                     Ok(Some(bytes)) => match std::str::from_utf8(&bytes) {
                         Ok(raw) => match parse_type_def(&repo_name, stem, raw) {
                             Ok(def) => registry.insert(def),
@@ -670,7 +845,7 @@ pub(crate) fn load_snapshot_inner(
             }
         }
 
-        let mut stack = vec![member_root.clone()];
+        let mut stack = vec![note_root.clone()];
         while let Some(dir) = stack.pop() {
             let mut dir_entries: Vec<fs::DirEntry> = Vec::new();
             for entry in fs::read_dir(&dir).map_err(|source| FsError::Io {
@@ -705,7 +880,7 @@ pub(crate) fn load_snapshot_inner(
                     continue;
                 }
                 if ft.is_symlink() {
-                    if !is_confined(&member_root, &path)? {
+                    if !is_confined(&note_root, &path)? {
                         continue;
                     }
                     if path.is_dir() {
@@ -715,14 +890,14 @@ pub(crate) fn load_snapshot_inner(
                 if is_dir {
                     stack.push(path);
                 } else if path.extension().and_then(|e| e.to_str()) == Some("md") {
-                    let Ok(rel) = path.strip_prefix(&member_root) else {
+                    let Ok(rel) = path.strip_prefix(&note_root) else {
                         continue;
                     };
                     let rel_posix = rel.to_string_lossy().replace('\\', "/");
                     let Ok(loc) = Locator::new(&repo_name, &rel_posix) else {
                         continue;
                     };
-                    let bytes = match confined_read_bytes(&member_root, &path) {
+                    let bytes = match confined_read_bytes(&note_root, &path) {
                         Ok(Some(b)) => b,
                         Ok(None) | Err(FsError::SymlinkEscape(_)) => continue,
                         Err(err) => return Err(err),
@@ -766,6 +941,7 @@ pub(crate) fn load_snapshot_inner(
                                 path_index
                                     .insert((repo_name.clone(), no_ext.to_owned()), loc.clone());
                             }
+                            recall_index.insert(loc.clone(), extract_note_recall_meta(&doc));
                             files.insert(
                                 loc.clone(),
                                 Arc::new(IndexedFile {
@@ -845,7 +1021,8 @@ pub(crate) fn load_snapshot_inner(
     )?;
     let search = build_rich_search_index(&files, current_utc_epoch_days(), search_config);
 
-    let store = FsWorkspaceStore::multi(canonical_root, store_members);
+    let store =
+        FsWorkspaceStore::multi_with_paths(canonical_root, store_members, member_paths_map.clone());
     let snapshot = VaultSnapshot {
         generation,
         members: Arc::new(members),
@@ -857,6 +1034,8 @@ pub(crate) fn load_snapshot_inner(
         path_index,
         stem_index,
         indexed_symlinks,
+        member_paths: Arc::new(member_paths_map),
+        recall_index: Arc::new(recall_index),
     };
 
     Ok((store, snapshot))
@@ -1077,11 +1256,14 @@ fn check_workspace_inner(
         &mut all_diags,
         &mut utf8_errors,
     )?;
+    let mp = read_repo_manifest_paths(&canonical_root, &repo_name, &mut all_diags);
+    let note_root = resolve_scoped_note_root(&canonical_root, &repo_name, &mp, &mut all_diags)?
+        .unwrap_or_else(|| canonical_root.clone());
 
     // 1. Load type/*.type.yaml (confined, strict UTF-8, explicit schema diagnostics on failure).
     let mut registry = SchemaRegistry::new();
-    let type_dir = canonical_root.join("type");
-    if let Some(real_type_dir) = confined_dir(&canonical_root, &type_dir)? {
+    let type_dir = note_root.join("type");
+    if let Some(real_type_dir) = confined_dir(&note_root, &type_dir)? {
         let mut type_entries: Vec<PathBuf> = fs::read_dir(&real_type_dir)
             .map_err(|source| FsError::Io {
                 path: real_type_dir.clone(),
@@ -1104,8 +1286,8 @@ fn check_workspace_inner(
             {
                 continue;
             }
-            let rel_posix = rel_posix_path(&canonical_root, &path);
-            match confined_read_bytes(&canonical_root, &path) {
+            let rel_posix = rel_posix_path(&note_root, &path);
+            match confined_read_bytes(&note_root, &path) {
                 Ok(Some(bytes)) => match std::str::from_utf8(&bytes) {
                     Ok(raw) => match parse_type_def(&repo_name, stem, raw) {
                         Ok(def) => registry.insert(def),
@@ -1186,7 +1368,7 @@ fn check_workspace_inner(
     }
 
     // 2. Walk markdown files (excluding .git, .2brain/engine, and .2brain/ignore patterns).
-    let mut stack = vec![canonical_root.clone()];
+    let mut stack = vec![note_root.clone()];
     let mut parsed_files: Vec<(Locator, ParsedDocument, Option<String>)> = Vec::new();
     let mut stem_index: HashMap<String, Vec<Locator>> = HashMap::new();
     let mut path_index: HashMap<String, Locator> = HashMap::new();
@@ -1225,7 +1407,7 @@ fn check_workspace_inner(
                 continue;
             }
             if ft.is_symlink() {
-                if !is_confined(&canonical_root, &path)? {
+                if !is_confined(&note_root, &path)? {
                     symlink_refusals += 1;
                     continue;
                 }
@@ -1236,14 +1418,14 @@ fn check_workspace_inner(
             if is_dir {
                 stack.push(path);
             } else if path.extension().and_then(|e| e.to_str()) == Some("md") {
-                let Ok(rel) = path.strip_prefix(&canonical_root) else {
+                let Ok(rel) = path.strip_prefix(&note_root) else {
                     continue;
                 };
                 let rel_posix = rel.to_string_lossy().replace('\\', "/");
                 let Ok(loc) = Locator::new(&repo_name, &rel_posix) else {
                     continue;
                 };
-                let bytes = match confined_read_bytes(&canonical_root, &path) {
+                let bytes = match confined_read_bytes(&note_root, &path) {
                     Ok(Some(b)) => b,
                     Ok(None) => continue,
                     Err(FsError::SymlinkEscape(_)) => {

@@ -69,7 +69,9 @@ impl<W: WorkspaceStore> App<W> {
         match found {
             Some(m) => {
                 let prefix = format!("{}/", m.root.trim_end_matches('/'));
-                let relative = path.strip_prefix(&prefix).unwrap_or("");
+                let member_rel = path.strip_prefix(&prefix).unwrap_or("");
+                let mp = snap.member_paths_for(&m.repo);
+                let relative = mp.member_rel_to_note_rel(member_rel).unwrap_or(member_rel);
                 json!({
                     "resolve_member": {
                         "repo": m.repo,
@@ -132,10 +134,13 @@ impl<W: WorkspaceStore> App<W> {
                     .get(&f.locator.repo)
                     .map(|m| m.root.trim_end_matches('/'))
                     .unwrap_or("");
+                let member_rel = snap
+                    .member_paths_for(&f.locator.repo)
+                    .note_rel_to_member_rel(&f.locator.path);
                 let abs_path = if root.is_empty() {
-                    f.locator.path.clone()
+                    member_rel
                 } else {
-                    format!("{root}/{}", f.locator.path)
+                    format!("{root}/{member_rel}")
                 };
                 let stem = file_stem(&f.locator.path);
                 json!({

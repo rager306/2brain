@@ -2087,6 +2087,8 @@ mod tests {
             path_index,
             stem_index,
             indexed_symlinks: BTreeSet::new(),
+            member_paths: std::sync::Arc::new(BTreeMap::new()),
+            recall_index: std::sync::Arc::new(BTreeMap::new()),
         }
     }
 

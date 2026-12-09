@@ -1490,6 +1490,8 @@ fn t4_record_decision_keep_separate_and_wording_revision_strict_validation() {
         path_index: BTreeMap::new(),
         stem_index: BTreeMap::new(),
         indexed_symlinks: BTreeSet::new(),
+        member_paths: Arc::new(BTreeMap::new()),
+        recall_index: Arc::new(BTreeMap::new()),
     };
     let app = App::new(RecStore(Mutex::new(Vec::new())), snap);
 
@@ -1594,6 +1596,8 @@ fn t6_dedup_cache_generation_fence_repo_isolation_ingest_reuse_and_find_duplicat
             path_index: BTreeMap::new(),
             stem_index: BTreeMap::new(),
             indexed_symlinks: BTreeSet::new(),
+            member_paths: Arc::new(BTreeMap::new()),
+            recall_index: Arc::new(BTreeMap::new()),
         };
         let dup_a = "Acquire an exclusive flock on socket lock before unlinking any stale Unix domain socket path. Set directory permissions to 0700 and bound socket mode to 0600 so concurrent startups never clobber a live listener.\n";
         let dup_b = "Acquire an exclusive flock on socket lock before unlinking any stale Unix domain socket path. Set directory permissions to 0700 and bound socket mode to 0600 so concurrent daemon startups never clobber a live listener.\n";

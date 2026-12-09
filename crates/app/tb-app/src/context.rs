@@ -1825,6 +1825,8 @@ mod tests {
                 path_index,
                 stem_index,
                 indexed_symlinks: BTreeSet::new(),
+                member_paths: Arc::new(BTreeMap::new()),
+                recall_index: Arc::new(BTreeMap::new()),
             }
         }
     }

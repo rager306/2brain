@@ -52,20 +52,20 @@ impl FsWorkspaceStore {
                 )));
             }
         }
-        let canonical_root = self.root_for(repo)?;
+        let (canonical_root, note_root, mp) = self.note_root_for(repo)?;
         let _lock = acquire_workspace_write_lock(&self.write_lock, &canonical_root)?;
 
         // Phase 1: Full pre-flight verification under write.lock (zero disk writes yet).
         // Captures prior bytes for refresh targets so any failure can roll back cleanly.
         let mut preflight: Vec<Option<Vec<u8>>> = Vec::with_capacity(items.len());
         for item in items {
-            let target = canonical_root.join(&item.locator.path);
+            let target = note_root.join(&item.locator.path);
             if let Some(ref expected) = item.expected_hash {
-                let prior = verify_live_cas(&canonical_root, &target, &item.locator, expected)?;
+                let prior = verify_live_cas(&note_root, &target, &item.locator, expected)?;
                 preflight.push(Some(prior));
             } else {
                 if let Ok((parent_fd, file_name)) =
-                    open_confined_parent_dir(&canonical_root, &item.locator.path, false)
+                    open_confined_parent_dir(&note_root, &item.locator.path, false)
                     && statat(&parent_fd, &file_name, AtFlags::SYMLINK_NOFOLLOW).is_ok()
                 {
                     return Err(StoreError::AlreadyExists(format!(
@@ -85,7 +85,7 @@ impl FsWorkspaceStore {
             let write_res: Result<(), StoreError> = (|| {
                 let create_parents = item.expected_hash.is_none();
                 let (parent_fd, file_name) =
-                    open_confined_parent_dir(&canonical_root, &item.locator.path, create_parents)?;
+                    open_confined_parent_dir(&note_root, &item.locator.path, create_parents)?;
                 if item.expected_hash.is_none() {
                     if statat(&parent_fd, &file_name, AtFlags::SYMLINK_NOFOLLOW).is_ok() {
                         return Err(StoreError::AlreadyExists(format!(
@@ -102,17 +102,21 @@ impl FsWorkspaceStore {
             match write_res {
                 Ok(()) => applied.push((item.locator.path.clone(), prior)),
                 Err(write_err) => {
-                    return Err(rollback_applied_batch(&canonical_root, applied, write_err));
+                    return Err(rollback_applied_batch(&note_root, applied, write_err));
                 }
             }
         }
 
         // Phase 3: Single atomic Git commit across all written paths.
-        let rel_paths: Vec<&str> = items.iter().map(|i| i.locator.path.as_str()).collect();
+        let git_rels: Vec<String> = items
+            .iter()
+            .map(|i| mp.note_rel_to_member_rel(&i.locator.path))
+            .collect();
+        let rel_paths: Vec<&str> = git_rels.iter().map(String::as_str).collect();
         let commit = match git_commit_paths(&canonical_root, &rel_paths, commit_message) {
             Ok(c) => c,
             Err(git_err) => {
-                return Err(rollback_applied_batch(&canonical_root, applied, git_err));
+                return Err(rollback_applied_batch(&note_root, applied, git_err));
             }
         };
 
@@ -230,8 +234,10 @@ pub(crate) fn read_exact_at_git_ref_impl(
     )
     .map_err(|e| StoreError::Io(format!("open git dir '{git_dir}': {e}")))?;
 
+    let mp = store.member_paths_for(&locator.repo);
+    let member_rel = mp.note_rel_to_member_rel(&locator.path);
     let expected_ignore_path = format!("{prefix}.2brain/ignore");
-    let expected_target_path = format!("{prefix}{}", locator.path);
+    let expected_target_path = format!("{prefix}{member_rel}");
 
     // Step 2: resolve `<git_ref>^{commit}` against the pinned `git_dir_fd` (`GIT_DIR=.`).
     let rev_spec = format!("{git_ref}^{{commit}}");
@@ -350,7 +356,7 @@ pub(crate) fn read_exact_at_git_ref_impl(
             .build()
             .map_err(|e| StoreError::Io(format!("failed building .2brain/ignore: {e}")))?;
         if gitignore
-            .matched_path_or_any_parents(canonical_root.join(&locator.path), false)
+            .matched_path_or_any_parents(canonical_root.join(&member_rel), false)
             .is_ignore()
         {
             return Err(StoreError::NotFound(format!(
@@ -511,7 +517,9 @@ pub(crate) fn load_cochange_commits_impl(
         let Ok(canonical_root) = store.root_for(repo) else {
             continue;
         };
-        // `--relative` + `-- .` confines paths and commit history strictly to this member
+        let mp = store.member_paths_for(repo);
+        let pathspec = mp.note_root_prefix().unwrap_or(".");
+        // `--relative` + `-- <pathspec>` confines paths and commit history strictly to this member
         // directory even when the member lives inside a larger parent Git repository (Rule #18).
         let Ok(out) = Command::new("git")
             .arg("-C")
@@ -527,7 +535,7 @@ pub(crate) fn load_cochange_commits_impl(
                 "-n",
                 &limit_arg,
                 "--",
-                ".",
+                pathspec,
             ])
             .output()
         else {
@@ -549,7 +557,9 @@ pub(crate) fn load_cochange_commits_impl(
             if line.is_empty() || !line.ends_with(".md") {
                 continue;
             }
-            if let Ok(loc) = Locator::new(repo, line) {
+            if let Some(note_rel) = mp.member_rel_to_note_rel(line)
+                && let Ok(loc) = Locator::new(repo, note_rel)
+            {
                 current.push(loc);
             }
         }
@@ -583,9 +593,11 @@ pub(crate) fn load_git_renames_impl(
         let Ok(canonical_root) = store.root_for(repo) else {
             continue;
         };
+        let mp = store.member_paths_for(repo);
+        let pathspec = mp.note_root_prefix().unwrap_or(".");
         // NUL-delimited `--name-status -z` with `--pretty=format:__2BRAIN_COMMIT__` preserves
         // exact per-commit boundaries so simultaneous same-commit shifts/swaps never collapse
-        // into false transitive chains, while `--relative -- .` confines history to this repo.
+        // into false transitive chains, while `--relative -- <pathspec>` confines history to this repo.
         let Ok(out) = Command::new("git")
             .arg("-C")
             .arg(&canonical_root)
@@ -603,7 +615,7 @@ pub(crate) fn load_git_renames_impl(
                 "-n",
                 &limit_arg,
                 "--",
-                ".",
+                pathspec,
             ])
             .output()
         else {
@@ -644,8 +656,11 @@ pub(crate) fn load_git_renames_impl(
                 if !old_path.ends_with(".md") || !new_path.ends_with(".md") {
                     continue;
                 }
-                if let (Ok(old_loc), Ok(new_loc)) =
-                    (Locator::new(repo, old_path), Locator::new(repo, new_path))
+                if let (Some(old_note), Some(new_note)) = (
+                    mp.member_rel_to_note_rel(old_path),
+                    mp.member_rel_to_note_rel(new_path),
+                ) && let (Ok(old_loc), Ok(new_loc)) =
+                    (Locator::new(repo, old_note), Locator::new(repo, new_note))
                 {
                     current.push((old_loc, new_loc));
                 }
@@ -951,9 +966,7 @@ pub fn load_snapshot_at_git_ref(root: &Path, git_ref: &str) -> Result<VaultSnaps
             let wanted = rel_path == "workspace.yaml"
                 || rel_path == ".2brain/repo.yaml"
                 || rel_path == ".2brain/ignore"
-                || (rel_path.starts_with("type/")
-                    && rel_path.ends_with(".type.yaml")
-                    && !rel_path["type/".len()..].contains('/'))
+                || rel_path.ends_with(".type.yaml")
                 || rel_path.ends_with(".md");
             if wanted {
                 selected.push((rel_path.to_owned(), oid.to_owned()));
@@ -987,6 +1000,13 @@ pub fn load_snapshot_at_git_ref(root: &Path, git_ref: &str) -> Result<VaultSnaps
 
     // Apply `.2brain/ignore` from the selected commit with identical path+parent rules to live scans.
     let mut all_diags: Vec<Diagnostic> = Vec::new();
+    let mp = blobs
+        .get(".2brain/repo.yaml")
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .map(|raw| {
+            crate::scanner::parse_repo_manifest_paths_from_str(&repo_name, raw, &mut all_diags)
+        })
+        .unwrap_or_default();
     let mut ignore_builder = GitignoreBuilder::new(&canonical_root);
     if let Some(ignore_bytes) = blobs.get(".2brain/ignore") {
         match std::str::from_utf8(ignore_bytes) {
@@ -1030,7 +1050,10 @@ pub fn load_snapshot_at_git_ref(root: &Path, git_ref: &str) -> Result<VaultSnaps
         if is_ignored(rel_path) {
             continue;
         }
-        if let Some(stem) = rel_path
+        let Some(note_rel) = mp.member_rel_to_note_rel(rel_path) else {
+            continue;
+        };
+        if let Some(stem) = note_rel
             .strip_prefix("type/")
             .and_then(|rest| rest.strip_suffix(".type.yaml"))
             && !stem.contains('/')
@@ -1042,16 +1065,20 @@ pub fn load_snapshot_at_git_ref(root: &Path, git_ref: &str) -> Result<VaultSnaps
     }
 
     let mut files: BTreeMap<Locator, Arc<IndexedFile>> = BTreeMap::new();
+    let mut recall_index: BTreeMap<Locator, tb_app::NoteRecallMeta> = BTreeMap::new();
     let mut path_index: BTreeMap<(String, String), Locator> = BTreeMap::new();
     let mut stem_index: BTreeMap<(String, String), Vec<Locator>> = BTreeMap::new();
 
-    for (rel_posix, bytes) in &blobs {
-        if !rel_posix.ends_with(".md")
-            || is_ignored(rel_posix)
+    for (raw_rel, bytes) in &blobs {
+        if !raw_rel.ends_with(".md")
+            || is_ignored(raw_rel)
             || bytes.iter().take(8192).any(|&b| b == 0)
         {
             continue;
         }
+        let Some(rel_posix) = mp.member_rel_to_note_rel(raw_rel) else {
+            continue;
+        };
         let Ok(loc) = Locator::new(&repo_name, rel_posix) else {
             continue;
         };
@@ -1084,10 +1111,11 @@ pub fn load_snapshot_at_git_ref(root: &Path, git_ref: &str) -> Result<VaultSnaps
                         .or_default()
                         .push(loc.clone());
                 }
-                path_index.insert((repo_name.clone(), rel_posix.clone()), loc.clone());
+                path_index.insert((repo_name.clone(), rel_posix.to_owned()), loc.clone());
                 if let Some(no_ext) = rel_posix.strip_suffix(".md") {
                     path_index.insert((repo_name.clone(), no_ext.to_owned()), loc.clone());
                 }
+                recall_index.insert(loc.clone(), tb_app::extract_note_recall_meta(&doc));
                 files.insert(
                     loc.clone(),
                     Arc::new(IndexedFile {
@@ -1105,7 +1133,7 @@ pub fn load_snapshot_at_git_ref(root: &Path, git_ref: &str) -> Result<VaultSnaps
             Err(_) => {
                 all_diags.push(Diagnostic {
                     repo: repo_name.clone(),
-                    path: rel_posix.clone(),
+                    path: rel_posix.to_owned(),
                     byte_start: 0,
                     code: "invalid-utf8".to_owned(),
                     severity: Severity::Error,
@@ -1191,6 +1219,9 @@ pub fn load_snapshot_at_git_ref(root: &Path, git_ref: &str) -> Result<VaultSnaps
         },
     );
 
+    let mut member_paths = BTreeMap::new();
+    member_paths.insert(repo_name.clone(), mp);
+
     Ok(VaultSnapshot {
         generation: Generation(0),
         members: Arc::new(members),
@@ -1202,6 +1233,8 @@ pub fn load_snapshot_at_git_ref(root: &Path, git_ref: &str) -> Result<VaultSnaps
         path_index,
         stem_index,
         indexed_symlinks: std::collections::BTreeSet::new(),
+        member_paths: Arc::new(member_paths),
+        recall_index: Arc::new(recall_index),
     })
 }
 
