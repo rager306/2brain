@@ -3223,6 +3223,74 @@ fn wave44_mcp_cluster_gaps_reasoning_and_actualization_r12_decisions() {
     );
 }
 
+#[test]
+fn wave45b_mcp_completions_advertise_capability_and_isolate_revoked_repos() {
+    let mut snap = VaultSnapshot::empty();
+    let pub_loc = Locator::new("public", "notes/alpha.md").unwrap();
+    let sec_loc = Locator::new("secret", "notes/classified.md").unwrap();
+    insert_indexed_test_file(&mut snap, &pub_loc, "# Alpha\n");
+    insert_indexed_test_file(&mut snap, &sec_loc, "# Classified\n");
+    register_own_test_repos(&mut snap, &["public", "secret"]);
+
+    let disp: Arc<dyn AppDispatcher> = Arc::new(App::new(DummyStore, snap));
+    let policy = LaunchPolicy {
+        egress: Some(EgressPolicy {
+            allowed_repos: vec!["public".into()],
+            ..EgressPolicy::default()
+        }),
+        ..LaunchPolicy::default()
+    };
+    let server = TwoBrainMcp::new(Arc::clone(&disp), policy);
+    assert!(server.get_info().capabilities.completions.is_some());
+
+    let repo_req = rmcp::model::CompleteRequestParams::new(
+        rmcp::model::Reference::for_resource("2brain://{repo}/{path}"),
+        rmcp::model::ArgumentInfo::new("repo", ""),
+    );
+    let repo_res = crate::completions::handle_complete(&server, repo_req).unwrap();
+    assert_eq!(repo_res.completion.values, vec!["public".to_owned()]);
+
+    let path_req = rmcp::model::CompleteRequestParams::new(
+        rmcp::model::Reference::for_resource("2brain://{repo}/{path}"),
+        rmcp::model::ArgumentInfo::new("path", "notes/"),
+    )
+    .with_context(rmcp::model::CompletionContext::with_arguments(
+        HashMap::from([("repo".into(), "public".into())]),
+    ));
+    let path_res = crate::completions::handle_complete(&server, path_req).unwrap();
+    assert_eq!(
+        path_res.completion.values,
+        vec!["notes/alpha.md".to_owned()]
+    );
+
+    let revoked_req = rmcp::model::CompleteRequestParams::new(
+        rmcp::model::Reference::for_resource("2brain://{repo}/{path}"),
+        rmcp::model::ArgumentInfo::new("path", ""),
+    )
+    .with_context(rmcp::model::CompletionContext::with_arguments(
+        HashMap::from([("repo".into(), "secret".into())]),
+    ));
+    let revoked_res = crate::completions::handle_complete(&server, revoked_req).unwrap();
+    assert!(revoked_res.completion.values.is_empty());
+
+    let blocked_server = TwoBrainMcp::new(
+        disp,
+        LaunchPolicy {
+            egress: Some(EgressPolicy {
+                allow_external_egress: false,
+                egress_destination: "cloud".into(),
+                ..EgressPolicy::default()
+            }),
+            ..LaunchPolicy::default()
+        },
+    );
+    let blocked_req = rmcp::model::CompleteRequestParams::new(
+        rmcp::model::Reference::for_resource("2brain://{repo}/{path}"),
+        rmcp::model::ArgumentInfo::new("repo", ""),
+    );
+    assert!(crate::completions::handle_complete(&blocked_server, blocked_req).is_err());
+}
+
 fn insert_indexed_test_file(snap: &mut VaultSnapshot, loc: &Locator, txt: &str) {
     let doc = tb_syntax::parse_document(txt.as_bytes()).unwrap();
     let digest = tb_contracts::RevisionDigest::of_bytes(txt.as_bytes());

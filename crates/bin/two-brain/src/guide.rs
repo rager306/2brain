@@ -68,8 +68,9 @@ const TOPIC_INGEST: &str = r#"# 2brain Guide: Ingest & Recurring Error-Fix Atoms
 - Always preview with `--dry-run --json` before committing:
   `2brain ingest <ws> <source> --format error-fix --type error-fix --dest inbox/errors --dry-run --json`
 - MCP inline ingest is available via `tb_ingest` when launched with `--allow-mutations --allow-ingest`.
-- Extract recurring errors from logs/JSONL declaratively:
-  `python3 scripts/extract_error_fixes.py --input <app.log> --min-occurrences 2 --workspace <ws>`
+- Extract recurring errors from logs/JSONL declaratively (native Rust, zero Python):
+  `2brain extract error-fixes --input <app.log> --min-occurrences 2 --output-jsonl <atoms.jsonl> --json`
+  (legacy script: `python3 scripts/extract_error_fixes.py --input <app.log> --min-occurrences 2 --workspace <ws>`)
 "#;
 
 const TOPIC_WORKFLOWS: &str = r#"# 2brain Guide: Durable Workflows (D08/D09/D10/U8) & Wakeup
@@ -84,8 +85,9 @@ const TOPIC_WORKFLOWS: &str = r#"# 2brain Guide: Durable Workflows (D08/D09/D10/
   `2brain task next-step <ws> <task-id> --candidates <json> --json` (MCP: `tb_task_next_step`, also routed via `tb_query(action="task_next_step")` in `--tools facade`).
 - Run declarative procedures with independent postconditions and `RunReceipt` (starter template: `tools/procedures/release-wave-v1.json`, `dry_run: true` by default):
   `2brain procedure run <ws> <spec.json>` (MCP: `tb_run_procedure`).
-- Extract recurring agent friction from AGY transcripts into `correction.open::tb-govern` drafts:
-  `python3 tools/extract_transcript_corrections.py --transcript <path>` (offline tooling only).
+- Extract recurring agent friction from AGY transcripts into `correction.open::tb-govern` drafts (native Rust):
+  `2brain extract transcript-corrections <transcript_or_dir> [--out-dir <dir>] [--existing-dir <dir>] --json`
+  (legacy script: `python3 tools/extract_transcript_corrections.py --transcript <path>`).
 "#;
 
 const TOPIC_EVAL: &str = r#"# 2brain Guide: G5 Paired Evaluation & Semantic Suite

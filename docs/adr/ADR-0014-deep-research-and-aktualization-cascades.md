@@ -1,7 +1,7 @@
-# ADR-0014: Knowledge Aktualization & Bounded Deep-Research Cascades (Waves 44–45)
+# ADR-0014: Knowledge Aktualization & Bounded Deep-Research Cascades (Waves 44–47)
 
-- **Status:** Partially Implemented (Wave 44); Wave 45 Proposed
-- **Date:** 2026-12-08
+- **Status:** Partially Implemented (Wave 44 `ae760ab`); Waves 45A–47 Re-sequenced (`STRATEGY.md`)
+- **Date:** 2026-12-08 (revised 2026-12-09)
 - **Extends:** [`ADR-0013`](ADR-0013-rust-gardener-agentic-layer.md)
 - **Scope:** `crates/domain/tb-cognition`, `crates/domain/tb-gardener`, `crates/domain/tb-research` *(planned)*, `crates/app/tb-app`, `crates/bin/two-brain`
 
@@ -34,17 +34,19 @@ Without breaking `tb-type-system`, notes and state map strictly to three planes:
 - **Automated Hygiene Execution (`2brain garden hygiene --apply`):**
   - Emit validated `2brain.procedure/v1` specs for safe edits (wikilink additions, `aging` transitions, MOC rebalancing) gated by `evaluate_overlay` + `git worktree` rehearsal + `doctor --strict`, while quarantining `merge`, `supersede`, and conflicting claims in `tb-govern`.
 
-### 3. Wave 45 — `SPARC` Bounded Deep-Research Engine, Bandit Cascade & Final Python Retirement
-- **SPARC 5-Phase Deep-Research Cascade (`tb-research`, `0` I/O, Miri-clean):**
+### 3. Re-Sequenced Execution Waves (Waves 45A–47, per `STRATEGY.md`)
+Post-Wave-44 review split the remaining scope into risk-ordered waves so real vault telemetry precedes adaptive bandit training:
+- **Wave 45A (Live-Vault Validation & Controlled Swap):** Read-only validation of `2brain actualize`, `doctor --strict`, and `garden hygiene --dry-run` on frozen `/root/vault` copies, followed by a controlled `/usr/local/bin/2brain` engine swap under the golden wire contract to collect real `RunReceipt` and `EpisodeObservation` trails.
+- **Wave 45B (Rust-Only Tooling & MCP 2.0 `completion/complete`):** Port `scripts/extract_error_fixes.py` and `tools/extract_transcript_corrections.py` into pure-domain (`0` I/O, Miri-clean) Rust + `2brain extract` CLI subcommands, retire legacy `scripts/enrich_llm.py`, and implement active MCP 2.0 `completion/complete` (`enable_completions()`, Rule #18 repo-isolated; note `logging` is deprecated by SEP-2577 and SEP-2663 exposes `get_task`/`update_task`/`cancel_task`).
+- **Wave 46 (`tb-research` — SPARC 5-Phase Deep-Research Engine, `0` I/O, Miri-clean):**
   1. **Specification (Scope & Local Recall):** Clarify acceptance criteria ($\ge 3$ ACs) and mandatory local `2brain` recall (`wakeup` + `search` + `context` + `detect_gaps`) *before* external search (`NoeVera`: `-64%` wasted external calls).
   2. **Pseudocode / Query Plan:** Compile `max_depth`, `max_breadth`, per-branch call budgets (`8–12` ops), total token/cost caps, and wall-clock `timeout` into a deterministic plan (`InvestigationBudget`).
   3. **Parallel Fan-Out (`ReTree` + `EvidenceTree`):** Spawn `2–5` non-overlapping read-only tracks writing bounded `ReTree` nodes ($\le 140$-word summaries + `^block-id`/passage-index pointers, $O(1)$ per-step context growth), with asynchronous straggler cutoff.
   4. **Adversarial Refinement (`optimize_reasoning` + `e-process` + `KARMA`):** Run InfraNodus $(M, C, E)$ on the intermediate research graph (at most **1** targeted gap-filling pass), evaluate statistical stopping (`EvidenceTree` e-process / `CriterionSpec`), and retain unresolved conflicts side-by-side in a mandatory `Unresolved & Conflicting Evidence` section.
   5. **Grounded Completion (`SpeculativeOverlay` + Writeback):** Write primary captures to the Evidence Plane, promote verified synthesis via `ProcedureSpec` + worktree rehearsal, and update `tb-cognition::experience` records.
-- **Adaptive Cascade Routing ($\text{Beta}(\alpha,\beta)$ Thompson Sampling):**
-  - Implement a pure-Rust Miri-clean Thompson bandit (`~45 µs`) selecting `T0 / T1 / T2 / T3` strategies from recorded `RunReceipt` and `G5` outcomes (`evaluate_experience_promotion` + `evaluate_paired_experiment`), avoiding unverified LoRA/EWC++ weight mutations inside the store.
-- **Final Python Retirement & OS Isolation:**
-  - Port `scripts/extract_error_fixes.py` and `tools/extract_transcript_corrections.py` into `two-brain` subcommands, leaving `2brain-engine.service` keyless/network-denied (`daemon`/`mcp`) and `2brain-gardener.timer` credentialed via `systemd` `LoadCredential=`.
+- **Wave 47 (Adaptive Cascade Routing — $\text{Beta}(\alpha,\beta)$ Thompson Sampling Bandit):**
+  - Implement a pure-Rust Miri-clean Thompson bandit (`~45 µs`) selecting `T0 / T1 / T2 / T3` strategies from real `RunReceipt` and `EpisodeObservation` outcomes accumulated since Wave 45A–46, gated by `evaluate_experience_promotion` + `evaluate_paired_experiment` (G5), avoiding unverified LoRA/EWC++ weight mutations inside the store.
+  - Keep `2brain-engine.service` keyless/network-denied (`daemon`/`mcp`) and `2brain-gardener.timer` credentialed via `systemd` `LoadCredential=`.
 
 ## Non-Goals & Rejected Patterns
 - **No neural weight mutation inside the vault:** All adaptation remains explicit in deterministic YAML policies, Git-tracked Markdown, and auditable Beta priors — never hidden LoRA/EWC++ adapter weights.

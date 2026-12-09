@@ -5,6 +5,10 @@ All notable changes to `2brain` (clean-room MIT single-binary typed knowledge gr
 ## [Unreleased]
 
 ### Highlights
+- **Wave 45B & Strategy Re-Sequencing (`STRATEGY.md`, `ADR-0014`, `tb-mcp`, `tb-cognition`, `two-brain`):**
+  - Added [`STRATEGY.md`](STRATEGY.md) and updated [`ADR-0014`](docs/adr/ADR-0014-deep-research-and-aktualization-cascades.md) to sequence Waves 45A (frozen `/root/vault` validation & controlled swap), 45B (Rust-only offline extractors + MCP 2.0 `completion/complete`), 46 (`tb-research` SPARC engine), and 47 (`Beta(α, β)` Thompson bandit over real trajectories).
+  - **MCP 2.0 `completion/complete` (`tb-mcp/src/completions.rs`):** Advertised `enable_completions()` in `ServerCapabilities` and implemented `ServerHandler::complete` for `2brain://{repo}/{path}` resource templates and prompts with strict `EgressPolicy` + Rule #18 revoked-repo isolation (`logging` intentionally omitted per SEP-2577 deprecation).
+  - **Native Rust Offline Extractors (`tb-cognition/src/{extract_errors,extract_transcripts}.rs`, `two-brain/src/cmd_extract.rs`):** Ported recurring error-fix signature normalization/aggregation (`2brain extract error-fixes`, `2brain.extract-error-fixes/v1`) and 6-detector AGY transcript friction extraction with `recurs` chaining (`2brain extract transcript-corrections`, `2brain.extract-transcript-corrections/v1`) into zero-I/O Miri-clean domain code + zero-TOCTOU `O_NOFOLLOW` CLI (`40` default / `47` gardener CLI schemas in strict clap bijection).
 - **Wave 43 — Rust-Only Agentic Gardener Layer (`ADR-0013` MVP-1), Thin `tb-llm` Adapter (`--features gardener`), Modular CLI & `ADR-0014` Specification:**
   - **Domain Core (`crates/domain/tb-gardener`, `#![forbid(unsafe_code)]`, 0 I/O, Miri-clean):**
     - Deterministic DLP scanner (`dlp.rs`: `aho-corasick`, ASCII-mode `(?-u:\b)`/`(?i-u)` `regex-automata`, Shannon entropy outside safe code/wikilink spans) emitting compile-time egress typestates `ClassifiedNote::{HardBlocked, LocalOnly(LocalPayload), CloudEligible(CloudPayload)}`.

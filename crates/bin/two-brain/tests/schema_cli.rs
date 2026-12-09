@@ -195,8 +195,8 @@ fn schema_lists_all_commands_and_matches_live_json_outputs() {
     #[cfg(feature = "gardener")]
     assert_eq!(
         cmds.len(),
-        45,
-        "expected 45 CLI schemas under --features gardener"
+        47,
+        "expected 47 CLI schemas under --features gardener"
     );
     let doc_schema_count = if cfg!(feature = "gardener") {
         cmds.len() - 7
@@ -1798,5 +1798,67 @@ fn wave44_actualize_and_task_resume_schema_cli() {
     assert_eq!(
         run_json(&["task", "resume", ws_s, "res-1", "--json"]),
         run_json(&["task", "show", ws_s, "res-1", "--json"])
+    );
+}
+
+#[test]
+fn wave45b_extract_error_fixes_and_transcript_corrections_cli() {
+    let tmp = tempfile::tempdir().unwrap();
+    let log_path = tmp.path().join("app.log");
+    fs::write(
+        &log_path,
+        concat!(
+            "2026-11-28T10:00:01Z ERROR [tb-ipc] tls error: handshake failed on fd 10234\n",
+            "2026-11-28T10:05:19Z ERROR [tb-ipc] tls error: handshake failed on fd 59812\n",
+            "{\"level\": \"INFO\", \"message\": \"healthcheck ok\"}\n",
+            "{\"level\": \"INFO\", \"message\": \"healthcheck ok\"}\n",
+        ),
+    )
+    .unwrap();
+    let out_jsonl = tmp.path().join("atoms.jsonl");
+    let ef_schema = run_json(&["schema", "extract error-fixes", "--json"]);
+    let ef = run_json(&[
+        "extract",
+        "error-fixes",
+        "--input",
+        log_path.to_str().unwrap(),
+        "--output-jsonl",
+        out_jsonl.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_matches_schema(&ef_schema, &ef);
+    assert_eq!(ef["atoms_count"], 1);
+    assert!(out_jsonl.is_file());
+
+    let tr_path = tmp.path().join("transcript.jsonl");
+    fs::write(
+        &tr_path,
+        concat!(
+            "{\"step_index\":0,\"status\":\"error\",\"content\":\"2brain health --json -> KeyError: 'grade'\"}\n",
+            "{\"step_index\":1,\"status\":\"error\",\"content\":\"2brain health --json -> KeyError: 'score'\"}\n",
+        ),
+    )
+    .unwrap();
+    let out_dir = tmp.path().join("drafts");
+    let tc_schema = run_json(&["schema", "extract transcript-corrections", "--json"]);
+    let tc = run_json(&[
+        "extract",
+        "transcript-corrections",
+        tr_path.to_str().unwrap(),
+        "--out-dir",
+        out_dir.to_str().unwrap(),
+        "--date",
+        "2026-12-09",
+        "--json",
+    ]);
+    assert_matches_schema(&tc_schema, &tc);
+    assert_eq!(tc["detections"].as_array().unwrap().len(), 1);
+    assert_eq!(tc["written_files"].as_array().unwrap().len(), 1);
+    let draft_path = Path::new(tc["written_files"][0].as_str().unwrap());
+    assert!(draft_path.is_file());
+    assert!(
+        fs::read_to_string(draft_path)
+            .unwrap()
+            .contains("type: correction.open::tb-govern")
     );
 }

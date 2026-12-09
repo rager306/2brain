@@ -4,6 +4,7 @@ mod backup;
 mod bench;
 mod cmd_analytics;
 mod cmd_daemon;
+mod cmd_extract;
 mod cmd_workflows;
 mod doctor;
 mod enrich;
@@ -460,6 +461,11 @@ enum Command {
         #[arg(long = "json")]
         json: bool,
     },
+    /// Native offline extractors (`error-fixes` from logs/JSONL, `transcript-corrections` from AGY transcripts).
+    Extract {
+        #[command(subcommand)]
+        command: cmd_extract::ExtractCommand,
+    },
     /// Serve MCP 2.0 (2026-07-28 stateless + legacy + SEP-2640 skills + SEP-2663 tasks) over stdio or Streamable HTTP.
     Mcp {
         /// Unix socket path OR workspace directory of a running `2brain daemon` (omit with --in-process or --info).
@@ -914,25 +920,27 @@ fn run_info_command(json: bool) {
     }
 }
 
+fn run_guide_command(topic: Option<String>, list: bool) {
+    if list {
+        for &t in guide::AVAILABLE_TOPICS {
+            println!("{t}");
+        }
+        return;
+    }
+    match guide::render_guide(topic.as_deref()) {
+        Ok((_, body)) => print!("{body}"),
+        Err(err) => {
+            eprintln!("error: {err}");
+            std::process::exit(2);
+        }
+    }
+}
+
 fn main() {
     let cli = Cli::parse();
     match cli.command {
         Command::Info { json } => run_info_command(json),
-        Command::Guide { topic, list } => {
-            if list {
-                for &t in guide::AVAILABLE_TOPICS {
-                    println!("{t}");
-                }
-                return;
-            }
-            match guide::render_guide(topic.as_deref()) {
-                Ok((_, body)) => print!("{body}"),
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    std::process::exit(2);
-                }
-            }
-        }
+        Command::Guide { topic, list } => run_guide_command(topic, list),
         Command::Schema {
             command,
             json,
@@ -1161,6 +1169,7 @@ fn main() {
             dry_run,
             as_json: json,
         }),
+        Command::Extract { command } => cmd_extract::run_extract(command),
         Command::Mcp {
             socket,
             in_process,

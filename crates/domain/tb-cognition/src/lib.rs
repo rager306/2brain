@@ -32,6 +32,8 @@ pub mod doctor;
 pub mod evolution;
 pub mod experience;
 pub mod experiment;
+pub mod extract_errors;
+pub mod extract_transcripts;
 pub mod health;
 pub mod investigation;
 pub mod mentions;
@@ -50,6 +52,16 @@ pub use discourse::{
     DiscourseRecommendation, DiscourseState, DiscourseStateReport, DiscourseThresholds,
     GapDepthTier, InsightTriad, LatentTopic, QuestionMode, classify_discourse_state,
     compute_top4_bc_entropy, detect_cluster_gaps, extract_passage_anchors,
+};
+pub use extract_errors::{
+    DEFAULT_ERROR_FIX, DEFAULT_ERROR_ROOT_CAUSE, ERROR_FIX_EXTRACT_SCHEMA_VERSION, ErrorFixAtom,
+    ExtractedErrorEvent, aggregate_error_fix_atoms, is_error_log_level, match_builtin_error_line,
+    normalize_error_signature,
+};
+pub use extract_transcripts::{
+    AggregatedTranscriptCorrection, TRANSCRIPT_CORRECTIONS_SCHEMA_VERSION, TranscriptDetectionHit,
+    TranscriptDetectorSpec, TranscriptStepInput, aggregate_transcript_hits,
+    render_correction_markdown, scan_transcript_steps, transcript_detector_specs,
 };
 pub use reasoning::{
     CrossLayerDiff, REASONING_SCHEMA_VERSION, ReasoningSteeringMode, ReasoningSteeringReport,
