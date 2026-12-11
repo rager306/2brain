@@ -403,19 +403,27 @@ def score_sem41(case: dict[str, Any]) -> dict[str, Any]:
 
 def score_sem99(case: dict[str, Any]) -> dict[str, Any]:
     a = CaseAssessment("SEM-99", case.get("family", ""))
-    q_fresh, q_raw, q_enrich = case["observations"]
+    q_fresh, q_hist, q_raw, q_enrich = case["observations"]
     fresh_matches = (((q_fresh.get("structured") or {}).get("search") or {}).get("matches") or [])
+    hist_matches = (((q_hist.get("structured") or {}).get("search") or {}).get("matches") or [])
     raw_matches = (((q_raw.get("structured") or {}).get("search") or {}).get("matches") or [])
     enrich_matches = (((q_enrich.get("structured") or {}).get("search") or {}).get("matches") or [])
 
-    by_path = {m.get("path"): m for m in fresh_matches}
+    fresh_paths = [m.get("path") for m in fresh_matches]
+    by_path = {m.get("path"): m for m in hist_matches}
     old_guide = by_path.get("patterns/old_guide.md") or {}
     old_log = by_path.get("inbox/old_log.md") or {}
-    a.check("current_durable_ranked_first", len(fresh_matches) >= 3 and fresh_matches[0].get("path") == "patterns/current_guide.md")
+    a.check(
+        "fpa_excludes_superseded_by_default",
+        len(fresh_matches) == 2
+        and fresh_paths[0] == "patterns/current_guide.md"
+        and "patterns/old_guide.md" not in fresh_paths,
+    )
+    a.check("current_durable_ranked_first", len(hist_matches) >= 3 and hist_matches[0].get("path") == "patterns/current_guide.md")
     a.check(
         "superseded_ranked_last",
-        len(fresh_matches) >= 3
-        and fresh_matches[-1].get("path") == "patterns/old_guide.md"
+        len(hist_matches) >= 3
+        and hist_matches[-1].get("path") == "patterns/old_guide.md"
         and abs(old_guide.get("freshness_multiplier", 0.0) - 0.05) < 1e-9,
     )
     a.check(

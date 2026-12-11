@@ -1089,11 +1089,23 @@ def capture_sem_freshness_enrichment(binary: Path) -> dict[str, Any]:
         sess = McpStdioSession(binary, ["--in-process", str(ws)])
         try:
             q_fresh = sess.call_tool("tb_search", {"query": "thundering herds", "as_of": "2026-11-28", "limit": 5})
-            q_raw = sess.call_tool("tb_search", {"query": "thundering herds", "ignore_freshness": True, "limit": 5})
+            q_hist = sess.call_tool(
+                "tb_search",
+                {"query": "thundering herds", "as_of": "2026-11-28", "include_historical": True, "limit": 5},
+            )
+            q_raw = sess.call_tool(
+                "tb_search",
+                {"query": "thundering herds", "ignore_freshness": True, "include_historical": True, "limit": 5},
+            )
             q_enrich = sess.call_tool("tb_search", {"query": "cascading retries", "limit": 5})
         finally:
             sess.close()
-        return {"case_id": "SEM-99", "family": "freshness_and_enrichment", "seed_meta": {}, "observations": [q_fresh, q_raw, q_enrich]}
+        return {
+            "case_id": "SEM-99",
+            "family": "freshness_and_enrichment",
+            "seed_meta": {},
+            "observations": [q_fresh, q_hist, q_raw, q_enrich],
+        }
 
 
 def capture_sem45_bounded_investigation(binary: Path) -> dict[str, Any]:

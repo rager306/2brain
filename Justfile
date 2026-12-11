@@ -28,6 +28,8 @@ gate: gate-fast
     python3 tools/check_capabilities.py
     python3 tools/build_u13_lesson_bundle.py --selftest
     python3 tools/extract_transcript_corrections.py --selftest
+    cargo build -p two-brain --bin 2brain
+    python3 tools/semantic/run_semantic_suite.py --bin "$(cargo metadata --format-version=1 --no-deps | python3 -c 'import sys,json; print(json.load(sys.stdin)["target_directory"])')/debug/2brain"
     cargo deny --offline -L error check licenses bans sources
 
 # Miri UB check on pure domain crates (0 I/O)
