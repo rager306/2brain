@@ -8,7 +8,11 @@ use std::process::{Command, Output};
 use serde_json::{Value, json};
 
 fn bin() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_2brain"))
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_2brain"));
+    // Reproduce clean CI runners with zero global/system ~/.gitconfig identity.
+    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    cmd
 }
 
 fn run_cmd(args: &[&str]) -> Output {

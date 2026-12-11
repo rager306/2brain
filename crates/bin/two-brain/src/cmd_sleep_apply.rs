@@ -583,7 +583,16 @@ fn commit_in_worktree(wt_dir: &Path, git_rels: &[String], msg: &str) -> Result<S
         .map_err(|e| format!("git add in sleep worktree failed: {e}"))?;
     run_git_paths(
         wt_dir,
-        &["--literal-pathspecs", "commit", "-m", msg],
+        &[
+            "-c",
+            "user.name=2brain",
+            "-c",
+            "user.email=2brain@local",
+            "--literal-pathspecs",
+            "commit",
+            "-m",
+            msg,
+        ],
         git_rels,
     )
     .map_err(|e| format!("git commit in sleep worktree failed: {e}"))?;
@@ -988,7 +997,18 @@ fn run_live_rollback_steps(
     }
     let msg = format!("2brain: rollback sleep cycle {cycle_id} (memory scope)");
     let commit_out = git_clean_cmd(git_toplevel)
-        .args(["--literal-pathspecs", "commit", "-m", &msg, "--", scope])
+        .args([
+            "-c",
+            "user.name=2brain",
+            "-c",
+            "user.email=2brain@local",
+            "--literal-pathspecs",
+            "commit",
+            "-m",
+            &msg,
+            "--",
+            scope,
+        ])
         .output()
         .map_err(|e| compensate_live_rollback(git_toplevel, scope, &e.to_string()))?;
     if !commit_out.status.success() {
