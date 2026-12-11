@@ -4,7 +4,11 @@ All notable changes to `2brain` (clean-room MIT single-binary typed knowledge gr
 
 ## [Unreleased]
 
+## [v0.9.0] - 2026-12-11
+
 ### Highlights
+- **CI & Gate Parity (`cf15512`, `14cfc40`) & Wave 45A Live Vault Swap:**
+  - Passed explicit `-c user.name=2brain -c user.email=2brain@local` git commit identity in `2brain sleep` branch apply and live rollback (enforced under `GIT_CONFIG_GLOBAL=/dev/null` and `GIT_CONFIG_NOSYSTEM=1` in `tests/sleep_cli.rs`), aligned `SEM-99` with Wave 48A FPA defaults (`include_historical: false` exclusion + `include_historical: true` ranking), wired `tools/semantic/run_semantic_suite.py` and `tools/check_capabilities.py --selftest` into `Justfile` `just gate`, and added automated workspace crate-count and ADR-index doc-sync parity checks in `tools/check_capabilities.py`.
 - **Wave 47 + 48D — Continual-Learning Sleep Eval (`C7`) & Pure-Rust `Beta(α, β)` Thompson Bandit (`ADR-0014`, `ADR-0015`, `spec/04`):**
   - **Continual-Learning Evaluation (`tb-cognition::sleep_eval`, `2brain.sleep-eval/v1`, `0` I/O, Miri-clean):** Added `SleepEvalEpisode` (strict superset of `EpisodeObservation` with lossless `to_episode_observation()`), delegating core G5 holdout isolation/authority/token-overhead gating directly to `evaluate_experience_promotion`, and layering sequential stateful-vs-reset lift (`ΔP_t`), monotone 4-gate MCCL retention cascade (`Preservation -> Access -> Utilization -> BehavioralEffect`), backward-transfer forgetting veto (`max_backward_regression = 0.02`, critical `= 0`), and counterfactual `applied_op_id` attribution (`deactivate_op_ids` -> `SleepDeltaOpKind::DeactivateItem`).
   - **Adaptive Cascade Router (`tb-cognition::bandit`, `2brain.bandit/v1`, `2brain.bandit-state/v1`, `0` I/O, Miri-clean):** Implemented pure-Rust deterministic `SplitMix64` + Marsaglia-Tsang `Beta(α, β)` Thompson Sampling Bandit over cheapest-first `T0..T3` tiers (`advisory_only = true`, zero external RNG crates, zero neural weights), consuming unified `EpisodeObservation` trails with duplicate `trial_id` rejection, token-budget enforcement, and fail-closed critical-violation tier vetoing.

@@ -1,6 +1,6 @@
 # ADR-0011: Syntax-Masked Token Matching & Graded Synthesis of FlashText Patterns
 
-- **Status:** Adopt slices shipped in `v0.6.9` (Wave 35B); Trial Spike 2 (offline hypothesis-only unlinked-mention detector) **Graduated in `v0.7.0` (Wave 36B)** with all 3 mandatory invariants enforced
+- **Status:** Implemented — Adopt slices shipped in `v0.6.9` (Wave 35B); Trial Spike 2 (offline hypothesis-only unlinked-mention detector) **Graduated in `v0.7.0` (Wave 36B)** with all 3 mandatory invariants enforced
 - **Date:** 2026-12-01
 - **Scope:** `crates/domain/tb-syntax`, `crates/domain/tb-search`, `crates/app/tb-app`, `crates/domain/tb-cognition`
 

@@ -14,7 +14,7 @@ Markdown files are the source of truth: notes declare YAML frontmatter schemas (
 - **One binary, zero runtime dependencies:** bundles the Unix-socket daemon (`2brain daemon`), stdio & Streamable HTTP MCP 2.0 server (`2brain mcp`), offline enrichment/ingest/backup CLIs, graph & epistemic analytics, and a paired G5 experiment harness.
 - **Fail-closed by default:** read-only MCP startup advertises 38 read tools and zero write tools. Mutations require `--allow-mutations`, a complete non-truncated `tb_content` read (`SEM-02`), CAS SHA-256 verification, and optional `--require-risk-ack` HMAC tokens for high blast-radius changes.
 - **Not a database or note editor:** files live in Git; the CSR graph, 5-field BM25 index, and cognitive caches are derived in memory.
-- **Not an LLM wrapper on the serving path:** serving is pure deterministic Rust (`0` external API calls). Optional enrichment (`scripts/enrich_llm.py`) runs strictly offline behind a paired G5 gate.
+- **Not an LLM wrapper on the serving path:** serving (`daemon`, `mcp`, `crates/domain/*`) is pure deterministic Rust (`0` external API calls). Optional offline curation (`--features gardener`: `2brain enrich llm`, `2brain garden`), deep research (`--features research`: `2brain research`), and repository sleep consolidation (`2brain sleep`) run strictly outside the request path behind Git-rehearsed procedures and paired G5/continual-learning gates.
 
 ---
 
@@ -96,17 +96,17 @@ Start here when operating or contributing to this repository:
 | Entry point | Purpose |
 |---|---|
 | [`AGENTS.md`](AGENTS.md) | Repository boundaries, layer rules, build/test tiers, and workflow constraints |
-| [`ARCHITECTURE.md`](ARCHITECTURE.md) | Bird's-eye 13-crate hexagonal codemap, negative invariants, and concurrency/storage boundaries |
+| [`ARCHITECTURE.md`](ARCHITECTURE.md) | Bird's-eye 17-crate hexagonal codemap, negative invariants, and concurrency/storage boundaries |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | Contributor workflow, local CI gates, MIT `deny.toml` policy, and AI disclosure policy |
 | [`SECURITY.md`](SECURITY.md) | Supported versions, Private Vulnerability Reporting, security invariants, and `gh attestation verify` |
-| [`CHANGELOG.md`](CHANGELOG.md) | Versioned release history (`v0.8.2` and prior waves) |
+| [`CHANGELOG.md`](CHANGELOG.md) | Versioned release history (`v0.9.0` and prior waves) |
 | [`docs/llms.txt`](docs/llms.txt) | Compact agent reference (`2brain guide llms`) |
 | [`skill/2brain/SKILL.md`](skill/2brain/SKILL.md) | `done-when` workflow checklist and `SEM-02`/`SEM-09` safety rules (`2brain guide`) |
 | `2brain schema [cmd] [--fields]` | Authoritative `2brain.cli-schema/v1` JSON contracts, nested `key_paths`, and clap flags for all 48 JSON CLI commands |
 | `2brain info --json` / `2brain mcp --info` | Live version, build features, and single-source MCP tool counts |
 | [`CODING_STANDARDS.md`](CODING_STANDARDS.md) | Defect classes and structural invariants enforced during code review |
 | [`REVIEW.md`](REVIEW.md) | Adversarial review policy and evidence requirements |
-| [`docs/adr/`](docs/adr/README.md) | Architectural Decision Records (`ADR-0010`–`ADR-0012`) |
+| [`docs/adr/`](docs/adr/README.md) | Architectural Decision Records (`ADR-0010`–`ADR-0015`) |
 | [`spec/`](spec/) | Normative syntax, type-system, and MCP 2.0 specifications |
 | [`tools/capabilities.json`](tools/capabilities.json) | Truthful capability evidence registry (`specified` → `enabled`, with explicit limits) |
 
@@ -122,26 +122,27 @@ Start here when operating or contributing to this repository:
 
 ---
 
-## Architecture (13-Crate Hexagonal Monorepo)
+## Architecture (17-Crate Hexagonal Monorepo)
 
 Compile-time layer boundaries are enforced in CI by [`scripts/check_layer_deps.py`](scripts/check_layer_deps.py): `crates/domain/*` has **zero I/O, zero `tokio`, zero `clap`** and runs under Miri. See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the full codemap, negative invariants, and concurrency boundaries.
 
 ```mermaid
 flowchart LR
     BIN["crates/bin/two-brain — 2brain CLI & composition root"]
-    subgraph ADAPTERS["Adapters (5 crates)"]
+    subgraph ADAPTERS["Adapters (7 crates)"]
         direction TB
         FS["tb-fs-git (O_NOFOLLOW + Git)"]
-        JRN["tb-journal (outcomes, tasks, runs, audit)"]
+        JRN["tb-journal (outcomes, tasks, runs, tombstones)"]
         SKL["tb-skills (SEP-2640)"]
         IPC["tb-ipc (Unix socket daemon)"]
         MCP["tb-mcp (MCP 2.0 stdio + HTTP)"]
+        OFF["tb-llm (--features gardener) · tb-web (--features research)"]
     end
     APP["crates/app/tb-app — Ports, ArcSwap VaultSnapshot, AppDispatcher"]
-    subgraph DOMAIN["Pure Domain (6 crates, 0 I/O, Miri-clean)"]
+    subgraph DOMAIN["Pure Domain (8 crates, 0 I/O, Miri-clean)"]
         direction TB
-        D1["tb-contracts · tb-syntax · tb-schema"]
-        D2["tb-graph · tb-search · tb-cognition"]
+        D1["tb-contracts · tb-syntax · tb-schema · tb-graph"]
+        D2["tb-search · tb-cognition · tb-gardener · tb-research"]
     end
     BIN --> ADAPTERS
     BIN --> APP
@@ -156,13 +157,17 @@ flowchart LR
 | | `tb-schema` | `*.type.yaml` parser, inheritance, cross-repo qualification, deterministic diagnostics |
 | | `tb-graph` | `u32` CSR `TypedLinkGraph`, iterative Tarjan SCC/bridges/articulation points, triangles, bounded N-hop neighborhood |
 | | `tb-search` | Configurable 5-field (`body`, `description`, `keywords`, `search_questions`, opt-in filename stem `title` default `0.0`) delta-varint BM25, sparse-field normalization, body proximity, type-aware freshness decay, EN+RU conservative stemming (`exact 1.0 > stem 0.85 > synonym 0.45`), declarative `search.synonyms`, `SEM-48` negation guards, optional `--features hybrid-rerank` flat-slab F16 `.tbvec` + RRF, literal `grep_text` (SEM-09) |
-| | `tb-cognition` | CSR Brandes betweenness & gateways (`bc/deg`), Peel-the-Onion, 5-seed Leiden modularity + NMI + Maslov-Sneppen null Z-score, InfraNodus `(M, C, E)` top-4 BC entropy + `insightClusters` + cluster-level conductance gaps (`discourse`), ephemeral 4-token `optimize_reasoning` + `compare_with` (`reasoning`), unified `ReTree` actualization queue (`actualization`), Callon quadrants, Dual-Layer (`TypedLinkGraph ⊕ Rare-IDF`) gaps (`U7`/`R11`/`R12`), `D03`/`R14` claims & Polysingularity contradictions, `D08`/`U8` investigation controller, Git diff graph, hub fragility, `U13`/`U14` paired G5 evaluators |
-| **Application** | `tb-app` | Hexagonal ports, immutable `VaultSnapshot` behind `ArcSwap`, zero-clone `SpeculativeOverlay`, generation-fenced caches, `tb_context` release-admission SHA-256 verification, offline enrichment & ingest orchestration |
-| **Adapters** | `tb-fs-git` | Zero-TOCTOU dirfd-relative (`openat`/`O_NOFOLLOW`) confinement (SEM-18), `fs4` `write.lock`, `O(1)`-FD atomic Git batch commits with rollback, Git object snapshot loader |
-| | `tb-journal` | CRC-32 framed durable outcome journal (`ADR-0009`), crash-safe `usage.json`, workspace `registry.lock`, `TaskPacket` store |
+| | `tb-cognition` | CSR Brandes betweenness & gateways (`bc/deg`), Peel-the-Onion, 5-seed Leiden modularity + NMI + Maslov-Sneppen null Z-score, InfraNodus `(M, C, E)` top-4 BC entropy + `insightClusters` + cluster-level conductance gaps (`discourse`), ephemeral 4-token `optimize_reasoning` + `compare_with` (`reasoning`), unified `ReTree` actualization queue + code-anchor drift (`actualization`, `code_anchors`), Callon quadrants, Dual-Layer (`TypedLinkGraph ⊕ Rare-IDF`) gaps (`U7`/`R11`/`R12`), `D03`/`R14` claims & Polysingularity contradictions, `D08`/`U8` investigation controller, native Rust extractors (`extract_errors`, `extract_transcripts`), Git diff graph, hub fragility, `U13`/`U14` paired G5, continual-learning `sleep_eval`, and deterministic `Beta(α, β)` Thompson sampling `bandit` |
+| | `tb-gardener` | Pure zero-I/O DLP scanner (`HardBlocked`/`LocalOnly`/`CloudEligible`), sans-IO meta-prompt `GardenerFsm`, fail-closed policy/budget loaders (`2brain.gardener-policy/v1`, `2brain.sleep-policy/v1`), ACE `delta_merge` & anti-collapse guards (`sleep_delta`, `sleep_delta_merge`), and frontmatter/`Related` sanitizers |
+| | `tb-research` | Pure zero-I/O 5-phase SPARC deep-research controller (`ADR-0014`), `ReTree` bounded summaries, canonical two-sided log-space `EvidenceTree` e-process with conflict preservation, and grounded Evidence/Synthesis draft compiler |
+| **Application** | `tb-app` | Hexagonal ports, `MemberPaths` in-repo `memory_root` topology, orthogonal FPA serving admission, immutable `VaultSnapshot` behind `ArcSwap`, zero-clone `SpeculativeOverlay`, atomic multi-file batch commits (`SupersedeNote`), generation-fenced caches, `tb_context` release-admission SHA-256 verification, offline enrichment, sleep planning, research, & ingest orchestration |
+| **Adapters** | `tb-fs-git` | Zero-TOCTOU dirfd-relative (`openat`/`O_NOFOLLOW`) confinement (SEM-18), `MemberPaths` translation, `verify_code_anchors`, `fs4` `write.lock`, `O(1)`-FD atomic Git batch commits with rollback, Git object snapshot loader |
+| | `tb-journal` | CRC-32 framed durable outcome journal (`ADR-0009`) & sleep delta tombstones (`sleep-tombstones.jsonl`), crash-safe `usage.json`, `feedback-events.jsonl`, workspace `registry.lock`, `TaskPacket` & `RunReceipt` stores |
 | | `tb-skills` | **SEP-2640** `skill://` catalog (5 built-in + dynamic vault `mcp.skill`/`pattern` projection) with SHA-256 manifests |
 | | `tb-ipc` | Big-endian `u32` Unix-socket daemon protocol, `O_NOFOLLOW` `<socket>.lock`, `0700`/`0600` permissions, resource-update push streaming |
-| | `tb-mcp` | **MCP 2.0 (`2026-07-28` + legacy `2024-11-05..2025-11-25`)** over stdio & Streamable HTTP, SEP-2640 Skills, SEP-2663 Tasks + Elicitation, single-source `TOOL_CATALOG` (`38` RO / `54` core + `16` cognitive + `1` ingest + `5` workflows), stateful `ReadLedger` + stateless HMAC `read_receipt` (SEM-02) |
+| | `tb-mcp` | **MCP 2.0 (`2026-07-28` + legacy `2024-11-05..2025-11-25`)** over stdio & Streamable HTTP, SEP-2640 Skills, SEP-2663 Tasks + Elicitation, `completion/complete`, single-source `TOOL_CATALOG` (`38` RO / `54` core + `16` cognitive + `1` ingest + `5` workflows), stateful `ReadLedger` + stateless HMAC `read_receipt` (SEM-02) |
+| | `tb-llm` *(opt-in `--features gardener`)* | Pure-Rust TLS (`hyper-rustls` + `webpki-roots`) multi-provider/multi-judge (`SystemOne`, `GeminiDecisions`, OpenAI, Anthropic) offline client, strictly isolated from `daemon`/`mcp` |
+| | `tb-web` *(opt-in `--features research`)* | Pure-Rust TLS SSRF-hardened DNS-pinned HTTPS search/fetch adapter (port 443, zero redirects, `<= 2 MiB`) + offline fixture port, strictly isolated from `daemon`/`mcp` |
 | **Binary** | `two-brain` | Composition root producing the single `2brain` binary |
 
 ---
@@ -171,11 +176,11 @@ flowchart LR
 
 ### Orient, Diagnose & Inspect
 ```bash
-2brain init ./my-vault [--name <slug>] [--no-git] [--force] [--json]
+2brain init ./my-vault [--in-repo] [--name <slug>] [--no-git] [--force] [--json]
 2brain info --json
 2brain schema [command] [--json | --fields]
 2brain guide [overview|llms|search|mutate|doctor|enrich|ingest|workflows|eval]
-2brain wakeup /path/to/vault [--repo <slug>] --max-tokens 500
+2brain wakeup /path/to/vault [--repo <slug>] [--dirty-paths src/foo.rs] --max-tokens 500
 2brain doctor /path/to/vault [--only <cat|id>] [--fix --dry-run] --strict --json
 2brain health /path/to/vault --json
 2brain blast-radius /path/to/vault notes/hub.md --json
@@ -202,7 +207,14 @@ flowchart LR
 2brain enrich heuristic /path/to/vault --cache cache.jsonl --keywords-only --json
 2brain enrich evaluate /path/to/vault --cache cache.jsonl --model heuristic-v1 --prompt-version v1 --suite holdout.json --keywords-only --json
 2brain enrich apply /path/to/vault --cache cache.jsonl --model heuristic-v1 --prompt-version v1 --keywords-only --dry-run --json
-python3 scripts/enrich_llm.py /path/to/vault --mode llm --suite ./holdout.json
+2brain extract error-fixes --input ./errors.log [--format sleep-delta] --json
+2brain extract transcript-corrections ./transcript.jsonl [--format sleep-delta] --json
+2brain sleep run /path/to/vault --repo <slug> [--mode staged|safe-auto] [--json]
+2brain sleep status /path/to/vault [--repo <slug>] [--json]
+2brain sleep review|accept|reject|rollback /path/to/vault --cycle <id> [--json]
+# Optional offline builds (`--features gardener` / `--features research`):
+# 2brain enrich llm ... | 2brain garden dlp|hygiene|intake|resume|review|bench-judges ...
+# 2brain research /path/to/vault --query "<question>" [--apply] [--emit-episodes out.jsonl] --json
 2brain backup /path/to/vault --out /path/to/backup-dir
 2brain restore /path/to/backup-dir --to /path/to/restored-vault
 ```
@@ -216,6 +228,8 @@ python3 scripts/enrich_llm.py /path/to/vault --mode llm --suite ./holdout.json
 2brain experiment context-eval /path/to/vault --suite ./suite.json --json
 2brain experiment evaluate-arm ./paired-arm.json --json
 2brain experiment evaluate-lesson ./lesson-eval.json --baseline-grant read --json
+2brain experiment eval-sleep ./sleep-eval.json --json
+2brain experiment bandit ./bandit-input.json [--state prior.json] --json
 2brain experiment ppr /path/to/vault --seed notes/seed.md --json
 ```
 
@@ -224,7 +238,7 @@ python3 scripts/enrich_llm.py /path/to/vault --mode llm --suite ./holdout.json
 ## Verification & Quality Gates
 
 ```bash
-# Formatting, 13-crate layer boundaries, clippy -D warnings, workspace nextest, MIT license audit, capability & tooling selftests
+# Formatting, 17-crate layer boundaries, clippy -D warnings, workspace nextest, semantic suite, MIT license audit, capability & tooling selftests
 just gate
 
 # Fast pre-commit check (fmt, layer check, clippy -D warnings)

@@ -5,10 +5,10 @@ Thank you for your interest in contributing to **2brain**, an independent **MIT-
 ## Repository Boundaries
 
 - **Clean-room MIT licensing:** Every third-party dependency must pass `deny.toml` (permissive licenses only: MIT, Apache-2.0, BSD, ISC, Zlib, Unicode-3.0, CDLA-Permissive-2.0). Never copy non-MIT source code into any crate.
-- **13-crate hexagonal architecture:** Compile-time layer dependencies are enforced automatically by `python3 scripts/check_layer_deps.py` (see [`ARCHITECTURE.md`](ARCHITECTURE.md)):
-  - `crates/domain/*` (6 crates): pure domain logic, zero I/O, zero `tokio`/`rmcp`/`notify`/`fs4`/`clap`, Miri-clean.
+- **17-crate hexagonal architecture:** Compile-time layer dependencies are enforced automatically by `python3 scripts/check_layer_deps.py` (see [`ARCHITECTURE.md`](ARCHITECTURE.md)):
+  - `crates/domain/*` (8 crates): pure domain logic, zero I/O, zero `tokio`/`rmcp`/`notify`/`fs4`/`clap`, Miri-clean (`tb-contracts`, `tb-syntax`, `tb-schema`, `tb-graph`, `tb-search`, `tb-cognition`, `tb-gardener`, `tb-research`).
   - `crates/app/tb-app`: application orchestration depending only on `crates/domain/*`, exposing port traits.
-  - `crates/adapters/*` (5 crates): concrete filesystem/Git, journal, skills, IPC, and MCP adapters.
+  - `crates/adapters/*` (7 crates): concrete filesystem/Git, journal, skills, IPC, and MCP adapters, plus optional offline-only `--features gardener` (`tb-llm`) and `--features research` (`tb-web`) adapters strictly isolated from `daemon` and `mcp`.
   - `crates/bin/two-brain`: composition root producing the single `2brain` binary.
 - **Standards & review:** Read [`CODING_STANDARDS.md`](CODING_STANDARDS.md) and [`REVIEW.md`](REVIEW.md) before opening a PR. Update them in the same change when establishing or retiring an invariant.
 

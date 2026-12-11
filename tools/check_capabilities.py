@@ -15,6 +15,8 @@ import ast
 import json
 import re
 import sys
+import tempfile
+import tomllib
 from pathlib import Path
 
 STAGES = ("specified", "implemented", "wired", "tested", "rehearsed", "enabled")
@@ -315,6 +317,223 @@ def validate_doc_semantic_parity(repo_root: Path) -> list[str]:
     return errors
 
 
+def load_workspace_crate_count(repo_root: Path) -> tuple[int | None, list[str]]:
+    cargo_toml = repo_root / "Cargo.toml"
+    if not cargo_toml.exists():
+        return None, ["missing Cargo.toml"]
+    try:
+        parsed = tomllib.loads(cargo_toml.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return None, [f"failed to parse Cargo.toml: {exc}"]
+    workspace = parsed.get("workspace")
+    members = workspace.get("members") if isinstance(workspace, dict) else None
+    if not isinstance(members, list) or not members:
+        return None, ["Cargo.toml missing non-empty [workspace].members"]
+    return len(members), []
+
+
+def validate_crate_count_parity(repo_root: Path) -> list[str]:
+    """Verify crate count in Cargo.toml matches `<N>-crate` references across top-level docs."""
+    expected, errors = load_workspace_crate_count(repo_root)
+    if expected is None:
+        return errors
+
+    crate_re = re.compile(r"\b(\d+)-crate\b", re.IGNORECASE)
+    for rel in ("AGENTS.md", "README.md", "ARCHITECTURE.md", "CONTRIBUTING.md"):
+        doc_path = repo_root / rel
+        if not doc_path.exists():
+            errors.append(f"missing crate-count parity target '{rel}'")
+            continue
+        text = doc_path.read_text(encoding="utf-8")
+        matches = [int(m.group(1)) for m in crate_re.finditer(text)]
+        if not matches:
+            errors.append(
+                f"{rel}: expected '<N>-crate' workspace crate count reference (expected {expected})"
+            )
+        elif any(n != expected for n in matches):
+            errors.append(
+                f"{rel}: workspace crate count mismatch {matches} != {expected} (ground truth in Cargo.toml)"
+            )
+    return errors
+
+
+_PENDING_WORD_RE = re.compile(r"\b(?:planned|proposed|pending)\b", re.IGNORECASE)
+_ADR_ROW_RE = re.compile(
+    r"^\|\s*\[`?(ADR-\d{4})`?\]\(([^)]+)\)\s*\|\s*([^|]+?)\s*\|",
+    re.MULTILINE,
+)
+_ADR_RANGE_RE = re.compile(r"ADR-\d{4}`?\s*[–-]\s*`?(ADR-(\d{4}))")
+
+
+def _extract_adr_header_status(adr_path: Path) -> str | None:
+    status_re = re.compile(r"^\s*-\s+\*\*Status:\*\*\s*(.+?)\s*$", re.MULTILINE)
+    m = status_re.search(adr_path.read_text(encoding="utf-8"))
+    return m.group(1).strip() if m else None
+
+
+def _leading_status_word(status: str) -> str:
+    m = re.match(r"([A-Za-z]+)", status.strip())
+    return m.group(1).lower() if m else ""
+
+
+def _parse_adr_index(index_text: str) -> tuple[dict[str, tuple[str, str]], list[str]]:
+    indexed: dict[str, tuple[str, str]] = {}
+    errors: list[str] = []
+    for m in _ADR_ROW_RE.finditer(index_text):
+        adr_id = m.group(1)
+        if adr_id in indexed:
+            errors.append(f"docs/adr/README.md: duplicate index row for {adr_id}")
+            continue
+        indexed[adr_id] = (m.group(2).strip(), m.group(3).strip())
+    return indexed, errors
+
+
+def _validate_adr_row(
+    adr_id: str,
+    adr_path: Path,
+    indexed: dict[str, tuple[str, str]],
+) -> list[str]:
+    entry = indexed.get(adr_id)
+    if entry is None:
+        return [f"docs/adr/README.md: missing index row for {adr_id} ({adr_path.name})"]
+    target_link, table_status = entry
+    if target_link != adr_path.name:
+        return [
+            f"docs/adr/README.md: {adr_id} links to {target_link!r}, expected {adr_path.name!r}"
+        ]
+    header_status = _extract_adr_header_status(adr_path)
+    if header_status is None:
+        return [f"docs/adr/{adr_path.name}: missing '- **Status:** ...' metadata line"]
+    hdr_word = _leading_status_word(header_status)
+    tbl_word = _leading_status_word(table_status)
+    if hdr_word != tbl_word:
+        return [
+            f"docs/adr/README.md: {adr_id} status {table_status!r} disagrees with "
+            f"{adr_path.name} header {header_status!r}"
+        ]
+    if (
+        hdr_word == "implemented"
+        and _PENDING_WORD_RE.search(table_status)
+        and not _PENDING_WORD_RE.search(header_status)
+    ):
+        return [
+            f"docs/adr/README.md: {adr_id} table status {table_status!r} still says "
+            f"Planned/Proposed/Pending despite Implemented header"
+        ]
+    return []
+
+
+def _validate_adr_ranges(repo_root: Path, max_adr_num: int) -> list[str]:
+    expected_max_adr = f"ADR-{max_adr_num:04d}"
+    errors: list[str] = []
+    for rel in ("AGENTS.md", "README.md"):
+        doc_path = repo_root / rel
+        if not doc_path.exists():
+            errors.append(f"missing ADR-range parity target '{rel}'")
+            continue
+        uppers = [int(m.group(2)) for m in _ADR_RANGE_RE.finditer(doc_path.read_text(encoding="utf-8"))]
+        if not uppers:
+            errors.append(
+                f"{rel}: expected 'ADR-XXXX–{expected_max_adr}' range reference"
+            )
+        elif max(uppers) != max_adr_num:
+            errors.append(
+                f"{rel}: highest ADR range ends at ADR-{max(uppers):04d}, expected {expected_max_adr} "
+                f"(highest ADR in docs/adr/)"
+            )
+    return errors
+
+
+def validate_adr_index_parity(repo_root: Path) -> list[str]:
+    """Verify every docs/adr/ADR-*.md is indexed in docs/adr/README.md with matching status,
+    reject duplicate/orphan rows, and keep top-level ADR ranges aligned with the highest ADR."""
+    adr_dir = repo_root / "docs" / "adr"
+    index_path = adr_dir / "README.md"
+    if not index_path.exists():
+        return ["missing docs/adr/README.md"]
+
+    adr_files = sorted(adr_dir.glob("ADR-[0-9][0-9][0-9][0-9]-*.md"))
+    if not adr_files:
+        return ["no docs/adr/ADR-*.md files found"]
+
+    indexed, errors = _parse_adr_index(index_path.read_text(encoding="utf-8"))
+    actual_ids: set[str] = set()
+    max_adr_num = 0
+    for adr_path in adr_files:
+        m_id = re.match(r"^(ADR-(\d{4}))-", adr_path.name)
+        if not m_id:
+            continue
+        adr_id = m_id.group(1)
+        actual_ids.add(adr_id)
+        max_adr_num = max(max_adr_num, int(m_id.group(2)))
+        errors.extend(_validate_adr_row(adr_id, adr_path, indexed))
+
+    for orphan_id in sorted(set(indexed) - actual_ids):
+        errors.append(
+            f"docs/adr/README.md: orphan index row {orphan_id} points to missing ADR file"
+        )
+    errors.extend(_validate_adr_ranges(repo_root, max_adr_num))
+    return errors
+
+
+def run_selftest() -> int:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "Cargo.toml").write_text(
+            '[workspace]\nmembers = ["crates/a", "crates/b"]\n', encoding="utf-8"
+        )
+        for rel in ("AGENTS.md", "README.md", "ARCHITECTURE.md", "CONTRIBUTING.md"):
+            (root / rel).write_text("Uses a 2-crate layout (`ADR-0010`–`ADR-0011`).\n", encoding="utf-8")
+        adr_dir = root / "docs" / "adr"
+        adr_dir.mkdir(parents=True)
+        (adr_dir / "ADR-0010-alpha.md").write_text("# ADR-0010\n\n- **Status:** Implemented\n", encoding="utf-8")
+        (adr_dir / "ADR-0011-beta.md").write_text("# ADR-0011\n\n- **Status:** Implemented\n", encoding="utf-8")
+        (adr_dir / "README.md").write_text(
+            "| ADR | Status | Date | Title | Scope |\n"
+            "|---|---|---|---|---|\n"
+            "| [`ADR-0010`](ADR-0010-alpha.md) | Implemented | 2026-12-01 | Alpha | x |\n"
+            "| [`ADR-0011`](ADR-0011-beta.md) | Implemented | 2026-12-09 | Beta | y |\n",
+            encoding="utf-8",
+        )
+        assert validate_crate_count_parity(root) == []
+        assert validate_adr_index_parity(root) == []
+
+        # Drift 1: stale crate count and lagging ADR range
+        (root / "README.md").write_text("Uses a 1-crate layout (`ADR-0010`–`ADR-0010`).\n", encoding="utf-8")
+        crate_errs = validate_crate_count_parity(root)
+        assert any("README.md" in e and "mismatch" in e for e in crate_errs), crate_errs
+        range_errs = validate_adr_index_parity(root)
+        assert any("README.md" in e and "ADR-0010" in e for e in range_errs), range_errs
+
+        # Drift 2: stale Planned/Proposed status, duplicate row, orphan row, wrong target link
+        (root / "README.md").write_text("Uses a 2-crate layout (`ADR-0010`–`ADR-0011`).\n", encoding="utf-8")
+        (adr_dir / "README.md").write_text(
+            "| ADR | Status | Date | Title | Scope |\n"
+            "|---|---|---|---|---|\n"
+            "| [`ADR-0010`](ADR-0010-alpha.md) | Implemented; Wave 2 Planned | 2026-12-01 | Alpha | x |\n"
+            "| [`ADR-0010`](ADR-0010-alpha.md) | Implemented | 2026-12-01 | Dup | x |\n"
+            "| [`ADR-0011`](ADR-0011-wrong.md) | Implemented | 2026-12-09 | Beta | y |\n"
+            "| [`ADR-0099`](ADR-0099-ghost.md) | Proposed | 2026-12-09 | Ghost | z |\n",
+            encoding="utf-8",
+        )
+        adr_errs = validate_adr_index_parity(root)
+        assert len(adr_errs) == 4, adr_errs
+
+        # Drift 3: missing Status header
+        (adr_dir / "ADR-0011-beta.md").write_text("# ADR-0011\n\nNo status line.\n", encoding="utf-8")
+        (adr_dir / "README.md").write_text(
+            "| ADR | Status | Date | Title | Scope |\n"
+            "|---|---|---|---|---|\n"
+            "| [`ADR-0010`](ADR-0010-alpha.md) | Implemented | 2026-12-01 | Alpha | x |\n"
+            "| [`ADR-0011`](ADR-0011-beta.md) | Implemented | 2026-12-09 | Beta | y |\n",
+            encoding="utf-8",
+        )
+        missing_status_errs = validate_adr_index_parity(root)
+        assert any("missing '- **Status:**" in e for e in missing_status_errs), missing_status_errs
+    print("check_capabilities.py selftest: OK")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Validate 2brain capabilities.json evidence")
     parser.add_argument(
@@ -322,12 +541,21 @@ def main() -> int:
         default="tools/capabilities.json",
         help="Path to capabilities JSON relative to repo root",
     )
+    parser.add_argument(
+        "--selftest",
+        action="store_true",
+        help="Run built-in parity validator self-tests and exit",
+    )
     args = parser.parse_args()
+    if args.selftest:
+        return run_selftest()
 
     repo_root = Path(__file__).resolve().parent.parent
     cap_file = repo_root / args.file
     errors = validate_capabilities(repo_root, cap_file)
     errors.extend(validate_doc_semantic_parity(repo_root))
+    errors.extend(validate_crate_count_parity(repo_root))
+    errors.extend(validate_adr_index_parity(repo_root))
     if errors:
         print(f"capabilities check FAILED ({len(errors)} error(s)):", file=sys.stderr)
         for err in errors:
@@ -340,10 +568,11 @@ def main() -> int:
     tested_count = sum(1 for u in units if u["states"]["tested"])
     enabled_count = sum(1 for u in units if u["states"]["enabled"])
     scenarios = count_semantic_scenarios(repo_root)
+    crate_count, _ = load_workspace_crate_count(repo_root)
     print(
         f"capabilities ok: {len(units)} units validated "
         f"(implemented={impl_count}, tested={tested_count}, enabled={enabled_count}, "
-        f"semantic_cases={scenarios})"
+        f"semantic_cases={scenarios}, crates={crate_count})"
     )
     return 0
 

@@ -1,6 +1,6 @@
 ---
 name: 2brain
-last_updated: 2026-12-09
+last_updated: 2026-12-11
 ---
 
 # 2brain Strategy
@@ -65,4 +65,5 @@ _Why it serves the approach:_ Replaces static routing thresholds with auditable,
 - **2026-12-09** — Wave 46 (`79be602`, `feat/wave46-tb-research`): Pure-domain `tb-research` SPARC engine, SSRF/DNS-pinned `tb-web`, `2brain research` CLI, shared `rehearsal.rs`, and `--emit-episodes`.
 - **2026-12-09** — Waves 48A–48C (`9f8c08b`, `005f93f`, `4fa8433`): Repository Sleep Phase (`ADR-0015` / `spec/04`) — in-repo `MemberPaths` + `init --in-repo`, FPA serving admission + `wakeup --dirty-paths`, confined code-anchors + sleep budgets + CRC-32 tombstones + atomic `SupersedeNote`, ACE `delta_merge` + `extract --format sleep-delta` + dual-mode `2brain sleep`.
 - **2026-12-09** — Wave 47 + 48D (`tb-cognition::{sleep_eval, bandit}`): Continual-learning `2brain experiment eval-sleep` (`ΔP_t`, 4-gate MCCL cascade, backward-transfer forgetting veto, counterfactual `applied_op_id` attribution) and pure-Rust Miri-clean `Beta(α, β)` Thompson Sampling Bandit (`2brain experiment bandit`).
-- **Next** — Wave 45A (frozen `/root/vault` validation + operator-authorized controlled `/usr/local/bin/2brain` live swap).
+- **2026-12-11** — Wave 45A & CI Hardening (`cf15512`, `14cfc40`): Frozen `/root/vault` golden wire validation (`38/38` RO tools + MCP 2.0 completions), controlled `/usr/local/bin/2brain` live swap, `SEM-99` FPA parity + `run_semantic_suite.py` wired into `just gate`.
+- **Next** — `v0.9.0` release cut and longitudinal `2brain sleep` / `2brain experiment eval-sleep` / `bandit` telemetry evaluation over real production trajectories.

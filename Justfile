@@ -25,6 +25,7 @@ gate-fast:
 # Full Tier-1 verification gate (run once at commit/milestone boundaries)
 gate: gate-fast
     cargo nextest run --workspace
+    python3 tools/check_capabilities.py --selftest
     python3 tools/check_capabilities.py
     python3 tools/build_u13_lesson_bundle.py --selftest
     python3 tools/extract_transcript_corrections.py --selftest
