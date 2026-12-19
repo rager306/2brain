@@ -385,7 +385,9 @@ fn is_gray_hold_state(state: &GardenerState) -> bool {
         state,
         GardenerState::Hold { reasons }
             if reasons.iter().any(|r| {
-                r.starts_with("decision_inconclusive:") || r.starts_with("low_decision_confidence:")
+                r.starts_with("decision_inconclusive:")
+                    || r.starts_with("low_decision_confidence:")
+                    || r.starts_with("low_confidence_spread:")
             })
     )
 }

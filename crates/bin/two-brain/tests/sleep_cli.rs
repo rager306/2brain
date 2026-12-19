@@ -459,3 +459,300 @@ fn w48c_transcript_extract_sleep_delta_emits_canonical_stream() {
     let tx_text = fs::read_to_string(&tx_delta).unwrap();
     assert!(tx_text.contains("2brain.sleep-delta-input/v1"));
 }
+
+fn write_grounding_fixture(tmp: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let delta = tmp.join("delta.jsonl");
+    fs::write(
+        &delta,
+        concat!(
+            r#"{"kind":"meta","schema":"2brain.sleep-delta-input/v1","producer":"test"}"#,
+            "\n",
+            r#"{"kind":"delta","role":"user","content":"Latency is 2200 ms on port 8080 with 100 steps","citation":"c49:1"}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let ops = tmp.join("ops.json");
+    fs::write(
+        &ops,
+        serde_json::to_string_pretty(&serde_json::json!([
+            {
+                "op_id": "op-grounding-1",
+                "target": {"repo": "svc", "path": "inbox/grounded-check.md"},
+                "expected_sha256": null,
+                "risk_class": "requires_review",
+                "evidence": [{"kind": "transcript", "ref_id": "c49:1"}],
+                "rationale": "summarize perf",
+                "kind": {
+                    "op": "create_note",
+                    "content": "---\ntype: note\ndescription: Latency 2200ms on port 8080\n---\n# Perf\n\nRan 100 steps, hallucinated 999ms and 0777.\n",
+                    "family": null,
+                    "note_kind": "note"
+                }
+            }
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    (delta, ops)
+}
+
+#[test]
+fn w49_claim_grounding_strict_refuses_and_warning_mode_records_warnings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("svc");
+    init_in_repo_fixture(&repo);
+    let (delta, ops) = write_grounding_fixture(tmp.path());
+    let repo_s = repo.to_str().unwrap();
+
+    let warn_run = run_json(&[
+        "sleep",
+        "run",
+        repo_s,
+        "--repo",
+        "svc",
+        "--delta",
+        delta.to_str().unwrap(),
+        "--ops",
+        ops.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(warn_run["status"], "staged");
+    let warnings = warn_run["grounding_warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0]["op_id"], "op-grounding-1");
+    let cycle_id = warn_run["cycle_id"].as_str().unwrap();
+
+    let bad_acc = run_cmd(&[
+        "sleep",
+        "accept",
+        repo_s,
+        "--cycle",
+        cycle_id,
+        "--only",
+        "op-grounding-1",
+        "--strict-grounding",
+    ]);
+    assert_eq!(bad_acc.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_acc.stderr).contains("E_UNGROUNDED_CLAIMS"));
+
+    let bad_run = run_cmd(&[
+        "sleep",
+        "run",
+        repo_s,
+        "--repo",
+        "svc",
+        "--delta",
+        delta.to_str().unwrap(),
+        "--ops",
+        ops.to_str().unwrap(),
+        "--strict-grounding",
+    ]);
+    assert_eq!(bad_run.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_run.stderr).contains("E_UNGROUNDED_CLAIMS"));
+}
+
+#[test]
+fn w49_rejected_approach_agy_export_stages_accepts_and_surfaces_in_sleep_report() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("svc");
+    init_in_repo_fixture(&repo);
+
+    let legacy = tmp.path().join("agy-rejected.jsonl");
+    fs::write(
+        &legacy,
+        concat!(
+            r#"{"kind":"meta","schema":"agy-dream.export/v1","producer":"agy-dream"}"#,
+            "\n",
+            r#"{"kind":"delta","role":"rejected_approach","content":"Rejected global lock across worktrees — causes cargo target contention","citation":"sess49:9","ts":"2026-12-19"}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    let repo_s = repo.to_str().unwrap();
+    let run = run_json(&[
+        "sleep",
+        "run",
+        repo_s,
+        "--repo",
+        "svc",
+        "--delta",
+        legacy.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(run["status"], "staged");
+    let rejected = run["rejected_approaches"].as_array().unwrap();
+    assert_eq!(rejected.len(), 1);
+    assert!(
+        rejected[0]["target"]
+            .as_str()
+            .unwrap()
+            .starts_with("inbox/rejected-approach-")
+    );
+
+    let cycle_id = run["cycle_id"].as_str().unwrap();
+    let acc = run_json(&[
+        "sleep",
+        "accept",
+        repo_s,
+        "--cycle",
+        cycle_id,
+        "--apply-target",
+        "live",
+        "--json",
+    ]);
+    assert_eq!(acc["accepted_ids"].as_array().unwrap().len(), 1);
+
+    // Subsequent dry-run surfaces the persisted active rejected_approach under `vault_active`.
+    let dry = run_json(&[
+        "sleep", "run", repo_s, "--repo", "svc", "--mode", "dry-run", "--json",
+    ]);
+    let active_rej = dry["rejected_approaches"].as_array().unwrap();
+    assert_eq!(active_rej.len(), 1);
+    assert_eq!(active_rej[0]["source"], "vault_active");
+}
+
+#[test]
+fn w49_idle_ms_defers_active_session_and_refuses_symlinks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("svc");
+    init_in_repo_fixture(&repo);
+    let repo_s = repo.to_str().unwrap();
+
+    let deferred = run_json(&[
+        "sleep",
+        "run",
+        repo_s,
+        "--repo",
+        "svc",
+        "--mode",
+        "safe-auto",
+        "--idle-ms",
+        "600000",
+        "--json",
+    ]);
+    assert_eq!(deferred["status"], "deferred_active_session");
+    assert_eq!(deferred["applied_count"], 0);
+    assert_eq!(deferred["staged_count"], 0);
+    assert!(deferred["idle_remaining_ms"].as_u64().unwrap() > 0);
+    assert!(!repo.join(".2brain/engine/sleep").exists());
+
+    #[cfg(unix)]
+    {
+        let link = tmp.path().join("act-symlink");
+        std::os::unix::fs::symlink(&repo, &link).unwrap();
+        for target in [link.clone(), link.join("README.md")] {
+            let bad = run_cmd(&[
+                "sleep",
+                "run",
+                repo_s,
+                "--repo",
+                "svc",
+                "--idle-ms",
+                "600000",
+                "--activity-path",
+                target.to_str().unwrap(),
+            ]);
+            assert_eq!(bad.status.code(), Some(2));
+            assert!(String::from_utf8_lossy(&bad.stderr).contains("symlink"));
+        }
+    }
+}
+
+#[test]
+fn w49_quota_gate_defers_llm_only_while_keeping_deterministic_sleep() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("svc");
+    init_in_repo_fixture(&repo);
+    let repo_s = repo.to_str().unwrap();
+
+    let quota_low = run_json(&[
+        "sleep",
+        "run",
+        repo_s,
+        "--repo",
+        "svc",
+        "--mode",
+        "dry-run",
+        "--cli-quota-protected",
+        "--quota-remaining-pct",
+        "12.5",
+        "--json",
+    ]);
+    assert_eq!(quota_low["status"], "dry_run");
+    assert_eq!(quota_low["llm_triage_deferred"], true);
+
+    let quota_ok = run_json(&[
+        "sleep",
+        "run",
+        repo_s,
+        "--repo",
+        "svc",
+        "--mode",
+        "dry-run",
+        "--cli-quota-protected",
+        "--quota-remaining-pct",
+        "85.0",
+        "--json",
+    ]);
+    assert_eq!(quota_ok["llm_triage_deferred"], false);
+}
+
+#[test]
+fn w49_extract_transcript_rejected_approach_flows_into_sleep_run_end_to_end() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("svc");
+    init_in_repo_fixture(&repo);
+
+    let tx_path = tmp.path().join("transcript.jsonl");
+    fs::write(
+        &tx_path,
+        concat!(
+            r#"{"step_index":1,"type":"assistant","status":"ok","content":"Invalid paths are rejected fail closed.\nRejected approach: shared target-dir lock across worktrees — causes cargo lock contention."}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let delta_path = tmp.path().join("tx-rejected-delta.jsonl");
+    let ext = run_cmd(&[
+        "extract",
+        "transcript-corrections",
+        tx_path.to_str().unwrap(),
+        "--format",
+        "sleep-delta",
+        "--date",
+        "2026-12-19",
+        "--output-jsonl",
+        delta_path.to_str().unwrap(),
+    ]);
+    assert!(
+        ext.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&ext.stderr)
+    );
+    let delta_txt = fs::read_to_string(&delta_path).unwrap();
+    assert!(delta_txt.contains(r#""role":"rejected_approach""#));
+    assert!(!delta_txt.contains("Invalid paths"));
+
+    let run = run_json(&[
+        "sleep",
+        "run",
+        repo.to_str().unwrap(),
+        "--repo",
+        "svc",
+        "--delta",
+        delta_path.to_str().unwrap(),
+        "--strict-grounding",
+        "--json",
+    ]);
+    assert_eq!(run["status"], "staged");
+    let rejected = run["rejected_approaches"].as_array().unwrap();
+    assert_eq!(rejected.len(), 1);
+    assert!(
+        rejected[0]["rationale"]
+            .as_str()
+            .unwrap()
+            .contains("cargo lock contention")
+    );
+}

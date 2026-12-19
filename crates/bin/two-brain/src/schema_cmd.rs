@@ -3848,6 +3848,7 @@ pub static CLI_SCHEMAS: &[CliCommandSchema] = &[
             "overlay_schema_errors_delta",
             "overlay_newly_broken_links",
             "rolled_back",
+            "llm_triage_deferred",
         ],
         optional_top_level_keys: &[
             "branch_name",
@@ -3855,6 +3856,10 @@ pub static CLI_SCHEMAS: &[CliCommandSchema] = &[
             "commit_sha",
             "run_receipt_sha256",
             "wiki_to_corpus_warning",
+            "grounding_warnings",
+            "rejected_approaches",
+            "rejected_approaches_truncated",
+            "idle_remaining_ms",
         ],
         key_paths: &[
             CliFieldSpec {
@@ -3873,7 +3878,7 @@ pub static CLI_SCHEMAS: &[CliCommandSchema] = &[
                 path: "status",
                 kind: "string",
                 optional: false,
-                description: "Cycle outcome (dry_run|staged|staged_only|applied|no_op|accepted|rolled_back)",
+                description: "Cycle outcome (dry_run|staged|staged_only|applied|no_op|accepted|rolled_back|deferred_active_session)",
             },
             CliFieldSpec {
                 path: "applied_count",
@@ -3886,6 +3891,30 @@ pub static CLI_SCHEMAS: &[CliCommandSchema] = &[
                 kind: "integer",
                 optional: false,
                 description: "Number of operations staged for human review",
+            },
+            CliFieldSpec {
+                path: "llm_triage_deferred",
+                kind: "boolean",
+                optional: false,
+                description: "True when --cli-quota-protected deferred optional LLM triage while running deterministic 0-LLM audit",
+            },
+            CliFieldSpec {
+                path: "grounding_warnings",
+                kind: "array",
+                optional: true,
+                description: "Ungrounded numeric claim warnings per op (omitted when empty; fails closed with E_UNGROUNDED_CLAIMS under --strict-grounding)",
+            },
+            CliFieldSpec {
+                path: "rejected_approaches",
+                kind: "array",
+                optional: true,
+                description: "Bounded active and newly staged rejected_approach warnings (Do Not Retry)",
+            },
+            CliFieldSpec {
+                path: "idle_remaining_ms",
+                kind: "integer",
+                optional: true,
+                description: "Remaining idle milliseconds when status == 'deferred_active_session'",
             },
         ],
         example_jq: "2brain sleep run . --repo svc --json | jq '{cycle_id, status, applied_count, staged_count}'",

@@ -34,7 +34,6 @@ use crate::systemone::{
 struct CapturedReq {
     path: String,
     headers: Vec<(String, String)>,
-    #[expect(dead_code, reason = "kept for mock diagnostics")]
     body: String,
 }
 
@@ -451,5 +450,92 @@ async fn systemone_retries_529_and_gemini_uses_x_goog_api_key_over_http() {
             .headers
             .iter()
             .any(|(k, v)| k == "x-goog-api-key" && v == "AQ.TestSecretKey")
+    );
+}
+
+fn mock_noul_ok(noul: f64, confidence: f64) -> (u16, serde_json::Value) {
+    (
+        200,
+        json!({
+            "answers": {"is_stale": {"type": "noul", "noul": noul, "confidence": confidence}},
+            "usage": {"total_input_tokens": 12, "total_output_tokens": 0, "total_tokens": 12}
+        }),
+    )
+}
+
+#[tokio::test]
+async fn w49c_gemini_decision_v2_falls_back_to_v1_on_404_and_429() {
+    use crate::{GEMINI_DECISION_V1_MODEL, GEMINI_DECISION_V2_MODEL};
+    let (base, captured) = spawn_judge_mock(|idx, _cap| match idx {
+        0 => (404, json!({"error": "model gemini-decision-2 not found"})),
+        1 => mock_noul_ok(0.72, 0.88),
+        2 => (429, json!({"error": "rate limited"})),
+        _ => mock_noul_ok(0.91, 0.94),
+    })
+    .await;
+    let client = GeminiDecisionsClient::new(fast_retry_http_client());
+    let ep = CloudEndpoint::from_test_http(&base).unwrap();
+    let secret = RedactedSecret::new("AQ.TestSecretKey").unwrap();
+    let req = single_stale_request(GEMINI_DECISION_V2_MODEL, PayloadClass::CloudEligible);
+
+    let res404 = client.decisions(&ep, Some(&secret), &req).await.unwrap();
+    assert!((res404.predicates[0].probability - 0.72).abs() < 1e-12);
+    let res429 = client.decisions(&ep, Some(&secret), &req).await.unwrap();
+    assert!((res429.predicates[0].probability - 0.91).abs() < 1e-12);
+
+    let calls = captured.lock().unwrap();
+    let models: Vec<String> = calls
+        .iter()
+        .map(|c| {
+            serde_json::from_str::<serde_json::Value>(&c.body).unwrap()["model"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(
+        models,
+        vec![
+            GEMINI_DECISION_V2_MODEL,
+            GEMINI_DECISION_V1_MODEL,
+            GEMINI_DECISION_V2_MODEL,
+            GEMINI_DECISION_V1_MODEL,
+        ]
+    );
+}
+
+#[tokio::test]
+async fn w49c_gemini_decision_v2_skips_fallback_when_headroom_exhausted() {
+    use crate::{
+        DecisionTarget, GEMINI_DECISION_V1_MODEL, GEMINI_DECISION_V2_MODEL,
+        GeminiDecisionFallbackConfig, MIN_FALLBACK_DEADLINE_HEADROOM_MS,
+    };
+    let (base, captured) =
+        spawn_judge_mock(|_idx, _cap| (404, json!({"error": "no headroom"}))).await;
+    let client = GeminiDecisionsClient::new(fast_retry_http_client());
+    let ep = CloudEndpoint::from_test_http(&base).unwrap();
+    let secret = RedactedSecret::new("AQ.TestSecretKey").unwrap();
+    let req = single_stale_request(GEMINI_DECISION_V2_MODEL, PayloadClass::CloudEligible);
+    let tight = GeminiDecisionFallbackConfig {
+        fallback_model: Some(GEMINI_DECISION_V1_MODEL.to_owned()),
+        min_headroom: Duration::from_millis(MIN_FALLBACK_DEADLINE_HEADROOM_MS),
+        total_deadline: Duration::from_millis(100),
+    };
+    let target = DecisionTarget {
+        endpoint: &ep,
+        secret: Some(&secret),
+    };
+    let err = client
+        .decisions_with_fallback(target, &req, &tight)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        LlmError::NonRetryableHttp { status: 404, .. }
+    ));
+    assert_eq!(
+        captured.lock().unwrap().len(),
+        1,
+        "tight deadline must not issue a fallback request"
     );
 }

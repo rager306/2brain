@@ -30,6 +30,7 @@ pub mod research;
 pub mod research_port;
 pub mod search_doc;
 pub mod sleep;
+mod sleep_grounding;
 pub mod sleep_tombstones;
 mod write_core;
 
@@ -56,9 +57,9 @@ pub use doctor::{
 pub use fpa::{
     DEFAULT_AUDIT_ONLY_PATHS, DEFAULT_WAKEUP_RECALL_BYTES, DEFAULT_WAKEUP_RECALL_ITEMS, FpaOptions,
     MAX_WAKEUP_RECALL_BYTES, MAX_WAKEUP_RECALL_ITEMS, MemberPaths, NoteRecallMeta,
-    WakeupRecallMatch, collapse_family_hits, extract_note_recall_meta, fpa_authority_rank,
-    is_fpa_excluded, match_module_prefix, match_path_glob, normalize_member_subpath,
-    validate_dirty_path,
+    REJECTED_APPROACHES_HEADING, RejectedApproachMatch, WakeupRecallMatch, collapse_family_hits,
+    extract_note_recall_meta, fpa_authority_rank, is_fpa_excluded, is_rejected_approach_note,
+    match_module_prefix, match_path_glob, normalize_member_subpath, validate_dirty_path,
 };
 pub use mutations::{
     BlockTarget, PromoteSource, WorkspaceMemberAction, validate_block_id, validate_member_role,
@@ -82,9 +83,9 @@ pub use research_port::{
     SearchHit, SearchPortRequest, SearchPortResponse,
 };
 pub use sleep::{
-    PlannedSleepOp, SkippedSleepOp, SleepCyclePlan, SleepExecutionMode, SleepPlanInput,
-    evaluate_sleep_ops_overlay, plan_sleep_cycle, planned_ops_to_atomic_batch,
-    validate_sleep_op_scope_and_protection, validate_writable_repo,
+    ClaimGroundingWarning, PlannedSleepOp, RejectedApproachSummary, SkippedSleepOp, SleepCyclePlan,
+    SleepExecutionMode, SleepPlanInput, evaluate_sleep_ops_overlay, plan_sleep_cycle,
+    planned_ops_to_atomic_batch, validate_sleep_op_scope_and_protection, validate_writable_repo,
 };
 pub use sleep_tombstones::{
     MAX_SLEEP_TOMBSTONES, SLEEP_TOMBSTONE_SCHEMA_VERSION, SleepR12DecisionInput, SleepTombstoneKey,
@@ -453,9 +454,14 @@ pub struct IdempotentOutcome {
 
 /// Active reservation session holding the workspace outcome lock until terminal record is flushed.
 pub trait OutcomeSession: Send {
-    fn record_executing(&mut self) -> Result<(), AppError>;
+    /// Advance `Reserved -> Prepared` before running the mutation closure (ADR-0009 D4).
+    fn record_prepared(&mut self) -> Result<(), AppError>;
+    /// Advance `Prepared -> Committed` and persist the replayable terminal response frame.
     fn finish_committed(self: Box<Self>, response_payload: &Value) -> Result<(), AppError>;
+    /// Advance `Prepared -> Rejected` on definite pre-effect failure (zero disk changes).
     fn finish_rejected(self: Box<Self>, reason: &str) -> Result<(), AppError>;
+    /// Advance `Prepared -> Executing` on post-effect failure (`OutcomeUnknown`).
+    fn finish_unknown(self: Box<Self>) -> Result<(), AppError>;
 }
 
 /// Outcome of beginning a request-id-tracked mutation.

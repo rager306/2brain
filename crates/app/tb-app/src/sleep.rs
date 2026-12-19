@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 use tb_cognition::{ActualizationQueueReport, ActualizationReason, is_durable_kind};
 use tb_contracts::Locator;
 use tb_gardener::{
-    DeltaMergeError, DeltaMergeOptions, DlpEngine, EvidenceCitation, EvidenceKind, GroundingIndex,
-    GroundingStatus, ScreenedDeltaInput, ScreenedDeltaItem, SleepAuthorityContext,
+    DeltaMergeError, DeltaMergeOptions, DlpEngine, EvidenceCitation, EvidenceKind, GroundedClaim,
+    GroundingIndex, GroundingStatus, ScreenedDeltaInput, ScreenedDeltaItem, SleepAuthorityContext,
     SleepBudgetCandidate, SleepBudgetInput, SleepDeltaInputLine, SleepDeltaOp, SleepDeltaOpKind,
     SleepPolicy, SleepRiskClass, SleepTargetAuthority, UNTRUSTED_EVIDENCE_FRAMING,
     classify_sleep_op_authority, delta_merge, evaluate_sleep_cycle_budget, verify_op_grounding,
@@ -21,6 +21,7 @@ use tb_syntax::parse_document;
 
 use crate::atomic_batch::{AtomicWriteOp, is_protected_sleep_target};
 use crate::overlay::{OverlaySpec, evaluate_overlay};
+use crate::sleep_grounding::CitationWitnessIndex;
 use crate::sleep_tombstones::{SleepTombstoneKey, SleepTombstoneRecord};
 use crate::{AppError, VaultSnapshot};
 
@@ -31,6 +32,25 @@ pub enum SleepExecutionMode {
     DryRun,
     Staged,
     SafeAuto,
+}
+
+/// One per-op numeric claim grounding warning emitted by deterministic `claim_grounding` (`Issue #12`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ClaimGroundingWarning {
+    pub op_id: String,
+    pub target: String,
+    pub ungrounded_claims: Vec<GroundedClaim>,
+}
+
+/// Concise summary of a `rejected_approach` record surfaced in `2brain sleep` reports (`Issue #12`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RejectedApproachSummary {
+    pub target: String,
+    pub title: String,
+    pub rationale: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<String>,
+    pub source: String,
 }
 
 /// One validated, pre-merged operation in a sleep cycle plan.
@@ -51,6 +71,14 @@ pub struct PlannedSleepOp {
     pub tombstone_key: Option<SleepTombstoneKey>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grounding_warnings: Vec<GroundedClaim>,
+    /// True once deterministic `claim_grounding` verified this op (`false` on pre-Wave-49 bundles).
+    #[serde(default)]
+    pub grounding_checked: bool,
+    /// Bounded source witness snippets persisted for live re-verification on `sleep accept --strict-grounding`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grounding_witnesses: Vec<String>,
 }
 
 /// One op deferred by budget/collision or rejected by `delta_merge`.
@@ -74,6 +102,7 @@ pub struct SleepPlanInput<'a> {
     pub corpus_bytes: Option<u64>,
     pub safe_auto_mode: bool,
     pub allow_large_shrink: bool,
+    pub strict_grounding: bool,
     pub dlp: &'a DlpEngine,
 }
 
@@ -92,6 +121,12 @@ pub struct SleepCyclePlan {
     pub wiki_to_corpus_warning: Option<String>,
     pub overlay_schema_errors_delta: i64,
     pub overlay_newly_broken_links: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grounding_warnings: Vec<ClaimGroundingWarning>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected_approaches: Vec<RejectedApproachSummary>,
+    #[serde(default)]
+    pub rejected_approaches_truncated: bool,
 }
 
 struct CandidateWithMeta {
@@ -99,6 +134,7 @@ struct CandidateWithMeta {
     priority: u32,
     tombstone_key: Option<SleepTombstoneKey>,
     evidence_fingerprint: Option<String>,
+    source_witness: Option<String>,
 }
 
 #[derive(Default)]
@@ -180,6 +216,7 @@ fn actualization_item_candidate(
         _ => None,
     });
     if let Some((code_path, detail)) = code_drift {
+        let witness = format!("{code_path} {detail}");
         return Some(CandidateWithMeta {
             op: SleepDeltaOp {
                 op_id: format!("act-drift-{idx}"),
@@ -200,6 +237,7 @@ fn actualization_item_candidate(
             priority: 90,
             tombstone_key: None,
             evidence_fingerprint: Some(item.evidence_fingerprint.clone()),
+            source_witness: Some(witness),
         });
     }
     let has_decay = item
@@ -229,6 +267,7 @@ fn actualization_item_candidate(
         priority: 70,
         tombstone_key: None,
         evidence_fingerprint: Some(item.evidence_fingerprint.clone()),
+        source_witness: None,
     })
 }
 
@@ -332,6 +371,10 @@ fn build_error_fix_candidate(
         priority: 80,
         tombstone_key: Some(delta_item_tombstone_key(item)),
         evidence_fingerprint: None,
+        source_witness: Some(format!(
+            "{}\n{error_signature}\n{root_cause}\n{fix}",
+            title.as_deref().unwrap_or("")
+        )),
     })
 }
 
@@ -375,10 +418,44 @@ fn build_finding_candidate(
         priority: 65,
         tombstone_key: Some(delta_item_tombstone_key(item)),
         evidence_fingerprint: None,
+        source_witness: Some(format!("{id}\n{finding_type}\n{detail}")),
     })
 }
 
+fn build_standard_delta_op(
+    loc: Locator,
+    idx: usize,
+    item: &ScreenedDeltaItem,
+    (role, content, citation): (&str, &str, &str),
+) -> SleepDeltaOp {
+    let clean_cit = sanitize_single_line(citation);
+    let desc = quote_yaml_scalar(&format!("Session delta from {clean_cit}"));
+    let note = format!(
+        "---\ntype: note\ndescription: {desc}\nstatus: proposed\nfreshness: fresh\n---\n# Session Evidence ({clean_cit})\n\n> {}\n\n- Role: `{}`\n\n{content}\n",
+        item.evidence_framing,
+        sanitize_single_line(role)
+    );
+    SleepDeltaOp {
+        op_id: format!("delta-msg-{idx}"),
+        target: loc,
+        expected_sha256: None,
+        risk_class: SleepRiskClass::RequiresReview,
+        evidence: vec![EvidenceCitation {
+            kind: EvidenceKind::Transcript,
+            ref_id: citation.trim().to_owned(),
+            quote_sha256: Some(item.normalized_text_sha256.clone()),
+        }],
+        rationale: format!("session delta evidence '{clean_cit}'"),
+        kind: SleepDeltaOpKind::CreateNote {
+            content: note,
+            family: None,
+            note_kind: Some("note".to_owned()),
+        },
+    }
+}
+
 fn build_delta_msg_candidate(
+    snap: &VaultSnapshot,
     repo: &str,
     idx: usize,
     item: &ScreenedDeltaItem,
@@ -387,46 +464,55 @@ fn build_delta_msg_candidate(
         role,
         content,
         citation,
+        ts,
         ..
     } = &item.line
     else {
         return None;
     };
     let short_sha = &item.normalized_text_sha256[..8];
-    let path = format!("inbox/delta-{}-{short_sha}.md", slugify_ascii(citation, 40));
+    let is_rej = role.trim().eq_ignore_ascii_case("rejected_approach");
+    let path = if is_rej {
+        format!(
+            "inbox/rejected-approach-{}-{short_sha}.md",
+            slugify_ascii(citation, 36)
+        )
+    } else {
+        format!("inbox/delta-{}-{short_sha}.md", slugify_ascii(citation, 40))
+    };
     let loc = Locator::new(repo, &path).ok()?;
-    let clean_cit = sanitize_single_line(citation);
-    let desc = quote_yaml_scalar(&format!("Session delta from {clean_cit}"));
-    let note = format!(
-        "---\ntype: note\ndescription: {desc}\nstatus: proposed\nfreshness: fresh\n---\n# Session Evidence ({clean_cit})\n\n> {}\n\n- Role: `{}`\n\n{content}\n",
-        item.evidence_framing,
-        sanitize_single_line(role)
-    );
+    let (op, priority) = if is_rej {
+        let req = crate::sleep_grounding::RejectedOpRequest {
+            loc,
+            idx,
+            item,
+            content,
+            citation,
+            ts: ts.as_deref(),
+            sanitize_single_line,
+            quote_yaml_scalar,
+        };
+        (
+            crate::sleep_grounding::build_rejected_approach_op(snap, &req),
+            75,
+        )
+    } else {
+        (
+            build_standard_delta_op(loc, idx, item, (role, content, citation)),
+            60,
+        )
+    };
     Some(CandidateWithMeta {
-        op: SleepDeltaOp {
-            op_id: format!("delta-msg-{idx}"),
-            target: loc,
-            expected_sha256: None,
-            risk_class: SleepRiskClass::RequiresReview,
-            evidence: vec![EvidenceCitation {
-                kind: EvidenceKind::Transcript,
-                ref_id: citation.trim().to_owned(),
-                quote_sha256: Some(item.normalized_text_sha256.clone()),
-            }],
-            rationale: format!("session delta evidence '{clean_cit}'"),
-            kind: SleepDeltaOpKind::CreateNote {
-                content: note,
-                family: None,
-                note_kind: Some("note".to_owned()),
-            },
-        },
-        priority: 60,
+        op,
+        priority,
         tombstone_key: Some(delta_item_tombstone_key(item)),
         evidence_fingerprint: None,
+        source_witness: Some(format!("{citation}\n{content}")),
     })
 }
 
 fn build_signal_candidate(
+    snap: &VaultSnapshot,
     repo: &str,
     idx: usize,
     item: &ScreenedDeltaItem,
@@ -434,7 +520,7 @@ fn build_signal_candidate(
     match item.line {
         SleepDeltaInputLine::ErrorFix { .. } => build_error_fix_candidate(repo, idx, item),
         SleepDeltaInputLine::Finding { .. } => build_finding_candidate(repo, idx, item),
-        SleepDeltaInputLine::Delta { .. } => build_delta_msg_candidate(repo, idx, item),
+        SleepDeltaInputLine::Delta { .. } => build_delta_msg_candidate(snap, repo, idx, item),
         SleepDeltaInputLine::Meta { .. } => None,
     }
 }
@@ -539,6 +625,7 @@ pub fn evaluate_sleep_ops_overlay(
 struct EvalCtx<'a> {
     snap: &'a VaultSnapshot,
     grounding_idx: &'a GroundingIndex,
+    citation_witnesses: &'a crate::sleep_grounding::CitationWitnessIndex,
     merge_opts: &'a DeltaMergeOptions,
     dlp: &'a DlpEngine,
 }
@@ -578,19 +665,19 @@ fn skip_from_merge_err(op: &SleepDeltaOp, err: DeltaMergeError) -> (SkippedSleep
     )
 }
 
-fn evaluate_single_candidate(
-    ctx: &EvalCtx<'_>,
-    cand: CandidateWithMeta,
-) -> Result<(PlannedSleepOp, u32), (SkippedSleepOp, bool)> {
+fn check_supersede_replacement_absent(
+    snap: &VaultSnapshot,
+    op: &SleepDeltaOp,
+) -> Result<(), (SkippedSleepOp, bool)> {
     if let SleepDeltaOpKind::SupersedeNote {
         replacement_locator,
         ..
-    } = &cand.op.kind
-        && ctx.snap.files.contains_key(replacement_locator)
+    } = &op.kind
+        && snap.files.contains_key(replacement_locator)
     {
         return Err((
             SkippedSleepOp {
-                op_id: cand.op.op_id,
+                op_id: op.op_id.clone(),
                 target: replacement_locator.path.clone(),
                 reason: format!(
                     "replacement locator '{}' already exists in snapshot",
@@ -600,6 +687,14 @@ fn evaluate_single_candidate(
             false,
         ));
     }
+    Ok(())
+}
+
+fn evaluate_single_candidate(
+    ctx: &EvalCtx<'_>,
+    cand: CandidateWithMeta,
+) -> Result<(PlannedSleepOp, u32), (SkippedSleepOp, bool)> {
+    check_supersede_replacement_absent(ctx.snap, &cand.op)?;
     let existing_file = ctx.snap.files.get(&cand.op.target);
     let existing_text = existing_file.map(|f| f.raw_text.as_ref());
     let grounding = verify_op_grounding(&cand.op, ctx.grounding_idx);
@@ -620,11 +715,20 @@ fn evaluate_single_candidate(
         authority = SleepTargetAuthority::RequiresReview;
     }
     let prior_bytes = existing_text.map_or(0usize, str::len);
-    let added_rep = merged
-        .replacement_content
-        .as_ref()
-        .map_or(0usize, String::len);
+    let added_rep = merged.replacement_content.as_ref().map_or(0, String::len);
     let delta_bytes = (merged.merged_content.len() + added_rep) as isize - prior_bytes as isize;
+    let (grounding_warnings, grounding_witnesses) =
+        crate::sleep_grounding::check_op_numeric_claim_grounding(
+            ctx.snap,
+            ctx.citation_witnesses,
+            &crate::sleep_grounding::GroundingCheckInput {
+                op: &cand.op,
+                existing_text,
+                source_witness: cand.source_witness.as_deref(),
+                merged_content: &merged.merged_content,
+                replacement_content: merged.replacement_content.as_deref(),
+            },
+        );
     Ok((
         PlannedSleepOp {
             op: cand.op,
@@ -638,26 +742,28 @@ fn evaluate_single_candidate(
             requires_large_shrink_override,
             tombstone_key: cand.tombstone_key,
             evidence_fingerprint: cand.evidence_fingerprint,
+            grounding_warnings,
+            grounding_checked: true,
+            grounding_witnesses,
         },
         cand.priority,
     ))
 }
 
 fn collect_delta_candidates(
-    repo: &str,
-    screened: Option<&ScreenedDeltaInput>,
-    tombstones: &[SleepTombstoneRecord],
+    snap: &VaultSnapshot,
+    input: &SleepPlanInput<'_>,
     out: &mut Vec<CandidateWithMeta>,
 ) -> usize {
-    let Some(s) = screened else {
+    let Some(s) = input.screened_delta else {
         return 0;
     };
-    let ts_lookup = TombstoneLookup::from_records(tombstones);
+    let ts_lookup = TombstoneLookup::from_records(input.tombstones);
     let mut suppressed = 0usize;
     for (idx, item) in s.admitted.iter().enumerate() {
         if is_item_tombstoned(item, &ts_lookup) {
             suppressed += 1;
-        } else if let Some(cand) = build_signal_candidate(repo, idx, item) {
+        } else if let Some(cand) = build_signal_candidate(snap, input.repo, idx, item) {
             out.push(cand);
         }
     }
@@ -676,13 +782,13 @@ fn collect_sleep_candidates(
         .filter(|(_, item)| item.locator.repo == input.repo)
         .filter_map(|(idx, item)| actualization_item_candidate(snap, idx, item))
         .collect();
-    let suppressed =
-        collect_delta_candidates(input.repo, input.screened_delta, input.tombstones, &mut out);
+    let suppressed = collect_delta_candidates(snap, input, &mut out);
     out.extend(input.extra_ops.iter().cloned().map(|op| CandidateWithMeta {
         op,
         priority: 75,
         tombstone_key: None,
         evidence_fingerprint: None,
+        source_witness: None,
     }));
     let mut seen_ids = BTreeSet::new();
     for cand in &out {
@@ -845,9 +951,11 @@ fn evaluate_sleep_candidates_batch(
             .collect(),
     };
     let merge_opts = DeltaMergeOptions::from_policy(input.policy, input.allow_large_shrink);
+    let citation_witnesses = CitationWitnessIndex::from_screened(input.screened_delta);
     let eval_ctx = EvalCtx {
         snap,
         grounding_idx: &grounding_idx,
+        citation_witnesses: &citation_witnesses,
         merge_opts: &merge_opts,
         dlp: input.dlp,
     };
@@ -897,6 +1005,28 @@ fn check_safe_auto_churn(
     false
 }
 
+fn repo_memory_stats(snap: &VaultSnapshot, repo: &str) -> (usize, u64) {
+    snap.files
+        .iter()
+        .filter(|(l, _)| l.repo == repo)
+        .fold((0usize, 0u64), |(c, b), (_, f)| {
+            (c + 1, b + f.size_bytes as u64)
+        })
+}
+
+fn format_wiki_to_corpus_warning(
+    budget: &tb_gardener::SleepBudgetDecision,
+    max_ratio: f64,
+) -> Option<String> {
+    budget.wiki_to_corpus_warning.then(|| {
+        format!(
+            "memory-to-corpus ratio {:.3} exceeds cap {:.3}",
+            budget.wiki_to_corpus_ratio.unwrap_or(0.0),
+            max_ratio
+        )
+    })
+}
+
 /// Plan a deterministic Repository Sleep cycle (`0` I/O, fail-closed on `audit_only_paths`).
 pub fn plan_sleep_cycle(
     snap: &VaultSnapshot,
@@ -906,16 +1036,9 @@ pub fn plan_sleep_cycle(
     let (raw_candidates, tombstone_suppressed_count) = collect_sleep_candidates(snap, input)?;
     let (evaluated, rejected_ops, dlp_blocked_ops_count) =
         evaluate_sleep_candidates_batch(snap, input, raw_candidates);
-
     let mut deferred_ops = Vec::new();
     let merged_ops = dedup_colliding_targets(evaluated, &mut deferred_ops);
-    let repo_stats = snap
-        .files
-        .iter()
-        .filter(|(l, _)| l.repo == input.repo)
-        .fold((0usize, 0u64), |(c, b), (_, f)| {
-            (c + 1, b + f.size_bytes as u64)
-        });
+    let repo_stats = repo_memory_stats(snap, input.repo);
     let budget = evaluate_sleep_cycle_budget(
         input.policy,
         &SleepBudgetInput {
@@ -939,13 +1062,21 @@ pub fn plan_sleep_cycle(
     if overlay_schema_errors_delta > 0 || overlay_newly_broken_links > 0 {
         staged_review_ops.append(&mut safe_auto_ops);
     }
-    let wiki_to_corpus_warning = budget.wiki_to_corpus_warning.then(|| {
-        format!(
-            "memory-to-corpus ratio {:.3} exceeds cap {:.3}",
-            budget.wiki_to_corpus_ratio.unwrap_or(0.0),
-            input.policy.max_wiki_to_corpus_ratio
-        )
-    });
+    let wiki_to_corpus_warning =
+        format_wiki_to_corpus_warning(&budget, input.policy.max_wiki_to_corpus_ratio);
+    let strict = input.strict_grounding || input.policy.strict_grounding;
+    let grounding_warnings = crate::sleep_grounding::collect_and_enforce_grounding_warnings(
+        &safe_auto_ops,
+        &staged_review_ops,
+        strict,
+    )?;
+    let (rejected_approaches, rejected_approaches_truncated) =
+        crate::sleep_grounding::collect_sleep_rejected_approaches(
+            snap,
+            input.repo,
+            &safe_auto_ops,
+            &staged_review_ops,
+        );
     Ok(SleepCyclePlan {
         repo: input.repo.to_owned(),
         safe_auto_ops,
@@ -958,6 +1089,9 @@ pub fn plan_sleep_cycle(
         wiki_to_corpus_warning,
         overlay_schema_errors_delta,
         overlay_newly_broken_links,
+        grounding_warnings,
+        rejected_approaches,
+        rejected_approaches_truncated,
     })
 }
 
@@ -1109,6 +1243,7 @@ mod tests {
                     corpus_bytes: Some(1_000_000),
                     safe_auto_mode: true,
                     allow_large_shrink: false,
+                    strict_grounding: false,
                     dlp: &dlp,
                 },
             )
@@ -1158,11 +1293,164 @@ mod tests {
                 corpus_bytes: Some(1_000_000),
                 safe_auto_mode: false,
                 allow_large_shrink: false,
+                strict_grounding: false,
                 dlp: &dlp,
             },
         )
         .unwrap();
         assert_eq!(plan.tombstone_suppressed_count, 1);
         assert!(plan.staged_review_ops.is_empty());
+    }
+
+    fn run_plan_with(
+        snap: &VaultSnapshot,
+        screened: Option<&ScreenedDeltaInput>,
+        extra_ops: &[SleepDeltaOp],
+        strict_grounding: bool,
+    ) -> Result<SleepCyclePlan, AppError> {
+        let dlp = test_dlp();
+        let policy = SleepPolicy::default();
+        let act = empty_actualization();
+        let empty = BTreeSet::new();
+        plan_sleep_cycle(
+            snap,
+            &SleepPlanInput {
+                repo: "svc",
+                policy: &policy,
+                actualization: &act,
+                screened_delta: screened,
+                extra_ops,
+                tombstones: &[],
+                verified_code_refs: &empty,
+                verified_commits: &empty,
+                corpus_bytes: Some(1_000_000),
+                safe_auto_mode: false,
+                allow_large_shrink: false,
+                strict_grounding,
+                dlp: &dlp,
+            },
+        )
+    }
+
+    fn insert_test_note(
+        snap: &mut VaultSnapshot,
+        path: &str,
+        raw: &str,
+        (desc, kind): (&str, &str),
+    ) {
+        let loc = Locator::new("svc", path).unwrap();
+        let doc = parse_document(raw.as_bytes()).unwrap();
+        let sha = RevisionDigest::of_bytes(raw.as_bytes());
+        snap.files.insert(
+            loc.clone(),
+            Arc::new(crate::IndexedFile {
+                locator: loc,
+                sha256: sha,
+                short_hash: sha.to_hex()[..16].to_owned(),
+                size_bytes: raw.len(),
+                raw_text: raw.to_owned().into_boxed_str(),
+                doc,
+                description: Some(desc.into()),
+                declared_type: Some(kind.into()),
+            }),
+        );
+    }
+
+    #[test]
+    fn w49a_claim_grounding_warns_by_default_and_fails_closed_under_strict_grounding() {
+        let snap = stub_snapshot();
+        let dlp = test_dlp();
+        let delta_raw = concat!(
+            r#"{"kind":"meta","schema":"2brain.sleep-delta-input/v1","producer":"test"}"#,
+            "\n",
+            r#"{"kind":"delta","role":"user","content":"Observed 2200 ms latency on http://localhost:8080 with 0o600 socket and 100 steps","citation":"c9:1"}"#,
+            "\n"
+        );
+        let screened =
+            screen_delta_input_dlp(&parse_sleep_delta_input_jsonl(delta_raw).unwrap(), &dlp);
+        let extra = SleepDeltaOp {
+            op_id: "op-halluc".to_owned(),
+            target: Locator::new("svc", "inbox/summary.md").unwrap(),
+            expected_sha256: None,
+            risk_class: SleepRiskClass::RequiresReview,
+            evidence: vec![EvidenceCitation {
+                kind: EvidenceKind::Transcript,
+                ref_id: "c9:1".to_owned(),
+                quote_sha256: None,
+            }],
+            rationale: "consolidate metrics".to_owned(),
+            kind: SleepDeltaOpKind::CreateNote {
+                content: "---\ntype: note\ndescription: Latency 2200ms on port 8080\n---\n# Metrics\n\nSocket 0600, ran 100 steps, p99 450ms and 0777.\n".to_owned(),
+                family: None,
+                note_kind: Some("note".to_owned()),
+            },
+        };
+
+        let plan =
+            run_plan_with(&snap, Some(&screened), std::slice::from_ref(&extra), false).unwrap();
+        let keys: Vec<&str> = plan.grounding_warnings[0]
+            .ungrounded_claims
+            .iter()
+            .map(|c| c.canonical.as_str())
+            .collect();
+        assert_eq!(keys, vec!["450ms", "octal:0777"]);
+
+        let err = run_plan_with(&snap, Some(&screened), &[extra], true).unwrap_err();
+        assert!(err.to_string().contains(tb_gardener::ERR_UNGROUNDED_CLAIMS));
+        assert!(err.to_string().contains("450ms"));
+    }
+
+    #[test]
+    fn w49b_rejected_approach_preserved_from_agy_dream_export_and_surfaced_in_recall() {
+        let mut snap = stub_snapshot();
+        let dlp = test_dlp();
+        let delta_raw = concat!(
+            r#"{"kind":"meta","schema":"agy-dream.export/v1","producer":"agy-dream"}"#,
+            "\n",
+            r#"{"kind":"delta","role":"rejected_approach","content":"Avoid regex-automata lookbehind for claim grounding — unsupported without fancy-regex","citation":"sess49:3","ts":"2026-12-19"}"#,
+            "\n"
+        );
+        let screened =
+            screen_delta_input_dlp(&parse_sleep_delta_input_jsonl(delta_raw).unwrap(), &dlp);
+        let plan = run_plan_with(&snap, Some(&screened), &[], false).unwrap();
+        let op = &plan.staged_review_ops[0];
+        assert!(op.op.target.path.starts_with("inbox/rejected-approach-"));
+        assert!(op.merged_content.contains("status: active"));
+        assert!(op.merged_content.contains("rejected_at: \"2026-12-19\""));
+        assert_eq!(plan.rejected_approaches.len(), 1);
+
+        insert_test_note(
+            &mut snap,
+            &op.op.target.path,
+            &op.merged_content,
+            ("Rejected approach: regex-automata lookbehind", "note"),
+        );
+        insert_test_note(
+            &mut snap,
+            "inbox/hidden-rejected.md",
+            "---\ntype: rejected_approach\nstatus: rejected\nrationale: hidden\n---\n# Hidden\nregex-automata lookbehind\n",
+            ("hidden", "rejected_approach"),
+        );
+        let empty_locs = BTreeSet::new();
+        let query_rej = |repo: Option<&str>, as_of: Option<&str>| {
+            crate::fpa::collect_matching_rejected_approaches(
+                &snap,
+                &crate::fpa::RejectedRecallQuery {
+                    query: "regex lookbehind grounding",
+                    repo,
+                    fpa: crate::FpaOptions::default(),
+                    validated_as_of: as_of,
+                    not_yet_known_locs: &empty_locs,
+                    active_as_of_locs: &empty_locs,
+                    linked_from: None,
+                    limit: 5,
+                },
+            )
+        };
+        let hits = query_rej(Some("svc"), None);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, op.op.target.path);
+        assert!(query_rej(Some("svc"), Some("2026-12-01")).is_empty());
+        assert!(query_rej(Some("other"), None).is_empty());
     }
 }

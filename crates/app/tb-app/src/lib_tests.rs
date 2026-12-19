@@ -1152,7 +1152,7 @@ fn t1_t2_post_write_diagnostics_bounded_sorted_scoped_and_adr0009_replay_identic
         saved: Arc<Mutex<BTreeMap<String, Value>>>,
     }
     impl OutcomeSession for MemSession {
-        fn record_executing(&mut self) -> Result<(), AppError> {
+        fn record_prepared(&mut self) -> Result<(), AppError> {
             Ok(())
         }
         fn finish_committed(self: Box<Self>, response: &Value) -> Result<(), AppError> {
@@ -1163,6 +1163,9 @@ fn t1_t2_post_write_diagnostics_bounded_sorted_scoped_and_adr0009_replay_identic
             Ok(())
         }
         fn finish_rejected(self: Box<Self>, _reason: &str) -> Result<(), AppError> {
+            Ok(())
+        }
+        fn finish_unknown(self: Box<Self>) -> Result<(), AppError> {
             Ok(())
         }
     }

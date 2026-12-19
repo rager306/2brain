@@ -26,13 +26,17 @@ use tb_gardener::{
 };
 use tb_journal::{FileSleepTombstoneStore, RunReceiptStore};
 
+use crate::cmd_sleep_activity::{
+    build_deferred_active_report, check_idle_remaining_ms, print_grounding_warnings_text,
+    print_rejected_approaches_text, verify_strict_grounding_live,
+};
 use crate::cmd_sleep_apply::{SleepApplyRequest, apply_sleep_ops, rollback_sleep_cycle};
 use crate::cmd_sleep_store::{
     CycleLoadError, MAX_SLEEP_DELTA_BYTES, PersistedSleepCycleReport, StagedItemStatus,
     StagedSleepBundle, generate_cycle_id, list_cycle_reports, load_cycle_report_checked,
     load_sleep_dlp_engine, load_sleep_policy, load_staged_bundle_checked,
     measure_tracked_corpus_bytes, now_unix_ms, save_cycle_report, save_staged_bundle,
-    write_cycle_artifacts,
+    validate_cycle_artifact_sizes, write_cycle_artifacts,
 };
 use crate::read_regular_file_to_string_nofollow;
 
@@ -115,6 +119,24 @@ pub(crate) struct SleepRunArgs {
     /// Override anti-collapse shrink limit during non-`safe-auto` staging/dry-run.
     #[arg(long = "allow-large-shrink")]
     allow_large_shrink: bool,
+    /// Fail closed with `E_UNGROUNDED_CLAIMS` when any consolidated draft has ungrounded numeric claims.
+    #[arg(long = "strict-grounding")]
+    strict_grounding: bool,
+    /// Minimum idle window (ms) before background sleep runs; active sessions defer cleanly with 0 mutations.
+    #[arg(long = "idle-ms")]
+    idle_ms: Option<u64>,
+    /// Optional extra file/directory path(s) checked (`O_NOFOLLOW`) for recent session activity under `--idle-ms`.
+    #[arg(long = "activity-path")]
+    activity_paths: Vec<PathBuf>,
+    /// Defer optional LLM triage phases when local quota is below threshold while still running deterministic 0-LLM audit.
+    #[arg(long = "cli-quota-protected")]
+    cli_quota_protected: bool,
+    /// Current remaining local quota percentage (`0..=100`) evaluated under `--cli-quota-protected`.
+    #[arg(long = "quota-remaining-pct")]
+    quota_remaining_pct: Option<f64>,
+    /// Minimum remaining quota percentage (`0..=100`, default `20.0`) required to permit optional LLM triage.
+    #[arg(long = "quota-min-pct", default_value_t = 20.0)]
+    quota_min_pct: f64,
     /// Emit machine-readable JSON (`2brain.sleep-cycle/v1`).
     #[arg(long = "json")]
     json: bool,
@@ -166,6 +188,9 @@ pub(crate) struct SleepAcceptArgs {
     /// Allow ops exceeding `max_shrink_ratio` or `max_removed_links` during manual accept.
     #[arg(long = "allow-large-shrink")]
     allow_large_shrink: bool,
+    /// Refuse accepting staged ops that carry ungrounded numeric claim warnings (`E_UNGROUNDED_CLAIMS`).
+    #[arg(long = "strict-grounding")]
+    strict_grounding: bool,
     /// Emit machine-readable JSON (`2brain.sleep-accept/v1`).
     #[arg(long = "json")]
     json: bool,
@@ -429,22 +454,56 @@ struct PreparedSleepRun {
     apply_target: ApplyTarget,
     plan: tb_app::SleepCyclePlan,
     delta_dlp_blocked: usize,
+    llm_triage_deferred: bool,
+    effective_idle_ms: Option<u64>,
 }
 
-fn prepare_sleep_run(
+enum SleepRunGateOutcome {
+    DeferredActive {
+        apply_target: ApplyTarget,
+        idle_remaining_ms: u64,
+        llm_triage_deferred: bool,
+    },
+    Ready(Box<PreparedSleepRun>),
+}
+
+fn validate_pct(name: &str, v: f64) -> Result<(), (i32, String)> {
+    if !v.is_finite() || !(0.0..=100.0).contains(&v) {
+        return Err((
+            2,
+            format!("{name} must be a finite percentage in 0..=100, got {v}"),
+        ));
+    }
+    Ok(())
+}
+
+fn evaluate_quota_protection(
+    protected: bool,
+    remaining_pct: Option<f64>,
+    min_pct: f64,
+) -> Result<bool, (i32, String)> {
+    validate_pct("--quota-min-pct", min_pct)?;
+    if let Some(rem) = remaining_pct {
+        validate_pct("--quota-remaining-pct", rem)?;
+    }
+    if !protected {
+        return Ok(false);
+    }
+    // Fail-closed quota protection: if remaining quota is absent or below min_pct, defer LLM triage
+    // while continuing deterministic 0-LLM drift audits and consolidation.
+    Ok(remaining_pct.is_none_or(|rem| rem < min_pct))
+}
+
+fn build_sleep_plan_for_member(
+    ws: &LoadedSleepWs,
+    member_root: &Path,
     args: &SleepRunArgs,
-    mode: SleepExecutionMode,
-) -> Result<PreparedSleepRun, (i32, String)> {
-    let ws = load_workspace_for_sleep(&args.workspace).map_err(|e| (2, e))?;
-    let member_root = ws
-        .store
-        .member_root(&args.repo)
-        .ok_or_else(|| (2, format!("unknown repository '{}'", args.repo)))?;
-    let policy = load_sleep_policy(&member_root, args.policy.as_deref()).map_err(|e| (2, e))?;
-    let dlp = load_sleep_dlp_engine(&member_root).map_err(|e| (2, e))?;
+    (policy, mode): (&tb_gardener::SleepPolicy, SleepExecutionMode),
+) -> Result<(tb_app::SleepCyclePlan, MemberPaths, usize), (i32, String)> {
+    let dlp = load_sleep_dlp_engine(member_root).map_err(|e| (2, e))?;
     let screened_delta = load_screened_delta(args.delta.as_deref(), &dlp).map_err(|e| (2, e))?;
     let extra_ops = load_extra_ops(args.ops.as_deref()).map_err(|e| (2, e))?;
-    let tombstones = FileSleepTombstoneStore::for_member(&member_root)
+    let tombstones = FileSleepTombstoneStore::for_member(member_root)
         .load_tombstones()
         .map_err(|e| (1, format!("cannot load sleep-tombstones.jsonl: {e}")))?;
     let (act_report, _gen) = ws
@@ -458,13 +517,12 @@ fn prepare_sleep_run(
     let mp = ws.snap.member_paths_for(&args.repo);
     let verified_code_refs = collect_verified_code_refs(&ws.store, &ws.snap, &args.repo);
     let verified_commits = BTreeSet::new();
-    let corpus_bytes = measure_tracked_corpus_bytes(&member_root, &mp);
-    let apply_target: ApplyTarget = args.apply_target.map_or(policy.apply_target, Into::into);
+    let corpus_bytes = measure_tracked_corpus_bytes(member_root, &mp);
     let plan = plan_sleep_cycle(
         &ws.snap,
         &SleepPlanInput {
             repo: &args.repo,
-            policy: &policy,
+            policy,
             actualization: &act_report,
             screened_delta: screened_delta.as_ref(),
             extra_ops: &extra_ops,
@@ -474,19 +532,61 @@ fn prepare_sleep_run(
             corpus_bytes,
             safe_auto_mode: mode == SleepExecutionMode::SafeAuto,
             allow_large_shrink: args.allow_large_shrink,
+            strict_grounding: args.strict_grounding || policy.strict_grounding,
             dlp: &dlp,
         },
     )
     .map_err(|e| (2, e.to_string()))?;
     let delta_dlp_blocked = screened_delta.as_ref().map_or(0, |s| s.dlp_blocked_count);
-    Ok(PreparedSleepRun {
+    Ok((plan, mp, delta_dlp_blocked))
+}
+
+fn prepare_sleep_run(
+    args: &SleepRunArgs,
+    mode: SleepExecutionMode,
+) -> Result<SleepRunGateOutcome, (i32, String)> {
+    let ws = load_workspace_for_sleep(&args.workspace).map_err(|e| (2, e))?;
+    let member_root = ws
+        .store
+        .member_root(&args.repo)
+        .ok_or_else(|| (2, format!("unknown repository '{}'", args.repo)))?;
+    let policy = load_sleep_policy(&member_root, args.policy.as_deref()).map_err(|e| (2, e))?;
+    let apply_target: ApplyTarget = args.apply_target.map_or(policy.apply_target, Into::into);
+    let quota_protected = args.cli_quota_protected || policy.cli_quota_protected;
+    let llm_triage_deferred = evaluate_quota_protection(
+        quota_protected,
+        args.quota_remaining_pct,
+        args.quota_min_pct,
+    )?;
+
+    let effective_idle_ms = args.idle_ms.or(policy.idle_ms).filter(|&ms| ms > 0);
+    if let Some(idle_remaining_ms) = check_idle_remaining_ms(
+        &member_root,
+        &args.activity_paths,
+        effective_idle_ms,
+        now_unix_ms(),
+    )
+    .map_err(|e| (2, e))?
+    {
+        return Ok(SleepRunGateOutcome::DeferredActive {
+            apply_target,
+            idle_remaining_ms,
+            llm_triage_deferred,
+        });
+    }
+
+    let (plan, mp, delta_dlp_blocked) =
+        build_sleep_plan_for_member(&ws, &member_root, args, (&policy, mode))?;
+    Ok(SleepRunGateOutcome::Ready(Box::new(PreparedSleepRun {
         ws,
         member_root,
         mp,
         apply_target,
         plan,
         delta_dlp_blocked,
-    })
+        llm_triage_deferred,
+        effective_idle_ms,
+    })))
 }
 
 fn build_sleep_run_report(
@@ -518,25 +618,152 @@ fn build_sleep_run_report(
         overlay_schema_errors_delta: prep.plan.overlay_schema_errors_delta,
         overlay_newly_broken_links: prep.plan.overlay_newly_broken_links,
         rolled_back: false,
+        grounding_warnings: prep.plan.grounding_warnings.clone(),
+        rejected_approaches: prep.plan.rejected_approaches.clone(),
+        rejected_approaches_truncated: prep.plan.rejected_approaches_truncated,
+        idle_remaining_ms: None,
+        llm_triage_deferred: prep.llm_triage_deferred,
     }
+}
+
+fn print_sleep_run_text(report: &PersistedSleepCycleReport) {
+    println!(
+        "sleep run [{}] repo={} mode={:?} status={} applied={} staged={} deferred={} rejected={}",
+        report.cycle_id,
+        report.repo,
+        report.mode,
+        report.status,
+        report.applied_count,
+        report.staged_count,
+        report.deferred_count,
+        report.rejected_count
+    );
+    print_grounding_warnings_text(&report.grounding_warnings);
+    print_rejected_approaches_text(&report.rejected_approaches);
 }
 
 fn emit_sleep_run_output(report: &PersistedSleepCycleReport, as_json: bool) {
     if as_json {
         emit_json(&serde_json::to_value(report).expect("json report"));
     } else {
-        println!(
-            "sleep run [{}] repo={} mode={:?} status={} applied={} staged={} deferred={} rejected={}",
-            report.cycle_id,
-            report.repo,
-            report.mode,
-            report.status,
-            report.applied_count,
-            report.staged_count,
-            report.deferred_count,
-            report.rejected_count
-        );
+        print_sleep_run_text(report);
     }
+}
+
+fn recheck_idle_before_safe_auto(
+    args: &SleepRunArgs,
+    prep: &PreparedSleepRun,
+    mode: SleepExecutionMode,
+) -> Option<u64> {
+    if mode != SleepExecutionMode::SafeAuto || prep.plan.safe_auto_ops.is_empty() {
+        return None;
+    }
+    check_idle_remaining_ms(
+        &prep.member_root,
+        &args.activity_paths,
+        prep.effective_idle_ms,
+        now_unix_ms(),
+    )
+    .ok()
+    .flatten()
+}
+
+fn preflight_sleep_artifacts(
+    args: &SleepRunArgs,
+    prep: &PreparedSleepRun,
+    (cycle_id, created_unix_ms, mode): (&str, u64, SleepExecutionMode),
+) -> Result<(), String> {
+    if mode == SleepExecutionMode::DryRun {
+        return Ok(());
+    }
+    let mut preview_staged = prep.plan.staged_review_ops.clone();
+    if mode != SleepExecutionMode::SafeAuto {
+        preview_staged.extend(prep.plan.safe_auto_ops.clone());
+    }
+    let preview_out = unapplied_sleep_outcome("staged", preview_staged);
+    let preview_report = build_sleep_run_report(
+        args,
+        prep,
+        &preview_out,
+        (cycle_id.to_owned(), created_unix_ms, mode),
+    );
+    let preview_bundle = StagedSleepBundle::new(
+        cycle_id.to_owned(),
+        args.repo.clone(),
+        created_unix_ms,
+        preview_out.staged_ops,
+    );
+    validate_cycle_artifact_sizes(&preview_report, &preview_bundle)
+}
+
+fn persist_sleep_run_artifacts(
+    member_root: &Path,
+    mode: SleepExecutionMode,
+    report: &PersistedSleepCycleReport,
+    (staged_bundle, out): (&StagedSleepBundle, &SleepRunOutcome),
+) -> Result<(), String> {
+    if mode == SleepExecutionMode::DryRun {
+        return Ok(());
+    }
+    write_cycle_artifacts(member_root, report, staged_bundle).map_err(|e| {
+        if out.applied_count > 0 {
+            format!(
+                "outcome_unknown: sleep commit succeeded (branch={:?}, commit={:?}, receipt={:?}) but persisting cycle artifacts failed: {e}",
+                out.branch_name, out.commit_sha, out.run_receipt_sha256
+            )
+        } else {
+            format!("persisting sleep cycle artifacts: {e}")
+        }
+    })
+}
+
+fn finish_prepared_sleep_run(
+    args: &SleepRunArgs,
+    prep: &PreparedSleepRun,
+    mode: SleepExecutionMode,
+) -> i32 {
+    if let Some(rem) = recheck_idle_before_safe_auto(args, prep, mode) {
+        let report = build_deferred_active_report(
+            &args.repo,
+            mode,
+            prep.apply_target,
+            (rem, prep.llm_triage_deferred),
+        );
+        emit_sleep_run_output(&report, args.json);
+        return 0;
+    }
+    let created_unix_ms = now_unix_ms();
+    let cycle_id = generate_cycle_id(&args.repo, created_unix_ms);
+    if let Err(e) = preflight_sleep_artifacts(args, prep, (&cycle_id, created_unix_ms, mode)) {
+        return fail(2, e);
+    }
+    let ctx = SleepRunCtx {
+        member_root: &prep.member_root,
+        mp: &prep.mp,
+        args,
+        cycle_id: &cycle_id,
+        mode,
+        apply_target: prep.apply_target,
+    };
+    let out = match execute_sleep_run_mode(&prep.ws, &ctx, &prep.plan) {
+        Ok(v) => v,
+        Err(e) => return fail(1, e),
+    };
+    let report =
+        build_sleep_run_report(args, prep, &out, (cycle_id.clone(), created_unix_ms, mode));
+    let staged_bundle = StagedSleepBundle::new(
+        cycle_id,
+        args.repo.clone(),
+        created_unix_ms,
+        out.staged_ops.clone(),
+    );
+    if let Err(e) =
+        persist_sleep_run_artifacts(&prep.member_root, mode, &report, (&staged_bundle, &out))
+    {
+        return fail(1, e);
+    }
+    emit_sleep_run_output(&report, args.json);
+    0
 }
 
 fn cmd_sleep_run(args: SleepRunArgs) -> i32 {
@@ -547,48 +774,24 @@ fn cmd_sleep_run(args: SleepRunArgs) -> i32 {
             "--allow-large-shrink is forbidden with --mode safe-auto (use manual `2brain sleep accept --allow-large-shrink`)",
         );
     }
-    let prep = match prepare_sleep_run(&args, mode) {
-        Ok(p) => p,
-        Err((code, msg)) => return fail(code, msg),
-    };
-    let created_unix_ms = now_unix_ms();
-    let cycle_id = generate_cycle_id(&args.repo, created_unix_ms);
-    let ctx = SleepRunCtx {
-        member_root: &prep.member_root,
-        mp: &prep.mp,
-        args: &args,
-        cycle_id: &cycle_id,
-        mode,
-        apply_target: prep.apply_target,
-    };
-    let out = match execute_sleep_run_mode(&prep.ws, &ctx, &prep.plan) {
-        Ok(v) => v,
-        Err(e) => return fail(1, e),
-    };
-    let report = build_sleep_run_report(
-        &args,
-        &prep,
-        &out,
-        (cycle_id.clone(), created_unix_ms, mode),
-    );
-    let staged_bundle =
-        StagedSleepBundle::new(cycle_id, args.repo.clone(), created_unix_ms, out.staged_ops);
-    if mode != SleepExecutionMode::DryRun
-        && let Err(e) = write_cycle_artifacts(&prep.member_root, &report, &staged_bundle)
-    {
-        if out.applied_count > 0 {
-            return fail(
-                1,
-                format!(
-                    "outcome_unknown: sleep commit succeeded (branch={:?}, commit={:?}, receipt={:?}) but persisting cycle artifacts failed: {e}",
-                    out.branch_name, out.commit_sha, out.run_receipt_sha256
-                ),
+    match prepare_sleep_run(&args, mode) {
+        Ok(SleepRunGateOutcome::DeferredActive {
+            apply_target,
+            idle_remaining_ms,
+            llm_triage_deferred,
+        }) => {
+            let report = build_deferred_active_report(
+                &args.repo,
+                mode,
+                apply_target,
+                (idle_remaining_ms, llm_triage_deferred),
             );
+            emit_sleep_run_output(&report, args.json);
+            0
         }
-        return fail(1, format!("persisting sleep cycle artifacts: {e}"));
+        Ok(SleepRunGateOutcome::Ready(prep)) => finish_prepared_sleep_run(&args, &prep, mode),
+        Err((code, msg)) => fail(code, msg),
     }
-    emit_sleep_run_output(&report, args.json);
-    0
 }
 
 fn collect_status_cycles(
@@ -691,36 +894,52 @@ struct AcceptSelectionCtx<'a> {
     args: &'a SleepAcceptArgs,
 }
 
+fn remerge_single_accepted_item(
+    ctx: &AcceptSelectionCtx<'_>,
+    planned: &PlannedSleepOp,
+    (merge_opts, dlp, strict_grounding): (&DeltaMergeOptions, &DlpEngine, bool),
+) -> Result<PlannedSleepOp, String> {
+    validate_sleep_op_scope_and_protection(&ctx.ws.snap, ctx.repo, &planned.op)
+        .map_err(|e| e.to_string())?;
+    let existing = ctx
+        .ws
+        .snap
+        .files
+        .get(&planned.op.target)
+        .map(|f| f.raw_text.as_ref());
+    let remerged = delta_merge(&planned.op, existing, merge_opts, dlp)
+        .map_err(|e| format!("op '{}' failed delta_merge: {e}", planned.op.op_id))?;
+    if strict_grounding {
+        verify_strict_grounding_live(&ctx.ws.snap, ctx.repo, planned, (existing, &remerged))?;
+    }
+    let mut updated = planned.clone();
+    updated.merged_content = remerged.merged_content;
+    updated.replacement_content = remerged.replacement_content;
+    Ok(updated)
+}
+
 fn select_and_remerge_accepted_ops(
     ctx: &AcceptSelectionCtx<'_>,
     staged: &StagedSleepBundle,
 ) -> Result<(Vec<PlannedSleepOp>, BTreeSet<String>), String> {
     let filter: BTreeSet<&str> = ctx.args.only.iter().map(String::as_str).collect();
     let policy = load_sleep_policy(ctx.member_root, None)?;
+    let strict_grounding = ctx.args.strict_grounding || policy.strict_grounding;
     let dlp = load_sleep_dlp_engine(ctx.member_root)?;
     let merge_opts = DeltaMergeOptions::from_policy(&policy, ctx.args.allow_large_shrink);
     let mut selected = Vec::new();
     let mut selected_ids = BTreeSet::new();
     for item in &staged.items {
-        if item.status != StagedItemStatus::Pending {
+        let is_match = item.status == StagedItemStatus::Pending
+            && (filter.is_empty() || filter.contains(item.planned.op.op_id.as_str()));
+        if !is_match {
             continue;
         }
-        if !filter.is_empty() && !filter.contains(item.planned.op.op_id.as_str()) {
-            continue;
-        }
-        validate_sleep_op_scope_and_protection(&ctx.ws.snap, ctx.repo, &item.planned.op)
-            .map_err(|e| e.to_string())?;
-        let existing = ctx
-            .ws
-            .snap
-            .files
-            .get(&item.planned.op.target)
-            .map(|f| f.raw_text.as_ref());
-        let remerged = delta_merge(&item.planned.op, existing, &merge_opts, &dlp)
-            .map_err(|e| format!("op '{}' failed delta_merge: {e}", item.planned.op.op_id))?;
-        let mut updated = item.planned.clone();
-        updated.merged_content = remerged.merged_content;
-        updated.replacement_content = remerged.replacement_content;
+        let updated = remerge_single_accepted_item(
+            ctx,
+            &item.planned,
+            (&merge_opts, &dlp, strict_grounding),
+        )?;
         selected_ids.insert(updated.op.op_id.clone());
         selected.push(updated);
     }

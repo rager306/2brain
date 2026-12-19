@@ -119,6 +119,16 @@ pub(crate) struct PersistedSleepCycleReport {
     pub(crate) overlay_newly_broken_links: usize,
     #[serde(default)]
     pub(crate) rolled_back: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) grounding_warnings: Vec<tb_app::ClaimGroundingWarning>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) rejected_approaches: Vec<tb_app::RejectedApproachSummary>,
+    #[serde(default)]
+    pub(crate) rejected_approaches_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) idle_remaining_ms: Option<u64>,
+    #[serde(default)]
+    pub(crate) llm_triage_deferred: bool,
 }
 
 impl PersistedSleepCycleReport {
@@ -177,7 +187,7 @@ pub(crate) fn generate_cycle_id(repo: &str, unix_ms: u64) -> String {
     format!("sleep-{prefix}-{unix_ms}-{seq}")
 }
 
-fn open_dir_nofollow(dir: BorrowedFd<'_>, seg: &str) -> Result<OwnedFd, Errno> {
+pub(crate) fn open_dir_nofollow(dir: BorrowedFd<'_>, seg: &str) -> Result<OwnedFd, Errno> {
     openat(
         dir,
         seg,
@@ -186,7 +196,7 @@ fn open_dir_nofollow(dir: BorrowedFd<'_>, seg: &str) -> Result<OwnedFd, Errno> {
     )
 }
 
-fn open_member_root_fd(member_root: &Path) -> Result<OwnedFd, String> {
+pub(crate) fn open_member_root_fd(member_root: &Path) -> Result<OwnedFd, String> {
     let stripped = member_root.to_string_lossy();
     let trimmed = stripped.trim_end_matches('/');
     let target = if trimmed.is_empty() { "/" } else { trimmed };
@@ -199,7 +209,7 @@ fn open_member_root_fd(member_root: &Path) -> Result<OwnedFd, String> {
     .map_err(|e| format!("open member_root '{}': {e}", member_root.display()))
 }
 
-fn walk_existing_dir_opt(
+pub(crate) fn walk_existing_dir_opt(
     root: BorrowedFd<'_>,
     segments: &[&str],
 ) -> Result<Option<OwnedFd>, String> {
@@ -316,6 +326,30 @@ pub(crate) fn check_sleep_store_ready(member_root: &Path) -> Result<(), String> 
     Ok(())
 }
 
+/// Validate serialized `report.json` + `staged.json` fit `MAX_CLI_JSON_BYTES` BEFORE applying mutations.
+pub(crate) fn validate_cycle_artifact_sizes(
+    report: &PersistedSleepCycleReport,
+    staged: &StagedSleepBundle,
+) -> Result<(), String> {
+    let r_len = serde_json::to_vec(report)
+        .map_err(|e| format!("serialize report preflight: {e}"))?
+        .len() as u64;
+    if r_len > MAX_CLI_JSON_BYTES {
+        return Err(format!(
+            "sleep report size ({r_len} B) exceeds MAX_CLI_JSON_BYTES ({MAX_CLI_JSON_BYTES} B)"
+        ));
+    }
+    let s_len = serde_json::to_vec(staged)
+        .map_err(|e| format!("serialize staged preflight: {e}"))?
+        .len() as u64;
+    if s_len > MAX_CLI_JSON_BYTES {
+        return Err(format!(
+            "sleep staged bundle size ({s_len} B) exceeds MAX_CLI_JSON_BYTES ({MAX_CLI_JSON_BYTES} B)"
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn write_cycle_artifacts(
     member_root: &Path,
     report: &PersistedSleepCycleReport,
@@ -335,34 +369,32 @@ pub(crate) fn write_cycle_artifacts(
     write_atomic_in_dirfd(dir_fd.as_fd(), "staged.json", staged_json.as_bytes())
 }
 
+fn save_cycle_json<T: Serialize>(
+    member_root: &Path,
+    cycle_id: &str,
+    file_name: &str,
+    value: &T,
+) -> Result<(), String> {
+    validate_cycle_id(cycle_id)?;
+    let root_fd = open_member_root_fd(member_root)?;
+    let dir_fd = ensure_dir_chain_0700(root_fd.as_fd(), &[".2brain", "engine", "sleep", cycle_id])?;
+    let json =
+        serde_json::to_string_pretty(value).map_err(|e| format!("serialize {file_name}: {e}"))?;
+    write_atomic_in_dirfd(dir_fd.as_fd(), file_name, json.as_bytes())
+}
+
 pub(crate) fn save_cycle_report(
     member_root: &Path,
     report: &PersistedSleepCycleReport,
 ) -> Result<(), String> {
-    validate_cycle_id(&report.cycle_id)?;
-    let root_fd = open_member_root_fd(member_root)?;
-    let dir_fd = ensure_dir_chain_0700(
-        root_fd.as_fd(),
-        &[".2brain", "engine", "sleep", &report.cycle_id],
-    )?;
-    let json =
-        serde_json::to_string_pretty(report).map_err(|e| format!("serialize report: {e}"))?;
-    write_atomic_in_dirfd(dir_fd.as_fd(), "report.json", json.as_bytes())
+    save_cycle_json(member_root, &report.cycle_id, "report.json", report)
 }
 
 pub(crate) fn save_staged_bundle(
     member_root: &Path,
     staged: &StagedSleepBundle,
 ) -> Result<(), String> {
-    validate_cycle_id(&staged.cycle_id)?;
-    let root_fd = open_member_root_fd(member_root)?;
-    let dir_fd = ensure_dir_chain_0700(
-        root_fd.as_fd(),
-        &[".2brain", "engine", "sleep", &staged.cycle_id],
-    )?;
-    let json =
-        serde_json::to_string_pretty(staged).map_err(|e| format!("serialize staged: {e}"))?;
-    write_atomic_in_dirfd(dir_fd.as_fd(), "staged.json", json.as_bytes())
+    save_cycle_json(member_root, &staged.cycle_id, "staged.json", staged)
 }
 
 pub(crate) fn load_cycle_report_checked(
@@ -555,7 +587,10 @@ pub(crate) fn git_clean_cmd(repo_root: &Path) -> Command {
     cmd
 }
 
-fn stat_regular_rel_nofollow(root_fd: BorrowedFd<'_>, rel: &str) -> Option<u64> {
+pub(crate) fn stat_rel_regular_nofollow(
+    root_fd: BorrowedFd<'_>,
+    rel: &str,
+) -> Option<rustix::fs::Stat> {
     let parts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
     let (&leaf, parents) = parts.split_last()?;
     if parts.contains(&"..") || parts.contains(&".") {
@@ -568,8 +603,7 @@ fn stat_regular_rel_nofollow(root_fd: BorrowedFd<'_>, rel: &str) -> Option<u64> 
     }
     let parent = cur.as_ref().map_or(root_fd, AsFd::as_fd);
     let st = statat(parent, leaf, AtFlags::SYMLINK_NOFOLLOW).ok()?;
-    (FileType::from_raw_mode(st.st_mode) == FileType::RegularFile)
-        .then(|| u64::try_from(st.st_size).unwrap_or(0))
+    (FileType::from_raw_mode(st.st_mode) == FileType::RegularFile).then_some(st)
 }
 
 fn is_non_memory_source(rel: &str, mem_prefix: &str) -> bool {
@@ -578,9 +612,10 @@ fn is_non_memory_source(rel: &str, mem_prefix: &str) -> bool {
 
 fn corpus_entry_size(root_fd: BorrowedFd<'_>, mem_prefix: &str, raw: &[u8]) -> Option<u64> {
     let rel = std::str::from_utf8(raw).ok()?;
-    is_non_memory_source(rel, mem_prefix)
-        .then(|| stat_regular_rel_nofollow(root_fd, rel))
-        .flatten()
+    let st = is_non_memory_source(rel, mem_prefix)
+        .then(|| stat_rel_regular_nofollow(root_fd, rel))
+        .flatten()?;
+    Some(u64::try_from(st.st_size).unwrap_or(0))
 }
 
 /// Measure tracked non-memory source bytes under `code_root` for `max_wiki_to_corpus_ratio`.

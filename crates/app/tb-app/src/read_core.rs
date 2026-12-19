@@ -8,9 +8,7 @@ use serde_json::{Value, json};
 use tb_contracts::Locator;
 use tb_graph::Direction;
 use tb_schema::Diagnostic;
-use tb_search::{
-    EXCERPT_CHARS, distinct_terms, excerpt, grep_text, parse_iso_date_exact, query_channel_profile,
-};
+use tb_search::{EXCERPT_CHARS, distinct_terms, excerpt, grep_text, query_channel_profile};
 use tb_syntax::{Anchor, FrontmatterValue};
 
 use crate::{
@@ -928,25 +926,11 @@ impl<W: WorkspaceStore> App<W> {
         limit: usize,
         offset: usize,
     ) -> Result<Value, AppError> {
-        let ref_days = match as_of {
-            Some(raw) => Some(parse_iso_date_exact(raw).ok_or_else(|| {
-                AppError::InvalidArguments(format!(
-                    "invalid 'as_of' date '{raw}' (expected strict YYYY-MM-DD)"
-                ))
-            })?),
-            None => std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .ok()
-                .map(|d| (d.as_secs() / 86_400) as i64),
-        };
+        let ref_days = crate::fpa::resolve_search_ref_days(as_of)?;
         let snap = self.snapshot();
         let profile = query_channel_profile(query, true);
-        let (not_yet_known_locs, active_as_of_locs) = if !exact && as_of.is_some() {
-            let scoped_claims = crate::extract_claims_scoped(&snap, repo);
-            crate::fpa::compute_as_of_sets(&scoped_claims, as_of)
-        } else {
-            (BTreeSet::new(), BTreeSet::new())
-        };
+        let (not_yet_known_locs, active_as_of_locs) =
+            crate::fpa::compute_search_as_of_sets(&snap, repo, exact, as_of);
         let all_hits = snap.search.query_with_options(
             query,
             exact,
@@ -994,22 +978,35 @@ impl<W: WorkspaceStore> App<W> {
         );
         let matches = render_search_matches(&snap, all_hits, &terms, (offset, limit));
         let next_offset = (offset + matches.len() < total).then_some(offset + matches.len());
-        let mut search_obj = serde_json::Map::new();
-        search_obj.insert("query".into(), json!(query));
-        search_obj.insert("query_class".into(), json!(profile.class));
-        search_obj.insert("alpha".into(), json!(profile.alpha));
-        search_obj.insert("exact".into(), json!(exact));
-        search_obj.insert("as_of".into(), json!(as_of));
-        search_obj.insert("ignore_freshness".into(), json!(ignore_freshness));
-        search_obj.insert("include_historical".into(), json!(fpa.include_historical));
-        search_obj.insert("exclude_proposed".into(), json!(fpa.exclude_proposed));
-        if collapsed_family_count > 0 {
-            search_obj.insert(
-                "collapsed_family_count".into(),
-                json!(collapsed_family_count),
-            );
-        }
-        search_obj.insert("matches".into(), json!(matches));
+        let rejected = if exact {
+            Vec::new()
+        } else {
+            let req = crate::fpa::RejectedRecallQuery {
+                query,
+                repo,
+                fpa,
+                validated_as_of: as_of,
+                not_yet_known_locs: &not_yet_known_locs,
+                active_as_of_locs: &active_as_of_locs,
+                linked_from: None,
+                limit: 5,
+            };
+            crate::fpa::collect_matching_rejected_approaches(&snap, &req)
+        };
+        let search_obj = crate::fpa::build_search_object(
+            &crate::fpa::SearchPayloadMeta {
+                query,
+                query_class: profile.class,
+                alpha: profile.alpha,
+                exact,
+                as_of,
+                ignore_freshness,
+                fpa,
+                collapsed_family_count,
+            },
+            matches,
+            rejected,
+        );
         Ok(json!({
             "search": Value::Object(search_obj),
             "total": total,

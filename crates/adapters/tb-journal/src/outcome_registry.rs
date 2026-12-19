@@ -1056,6 +1056,11 @@ pub fn journal_state(records: &[Record]) -> Result<JournalState, String> {
 }
 
 /// The transitions D4's table admits; every other pair is a corrupt journal.
+pub(crate) fn is_allowed_transition(from: JournalState, to: JournalState) -> bool {
+    allowed(from, to)
+}
+
+/// The transitions D4's table admits; every other pair is a corrupt journal.
 fn allowed(from: JournalState, to: JournalState) -> bool {
     use JournalState::{
         Committed, Compensated, Compensating, Executing, Prepared, Rejected, Reserved,

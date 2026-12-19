@@ -149,16 +149,19 @@ pub fn apply_response_budget(mut payload: Value, budget: ResponseBudget) -> (Val
 
     set_array_prefix_at(root, &target, &full_items[..lo]);
     root.insert("_kept_count".to_owned(), json!(lo));
-
-    // Keep pagination cursor consistent so callers never skip items `lo..original_len`.
-    if root.contains_key("next_offset")
-        && let Some(offset) = root.get("offset").and_then(Value::as_u64)
-    {
-        let next = offset.saturating_add(lo as u64);
-        root.insert("next_offset".to_owned(), json!(next));
-    }
+    sync_paginated_next_offset(root, &target, lo);
 
     (payload, true)
+}
+
+fn sync_paginated_next_offset(root: &mut Map<String, Value>, target: &ArrayTarget, kept: usize) {
+    if target.is_auxiliary_sidecar() || !root.contains_key("next_offset") {
+        return;
+    }
+    if let Some(offset) = root.get("offset").and_then(Value::as_u64) {
+        let next = offset.saturating_add(kept as u64);
+        root.insert("next_offset".to_owned(), json!(next));
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -173,6 +176,10 @@ impl ArrayTarget {
             Self::Top(k) => k.clone(),
             Self::Nested(outer, inner) => format!("{outer}.{inner}"),
         }
+    }
+
+    fn is_auxiliary_sidecar(&self) -> bool {
+        matches!(self, Self::Nested(_, inner) if inner == "rejected_approaches")
     }
 }
 

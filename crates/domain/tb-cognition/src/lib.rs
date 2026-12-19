@@ -63,9 +63,11 @@ pub use extract_errors::{
     normalize_error_signature,
 };
 pub use extract_transcripts::{
-    AggregatedTranscriptCorrection, TRANSCRIPT_CORRECTIONS_SCHEMA_VERSION, TranscriptDetectionHit,
-    TranscriptDetectorSpec, TranscriptStepInput, aggregate_transcript_hits,
-    render_correction_markdown, scan_transcript_steps, transcript_detector_specs,
+    AggregatedTranscriptCorrection, RejectedApproachCandidate,
+    TRANSCRIPT_CORRECTIONS_SCHEMA_VERSION, TranscriptDetectionHit, TranscriptDetectorSpec,
+    TranscriptStepInput, aggregate_transcript_hits, extract_rejected_approaches,
+    is_validation_prose_false_positive, render_correction_markdown,
+    render_rejected_approach_markdown, scan_transcript_steps, transcript_detector_specs,
 };
 pub use reasoning::{
     CrossLayerDiff, REASONING_SCHEMA_VERSION, ReasoningSteeringMode, ReasoningSteeringReport,
