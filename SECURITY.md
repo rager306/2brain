@@ -2,12 +2,12 @@
 
 ## Supported Versions
 
-Security fixes are backported to the active `0.9.x` release line:
+Security fixes are backported to the active `0.10.x` release line:
 
 | Version | Supported |
 |---|---|
-| `0.9.x` | Yes |
-| `< 0.9.0` | No |
+| `0.10.x` | Yes |
+| `< 0.10.0` | No |
 
 ## Reporting a Vulnerability
 

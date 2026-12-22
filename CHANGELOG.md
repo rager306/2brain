@@ -4,6 +4,8 @@ All notable changes to `2brain` (clean-room MIT single-binary typed knowledge gr
 
 ## [Unreleased]
 
+## [v0.10.0] - 2026-12-22
+
 ### Highlights
 - **Wave 48.5 — ADR-0009 D4 Outcome-Journal Corruption Fix, Capabilities Parity (`U17–U20`) & Doc Sync:**
   - Fixed a production D4 state-machine bug where `FileOutcomeSession` appended `Reserved -> Prepared -> Executing` prior to pre-effect checks (`AlreadyExists`, `CasMismatch`, `NotFound`), causing pre-effect rejections to write the forbidden `Executing -> Rejected` transition and corrupt `.journal` files (`2brain doctor` `journals/outcome-registry` `corrupt=1`). `OutcomeSession` now transitions strictly `Reserved -> Prepared -> Committed | Rejected | Executing`, validates every transition against `outcome_registry::is_allowed_transition`, truncates rejection reasons safely to `<= 4096` UTF-8 bytes, and propagates journal finalization errors as `AppError::OutcomeUnknown` (`Rule #7`, `Rule #58`).
