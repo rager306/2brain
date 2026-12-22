@@ -28,7 +28,9 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Verify hexagonal layer boundaries
-        run: python3 scripts/check_layer_deps.py
+        run: |
+          python3 scripts/check_layer_deps.py --selftest
+          python3 scripts/check_layer_deps.py
       - name: Clippy (-D warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Clippy (--all-features -D warnings)

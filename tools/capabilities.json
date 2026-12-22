@@ -22,7 +22,7 @@
       ],
       "paths": [
         "crates/domain/tb-contracts/src/lib.rs",
-        "crates/bin/two-brain/src/schema_cmd.rs",
+        "crates/bin/two-brain/src/schema_cmd/mod.rs",
         "ARCHITECTURE.md",
         ".github/workflows/ci.yml",
         "tools/capabilities.json",

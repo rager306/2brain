@@ -5,6 +5,8 @@
 //! `usage.json`, `fs4` inter-process `registry.lock`, ground-truth
 //! `prune_tombstones_to`, and exact-frame replay.
 
+#![forbid(unsafe_code)]
+
 pub mod audit_log;
 pub mod feedback_store;
 mod outcome_digest;

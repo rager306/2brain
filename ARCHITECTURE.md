@@ -167,7 +167,7 @@ Wires concrete adapters into `tb-app` and exposes the single `2brain` CLI
 `cmd_workflows.rs`, `cmd_sleep.rs`, `cmd_sleep_activity.rs`,
 `cmd_sleep_apply.rs`, `cmd_sleep_store.rs`, `cmd_experiment_sleep.rs`,
 `init.rs`, `doctor.rs`, `backup.rs`, `bench.rs`, `enrich.rs`, `ingest.rs`,
-`ipc_cli.rs`, `guide.rs`, `schema_cmd.rs`, `eval_common.rs`, plus shared
+`ipc_cli.rs`, `guide.rs`, `schema_cmd/{mod,core,analytics,workflows,experiments,ingest_enrich,gardener,sleep_extract}.rs`, `eval_common.rs`, plus shared
 `rehearsal.rs` and feature-gated `enrich_llm.rs`,
 `garden/{mod,dlp_hygiene,hygiene_apply,providers,note_runner,stage_c_judge,moc,intake,intake_glue}.rs`,
 and `cmd_research.rs` / `cmd_research_writeback.rs`).

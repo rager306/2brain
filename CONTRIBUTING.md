@@ -33,7 +33,7 @@ just miri tb-search
 just miri tb-cognition
 ```
 
-When adding or modifying CLI `--json` commands, update `crates/bin/two-brain/src/schema_cmd.rs` and verify `2brain schema <command>` matches live output. When adding or modifying MCP tools, update the single-source `TOOL_CATALOG` in `crates/adapters/tb-mcp/src/catalog.rs`.
+When adding or modifying CLI `--json` commands, update `crates/bin/two-brain/src/schema_cmd/` and verify `2brain schema <command>` matches live output. When adding or modifying MCP tools, update the single-source `TOOL_CATALOG` in `crates/adapters/tb-mcp/src/catalog.rs`.
 
 ## Commit & Pull Request Conventions
 

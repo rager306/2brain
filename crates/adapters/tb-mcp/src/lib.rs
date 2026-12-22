@@ -3,6 +3,8 @@
 //! 38/54 progressive tool surface, stateful `ReadLedger` AND stateless HMAC-SHA256
 //! `read_receipt` fail-closed SEM-02 write gate.
 
+#![forbid(unsafe_code)]
+
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
