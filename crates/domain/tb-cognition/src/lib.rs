@@ -11,6 +11,8 @@
 //!   Anti-Tautology filter + deterministic `QuestionId`
 //! - LLM Bias Audit (`audit_response_bias`: source-cluster coverage vs omitted blind spots)
 
+#![forbid(unsafe_code)]
+
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 

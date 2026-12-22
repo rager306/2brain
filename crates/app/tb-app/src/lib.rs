@@ -4,6 +4,8 @@
 //! Depends ONLY on `crates/domain/*`. Concrete I/O adapters live in
 //! `crates/adapters/*` and are wired once in `crates/bin/two-brain`.
 
+#![forbid(unsafe_code)]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Condvar, Mutex};
 

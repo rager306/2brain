@@ -10,10 +10,6 @@
 //! writer: the on-disk tail is then ambiguous, and extending it would risk a
 //! record that never became whole. Nothing here decides what an outcome means;
 //! [`RecordKind`] only records what the registry observed.
-//!
-// The registry slice wires this to the mutation path; until then its API is
-// exercised by tests.
-#![allow(dead_code)]
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};

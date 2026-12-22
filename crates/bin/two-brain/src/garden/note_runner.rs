@@ -19,7 +19,7 @@ use super::providers::{
     EgressPayloadRef, IntakeProviders, ProviderClients, ResolvedProvider, build_stage_a_questions,
     build_stage_c_questions, call_decisions, call_generation,
 };
-use super::stage_c_judge::{evaluate_anthropic_judge, evaluate_decision_judge};
+use super::stage_c_judge::{evaluate_anthropic_judge, evaluate_decision_judge, resolved_model_id};
 
 pub(super) struct FsmRunOutput {
     pub(super) state: GardenerState,
@@ -211,16 +211,14 @@ fn execute_effect_step(
             ref questions,
         } => handle_decision_effect(ctx, (route, stage, questions), state.clone(), acc),
         GardenerEffect::RequestGeneration { ref stage, .. } => {
-            if let Some(p) = ctx.active_provider {
-                acc.primary_model = Some(p.model.clone());
+            let (ev, actual_model) =
+                execute_generation_effect(ctx, stage, &mut acc.last_staged_text);
+            if let Some(m) = actual_model {
+                acc.primary_model = Some(m);
             }
-            let ev = execute_generation_effect(ctx, stage, &mut acc.last_staged_text);
             StepTransition::Event(ev)
         }
         GardenerEffect::RequestJudge { ref stage, route } => {
-            if let Ok(p) = pick_decision_provider(ctx, route) {
-                acc.primary_model = Some(p.model.clone());
-            }
             let ev = execute_judge_effect(ctx, stage, route, acc);
             StepTransition::Event(ev)
         }
@@ -331,8 +329,8 @@ fn execute_decision_with_agreement(
             };
         }
     };
-    let primary = run_decision_call(ctx, provider, questions);
-    let primary_model = Some(provider.model.clone());
+    let (primary, actual_primary) = run_decision_call(ctx, provider, questions);
+    let primary_model = Some(actual_primary);
     let Some(min_conf) = decision_min_confidence(&primary) else {
         return DecisionStepOutcome {
             event: primary,
@@ -448,14 +446,14 @@ fn run_secondary_agreement_step(
         f64,
     ),
 ) -> DecisionStepOutcome {
-    let sec_ev = run_decision_call(ctx, secondary, questions);
+    let (sec_ev, actual_secondary) = run_decision_call(ctx, secondary, questions);
     if let GardenerEvent::ProviderFailed { reason } = sec_ev {
         return DecisionStepOutcome {
             event: GardenerEvent::ProviderFailed {
                 reason: format!("secondary_judge_failed: {reason}"),
             },
             primary_model,
-            secondary_model: Some(secondary.model.clone()),
+            secondary_model: Some(actual_secondary),
             comparison: Some("secondary_failed".to_owned()),
             min_confidence: Some(min_conf),
             override_step: None,
@@ -473,7 +471,7 @@ fn run_secondary_agreement_step(
     DecisionStepOutcome {
         event: combined,
         primary_model,
-        secondary_model: Some(secondary.model.clone()),
+        secondary_model: Some(actual_secondary),
         comparison: Some(comparison.to_owned()),
         min_confidence: Some(sec_conf),
         override_step,
@@ -484,11 +482,14 @@ fn run_decision_call(
     ctx: &NoteRunCtx<'_>,
     provider: &ResolvedProvider,
     questions: &[tb_gardener::DecisionQuestion],
-) -> GardenerEvent {
+) -> (GardenerEvent, String) {
     if provider.kind.eq_ignore_ascii_case("anthropic") {
-        return GardenerEvent::ProviderFailed {
-            reason: "decisions_unsupported_on_anthropic".to_owned(),
-        };
+        return (
+            GardenerEvent::ProviderFailed {
+                reason: "decisions_unsupported_on_anthropic".to_owned(),
+            },
+            provider.model.clone(),
+        );
     }
     let port_qs = build_stage_a_questions(questions);
     let mut input = format!(
@@ -508,9 +509,12 @@ fn run_decision_call(
         (input, port_qs),
     )) {
         Ok(outcome) => outcome_to_decision_event(provider, outcome),
-        Err(err) => GardenerEvent::ProviderFailed {
-            reason: err.to_string(),
-        },
+        Err(err) => (
+            GardenerEvent::ProviderFailed {
+                reason: err.to_string(),
+            },
+            provider.model.clone(),
+        ),
     }
 }
 
@@ -547,7 +551,8 @@ fn insert_choice_entry(maps: &mut DecisionMaps, c: tb_app::llm_port::ChoiceAnswe
 fn outcome_to_decision_event(
     provider: &ResolvedProvider,
     outcome: DecisionOutcome,
-) -> GardenerEvent {
+) -> (GardenerEvent, String) {
+    let actual_model = resolved_model_id(&outcome.model, &provider.model);
     let mut maps = DecisionMaps::default();
     for p in outcome.predicates {
         insert_scalar_entry(&mut maps, (p.name, p.probability, p.confidence));
@@ -560,15 +565,18 @@ fn outcome_to_decision_event(
     }
     let cost_usd =
         provider.estimate_cost_usd(outcome.usage.input_tokens, outcome.usage.output_tokens);
-    GardenerEvent::DecisionAnswered {
-        answers: maps.answers,
-        confidences: maps.confidences,
-        choices: maps.choices,
-        usage: Usage {
-            tokens: outcome.usage.total_tokens,
-            cost_usd,
+    (
+        GardenerEvent::DecisionAnswered {
+            answers: maps.answers,
+            confidences: maps.confidences,
+            choices: maps.choices,
+            usage: Usage {
+                tokens: outcome.usage.total_tokens,
+                cost_usd,
+            },
         },
-    }
+        actual_model,
+    )
 }
 
 fn decision_min_confidence(ev: &GardenerEvent) -> Option<f64> {
@@ -632,42 +640,46 @@ fn average_map_values(
         .collect()
 }
 
+fn build_generation_vars(payload_ref: &EgressPayloadRef<'_>) -> BTreeMap<String, String> {
+    BTreeMap::from([
+        ("path".to_owned(), payload_ref.path().to_owned()),
+        (
+            "frontmatter".to_owned(),
+            payload_ref.frontmatter_raw().to_owned(),
+        ),
+        ("body".to_owned(), payload_ref.body().to_owned()),
+        ("note_hash".to_owned(), payload_ref.note_hash().to_owned()),
+        ("title".to_owned(), file_stem(payload_ref.path()).to_owned()),
+    ])
+}
+
 fn execute_generation_effect(
     ctx: &NoteRunCtx<'_>,
     stage: &str,
     last_staged_text: &mut Option<String>,
-) -> GardenerEvent {
+) -> (GardenerEvent, Option<String>) {
     let Some(provider) = ctx.active_provider else {
-        return GardenerEvent::ProviderFailed {
-            reason: "no_provider_configured".to_owned(),
-        };
+        return (
+            GardenerEvent::ProviderFailed {
+                reason: "no_provider_configured".to_owned(),
+            },
+            None,
+        );
     };
     let spec = ctx.policy.fsm.stage(stage).unwrap_or_else(|e| {
         eprintln!("unknown stage '{stage}': {e}");
         std::process::exit(1);
     });
-    let vars = BTreeMap::from([
-        ("path".to_owned(), ctx.payload_ref.path().to_owned()),
-        (
-            "frontmatter".to_owned(),
-            ctx.payload_ref.frontmatter_raw().to_owned(),
-        ),
-        ("body".to_owned(), ctx.payload_ref.body().to_owned()),
-        (
-            "note_hash".to_owned(),
-            ctx.payload_ref.note_hash().to_owned(),
-        ),
-        (
-            "title".to_owned(),
-            file_stem(ctx.payload_ref.path()).to_owned(),
-        ),
-    ]);
+    let vars = build_generation_vars(ctx.payload_ref);
     let prompt = match render_meta_prompt(&spec.prompt_template, &vars) {
         Ok(p) => p,
         Err(err) => {
-            return GardenerEvent::ProviderFailed {
-                reason: format!("prompt_render_failed: {err}"),
-            };
+            return (
+                GardenerEvent::ProviderFailed {
+                    reason: format!("prompt_render_failed: {err}"),
+                },
+                None,
+            );
         }
     };
     match ctx.clients.rt.block_on(call_generation(
@@ -677,19 +689,26 @@ fn execute_generation_effect(
         (None, prompt),
     )) {
         Ok(resp) => {
+            let actual_model = resolved_model_id(&resp.model, &provider.model);
             *last_staged_text = Some(resp.text);
             let cost_usd =
                 provider.estimate_cost_usd(resp.usage.input_tokens, resp.usage.output_tokens);
-            GardenerEvent::Generated {
-                usage: Usage {
-                    tokens: resp.usage.total_tokens,
-                    cost_usd,
+            (
+                GardenerEvent::Generated {
+                    usage: Usage {
+                        tokens: resp.usage.total_tokens,
+                        cost_usd,
+                    },
                 },
-            }
+                Some(actual_model),
+            )
         }
-        Err(err) => GardenerEvent::ProviderFailed {
-            reason: err.to_string(),
-        },
+        Err(err) => (
+            GardenerEvent::ProviderFailed {
+                reason: err.to_string(),
+            },
+            None,
+        ),
     }
 }
 
@@ -720,7 +739,7 @@ fn dispatch_stage_c_judge(
     judge_target: &ResolvedProvider,
     (candidate_raw, sanitized_opt): (&str, Option<&str>),
     (judge_qs, verdict): (Vec<PortDecisionQuestion>, JudgeVerdict),
-) -> GardenerEvent {
+) -> (GardenerEvent, Option<String>) {
     let redacted_staged = prepare_judge_candidate(
         ctx,
         candidate_raw,
@@ -730,9 +749,12 @@ fn dispatch_stage_c_judge(
     let Some((safe_class, staged_input)) =
         reclassify_staged_for_judge(ctx.engine, &ctx.loc.path, &redacted_staged, judge_target)
     else {
-        return GardenerEvent::ProviderFailed {
-            reason: "staged_note_blocked_for_cloud_judge".to_owned(),
-        };
+        return (
+            GardenerEvent::ProviderFailed {
+                reason: "staged_note_blocked_for_cloud_judge".to_owned(),
+            },
+            None,
+        );
     };
     let safe_ref = match &safe_class {
         ClassifiedNote::LocalOnly(p) => EgressPayloadRef::Local(p),
@@ -780,12 +802,15 @@ fn execute_judge_effect(
         };
     };
     let candidate_raw = acc.last_staged_text.as_deref().unwrap_or("");
-    let ev = dispatch_stage_c_judge(
+    let (ev, actual_model) = dispatch_stage_c_judge(
         ctx,
         judge_target,
         (candidate_raw, acc.last_sanitized_text.as_deref()),
         (judge_qs, verdict),
     );
+    if let Some(m) = actual_model {
+        acc.primary_model = Some(m);
+    }
     if let GardenerEvent::Judged { ref verdict, .. } = ev {
         let min_c = verdict
             .confidences

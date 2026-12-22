@@ -1,6 +1,6 @@
 ---
 name: 2brain
-last_updated: 2026-12-11
+last_updated: 2026-12-22
 ---
 
 # 2brain Strategy
@@ -66,4 +66,5 @@ _Why it serves the approach:_ Replaces static routing thresholds with auditable,
 - **2026-12-09** — Waves 48A–48C (`9f8c08b`, `005f93f`, `4fa8433`): Repository Sleep Phase (`ADR-0015` / `spec/04`) — in-repo `MemberPaths` + `init --in-repo`, FPA serving admission + `wakeup --dirty-paths`, confined code-anchors + sleep budgets + CRC-32 tombstones + atomic `SupersedeNote`, ACE `delta_merge` + `extract --format sleep-delta` + dual-mode `2brain sleep`.
 - **2026-12-09** — Wave 47 + 48D (`tb-cognition::{sleep_eval, bandit}`): Continual-learning `2brain experiment eval-sleep` (`ΔP_t`, 4-gate MCCL cascade, backward-transfer forgetting veto, counterfactual `applied_op_id` attribution) and pure-Rust Miri-clean `Beta(α, β)` Thompson Sampling Bandit (`2brain experiment bandit`).
 - **2026-12-11** — Wave 45A & CI Hardening (`cf15512`, `14cfc40`): Frozen `/root/vault` golden wire validation (`38/38` RO tools + MCP 2.0 completions), controlled `/usr/local/bin/2brain` live swap, `SEM-99` FPA parity + `run_semantic_suite.py` wired into `just gate`.
-- **Next** — `v0.9.0` release cut and longitudinal `2brain sleep` / `2brain experiment eval-sleep` / `bandit` telemetry evaluation over real production trajectories.
+- **2026-12-22** — Waves 48.5, 49 & 49.5 (`2733e5e`+): Fixed ADR-0009 D4 `FileOutcomeSession` pre-effect transition corruption (`Reserved -> Prepared -> Committed|Rejected|Executing`), expanded `tools/capabilities.json` to `20/20` units (`U17–U20`), shipped deterministic `claim_grounding` (`--strict-grounding` / `E_UNGROUNDED_CLAIMS`), first-class `rejected_approach` Do-Not-Retry memory & recall (`tb_search`, `tb_context`, `2brain sleep`), `idleMs` / `--cli-quota-protected` sleep gating, `gemini-decision-2 -> gemini-decision-1` fallback with actual `RunManifest` model provenance and spread escalation, compile-time `#![forbid(unsafe_code)]` across all 8 pure-domain crates + `tb-app`, and `.githooks/pre-commit` + `just lint-workflows`.
+- **Next** — Controlled live `/usr/local/bin/2brain` swap + pre-fix corrupt journal quarantine, live daemon RSS / overloaded-hub triage, `agy-dream -> 2brain` delegation boundary, and first longitudinal `2brain sleep` / `eval-sleep` / `bandit` baseline over production trajectories.

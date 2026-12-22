@@ -220,6 +220,8 @@ pub fn parse_decision_response(
         model: body
             .get("model")
             .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .unwrap_or(&req.model)
             .to_string(),
         usage: parse_usage(body.get("usage")),

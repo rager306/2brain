@@ -1,9 +1,10 @@
 //! Dual-mode Repository Sleep CLI (`2brain sleep run|status|review|accept|reject|rollback`)
 //! (`ADR-0015` / `spec/04` C5).
 //!
-//! Works deterministically in default builds (`0` `tb-llm`, `0` network); optional LLM
-//! Reflector/Curator enrichment stays strictly behind `#[cfg(feature = "gardener")]`.
-//! Strictly CLI-only (never registered on MCP `TOOL_CATALOG`).
+//! Runs 100% deterministically (`0` `tb-llm`, `0` network); `--cli-quota-protected` records
+//! `llm_triage_deferred` metadata for external companion callers while continuing deterministic
+//! audits. Optional LLM curation (`2brain garden`, `2brain enrich llm`) lives behind
+//! `--features gardener`. Strictly CLI-only (never registered on MCP `TOOL_CATALOG`).
 
 use std::collections::BTreeSet;
 use std::fs;

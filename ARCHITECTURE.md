@@ -40,7 +40,7 @@ are enforced mechanically in CI by `scripts/check_layer_deps.py`.
 ### Domain Layer (`crates/domain/*`)
 
 Pure deterministic Rust: zero filesystem I/O, zero networking, zero async
-runtime, Miri-clean.
+runtime, `#![forbid(unsafe_code)]` across all 8 domain crates, Miri-clean.
 
 - **`tb-contracts`**: Shared algebraic value types and identity newtypes
   (`Locator`, `NodeId`, `TermId`, `TypeId`, `Generation`, `RevisionDigest`,
@@ -82,8 +82,11 @@ runtime, Miri-clean.
   sans-IO meta-prompt `GardenerFsm` + `GardenerCheckpoint`, fail-closed
   `2brain.gardener-policy/v1` YAML loader (`policy.rs`, `policy_yaml.rs`),
   `InfraNodus` cognitive-state router + volatile half-life decay +
-  `diff_source_hashes` staleness (`cognitive.rs`), and frontmatter /
-  `Related`-bullet / superseded-MOC sanitizers (`sanitize.rs`).
+  `diff_source_hashes` staleness (`cognitive.rs`), frontmatter /
+  `Related`-bullet / superseded-MOC sanitizers (`sanitize.rs`), Repository
+  Sleep policy/delta/merge engines (`sleep_policy.rs`, `sleep_delta.rs`,
+  `sleep_delta_merge.rs`), and deterministic Unicode numeric claim grounding
+  (`claim_grounding.rs`).
 - **`tb-research`**: Pure zero-I/O `#![forbid(unsafe_code)]` Miri-clean
   5-phase SPARC deep-research engine (`ADR-0014`): compile-time typestate
   controller (`sparc.rs`), `>= 3` conjunctive acceptance criteria +
@@ -96,20 +99,24 @@ runtime, Miri-clean.
 
 ### Application Layer (`crates/app/tb-app`)
 
-Orchestrates use cases over domain crates and defines hexagonal port traits
-(`WorkspaceStore`, `OutcomeStorePort`, `TaskStorePort`, `RunReceiptStorePort`,
+Orchestrates use cases over domain crates (`#![forbid(unsafe_code)]`) and
+defines hexagonal port traits (`WorkspaceStore`, `OutcomeStorePort`,
+`TaskStorePort`, `RunReceiptStorePort`, `SleepTombstoneStorePort`,
 `LlmDecisionPort`, `LlmGenerationPort`, `LlmBatchPort`,
 `ResearchSearchPort`, `ResearchFetchPort`)
 with zero concrete I/O dependencies.
 
-- `lib.rs` / `read_core.rs` / `write_core.rs`: `App`, immutable
-  `VaultSnapshot` (`ArcSwap`), `SpeculativeOverlay`, post-write bounded
-  diagnostics, and release-admitted `tb_context` assembly (`context.rs`).
-- `analytics.rs` / `actualize.rs` / `doctor.rs` / `enrich.rs` / `ingest.rs` / `procedures.rs` / `research.rs`:
-  Generation-fenced topology, fragility, dedup, actualization, and PPR caches; workspace
-  doctor orchestration and fix planning; offline enrichment, ingest, and
-  Rule #18 local-recall / `SpeculativeOverlay` research writeback pipelines;
-  D09/D10 procedure execution and independent postcondition verification.
+- `lib.rs` / `read_core.rs` / `write_core.rs` / `fpa.rs`: `App`, immutable
+  `VaultSnapshot` (`ArcSwap`), orthogonal FPA serving admission and
+  `rejected_approach` Do-Not-Retry recall, `SpeculativeOverlay`, post-write
+  bounded diagnostics, and release-admitted `tb_context` assembly (`context.rs`).
+- `analytics.rs` / `actualize.rs` / `doctor.rs` / `enrich.rs` / `ingest.rs` /
+  `procedures.rs` / `research.rs` / `sleep.rs` / `sleep_grounding.rs`:
+  Generation-fenced topology, fragility, dedup, actualization, and PPR caches;
+  workspace doctor orchestration and fix planning; offline enrichment, ingest,
+  Repository Sleep planning + live grounding verification, and Rule #18
+  local-recall / `SpeculativeOverlay` research writeback pipelines; D09/D10
+  procedure execution and independent postcondition verification.
 - `dispatch.rs`: Unified `AppDispatcher` verb router consumed identically by
   in-process callers, `tb-ipc`, and `tb-mcp`.
 
@@ -157,10 +164,12 @@ with zero concrete I/O dependencies.
 
 Wires concrete adapters into `tb-app` and exposes the single `2brain` CLI
 (`main.rs`, `cmd_daemon.rs`, `cmd_analytics.rs`, `cmd_extract.rs`,
-`cmd_workflows.rs`, `init.rs`, `doctor.rs`, `backup.rs`, `bench.rs`,
-`enrich.rs`, `ingest.rs`, `ipc_cli.rs`, `guide.rs`, `schema_cmd.rs`,
-`eval_common.rs`, plus shared `rehearsal.rs` and feature-gated
-`enrich_llm.rs`, `garden/{mod,dlp_hygiene,hygiene_apply,providers,moc,intake,intake_glue}.rs`,
+`cmd_workflows.rs`, `cmd_sleep.rs`, `cmd_sleep_activity.rs`,
+`cmd_sleep_apply.rs`, `cmd_sleep_store.rs`, `cmd_experiment_sleep.rs`,
+`init.rs`, `doctor.rs`, `backup.rs`, `bench.rs`, `enrich.rs`, `ingest.rs`,
+`ipc_cli.rs`, `guide.rs`, `schema_cmd.rs`, `eval_common.rs`, plus shared
+`rehearsal.rs` and feature-gated `enrich_llm.rs`,
+`garden/{mod,dlp_hygiene,hygiene_apply,providers,note_runner,stage_c_judge,moc,intake,intake_glue}.rs`,
 and `cmd_research.rs` / `cmd_research_writeback.rs`).
 
 ## Explicit Negative Invariants

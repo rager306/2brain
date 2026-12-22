@@ -478,6 +478,14 @@ mod spread_tests {
             check_spread([0.8, 0.1, 1.5], [0.7, 0.2]),
             SpreadEscalation::EscalateLowConfidence
         );
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "regex-automata compile/match is slow under Miri; verified natively"
+    )]
+    fn w49c_policy_min_confidence_spread_parses_yaml() {
         let parsed = parse_policy_yaml(
             "schema: 2brain.gardener-policy/v1\nfsm:\n  thresholds:\n    decision_go_min: 0.5\n    decision_skip_max: 0.2\n    min_confidence: 0.7\n    min_confidence_spread: 0.25\n",
         )

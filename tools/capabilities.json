@@ -806,7 +806,9 @@
         "w49_quota_gate_defers_llm_only_while_keeping_deterministic_sleep",
         "w49c_gemini_decision_v2_falls_back_to_v1_on_404_and_429",
         "w49c_gemini_decision_v2_skips_fallback_when_headroom_exhausted",
-        "w49c_spread_escalation_and_policy_threshold_fail_closed"
+        "w49c_spread_escalation_and_policy_threshold_fail_closed",
+        "w49c_policy_min_confidence_spread_parses_yaml",
+        "w495_run_note_manifest_records_fallback_model_on_primary_and_secondary"
       ]
     },
     {

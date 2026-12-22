@@ -22,6 +22,16 @@ gate-fast:
     python3 scripts/check_layer_deps.py
     cargo clippy --workspace --all-targets -- -D warnings
 
+# Workflow hygiene checks (requires local actionlint / zizmor)
+lint-workflows:
+    actionlint .github/workflows/*.yml
+    zizmor --offline .github/workflows/
+
+# Install repo-local pre-commit hook (.githooks/pre-commit)
+setup-hooks:
+    chmod +x .githooks/pre-commit
+    git config core.hooksPath .githooks
+
 # Full Tier-1 verification gate (run once at commit/milestone boundaries)
 gate: gate-fast
     cargo nextest run --workspace

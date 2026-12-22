@@ -2,6 +2,8 @@
 //!
 //! Built strictly from `spec/02-type-system-and-diagnostics.md`.
 
+#![forbid(unsafe_code)]
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use saphyr::{LoadableYamlNode, Scalar, Yaml};

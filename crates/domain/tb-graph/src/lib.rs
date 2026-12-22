@@ -4,6 +4,8 @@
 //! cache-local for `tb_overview`, `tb_hubs`, `tb_graph_health`, `tb_neighborhood`,
 //! and downstream `tb-cognition` algorithms (Brandes, Leiden, Peel-the-Onion).
 
+#![forbid(unsafe_code)]
+
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
