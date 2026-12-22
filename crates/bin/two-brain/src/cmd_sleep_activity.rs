@@ -15,7 +15,9 @@ use crate::cmd_sleep_store::{
 
 fn stat_mtime_unix_ms(st: &rustix::fs::Stat) -> u64 {
     let secs = u64::try_from(st.st_mtime).unwrap_or(0);
-    let nsec = st.st_mtime_nsec.min(999_999_999);
+    let nsec = u64::try_from(i128::from(st.st_mtime_nsec))
+        .unwrap_or(0)
+        .min(999_999_999);
     secs.saturating_mul(1_000).saturating_add(nsec / 1_000_000)
 }
 
