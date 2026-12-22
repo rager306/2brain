@@ -2,6 +2,8 @@
 //!
 //! Built strictly from `spec/01-workspace-and-syntax.md`.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 
 use memchr::memmem;

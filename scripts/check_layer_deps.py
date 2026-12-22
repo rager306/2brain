@@ -15,8 +15,12 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
+
+_WS_OR_LINE_COMMENT = re.compile(r"(?:\s+|//[^\n]*)*")
+_QUOTED_STRING = re.compile(r'"(?:\\.|[^"\\])*"')
 
 DOMAIN_CRATES = {
     "tb-contracts",
@@ -39,6 +43,13 @@ ADAPTER_CRATES = {
     "tb-web",
 }
 BIN_CRATES = {"two-brain"}
+
+# All pure-domain, app, and safe adapter crates MUST carry crate-root
+# `#![forbid(unsafe_code)]`. Only `tb-fs-git` and `two-brain` retain the two
+# audited `pre_exec` `fchdir` calls.
+UNSAFE_FORBIDDEN_CRATES = (
+    DOMAIN_CRATES | APP_CRATES | (ADAPTER_CRATES - {"tb-fs-git"})
+)
 
 NETWORK_ADAPTER_CRATES = {"tb-llm", "tb-web"}
 TLS_CRATES = {"hyper-rustls", "rustls", "tokio-rustls", "webpki-roots"}
@@ -94,28 +105,112 @@ def check_adapter_package(name: str, normal_deps: set[str]) -> list[str]:
     return [f"adapter crate `{name}` illegally depends on: {bad}"] if bad else []
 
 
-def check_package_layer(pkg: dict) -> list[str]:
+def _skip_block_comment(text: str, pos: int) -> int:
+    """Advance `pos` past a nested Rust `/* ... */` block comment (or to EOF if unterminated)."""
+    depth = 1
+    pos += 2
+    while depth > 0 and pos < len(text):
+        next_open = text.find("/*", pos)
+        next_close = text.find("*/", pos)
+        if next_close == -1:
+            return len(text)
+        if next_open != -1 and next_open < next_close:
+            depth += 1
+            pos = next_open + 2
+        else:
+            depth -= 1
+            pos = next_close + 2
+    return pos
+
+
+def _skip_ws_and_comments(text: str, pos: int) -> int:
+    """Advance `pos` past whitespace, `//` line comments, and nested `/* ... */` comments."""
+    while True:
+        pos = _WS_OR_LINE_COMMENT.match(text, pos).end()
+        if not text.startswith("/*", pos):
+            return pos
+        pos = _skip_block_comment(text, pos)
+
+
+def _skip_quoted_string(text: str, pos: int) -> int:
+    """Advance `pos` past a double-quoted Rust string literal starting at `text[pos] == '\"'`."""
+    m = _QUOTED_STRING.match(text, pos)
+    return m.end() if m else len(text)
+
+
+def _consume_inner_attr(text: str, pos: int) -> tuple[str | None, int]:
+    """Consume one `#![...]` inner attribute (handling nested brackets and quoted strings)."""
+    start = pos
+    pos += 3
+    depth = 1
+    while pos < len(text) and depth > 0:
+        ch = text[pos]
+        if ch == '"':
+            pos = _skip_quoted_string(text, pos)
+            continue
+        depth += (ch == "[") - (ch == "]")
+        pos += 1
+    if depth != 0:
+        return None, len(text)
+    return text[start:pos], pos
+
+
+def has_crate_root_forbid_unsafe(source: str) -> bool:
+    """Return True iff `#![forbid(unsafe_code)]` appears in the crate-root inner-attribute prologue."""
+    text = source.lstrip("\ufeff")
+    pos = _skip_ws_and_comments(text, 0)
+    while text.startswith("#![", pos):
+        attr, pos = _consume_inner_attr(text, pos)
+        if attr is None:
+            return False
+        if "".join(attr.split()) == "#![forbid(unsafe_code)]":
+            return True
+        pos = _skip_ws_and_comments(text, pos)
+    return False
+
+
+def check_forbid_unsafe(pkg: dict) -> list[str]:
     name = pkg["name"]
-    normal_deps = {
-        dep["name"]
-        for dep in pkg["dependencies"]
-        if dep.get("kind") in (None, "normal")
-    }
-    if name in DOMAIN_CRATES:
-        bad = sorted(normal_deps & FORBIDDEN_IN_DOMAIN)
-        return [f"domain crate `{name}` illegally depends on: {bad}"] if bad else []
-    if name in APP_CRATES:
-        bad = sorted(normal_deps & FORBIDDEN_IN_APP)
-        return [f"app crate `{name}` illegally depends on: {bad}"] if bad else []
-    if name in ADAPTER_CRATES:
-        return check_adapter_package(name, normal_deps)
-    if name in BIN_CRATES:
-        return check_bin_package(name, pkg)
-    return []
+    if name not in UNSAFE_FORBIDDEN_CRATES:
+        return []
+    lib_targets = [
+        t for t in pkg.get("targets", []) if "lib" in t.get("kind", [])
+    ]
+    if not lib_targets:
+        return [f"crate `{name}` missing lib target for #![forbid(unsafe_code)] check"]
+    src_path = Path(lib_targets[0]["src_path"])
+    try:
+        source = src_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return [f"crate `{name}` unreadable lib root `{src_path}`: {exc}"]
+    if has_crate_root_forbid_unsafe(source):
+        return []
+    return [
+        f"crate `{name}` ({src_path.name}) must declare crate-root `#![forbid(unsafe_code)]`"
+    ]
 
 
-def main() -> int:
-    root = Path(__file__).resolve().parents[1]
+def run_selftest() -> int:
+    assert has_crate_root_forbid_unsafe("//! doc\n\n#![forbid(unsafe_code)]\npub mod a;\n")
+    assert has_crate_root_forbid_unsafe("\ufeff//! bom\n#![forbid(unsafe_code)] // trailing\npub mod a;\n")
+    assert has_crate_root_forbid_unsafe(
+        '/* multi\n   /* nested */ */\n#![doc = "see [1]"]\n#![cfg_attr(\n  test,\n  allow(dead_code)\n)]\n#![forbid(unsafe_code)]\n'
+    )
+    assert not has_crate_root_forbid_unsafe("// #![forbid(unsafe_code)]\npub mod a;\n")
+    assert not has_crate_root_forbid_unsafe('pub const S: &str = "#![forbid(unsafe_code)]";\n')
+    assert not has_crate_root_forbid_unsafe("pub mod a;\n#![forbid(unsafe_code)]\n")
+    print("check_layer_deps selftest ok")
+    return 0
+
+
+def _check_forbidden_deps(
+    layer: str, name: str, normal_deps: set[str], forbidden: set[str]
+) -> list[str]:
+    bad = sorted(normal_deps & forbidden)
+    return [f"{layer} crate `{name}` illegally depends on: {bad}"] if bad else []
+
+
+def _load_workspace_metadata(root: Path) -> dict:
     proc = subprocess.run(
         ["cargo", "metadata", "--format-version", "1", "--no-deps"],
         cwd=root,
@@ -123,7 +218,34 @@ def main() -> int:
         text=True,
         check=True,
     )
-    meta = json.loads(proc.stdout)
+    return json.loads(proc.stdout)
+
+
+def check_package_layer(pkg: dict) -> list[str]:
+    name = pkg["name"]
+    normal_deps = {
+        dep["name"]
+        for dep in pkg["dependencies"]
+        if dep.get("kind") in (None, "normal")
+    }
+    issues = check_forbid_unsafe(pkg)
+    if name in DOMAIN_CRATES:
+        return issues + _check_forbidden_deps("domain", name, normal_deps, FORBIDDEN_IN_DOMAIN)
+    if name in APP_CRATES:
+        return issues + _check_forbidden_deps("app", name, normal_deps, FORBIDDEN_IN_APP)
+    if name in ADAPTER_CRATES:
+        return issues + check_adapter_package(name, normal_deps)
+    if name in BIN_CRATES:
+        return issues + check_bin_package(name, pkg)
+    return issues
+
+
+def main() -> int:
+    if "--selftest" in sys.argv[1:]:
+        return run_selftest()
+
+    root = Path(__file__).resolve().parents[1]
+    meta = _load_workspace_metadata(root)
     violations: list[str] = []
     seen = set()
 
@@ -140,7 +262,12 @@ def main() -> int:
         for line in violations:
             print(f"LAYER VIOLATION: {line}", file=sys.stderr)
         return 1
-    print(f"layer boundaries ok: {len(expected)} crates verified (domain={len(DOMAIN_CRATES)}, app={len(APP_CRATES)}, adapters={len(ADAPTER_CRATES)}, bin={len(BIN_CRATES)})")
+    print(
+        f"layer boundaries ok: {len(expected)} crates verified "
+        f"(domain={len(DOMAIN_CRATES)}, app={len(APP_CRATES)}, "
+        f"adapters={len(ADAPTER_CRATES)}, bin={len(BIN_CRATES)}, "
+        f"forbid_unsafe={len(UNSAFE_FORBIDDEN_CRATES)}/{len(expected)})"
+    )
     return 0
 
 

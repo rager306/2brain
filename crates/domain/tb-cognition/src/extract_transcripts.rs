@@ -374,10 +374,313 @@ fn yaml_quote(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') => {
+                let _ = write!(out, "\\u{:04X}", c as u32);
+            }
             c => out.push(c),
         }
     }
     out.push('"');
+    out
+}
+
+/// Extracted rejected architectural approach from a transcript step (`Issue #12`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RejectedApproachCandidate {
+    pub title: String,
+    pub approach: String,
+    pub rationale: String,
+    pub citation: String,
+    pub transcript: String,
+    pub step_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<String>,
+}
+
+const VALIDATION_PROSE_FALSE_POSITIVES: &[&str] = &[
+    "invalid paths are rejected",
+    "invalid path is rejected",
+    "paths are rejected",
+    "rejects corrupt",
+    "rejected corrupt",
+    "malformed",
+    "http 400",
+    "http 401",
+    "http 403",
+    "http 404",
+    "exit code 2",
+    "exit 2",
+    "fail closed",
+    "fails closed",
+    "failed closed",
+    "validation rejects",
+    "schema rejects",
+    "parser rejects",
+    "must be rejected",
+    "should be rejected",
+    "is rejected when",
+    "are rejected when",
+    "input is rejected",
+    "inputs are rejected",
+    "symlinks are rejected",
+    "symlink is rejected",
+    "refuses symlink",
+    "permission denied",
+    "assert!",
+    "expect_err",
+    "test rejects",
+    "unit test",
+];
+
+const EXPLICIT_REJECTED_HEADERS: &[&str] = &[
+    "rejected approach:",
+    "rejected alternative:",
+    "rejected option:",
+    "do not retry:",
+    "abandoned approach:",
+    "отклонили подход",
+];
+
+const NARRATIVE_REJECTED_VERBS: &[&str] = &[
+    "we rejected ",
+    "decided against ",
+    "ruled out ",
+    "dropped approach ",
+    "отказались от ",
+];
+
+const NEGATION_BEFORE_VERB: &[&str] = &[
+    "never ",
+    "not ",
+    "didn't ",
+    "did not ",
+    "haven't ",
+    "have not ",
+    "don't ",
+    "do not ",
+    "не ",
+];
+
+const VALIDATION_OBJECT_CUES: &[&str] = &[
+    "invalid path",
+    "invalid input",
+    "malformed",
+    "corrupt",
+    "symlink",
+    "http 400",
+    "http 401",
+    "http 403",
+    "http 404",
+    "bad header",
+    "unknown flag",
+    "bad request",
+];
+
+fn match_ci_at(src: &[(usize, char)], start: usize, pat_chars: &[char]) -> Option<usize> {
+    let mut s_idx = start;
+    let mut p_idx = 0usize;
+    while p_idx < pat_chars.len() {
+        let &(_, ch) = src.get(s_idx)?;
+        for lc in ch.to_lowercase() {
+            if pat_chars.get(p_idx).copied() != Some(lc) {
+                return None;
+            }
+            p_idx += 1;
+        }
+        s_idx += 1;
+    }
+    Some(s_idx)
+}
+
+#[derive(Copy, Clone)]
+struct LineSlice<'a>(&'a str);
+
+impl<'a> LineSlice<'a> {
+    fn ci_span(self, prefix_lower: &[char]) -> Option<(usize, usize)> {
+        if prefix_lower.is_empty() {
+            return None;
+        }
+        let src: Vec<(usize, char)> = self.0.char_indices().collect();
+        for i in 0..src.len() {
+            if let Some(end_idx) = match_ci_at(&src, i, prefix_lower) {
+                let start_byte = src[i].0;
+                let end_byte = src.get(end_idx).map_or(self.0.len(), |&(b, _)| b);
+                return Some((start_byte, end_byte));
+            }
+        }
+        None
+    }
+
+    fn contains_any_ci(self, pats: &[&str]) -> bool {
+        pats.iter().any(|p| {
+            let chars: Vec<char> = p.chars().collect();
+            self.ci_span(&chars).is_some()
+        })
+    }
+
+    fn rejected_tail(self) -> Option<(bool, &'a str)> {
+        if let Some((_, end)) = EXPLICIT_REJECTED_HEADERS.iter().find_map(|hdr| {
+            let chars: Vec<char> = hdr.chars().collect();
+            self.ci_span(&chars)
+        }) {
+            return Some((true, self.0[end..].trim().trim_start_matches(':').trim()));
+        }
+        let (start, end) = NARRATIVE_REJECTED_VERBS.iter().find_map(|verb| {
+            let chars: Vec<char> = verb.chars().collect();
+            self.ci_span(&chars)
+        })?;
+        let before_lower = self.0[..start].to_lowercase();
+        if NEGATION_BEFORE_VERB
+            .iter()
+            .any(|neg| before_lower.ends_with(neg))
+        {
+            return None;
+        }
+        Some((false, self.0[end..].trim().trim_start_matches(':').trim()))
+    }
+}
+
+/// Return `true` when `line` describes test/input/protocol validation prose (e.g.,
+/// `"invalid paths are rejected"`) rather than an evaluated architectural dead end.
+#[must_use]
+pub fn is_validation_prose_false_positive(line: &str) -> bool {
+    let view = LineSlice(line);
+    if view.contains_any_ci(EXPLICIT_REJECTED_HEADERS) {
+        return false;
+    }
+    let lower = line.to_lowercase();
+    if VALIDATION_PROSE_FALSE_POSITIVES
+        .iter()
+        .any(|pat| lower.contains(pat))
+    {
+        return true;
+    }
+    let has_passive_reject = lower.contains(" are rejected") || lower.contains(" is rejected");
+    has_passive_reject && !view.contains_any_ci(NARRATIVE_REJECTED_VERBS)
+}
+
+fn split_approach_and_rationale(view: LineSlice<'_>) -> (String, String) {
+    let trimmed = view.0.trim();
+    for sep in [" because ", " — ", " -- ", " - ", " (", "; "] {
+        if let Some((head, tail)) = trimmed.split_once(sep) {
+            let a = head.trim().trim_end_matches(['.', ':', ';']);
+            let r = tail.trim().trim_end_matches(')').trim();
+            if !a.is_empty() && !r.is_empty() {
+                return (a.to_owned(), r.to_owned());
+            }
+        }
+    }
+    (
+        trimmed.trim_end_matches('.').to_owned(),
+        "Explicitly rejected during engineering session; do not re-propose.".to_owned(),
+    )
+}
+
+fn truncate_chars_clean(view: LineSlice<'_>, max_chars: usize) -> String {
+    let collapsed: String = view.0.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        return collapsed;
+    }
+    let mut out: String = collapsed
+        .chars()
+        .take(max_chars.saturating_sub(1))
+        .collect();
+    out.push('…');
+    out
+}
+
+fn parse_rejected_approach_line(
+    step: &TranscriptStepInput,
+    raw_line: LineSlice<'_>,
+    label: LineSlice<'_>,
+    seen: &mut std::collections::BTreeSet<String>,
+) -> Option<RejectedApproachCandidate> {
+    let clean = raw_line
+        .0
+        .trim()
+        .trim_start_matches(['-', '*', '>', ' '])
+        .trim();
+    if clean.len() < 12 {
+        return None;
+    }
+    let (is_explicit_header, rest) = LineSlice(clean).rejected_tail()?;
+    if rest.chars().count() < 4 {
+        return None;
+    }
+    let (approach, rationale) = split_approach_and_rationale(LineSlice(rest));
+    let approach_lower = approach.to_lowercase();
+    if !is_explicit_header
+        && VALIDATION_OBJECT_CUES
+            .iter()
+            .any(|cue| approach_lower.contains(cue))
+    {
+        return None;
+    }
+    if !seen.insert(approach_lower) {
+        return None;
+    }
+    Some(RejectedApproachCandidate {
+        title: truncate_chars_clean(LineSlice(&approach), 80),
+        approach: truncate_chars_clean(LineSlice(&approach), 240),
+        rationale: truncate_chars_clean(LineSlice(&rationale), 400),
+        citation: format!("{}:{}", label.0, step.step_index),
+        transcript: label.0.to_owned(),
+        step_index: step.step_index,
+        timestamp: None,
+    })
+}
+
+/// Extract explicitly rejected architectural approaches from normalized transcript steps while
+/// filtering out validation/test prose false positives (`Issue #12`, `0` I/O, Miri-clean).
+#[must_use]
+pub fn extract_rejected_approaches(
+    transcript_label: &str,
+    steps: &[TranscriptStepInput],
+) -> Vec<RejectedApproachCandidate> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let label = LineSlice(transcript_label);
+    for step in steps {
+        for raw_line in step.text.lines() {
+            if let Some(cand) =
+                parse_rejected_approach_line(step, LineSlice(raw_line), label, &mut seen)
+            {
+                out.push(cand);
+            }
+        }
+    }
+    out
+}
+
+/// Render a first-class `rejected_approach` Markdown note (`status: active` standing warning so
+/// FPA default recall surfaces it under `"Rejected Approaches (Do Not Retry)"`, never `status: rejected`).
+#[must_use]
+pub fn render_rejected_approach_markdown(
+    cand: &RejectedApproachCandidate,
+    created_iso: &str,
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "---");
+    let _ = writeln!(out, "type: rejected_approach");
+    let _ = writeln!(out, "status: active");
+    let _ = writeln!(out, "freshness: fresh");
+    let _ = writeln!(
+        out,
+        "description: {}",
+        yaml_quote(&format!("Rejected approach (do not retry): {}", cand.title))
+    );
+    let _ = writeln!(
+        out,
+        "rejected_at: {}",
+        yaml_quote(cand.timestamp.as_deref().unwrap_or(created_iso))
+    );
+    let _ = writeln!(out, "rationale: {}", yaml_quote(&cand.rationale));
+    let _ = writeln!(out, "provenance: {}", yaml_quote(&cand.citation));
+    let _ = writeln!(out, "---\n");
+    let _ = writeln!(out, "# Rejected Approach: {}\n", cand.title);
+    let _ = writeln!(out, "## Approach\n\n{}\n", cand.approach);
+    let _ = writeln!(out, "## Rationale (Do Not Retry)\n\n{}\n", cand.rationale);
+    let _ = writeln!(out, "## Provenance\n\n- `{}`", cand.citation);
     out
 }
 
@@ -498,5 +801,75 @@ mod tests {
         let md = render_correction_markdown(fmt, "2026-12-09");
         assert!(md.contains("type: correction.open::tb-govern"));
         assert!(md.contains("\"[[correction-2026-11-01-post-fmt-edit-miss]]\""));
+    }
+
+    #[test]
+    fn extract_rejected_approaches_captures_dead_ends_and_blocks_validation_prose() {
+        let steps = vec![
+            step(
+                1,
+                "ok",
+                "Invalid paths are rejected with exit code 2.\nParser rejects corrupt headers fail closed.\nHTTP 400 rejected on malformed JSON.\nSymlinks are rejected via O_NOFOLLOW.",
+                &[],
+            ),
+            step(
+                2,
+                "ok",
+                "Rejected approach: regex-automata lookbehind — unsupported in pure Rust without fancy-regex and slow under Miri.\nWe rejected storing rejected_approach with status: rejected because FPA hides status: rejected from default recall.",
+                &[],
+            ),
+        ];
+        let found = extract_rejected_approaches("conv-49b", &steps);
+        assert_eq!(
+            found.len(),
+            2,
+            "expected 2 genuine rejected approaches, got {found:?}"
+        );
+        assert!(found[0].approach.contains("regex-automata lookbehind"));
+        assert!(found[0].rationale.contains("Miri"));
+        assert_eq!(found[0].citation, "conv-49b:2");
+        assert!(found[1].approach.contains("status: rejected"));
+        assert!(found[1].rationale.contains("FPA hides"));
+
+        let md = render_rejected_approach_markdown(&found[0], "2026-12-19");
+        assert!(md.contains("type: rejected_approach"));
+        assert!(md.contains("status: active"));
+        assert!(md.contains("rejected_at: \"2026-12-19\""));
+        assert!(md.contains("provenance: \"conv-49b:2\""));
+
+        // Review regressions: capitalized Cyrillic, explicit header mentioning `malformed`/`HTTP 404`,
+        // negated narrative (`We never decided against SQLite`), validation object (`We rejected invalid paths`),
+        // and control / Unicode line-separator escaping in `yaml_quote`.
+        let edge_steps = vec![step(
+            3,
+            "ok",
+            concat!(
+                "Отклонили подход с глобальным мьютексом — блокирует воркеры.\n",
+                "Rejected approach: auto-retrying HTTP 404 on same model — wastes deadline headroom.\n",
+                "Rejected approach: permissive parsing — malformed input corrupted state.\n",
+                "We never decided against SQLite for local caching.\n",
+                "We rejected invalid paths because they escaped the repository.\n",
+                "Rejected approach: ansi\x1b[31m color\u{2028}break — breaks YAML\n",
+            ),
+            &[],
+        )];
+        let edges = extract_rejected_approaches("conv-49b-edge", &edge_steps);
+        assert_eq!(
+            edges.len(),
+            4,
+            "expected 4 genuine edge rejections, got {edges:?}"
+        );
+        assert!(edges[0].approach.contains("глобальным мьютексом"));
+        assert!(edges[1].approach.contains("HTTP 404"));
+        assert!(edges[2].approach.contains("permissive parsing"));
+        let escaped_md = render_rejected_approach_markdown(&edges[3], "2026-12-19");
+        assert!(escaped_md.contains("\\u001B"));
+        assert!(!escaped_md.contains('\u{2028}'));
+        // Direct candidate carrying raw U+2028/U+2029 must escape them in YAML frontmatter (Rule #41).
+        let mut raw_cand = edges[3].clone();
+        raw_cand.rationale = "breaks\u{2028}yaml\u{2029}line".to_owned();
+        let direct_md = render_rejected_approach_markdown(&raw_cand, "2026-12-19");
+        assert!(direct_md.contains("\\u2028"));
+        assert!(direct_md.contains("\\u2029"));
     }
 }

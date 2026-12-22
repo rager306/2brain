@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use tb_contracts::{Locator, RevisionDigest, WriteGuardHash};
+use tb_contracts::{Locator, WriteGuardHash};
 use tb_syntax::{Anchor, parse_document};
 
 use crate::{App, AppError, IdempotentOutcome, LinkResolution, WorkspaceStore};
@@ -1633,12 +1633,6 @@ fn extract_block_or_heading_section(
     Err(AppError::InvalidArguments(
         "promote requires either 'block_id' or 'heading'".into(),
     ))
-}
-
-/// Helper used by tests and preview validation.
-#[allow(dead_code)]
-fn _sha256_hex(s: &str) -> String {
-    RevisionDigest::of_bytes(s.as_bytes()).to_hex()
 }
 
 #[cfg(test)]

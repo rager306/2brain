@@ -99,7 +99,7 @@ Start here when operating or contributing to this repository:
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | Bird's-eye 17-crate hexagonal codemap, negative invariants, and concurrency/storage boundaries |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | Contributor workflow, local CI gates, MIT `deny.toml` policy, and AI disclosure policy |
 | [`SECURITY.md`](SECURITY.md) | Supported versions, Private Vulnerability Reporting, security invariants, and `gh attestation verify` |
-| [`CHANGELOG.md`](CHANGELOG.md) | Versioned release history (`v0.9.0` and prior waves) |
+| [`CHANGELOG.md`](CHANGELOG.md) | Versioned release history (`v0.10.0` and prior waves) |
 | [`docs/llms.txt`](docs/llms.txt) | Compact agent reference (`2brain guide llms`) |
 | [`skill/2brain/SKILL.md`](skill/2brain/SKILL.md) | `done-when` workflow checklist and `SEM-02`/`SEM-09` safety rules (`2brain guide`) |
 | `2brain schema [cmd] [--fields]` | Authoritative `2brain.cli-schema/v1` JSON contracts, nested `key_paths`, and clap flags for all 48 JSON CLI commands |
@@ -158,7 +158,7 @@ flowchart LR
 | | `tb-graph` | `u32` CSR `TypedLinkGraph`, iterative Tarjan SCC/bridges/articulation points, triangles, bounded N-hop neighborhood |
 | | `tb-search` | Configurable 5-field (`body`, `description`, `keywords`, `search_questions`, opt-in filename stem `title` default `0.0`) delta-varint BM25, sparse-field normalization, body proximity, type-aware freshness decay, EN+RU conservative stemming (`exact 1.0 > stem 0.85 > synonym 0.45`), declarative `search.synonyms`, `SEM-48` negation guards, optional `--features hybrid-rerank` flat-slab F16 `.tbvec` + RRF, literal `grep_text` (SEM-09) |
 | | `tb-cognition` | CSR Brandes betweenness & gateways (`bc/deg`), Peel-the-Onion, 5-seed Leiden modularity + NMI + Maslov-Sneppen null Z-score, InfraNodus `(M, C, E)` top-4 BC entropy + `insightClusters` + cluster-level conductance gaps (`discourse`), ephemeral 4-token `optimize_reasoning` + `compare_with` (`reasoning`), unified `ReTree` actualization queue + code-anchor drift (`actualization`, `code_anchors`), Callon quadrants, Dual-Layer (`TypedLinkGraph ⊕ Rare-IDF`) gaps (`U7`/`R11`/`R12`), `D03`/`R14` claims & Polysingularity contradictions, `D08`/`U8` investigation controller, native Rust extractors (`extract_errors`, `extract_transcripts`), Git diff graph, hub fragility, `U13`/`U14` paired G5, continual-learning `sleep_eval`, and deterministic `Beta(α, β)` Thompson sampling `bandit` |
-| | `tb-gardener` | Pure zero-I/O DLP scanner (`HardBlocked`/`LocalOnly`/`CloudEligible`), sans-IO meta-prompt `GardenerFsm`, fail-closed policy/budget loaders (`2brain.gardener-policy/v1`, `2brain.sleep-policy/v1`), ACE `delta_merge` & anti-collapse guards (`sleep_delta`, `sleep_delta_merge`), and frontmatter/`Related` sanitizers |
+| | `tb-gardener` | Pure zero-I/O `#![forbid(unsafe_code)]` DLP scanner (`HardBlocked`/`LocalOnly`/`CloudEligible`), sans-IO meta-prompt `GardenerFsm` (with spread-aware escalation), fail-closed policy/budget loaders (`2brain.gardener-policy/v1`, `2brain.sleep-policy/v1`), ACE `delta_merge` & anti-collapse guards (`sleep_delta`, `sleep_delta_merge`), deterministic Unicode numeric `claim_grounding`, and frontmatter/`Related` sanitizers |
 | | `tb-research` | Pure zero-I/O 5-phase SPARC deep-research controller (`ADR-0014`), `ReTree` bounded summaries, canonical two-sided log-space `EvidenceTree` e-process with conflict preservation, and grounded Evidence/Synthesis draft compiler |
 | **Application** | `tb-app` | Hexagonal ports, `MemberPaths` in-repo `memory_root` topology, orthogonal FPA serving admission, immutable `VaultSnapshot` behind `ArcSwap`, zero-clone `SpeculativeOverlay`, atomic multi-file batch commits (`SupersedeNote`), generation-fenced caches, `tb_context` release-admission SHA-256 verification, offline enrichment, sleep planning, research, & ingest orchestration |
 | **Adapters** | `tb-fs-git` | Zero-TOCTOU dirfd-relative (`openat`/`O_NOFOLLOW`) confinement (SEM-18), `MemberPaths` translation, `verify_code_anchors`, `fs4` `write.lock`, `O(1)`-FD atomic Git batch commits with rollback, Git object snapshot loader |
@@ -209,9 +209,9 @@ flowchart LR
 2brain enrich apply /path/to/vault --cache cache.jsonl --model heuristic-v1 --prompt-version v1 --keywords-only --dry-run --json
 2brain extract error-fixes --input ./errors.log [--format sleep-delta] --json
 2brain extract transcript-corrections ./transcript.jsonl [--format sleep-delta] --json
-2brain sleep run /path/to/vault --repo <slug> [--mode staged|safe-auto] [--json]
+2brain sleep run /path/to/vault --repo <slug> [--mode staged|safe-auto] [--strict-grounding] [--idle-ms <ms>] [--cli-quota-protected] [--json]
 2brain sleep status /path/to/vault [--repo <slug>] [--json]
-2brain sleep review|accept|reject|rollback /path/to/vault --cycle <id> [--json]
+2brain sleep review|accept|reject|rollback /path/to/vault --cycle <id> [--strict-grounding] [--json]
 # Optional offline builds (`--features gardener` / `--features research`):
 # 2brain enrich llm ... | 2brain garden dlp|hygiene|intake|resume|review|bench-judges ...
 # 2brain research /path/to/vault --query "<question>" [--apply] [--emit-episodes out.jsonl] --json

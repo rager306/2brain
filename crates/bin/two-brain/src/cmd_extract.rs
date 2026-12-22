@@ -15,11 +15,11 @@ use rustix::fs::{AtFlags, FileType, statat};
 use serde_json::{Map, Value, json};
 use tb_cognition::{
     AggregatedTranscriptCorrection, DEFAULT_ERROR_FIX, DEFAULT_ERROR_ROOT_CAUSE,
-    ERROR_FIX_EXTRACT_SCHEMA_VERSION, ErrorFixAtom, ExtractedErrorEvent,
+    ERROR_FIX_EXTRACT_SCHEMA_VERSION, ErrorFixAtom, ExtractedErrorEvent, RejectedApproachCandidate,
     TRANSCRIPT_CORRECTIONS_SCHEMA_VERSION, TranscriptDetectionHit, TranscriptStepInput,
-    aggregate_error_fix_atoms, aggregate_transcript_hits, is_error_log_level,
-    match_builtin_error_line, parse_iso_date_prefix, render_correction_markdown,
-    scan_transcript_steps,
+    aggregate_error_fix_atoms, aggregate_transcript_hits, extract_rejected_approaches,
+    is_error_log_level, match_builtin_error_line, parse_iso_date_prefix,
+    render_correction_markdown, scan_transcript_steps,
 };
 use tb_gardener::{SLEEP_DELTA_INPUT_SCHEMA, SleepDeltaInputLine, UNTRUSTED_EVIDENCE_FRAMING};
 
@@ -384,12 +384,14 @@ fn render_error_fixes_sleep_delta_jsonl(atoms: &[ErrorFixAtom]) -> String {
 
 fn render_transcript_corrections_sleep_delta_jsonl(
     aggs: &[AggregatedTranscriptCorrection],
+    rejected: &[RejectedApproachCandidate],
+    created_date: &str,
 ) -> String {
     let mut lines = vec![SleepDeltaInputLine::Meta {
         schema: SLEEP_DELTA_INPUT_SCHEMA.to_owned(),
         producer: "2brain-extract-transcript-corrections".to_owned(),
         workspace: None,
-        ran_at: None,
+        ran_at: Some(created_date.to_owned()),
         plugin_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
         evidence_framing: Some(UNTRUSTED_EVIDENCE_FRAMING.to_owned()),
     }];
@@ -418,6 +420,19 @@ fn render_transcript_corrections_sleep_delta_jsonl(
                 citations: Vec::new(),
             });
         }
+    }
+    for cand in rejected {
+        lines.push(SleepDeltaInputLine::Delta {
+            role: "rejected_approach".to_owned(),
+            content: format!("{} — {}", cand.approach, cand.rationale),
+            citation: cand.citation.clone(),
+            ts: Some(
+                cand.timestamp
+                    .clone()
+                    .unwrap_or_else(|| created_date.to_owned()),
+            ),
+            citations: Vec::new(),
+        });
     }
     let mut body = String::new();
     for line in &lines {
@@ -817,12 +832,14 @@ fn run_transcript_corrections(args: TranscriptCorrectionsArgs) {
         std::process::exit(1);
     });
     let mut all_hits: Vec<TranscriptDetectionHit> = Vec::new();
+    let mut all_rejected: Vec<RejectedApproachCandidate> = Vec::new();
     for (label, fpath) in &files {
         let steps = parse_transcript_file(fpath, args.skip_malformed).unwrap_or_else(|e| {
             eprintln!("error: {e}");
             std::process::exit(1);
         });
         all_hits.extend(scan_transcript_steps(label, &steps));
+        all_rejected.extend(extract_rejected_approaches(label, &steps));
     }
     let existing =
         load_existing_correction_notes(args.existing_dir.as_deref()).unwrap_or_else(|e| {
@@ -836,7 +853,8 @@ fn run_transcript_corrections(args: TranscriptCorrectionsArgs) {
             std::process::exit(1);
         });
     if args.format == ExtractFormat::SleepDelta {
-        let jsonl = render_transcript_corrections_sleep_delta_jsonl(&aggs);
+        let jsonl =
+            render_transcript_corrections_sleep_delta_jsonl(&aggs, &all_rejected, &created_date);
         match write_or_print_jsonl(args.output_jsonl.as_deref(), &jsonl, !args.json) {
             Ok(true) => return,
             Ok(false) => {}

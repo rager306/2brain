@@ -19,7 +19,7 @@
    - Concise summary + **What it is — and is not**;
    - **Quick Start & MCP Client Config** upfront (explicitly contrasting `--tools full`, `--tools facade`, and read-only default);
    - **For AI Agents & LLMs** routing table (`AGENTS.md`, `docs/llms.txt`, `skill/2brain/SKILL.md`, `2brain schema`, `2brain guide`, `CODING_STANDARDS.md`, `docs/adr/`, `spec/`, `tools/capabilities.json`);
-   - **Architecture** (13-crate hexagonal table) + **CLI Reference by Workflow**;
+   - **Architecture** (hexagonal crate table: `13-crate` at Wave 34B, expanded to `17-crate` in `v0.9.0`) + **CLI Reference by Workflow**;
    - **Verification & Quality Gates** preserving the exact `23 cases + SEM-48` parity marker validated by `tools/check_capabilities.py`.
 2. **Concise `AGENTS.md` (<= 60 lines):** Keep root `AGENTS.md` lean and high-signal, adding explicit pointers to `docs/adr/`, `2brain schema [cmd] --fields`, and MCP `--tools full|facade`.
 3. **Single-Source Embedded Guide & Mechanical Drift Gates:** Keep `docs/llms.txt` and `skill/2brain/SKILL.md` embedded via `include_str!` in `crates/bin/two-brain/src/guide.rs`, guarded in `just gate` by `doc_tool_references_and_mcp_info_line_match_live_catalog` and `tools/check_capabilities.py`.

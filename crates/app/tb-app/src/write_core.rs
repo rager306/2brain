@@ -316,7 +316,7 @@ impl<W: WorkspaceStore> App<W> {
                 replayed: true,
             }),
             OutcomeBegin::Reserved(mut session) => {
-                session.record_executing()?;
+                session.record_prepared()?;
                 match action() {
                     Ok(payload) => {
                         session.finish_committed(&payload)?;
@@ -327,13 +327,27 @@ impl<W: WorkspaceStore> App<W> {
                         })
                     }
                     Err(err) => {
-                        // Only record Rejected if failure happened BEFORE disk state changed;
-                        // post-effect failures leave the journal in Executing (outcome_unknown)
-                        // so callers must reconcile rather than trusting a false Rejected state.
-                        if !err.is_post_effect() {
-                            let _ = session.finish_rejected(&err.to_string());
+                        // ADR-0009 D4 & Rule #7: `Prepared -> Rejected` is valid ONLY on definite
+                        // pre-effect failures (zero disk state changed). Post-effect failures
+                        // (`OutcomeUnknown`) advance `Prepared -> Executing` so crash recovery
+                        // and `doctor` report `unresolved=1` (never `corrupt=1`). Never discard
+                        // journal finalization errors: a failed append leaves the journal in
+                        // `Prepared` (ambiguous), which must surface as `OutcomeUnknown`.
+                        if err.is_post_effect() {
+                            if let Err(fin_err) = session.finish_unknown() {
+                                return Err(AppError::OutcomeUnknown(format!(
+                                    "{err}; outcome journal finalization failed: {fin_err}"
+                                )));
+                            }
+                            Err(err)
+                        } else {
+                            if let Err(fin_err) = session.finish_rejected(&err.to_string()) {
+                                return Err(AppError::OutcomeUnknown(format!(
+                                    "pre-effect failure ({err}), and recording rejected outcome failed: {fin_err}"
+                                )));
+                            }
+                            Err(err)
                         }
-                        Err(err)
                     }
                 }
             }

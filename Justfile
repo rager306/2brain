@@ -19,8 +19,19 @@ test crate="tb-app" filter="":
 # Fast local check (<10s)
 gate-fast:
     cargo fmt --all -- --check
+    python3 scripts/check_layer_deps.py --selftest
     python3 scripts/check_layer_deps.py
     cargo clippy --workspace --all-targets -- -D warnings
+
+# Workflow hygiene checks (requires local actionlint / zizmor)
+lint-workflows:
+    actionlint .github/workflows/*.yml
+    zizmor --offline .github/workflows/
+
+# Install repo-local pre-commit hook (.githooks/pre-commit)
+setup-hooks:
+    chmod +x .githooks/pre-commit
+    git config core.hooksPath .githooks
 
 # Full Tier-1 verification gate (run once at commit/milestone boundaries)
 gate: gate-fast
@@ -32,6 +43,12 @@ gate: gate-fast
     cargo build -p two-brain --bin 2brain
     python3 tools/semantic/run_semantic_suite.py --bin "$(cargo metadata --format-version=1 --no-deps | python3 -c 'import sys,json; print(json.load(sys.stdin)["target_directory"])')/debug/2brain"
     cargo deny --offline -L error check licenses bans sources
+
+# Combined optional-features gate (`--all-features`: gardener + research + hybrid-rerank) + workflow lint
+gate-all-features:
+    cargo clippy --workspace --all-targets --all-features -- -D warnings
+    cargo nextest run --workspace --all-features
+    just lint-workflows
 
 # Miri UB check on pure domain crates (0 I/O)
 miri crate="tb-contracts":

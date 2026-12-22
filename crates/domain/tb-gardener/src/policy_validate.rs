@@ -167,6 +167,14 @@ impl FsmPolicy {
                 "must be finite and within 0..=1",
             ));
         }
+        if let Some(spread) = t.min_confidence_spread
+            && !is_unit_prob(spread)
+        {
+            return Err(invalid(
+                "fsm.thresholds.min_confidence_spread",
+                "must be finite and within 0..=1",
+            ));
+        }
         Ok(())
     }
 

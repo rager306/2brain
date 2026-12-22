@@ -23,6 +23,339 @@ pub const MAX_DIRTY_PATHS: usize = 256;
 pub const MAX_DIRTY_PATH_BYTES: usize = 4_096;
 const MAX_GLOB_SEG_CHARS: usize = 256;
 
+/// Standard section heading for surfaced rejected approaches (`Issue #12`).
+pub const REJECTED_APPROACHES_HEADING: &str = "Rejected Approaches (Do Not Retry)";
+
+/// Compact recalled `rejected_approach` warning surfaced alongside active solutions in
+/// `tb_search`, `tb_context`, and `2brain sleep` (`Issue #12`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RejectedApproachMatch {
+    pub repo: String,
+    pub path: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rationale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejected_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<String>,
+    pub score: f64,
+}
+
+/// Return `true` when an indexed note represents a first-class `rejected_approach` record
+/// (matching either `type: rejected_approach` or backward-compatible `kind: rejected_approach`).
+#[must_use]
+pub fn is_rejected_approach_note(file: &crate::IndexedFile) -> bool {
+    if file
+        .declared_type
+        .as_deref()
+        .is_some_and(|t| t.trim().eq_ignore_ascii_case("rejected_approach"))
+    {
+        return true;
+    }
+    file.doc
+        .frontmatter
+        .as_ref()
+        .and_then(|fm| fm.get("kind"))
+        .and_then(FrontmatterValue::as_str)
+        .is_some_and(|k| k.trim().eq_ignore_ascii_case("rejected_approach"))
+}
+
+fn truncate_meta_chars(raw: &str, max_chars: usize) -> String {
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        return collapsed;
+    }
+    let mut out: String = collapsed
+        .chars()
+        .take(max_chars.saturating_sub(1))
+        .collect();
+    out.push('…');
+    out
+}
+
+/// Scoped query parameters for [`collect_matching_rejected_approaches`].
+pub(crate) struct RejectedRecallQuery<'a> {
+    pub query: &'a str,
+    pub repo: Option<&'a str>,
+    pub fpa: FpaOptions,
+    pub validated_as_of: Option<&'a str>,
+    pub not_yet_known_locs: &'a std::collections::BTreeSet<Locator>,
+    pub active_as_of_locs: &'a std::collections::BTreeSet<Locator>,
+    pub linked_from: Option<&'a std::collections::BTreeSet<Locator>>,
+    pub limit: usize,
+}
+
+fn collect_scoped_linked_targets(
+    snap: &crate::VaultSnapshot,
+    linked_from: Option<&std::collections::BTreeSet<Locator>>,
+    repo: Option<&str>,
+) -> std::collections::BTreeSet<Locator> {
+    let mut targets = std::collections::BTreeSet::new();
+    let Some(selected) = linked_from else {
+        return targets;
+    };
+    for sel in selected {
+        let Some(nid) = snap.graph.node_id(sel) else {
+            continue;
+        };
+        let neighbors = snap
+            .graph
+            .out_neighbors(nid)
+            .0
+            .iter()
+            .chain(snap.graph.in_neighbors(nid).0.iter());
+        for &v in neighbors {
+            if let Some(loc) = snap.graph.locator(v)
+                && repo.is_none_or(|r| loc.repo == r)
+            {
+                targets.insert(loc.clone());
+            }
+        }
+    }
+    targets
+}
+
+fn is_future_rejected_date(
+    observed_at: Option<&str>,
+    rejected_at: Option<&str>,
+    as_of: &str,
+) -> bool {
+    let is_future = |raw: Option<&str>| {
+        raw.and_then(tb_cognition::parse_iso_date_prefix)
+            .is_some_and(|d| d > as_of)
+    };
+    is_future(observed_at) || is_future(rejected_at)
+}
+
+pub(crate) fn compute_search_as_of_sets(
+    snap: &crate::VaultSnapshot,
+    repo: Option<&str>,
+    exact: bool,
+    as_of: Option<&str>,
+) -> (
+    std::collections::BTreeSet<Locator>,
+    std::collections::BTreeSet<Locator>,
+) {
+    if !exact && as_of.is_some() {
+        let scoped_claims = crate::extract_claims_scoped(snap, repo);
+        compute_as_of_sets(&scoped_claims, as_of)
+    } else {
+        (
+            std::collections::BTreeSet::new(),
+            std::collections::BTreeSet::new(),
+        )
+    }
+}
+
+pub(crate) fn resolve_search_ref_days(as_of: Option<&str>) -> Result<Option<i64>, crate::AppError> {
+    match as_of {
+        Some(raw) => tb_search::parse_iso_date_exact(raw)
+            .map(Some)
+            .ok_or_else(|| {
+                crate::AppError::InvalidArguments(format!(
+                    "invalid 'as_of' date '{raw}' (expected strict YYYY-MM-DD)"
+                ))
+            }),
+        None => Ok(std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|d| (d.as_secs() / 86_400) as i64)),
+    }
+}
+
+pub(crate) struct SearchPayloadMeta<'a> {
+    pub(crate) query: &'a str,
+    pub(crate) query_class: tb_search::QueryClass,
+    pub(crate) alpha: f64,
+    pub(crate) exact: bool,
+    pub(crate) as_of: Option<&'a str>,
+    pub(crate) ignore_freshness: bool,
+    pub(crate) fpa: FpaOptions,
+    pub(crate) collapsed_family_count: usize,
+}
+
+pub(crate) fn build_search_object(
+    meta: &SearchPayloadMeta<'_>,
+    matches: Vec<serde_json::Value>,
+    rejected: Vec<RejectedApproachMatch>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut obj = serde_json::Map::new();
+    obj.insert("query".into(), serde_json::json!(meta.query));
+    obj.insert("query_class".into(), serde_json::json!(meta.query_class));
+    obj.insert("alpha".into(), serde_json::json!(meta.alpha));
+    obj.insert("exact".into(), serde_json::json!(meta.exact));
+    obj.insert("as_of".into(), serde_json::json!(meta.as_of));
+    obj.insert(
+        "ignore_freshness".into(),
+        serde_json::json!(meta.ignore_freshness),
+    );
+    obj.insert(
+        "include_historical".into(),
+        serde_json::json!(meta.fpa.include_historical),
+    );
+    obj.insert(
+        "exclude_proposed".into(),
+        serde_json::json!(meta.fpa.exclude_proposed),
+    );
+    if meta.collapsed_family_count > 0 {
+        obj.insert(
+            "collapsed_family_count".into(),
+            serde_json::json!(meta.collapsed_family_count),
+        );
+    }
+    obj.insert("matches".into(), serde_json::json!(matches));
+    if !rejected.is_empty() {
+        obj.insert(
+            "rejected_approaches_heading".into(),
+            serde_json::json!(crate::REJECTED_APPROACHES_HEADING),
+        );
+        obj.insert("rejected_approaches".into(), serde_json::json!(rejected));
+    }
+    obj
+}
+
+fn count_rejected_term_overlap(
+    q_terms: &std::collections::BTreeSet<String>,
+    fields: &[&str],
+) -> usize {
+    if q_terms.is_empty() {
+        return 0;
+    }
+    let hay = fields.join(" ");
+    let doc_tokens: std::collections::BTreeSet<String> = tb_syntax::tokenize(&hay)
+        .into_iter()
+        .map(|t| t.term)
+        .collect();
+    q_terms.iter().filter(|t| doc_tokens.contains(*t)).count()
+}
+
+struct RejectedScoreCtx<'a> {
+    snap: &'a crate::VaultSnapshot,
+    req: &'a RejectedRecallQuery<'a>,
+    q_terms: std::collections::BTreeSet<String>,
+    linked_targets: std::collections::BTreeSet<Locator>,
+}
+
+fn is_rejected_note_admitted(
+    ctx: &RejectedScoreCtx<'_>,
+    loc: &Locator,
+    file: &crate::IndexedFile,
+) -> bool {
+    if ctx.req.repo.is_some_and(|r| loc.repo != r) || !is_rejected_approach_note(file) {
+        return false;
+    }
+    let active_fpa = FpaOptions {
+        include_historical: false,
+        exclude_proposed: ctx.req.fpa.exclude_proposed,
+    };
+    !ctx.req.not_yet_known_locs.contains(loc)
+        && !is_note_fpa_excluded(ctx.snap, loc, active_fpa, ctx.req.active_as_of_locs)
+}
+
+fn score_rejected_approach_candidate(
+    ctx: &RejectedScoreCtx<'_>,
+    loc: &Locator,
+    file: &crate::IndexedFile,
+) -> Option<RejectedApproachMatch> {
+    if !is_rejected_note_admitted(ctx, loc, file) {
+        return None;
+    }
+    let fm = file.doc.frontmatter.as_ref();
+    let rejected_at = fm.and_then(|m| get_trimmed_string(m, "rejected_at"));
+    let observed_at = fm.and_then(|m| get_trimmed_string(m, "observed_at"));
+    if ctx.req.validated_as_of.is_some_and(|as_of| {
+        is_future_rejected_date(observed_at.as_deref(), rejected_at.as_deref(), as_of)
+    }) {
+        return None;
+    }
+    let rationale = fm
+        .and_then(|m| get_trimmed_string(m, "rationale"))
+        .map(|r| truncate_meta_chars(&r, 280));
+    let provenance = fm
+        .and_then(|m| get_trimmed_string(m, "provenance"))
+        .map(|p| truncate_meta_chars(&p, 128));
+    let title = truncate_meta_chars(
+        &ctx.snap
+            .recall_meta_for(loc)
+            .title
+            .unwrap_or_else(|| crate::file_stem(&loc.path).to_owned()),
+        120,
+    );
+    let description = file
+        .description
+        .as_deref()
+        .map(|d| truncate_meta_chars(d, 200));
+    let is_linked = ctx.linked_targets.contains(loc);
+    let overlap = count_rejected_term_overlap(
+        &ctx.q_terms,
+        &[
+            &title,
+            description.as_deref().unwrap_or(""),
+            rationale.as_deref().unwrap_or(""),
+            file.body(),
+        ],
+    );
+    if !is_linked && overlap == 0 {
+        return None;
+    }
+    let link_bonus = if is_linked { 0.5 } else { 0.0 };
+    let score = if ctx.q_terms.is_empty() {
+        f64::from(u8::from(is_linked))
+    } else {
+        (overlap as f64 / ctx.q_terms.len() as f64) + link_bonus
+    };
+    Some(RejectedApproachMatch {
+        repo: loc.repo.clone(),
+        path: loc.path.clone(),
+        title,
+        description,
+        rationale,
+        rejected_at,
+        provenance,
+        score,
+    })
+}
+
+/// Collect matching active `rejected_approach` notes scoped strictly by `repo`, `as_of`, and FPA.
+///
+/// Retired warnings (`status: superseded|archived|rejected|deprecated|stale` or `freshness: stale`)
+/// are ALWAYS excluded from the unconditional `"Rejected Approaches (Do Not Retry)"` section even
+/// when `fpa.include_historical == true`, and notes whose `observed_at` or `rejected_at` exceeds
+/// `validated_as_of` are strictly excluded from retrospective recall (Rules #34, #54).
+#[must_use]
+pub(crate) fn collect_matching_rejected_approaches(
+    snap: &crate::VaultSnapshot,
+    req: &RejectedRecallQuery<'_>,
+) -> Vec<RejectedApproachMatch> {
+    let ctx = RejectedScoreCtx {
+        snap,
+        req,
+        q_terms: tb_syntax::tokenize(req.query)
+            .into_iter()
+            .map(|t| t.term)
+            .filter(|t| t.chars().count() >= 2)
+            .collect(),
+        linked_targets: collect_scoped_linked_targets(snap, req.linked_from, req.repo),
+    };
+    let mut scored: Vec<(f64, Locator, RejectedApproachMatch)> = snap
+        .files
+        .iter()
+        .filter_map(|(loc, file)| {
+            let item = score_rejected_approach_candidate(&ctx, loc, file)?;
+            Some((item.score, loc.clone(), item))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored
+        .into_iter()
+        .take(req.limit)
+        .map(|(_, _, item)| item)
+        .collect()
+}
+
 /// One FPA-filtered path-matched note emitted under `wakeup.matched_notes` (`C6`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct WakeupRecallMatch {

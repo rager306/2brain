@@ -1731,7 +1731,7 @@ mod tests {
             captured: Arc<Mutex<Option<serde_json::Value>>>,
         }
         impl crate::OutcomeSession for CaptureSession {
-            fn record_executing(&mut self) -> Result<(), AppError> {
+            fn record_prepared(&mut self) -> Result<(), AppError> {
                 Ok(())
             }
             fn finish_committed(
@@ -1742,6 +1742,9 @@ mod tests {
                 Ok(())
             }
             fn finish_rejected(self: Box<Self>, _reason: &str) -> Result<(), AppError> {
+                Ok(())
+            }
+            fn finish_unknown(self: Box<Self>) -> Result<(), AppError> {
                 Ok(())
             }
         }

@@ -61,6 +61,15 @@ pub struct SleepPolicy {
     pub max_removed_links: usize,
     pub apply_target: ApplyTarget,
     pub exclude_proposed_in_recall: bool,
+    /// Fail closed with `E_UNGROUNDED_CLAIMS` when any draft contains ungrounded numeric claims.
+    #[serde(default)]
+    pub strict_grounding: bool,
+    /// Optional minimum idle window (ms) before background `2brain sleep` runs (`Issue #12`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_ms: Option<u64>,
+    /// Opt-in quota-protection gate deferring optional LLM triage when quota is low (`Issue #12`).
+    #[serde(default)]
+    pub cli_quota_protected: bool,
 }
 
 impl Default for SleepPolicy {
@@ -78,6 +87,9 @@ impl Default for SleepPolicy {
             max_removed_links: DEFAULT_MAX_REMOVED_LINKS,
             apply_target: ApplyTarget::Branch,
             exclude_proposed_in_recall: false,
+            strict_grounding: false,
+            idle_ms: None,
+            cli_quota_protected: false,
         }
     }
 }
@@ -250,6 +262,15 @@ fn apply_sleep_policy_field(
         "apply_target" => policy.apply_target = ApplyTarget::parse(yaml_as_str(key, v)?)?,
         "exclude_proposed_in_recall" => {
             policy.exclude_proposed_in_recall = yaml_as_bool(key, v)?;
+        }
+        "strict_grounding" => {
+            policy.strict_grounding = yaml_as_bool(key, v)?;
+        }
+        "idle_ms" => {
+            policy.idle_ms = Some(yaml_as_u64(key, v)?);
+        }
+        "cli_quota_protected" => {
+            policy.cli_quota_protected = yaml_as_bool(key, v)?;
         }
         other => {
             return Err(PolicyError::UnknownKey {

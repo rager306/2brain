@@ -22,7 +22,7 @@
       ],
       "paths": [
         "crates/domain/tb-contracts/src/lib.rs",
-        "crates/bin/two-brain/src/schema_cmd.rs",
+        "crates/bin/two-brain/src/schema_cmd/mod.rs",
         "ARCHITECTURE.md",
         ".github/workflows/ci.yml",
         "tools/capabilities.json",
@@ -694,6 +694,152 @@
         "mirrored_duplicate_and_refuting_evidence_preserve_conflicts",
         "dlp_blocks_secret_queries_and_ssrf_blocks_loopback_endpoint",
         "staged_dry_run_then_rehearsed_apply_emits_receipt_and_episodes_and_fails_closed_when_dirty"
+      ]
+    },
+    {
+      "id": "U17",
+      "title": "InfraNodus (M, C, E) cognitive steering, ReTree actualization queue, and durable FileFeedbackStore (Wave 44)",
+      "requirements": [
+        "ADR-0014"
+      ],
+      "states": {
+        "specified": true,
+        "implemented": true,
+        "wired": true,
+        "tested": true,
+        "rehearsed": true,
+        "enabled": true
+      },
+      "limits": [
+        "Ephemeral reasoning steering (`optimize_reasoning` + `compare_with`) runs off-graph without mutating `TypedLinkGraph` CSR edges; `tb_actualization_queue` (16th cognitive MCP tool) requires `--allow-cognitive` while `2brain actualize` is always available in default builds."
+      ],
+      "paths": [
+        "crates/domain/tb-cognition/src/discourse.rs",
+        "crates/domain/tb-cognition/src/actualization.rs",
+        "crates/app/tb-app/src/actualize.rs",
+        "crates/adapters/tb-journal/src/feedback_store.rs",
+        "crates/adapters/tb-mcp/src/catalog.rs"
+      ],
+      "tests": [
+        "top4_bc_entropy_detects_biased_concentration_vs_multi_cluster_balance",
+        "cluster_gaps_surfaces_disconnected_wings_and_isolates_repos",
+        "actualization_propagates_retree_cascades_quarantines_durable_and_isolates_repos",
+        "actualization_r12_suppresses_matching_fingerprint_and_reopens_on_drift"
+      ]
+    },
+    {
+      "id": "U18",
+      "title": "Native Rust transcript/error-fix extractors (`2brain extract`) and MCP 2.0 `completion/complete` (Wave 45B)",
+      "requirements": [
+        "ADR-0014"
+      ],
+      "states": {
+        "specified": true,
+        "implemented": true,
+        "wired": true,
+        "tested": true,
+        "rehearsed": true,
+        "enabled": true
+      },
+      "limits": [
+        "Pure-domain extractors cover deterministic log error-fix patterns and the 6 AGY recurring-correction detectors; MCP `completion/complete` enforces Rule #18 repo isolation."
+      ],
+      "paths": [
+        "crates/domain/tb-cognition/src/extract_transcripts.rs",
+        "crates/bin/two-brain/src/cmd_extract.rs",
+        "crates/adapters/tb-mcp/src/lib.rs"
+      ],
+      "tests": [
+        "scan_transcript_steps_triggers_all_six_detectors_and_renders_recurs",
+        "w48c_extract_sleep_delta_and_staged_reject_tombstone_roundtrip",
+        "w48c_transcript_extract_sleep_delta_emits_canonical_stream"
+      ]
+    },
+    {
+      "id": "U19",
+      "title": "Repository Sleep Phase: in-repo topology, FPA admission, code anchors, ACE delta_merge, tombstones & `2brain sleep` (Waves 48A-48C)",
+      "requirements": [
+        "ADR-0015"
+      ],
+      "states": {
+        "specified": true,
+        "implemented": true,
+        "wired": true,
+        "tested": true,
+        "rehearsed": true,
+        "enabled": true
+      },
+      "limits": [
+        "Default `2brain sleep` runs 100% deterministically (0 LLM, 0 network) and stays CLI-only (off MCP `TOOL_CATALOG`); `safe-auto` defaults to isolated worktree branches and hard-refuses `audit_only_paths`."
+      ],
+      "paths": [
+        "crates/app/tb-app/src/fpa.rs",
+        "crates/domain/tb-cognition/src/code_anchors.rs",
+        "crates/domain/tb-gardener/src/claim_grounding.rs",
+        "crates/domain/tb-gardener/src/sleep_policy.rs",
+        "crates/domain/tb-gardener/src/sleep_delta.rs",
+        "crates/domain/tb-gardener/src/sleep_delta_merge.rs",
+        "crates/app/tb-app/src/sleep.rs",
+        "crates/adapters/tb-journal/src/sleep_tombstones.rs",
+        "crates/bin/two-brain/src/cmd_sleep.rs",
+        "docs/adr/ADR-0015-repository-sleep-phase.md",
+        "spec/04-repository-sleep-and-dreams-contract.md"
+      ],
+      "tests": [
+        "validate_code_anchor_path_normalizes_and_rejects_escapes",
+        "parse_sleep_policy_yaml_validates_defaults_duplicates_and_negatives",
+        "evaluate_budget_dedups_note_counts_clamps_create_bytes_and_trips_churn",
+        "parses_canonical_normalizes_legacy_and_rejects_duplicate_meta",
+        "add_patch_deactivate_preserve_related_block_ids_and_skip_code_fences",
+        "plan_sleep_cycle_hard_refuses_audit_only_and_control_files",
+        "sleep_tombstone_store_roundtrips_detects_crc_tampering_and_refuses_symlinks",
+        "w48c_safe_auto_branch_isolates_dirty_code_and_rollback_deletes_branch",
+        "w48c_safe_auto_live_rejects_staged_index_then_applies_and_restores_path_scoped",
+        "w48c_hard_refuses_audit_only_and_routes_vault_reject_to_r12",
+        "w48c_agy_compat_delta_and_sleep_accept_live_roundtrip",
+        "review_regressions_sentence_ports_octal_percent_ipv6_nbsp_frontmatter_and_bits",
+        "w49a_claim_grounding_warns_by_default_and_fails_closed_under_strict_grounding",
+        "w49b_rejected_approach_preserved_from_agy_dream_export_and_surfaced_in_recall",
+        "w49_claim_grounding_strict_refuses_and_warning_mode_records_warnings",
+        "w49_extract_transcript_rejected_approach_flows_into_sleep_run_end_to_end",
+        "w49_idle_ms_defers_active_session_and_refuses_symlinks",
+        "w49_quota_gate_defers_llm_only_while_keeping_deterministic_sleep",
+        "w49c_gemini_decision_v2_falls_back_to_v1_on_404_and_429",
+        "w49c_gemini_decision_v2_skips_fallback_when_headroom_exhausted",
+        "w49c_spread_escalation_and_policy_threshold_fail_closed",
+        "w49c_policy_min_confidence_spread_parses_yaml",
+        "w495_run_note_manifest_records_fallback_model_on_primary_and_secondary"
+      ]
+    },
+    {
+      "id": "U20",
+      "title": "Continual-learning sleep evaluation (`eval-sleep`) and deterministic Beta(alpha,beta) Thompson bandit (Waves 47+48D)",
+      "requirements": [
+        "ADR-0014",
+        "ADR-0015"
+      ],
+      "states": {
+        "specified": true,
+        "implemented": true,
+        "wired": true,
+        "tested": true,
+        "rehearsed": true,
+        "enabled": false
+      },
+      "limits": [
+        "Pure-domain Miri-clean `eval-sleep` (MCCL causal chain + backward-transfer forgetting veto + counterfactual op attribution) and Thompson bandit are shipped via `2brain experiment eval-sleep|bandit`; live policy auto-promotion stays disabled pending accumulated holdout episodes."
+      ],
+      "paths": [
+        "crates/domain/tb-cognition/src/sleep_eval.rs",
+        "crates/domain/tb-cognition/src/bandit.rs",
+        "crates/bin/two-brain/src/cmd_experiment_sleep.rs"
+      ],
+      "tests": [
+        "promotes_positive_lift_and_computes_monotone_mccl_cascade",
+        "backward_transfer_forgetting_vetoes_even_with_overall_positive_lift",
+        "counterfactual_op_attribution_flags_net_negative_playbook_item",
+        "prefers_cheaper_high_success_tier_and_is_bit_deterministic",
+        "critical_violation_vetoes_tier_and_rejects_duplicate_trial_ids"
       ]
     }
   ]

@@ -234,6 +234,9 @@ pub struct FsmThresholds {
     /// Optional 2nd-axis confidence floor (`0..=1`); lower confidence parks in `Hold`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_confidence: Option<f64>,
+    /// Optional competing-label spread floor (`0..=1`); narrower decision margin parks in `Hold`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_confidence_spread: Option<f64>,
 }
 
 impl Default for FsmThresholds {
@@ -242,6 +245,7 @@ impl Default for FsmThresholds {
             decision_go_min: 0.5,
             decision_skip_max: 0.2,
             min_confidence: None,
+            min_confidence_spread: None,
         }
     }
 }

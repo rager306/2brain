@@ -192,6 +192,9 @@ pub(super) fn on_decision(
         if let Some(reasons) = check_question_confidence(question, maps, stage_id, thresholds)? {
             return Ok(hold(reasons));
         }
+        if let Some(reasons) = check_question_spread(question, fraction, stage_id, thresholds) {
+            return Ok(hold(reasons));
+        }
         min_fraction = min_fraction.min(fraction);
         max_fraction = max_fraction.max(fraction);
     }
@@ -333,6 +336,79 @@ fn check_question_confidence(
     Ok(None)
 }
 
+fn check_question_spread(
+    question: &DecisionQuestion,
+    fraction: f64,
+    stage_id: &str,
+    thresholds: &FsmThresholds,
+) -> Option<Vec<String>> {
+    let min_spread = thresholds.min_confidence_spread?;
+    let spread = match &question.kind {
+        DecisionQuestionKind::Predicate => (fraction - 0.5).abs() * 2.0,
+        DecisionQuestionKind::Choice { .. } => (2.0 * fraction - 1.0).max(0.0),
+        DecisionQuestionKind::Score => return None,
+    };
+    if !spread.is_finite() || spread < min_spread {
+        return Some(vec![format!(
+            "low_confidence_spread:{stage_id}:{}",
+            question.key
+        )]);
+    }
+    None
+}
+
+/// Inputs for [`evaluate_spread_escalation`].
+#[derive(Copy, Clone, Debug)]
+pub struct SpreadCheckInput {
+    pub top_prob: f64,
+    pub runner_up_prob: f64,
+    pub confidence: f64,
+    pub min_confidence: f64,
+    pub min_spread: f64,
+}
+
+/// Verdict of spread-aware low-confidence escalation on calibrated model probabilities (`Issue #12`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum SpreadEscalation {
+    Confident,
+    EscalateLowConfidence,
+    EscalateNarrowSpread,
+}
+
+fn is_unit_f64(v: f64) -> bool {
+    v.is_finite() && (0.0..=1.0).contains(&v)
+}
+
+fn has_valid_confidence(confidence: f64, min_confidence: f64) -> bool {
+    is_unit_f64(confidence) && is_unit_f64(min_confidence) && confidence >= min_confidence
+}
+
+fn has_valid_spread(top_prob: f64, runner_up_prob: f64, min_spread: f64) -> bool {
+    if !is_unit_f64(top_prob) || !is_unit_f64(runner_up_prob) {
+        return false;
+    }
+    if !is_unit_f64(min_spread) || runner_up_prob > top_prob {
+        return false;
+    }
+    let diff = top_prob - runner_up_prob;
+    diff.is_finite() && diff >= min_spread
+}
+
+/// Evaluate whether a calibrated decision (`top_prob`, `runner_up_prob`, `confidence`) should
+/// escalate to review/fallback because either `confidence < min_confidence` or the competing-label
+/// spread `top_prob - runner_up_prob < min_spread`. Non-finite, out-of-range (`![0, 1]`), or
+/// inverted (`runner_up_prob > top_prob`) inputs fail closed.
+#[must_use]
+pub fn evaluate_spread_escalation(input: SpreadCheckInput) -> SpreadEscalation {
+    if !has_valid_confidence(input.confidence, input.min_confidence) {
+        return SpreadEscalation::EscalateLowConfidence;
+    }
+    if !has_valid_spread(input.top_prob, input.runner_up_prob, input.min_spread) {
+        return SpreadEscalation::EscalateNarrowSpread;
+    }
+    SpreadEscalation::Confident
+}
+
 fn resolve_go_decision(
     policy: &FsmPolicy,
     spec: &StageSpec,
@@ -349,5 +425,71 @@ fn resolve_go_decision(
             };
             follow(policy, &spec.id, outcome, progress)
         }
+    }
+}
+
+#[cfg(test)]
+mod spread_tests {
+    use super::*;
+    use crate::policy::parse_policy_yaml;
+
+    fn check_spread(probs: [f64; 3], floors: [f64; 2]) -> SpreadEscalation {
+        evaluate_spread_escalation(SpreadCheckInput {
+            top_prob: probs[0],
+            runner_up_prob: probs[1],
+            confidence: probs[2],
+            min_confidence: floors[0],
+            min_spread: floors[1],
+        })
+    }
+
+    #[test]
+    fn w49c_spread_escalation_and_policy_threshold_fail_closed() {
+        assert_eq!(
+            check_spread([0.85, 0.15, 0.90], [0.70, 0.30]),
+            SpreadEscalation::Confident
+        );
+        assert_eq!(
+            check_spread([0.85, 0.15, 0.55], [0.70, 0.30]),
+            SpreadEscalation::EscalateLowConfidence
+        );
+        assert_eq!(
+            check_spread([0.55, 0.45, 0.90], [0.70, 0.30]),
+            SpreadEscalation::EscalateNarrowSpread
+        );
+        assert_eq!(
+            check_spread([f64::NAN, 0.1, 0.9], [0.7, 0.2]),
+            SpreadEscalation::EscalateNarrowSpread
+        );
+        // Rule #25/#37: extreme/out-of-range/inverted probabilities fail closed.
+        assert_eq!(
+            check_spread([1e308, -1e308, 0.9], [0.7, 0.2]),
+            SpreadEscalation::EscalateNarrowSpread
+        );
+        assert_eq!(
+            check_spread([2.0, 0.0, 0.9], [0.7, 0.2]),
+            SpreadEscalation::EscalateNarrowSpread
+        );
+        assert_eq!(
+            check_spread([0.4, 0.6, 0.9], [0.7, 0.1]),
+            SpreadEscalation::EscalateNarrowSpread
+        );
+        assert_eq!(
+            check_spread([0.8, 0.1, 1.5], [0.7, 0.2]),
+            SpreadEscalation::EscalateLowConfidence
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "regex-automata compile/match is slow under Miri; verified natively"
+    )]
+    fn w49c_policy_min_confidence_spread_parses_yaml() {
+        let parsed = parse_policy_yaml(
+            "schema: 2brain.gardener-policy/v1\nfsm:\n  thresholds:\n    decision_go_min: 0.5\n    decision_skip_max: 0.2\n    min_confidence: 0.7\n    min_confidence_spread: 0.25\n",
+        )
+        .expect("min_confidence_spread must parse");
+        assert_eq!(parsed.fsm.thresholds.min_confidence_spread, Some(0.25));
     }
 }

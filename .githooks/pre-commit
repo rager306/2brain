@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Pre-commit gate for 2brain (install via `just setup-hooks` / `git config core.hooksPath .githooks`).
+just gate-fast
+
+if command -v gitleaks >/dev/null 2>&1; then
+    gitleaks protect --staged --no-banner --redact
+else
+    echo "warning: gitleaks not found in PATH; skipping staged secret scan" >&2
+fi

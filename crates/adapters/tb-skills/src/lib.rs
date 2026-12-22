@@ -1,6 +1,8 @@
 //! Driven adapter: SEP-2640 `skill://` catalog (built-in core skills + vault-authored
 //! `type: mcp.skill` and promoted `type: pattern` notes) with deterministic SHA-256 digests.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 

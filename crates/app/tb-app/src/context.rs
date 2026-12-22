@@ -24,6 +24,91 @@ use crate::{
     App, AppError, IndexedFile, VaultSnapshot, WorkspaceStore, extract_claims_scoped, file_stem,
 };
 
+struct ContextBudgetTracker<'a> {
+    max_tokens: Option<usize>,
+    used_utf8_bytes: &'a mut usize,
+    used_chars: &'a mut usize,
+    any_note_truncated: &'a mut bool,
+    rationale_etag_keys: &'a mut Vec<String>,
+}
+
+fn insert_rejected_approaches_fields(
+    obj: &mut serde_json::Map<String, Value>,
+    rejected: &[crate::RejectedApproachMatch],
+) {
+    if !rejected.is_empty() {
+        obj.insert(
+            "rejected_approaches_heading".into(),
+            json!(crate::REJECTED_APPROACHES_HEADING),
+        );
+        obj.insert("rejected_approaches".into(), json!(rejected));
+    }
+}
+
+fn compute_projection_manifest_counts(
+    snap: &VaultSnapshot,
+    repo: Option<&str>,
+) -> (usize, usize, usize) {
+    let Some(allowed) = repo else {
+        return (
+            snap.files.len(),
+            snap.graph.node_count(),
+            snap.graph.edge_count(),
+        );
+    };
+    let fc = snap.files.keys().filter(|l| l.repo == allowed).count();
+    let mut nc = 0usize;
+    let mut ec = 0usize;
+    for u in 0..snap.graph.node_count() {
+        let nid = tb_contracts::NodeId(u as u32);
+        if snap.graph.locator(nid).is_some_and(|l| l.repo == allowed) {
+            nc += 1;
+            let (outs, _) = snap.graph.out_neighbors(nid);
+            ec += outs
+                .iter()
+                .filter(|&&v| snap.graph.locator(v).is_some_and(|l| l.repo == allowed))
+                .count();
+        }
+    }
+    (fc, nc, ec)
+}
+
+fn evaluate_context_criterion(
+    criterion: Option<&CriterionSpec>,
+    fragments: &[Value],
+    any_note_truncated: bool,
+    omitted_companions: usize,
+) -> Result<Value, AppError> {
+    let Some(spec) = criterion else {
+        return Ok(json!({
+            "version": "2brain.criterion/v1",
+            "method": "none",
+            "sufficiency": "unknown",
+            "satisfied": false,
+            "omitted_companions": omitted_companions,
+        }));
+    };
+    let crit_frags: Vec<CriterionFragment<'_>> = fragments
+        .iter()
+        .filter_map(|f| {
+            Some(CriterionFragment {
+                repo: f.get("repo")?.as_str()?,
+                path: f.get("path")?.as_str()?,
+                sha256: f.get("sha256")?.as_str()?,
+                text: f.get("text")?.as_str()?,
+            })
+        })
+        .collect();
+    let assessment = evaluate_criterion(spec, &crit_frags, any_note_truncated)
+        .map_err(AppError::InvalidArguments)?;
+    let mut val =
+        serde_json::to_value(assessment).map_err(|e| AppError::InvalidArguments(e.to_string()))?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("omitted_companions".into(), json!(omitted_companions));
+    }
+    Ok(val)
+}
+
 /// Context assembly strategy (`v2` default, `v2_cochange` adding offline Git co-change PPR
 /// edges, and `baseline` for legacy lexical-only paired G5 A/B).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
@@ -733,13 +818,37 @@ impl<W: WorkspaceStore> App<W> {
         // notes (live-disk SHA-256 verified, Rule #2) plus (when unrestricted) persisted
         // `review-decisions.jsonl` rationales (AE8 typed `why.rationale_decisions` on corrupt
         // JSONL without coercing to `[]` or aborting primary context retrieval).
-        let (rationale_hints, rationale_etag_keys, rationale_decisions_assessment) = self
+        let (rationale_hints, mut rationale_etag_keys, rationale_decisions_assessment) = self
             .project_rationale_hints(
                 &snap,
                 &selected_locators,
                 repo,
                 (&not_yet_known_locs, gate),
             )?;
+
+        // Surface matching active `rejected_approach` notes (Rule #2 live-disk SHA-256 verified,
+        // Rule #18 repo-scoped, `as_of`-isolated, charged against `max_tokens` content budget,
+        // and length-prefixed into ETag so edits invalidate cache).
+        let rejected_approaches = self.hydrate_context_rejected_approaches(
+            &snap,
+            &crate::fpa::RejectedRecallQuery {
+                query,
+                repo,
+                fpa,
+                validated_as_of,
+                not_yet_known_locs: &not_yet_known_locs,
+                active_as_of_locs: gate.active_as_of_locs,
+                linked_from: Some(&selected_locators),
+                limit: 5,
+            },
+            ContextBudgetTracker {
+                max_tokens: max_tokens_clamped,
+                used_utf8_bytes: &mut used_utf8_bytes,
+                used_chars: &mut used_chars,
+                any_note_truncated: &mut any_note_truncated,
+                rationale_etag_keys: &mut rationale_etag_keys,
+            },
+        )?;
 
         let estimated_tokens = used_utf8_bytes.div_ceil(4);
         let criterion_sha256 = opts.criterion.map(CriterionSpec::canonical_sha256);
@@ -881,62 +990,15 @@ impl<W: WorkspaceStore> App<W> {
             Assessment::AssessedEmpty
         };
 
-        // NB3: scope projection_manifest counts to authorized `repo` when restricted (Rule #18).
-        let (manifest_files, manifest_nodes, manifest_edges) = match repo {
-            None => (
-                snap.files.len(),
-                snap.graph.node_count(),
-                snap.graph.edge_count(),
-            ),
-            Some(allowed) => {
-                let fc = snap.files.keys().filter(|l| l.repo == allowed).count();
-                let mut nc = 0usize;
-                let mut ec = 0usize;
-                for u in 0..snap.graph.node_count() {
-                    let nid = tb_contracts::NodeId(u as u32);
-                    if snap.graph.locator(nid).is_some_and(|l| l.repo == allowed) {
-                        nc += 1;
-                        let (outs, _) = snap.graph.out_neighbors(nid);
-                        ec += outs
-                            .iter()
-                            .filter(|&&v| snap.graph.locator(v).is_some_and(|l| l.repo == allowed))
-                            .count();
-                    }
-                }
-                (fc, nc, ec)
-            }
-        };
+        let (manifest_files, manifest_nodes, manifest_edges) =
+            compute_projection_manifest_counts(&snap, repo);
 
-        let criterion_payload = match opts.criterion {
-            Some(spec) => {
-                let crit_frags: Vec<CriterionFragment<'_>> = fragments
-                    .iter()
-                    .filter_map(|f| {
-                        Some(CriterionFragment {
-                            repo: f.get("repo")?.as_str()?,
-                            path: f.get("path")?.as_str()?,
-                            sha256: f.get("sha256")?.as_str()?,
-                            text: f.get("text")?.as_str()?,
-                        })
-                    })
-                    .collect();
-                let assessment = evaluate_criterion(spec, &crit_frags, any_note_truncated)
-                    .map_err(AppError::InvalidArguments)?;
-                let mut val = serde_json::to_value(assessment)
-                    .map_err(|e| AppError::InvalidArguments(e.to_string()))?;
-                if let Some(obj) = val.as_object_mut() {
-                    obj.insert("omitted_companions".into(), json!(omitted_companions));
-                }
-                val
-            }
-            None => json!({
-                "version": "2brain.criterion/v1",
-                "method": "none",
-                "sufficiency": "unknown",
-                "satisfied": false,
-                "omitted_companions": omitted_companions,
-            }),
-        };
+        let criterion_payload = evaluate_context_criterion(
+            opts.criterion,
+            &fragments,
+            any_note_truncated,
+            omitted_companions,
+        )?;
         let mut why_obj = serde_json::Map::new();
         why_obj.insert("support".into(), json!(support_assessment));
         why_obj.insert("missingness".into(), json!(missingness_assessment));
@@ -952,56 +1014,121 @@ impl<W: WorkspaceStore> App<W> {
                 json!(collapsed_family_count),
             );
         }
-        Ok(json!({
-            "context": {
-                "query": query,
-                "as_of": validated_as_of,
+        let mut context_obj = serde_json::Map::new();
+        context_obj.insert("query".into(), json!(query));
+        context_obj.insert("as_of".into(), json!(validated_as_of));
+        context_obj.insert("generation".into(), json!(gen_before.0));
+        context_obj.insert("etag".into(), json!(etag));
+        context_obj.insert("not_modified".into(), json!(false));
+        context_obj.insert("strategy".into(), json!(opts.strategy.as_str()));
+        context_obj.insert("query_class".into(), json!(profile.class));
+        context_obj.insert("alpha".into(), json!(profile.alpha));
+        context_obj.insert("low_confidence".into(), json!(low_confidence));
+        context_obj.insert("ratio12".into(), json!(ratio12));
+        context_obj.insert("cost".into(), json!({ "elapsed_ms": elapsed_ms }));
+        context_obj.insert(
+            "ppr".into(),
+            json!({
+                "used": ppr_info.used,
+                "tau_iqr": ppr_info.tau_iqr,
+                "iterations": ppr_info.iterations,
+                "bridges_added": ppr_info.bridges_added,
+                "cochange_edges_used": ppr_info.cochange_edges_used,
+            }),
+        );
+        context_obj.insert(
+            "projection_manifest".into(),
+            json!({
                 "generation": gen_before.0,
-                "etag": etag,
-                "not_modified": false,
-                "strategy": opts.strategy.as_str(),
-                "query_class": profile.class,
-                "alpha": profile.alpha,
-                "low_confidence": low_confidence,
-                "ratio12": ratio12,
-                "cost": {
-                    "elapsed_ms": elapsed_ms,
-                },
-                "ppr": {
-                    "used": ppr_info.used,
-                    "tau_iqr": ppr_info.tau_iqr,
-                    "iterations": ppr_info.iterations,
-                    "bridges_added": ppr_info.bridges_added,
-                    "cochange_edges_used": ppr_info.cochange_edges_used,
-                },
-                "projection_manifest": {
-                    "generation": gen_before.0,
-                    "indexed_files": manifest_files,
-                    "node_count": manifest_nodes,
-                    "edge_count": manifest_edges,
-                },
-                "budget": {
-                    "max_notes": max_notes,
-                    "used_notes": fragments.len(),
-                    "max_chars_per_note": max_chars,
-                    "max_tokens": max_tokens_clamped,
-                    "used_chars": used_chars,
-                    "utf8_bytes": used_utf8_bytes,
-                    "estimated_tokens": estimated_tokens,
-                    "estimator": "utf8_bytes_div_4",
-                    "estimator_version": 1,
-                    "exact": false,
-                    "full_task": "unavailable",
-                },
-                "criterion": criterion_payload,
-                "temporal_summary": contradiction_report.temporal_summary,
-                "fragments": fragments,
-                "related_neighbors": neighbor_set.into_iter().take(10).collect::<Vec<_>>(),
-                "rationale_hints": rationale_hints,
-                "why": Value::Object(why_obj),
-                "retention": { "retained": false },
+                "indexed_files": manifest_files,
+                "node_count": manifest_nodes,
+                "edge_count": manifest_edges,
+            }),
+        );
+        context_obj.insert(
+            "budget".into(),
+            json!({
+                "max_notes": max_notes,
+                "used_notes": fragments.len(),
+                "max_chars_per_note": max_chars,
+                "max_tokens": max_tokens_clamped,
+                "used_chars": used_chars,
+                "utf8_bytes": used_utf8_bytes,
+                "estimated_tokens": estimated_tokens,
+                "estimator": "utf8_bytes_div_4",
+                "estimator_version": 1,
+                "exact": false,
+                "full_task": "unavailable",
+            }),
+        );
+        context_obj.insert("criterion".into(), criterion_payload);
+        context_obj.insert(
+            "temporal_summary".into(),
+            json!(contradiction_report.temporal_summary),
+        );
+        context_obj.insert("fragments".into(), json!(fragments));
+        context_obj.insert(
+            "related_neighbors".into(),
+            json!(neighbor_set.into_iter().take(10).collect::<Vec<_>>()),
+        );
+        context_obj.insert("rationale_hints".into(), json!(rationale_hints));
+        insert_rejected_approaches_fields(&mut context_obj, &rejected_approaches);
+        context_obj.insert("why".into(), Value::Object(why_obj));
+        context_obj.insert("retention".into(), json!({ "retained": false }));
+        let response = json!({ "context": Value::Object(context_obj) });
+        // KTD5 / Rule #18 final release fence immediately before returning the completed envelope.
+        if self.snapshot.load().generation != gen_before {
+            return Err(AppError::SnapshotStale);
+        }
+        Ok(response)
+    }
+
+    fn hydrate_context_rejected_approaches(
+        &self,
+        snap: &VaultSnapshot,
+        req: &crate::fpa::RejectedRecallQuery<'_>,
+        budget: ContextBudgetTracker<'_>,
+    ) -> Result<Vec<crate::RejectedApproachMatch>, AppError> {
+        let raw_rejected = crate::fpa::collect_matching_rejected_approaches(snap, req);
+        let mut out = Vec::new();
+        for item in raw_rejected {
+            let Ok(loc) = Locator::new(&item.repo, &item.path) else {
+                continue;
+            };
+            let Some(file) = snap.files.get(&loc) else {
+                continue;
+            };
+            let item_bytes = serde_json::to_vec(&item).map_or(0, |b| b.len());
+            if budget.max_tokens.is_some_and(|cap| {
+                budget
+                    .used_utf8_bytes
+                    .saturating_add(item_bytes)
+                    .div_ceil(4)
+                    > cap
+            }) {
+                *budget.any_note_truncated = true;
+                break;
             }
-        }))
+            let (_, live_receipt) = self.store.read_exact(&loc).map_err(|e| match e {
+                crate::StoreError::NotFound(_) => AppError::SnapshotStale,
+                other => other.into(),
+            })?;
+            if live_receipt.sha256 != file.sha256 {
+                return Err(AppError::SnapshotStale);
+            }
+            *budget.used_utf8_bytes = budget.used_utf8_bytes.saturating_add(item_bytes);
+            *budget.used_chars = budget.used_chars.saturating_add(item_bytes);
+            budget.rationale_etag_keys.push(format!(
+                "rejected:{}:{}:{}:{}:{}",
+                loc.repo.len(),
+                loc.repo,
+                loc.path.len(),
+                loc.path,
+                file.sha256.to_hex()
+            ));
+            out.push(item);
+        }
+        Ok(out)
     }
 
     fn project_rationale_hints(

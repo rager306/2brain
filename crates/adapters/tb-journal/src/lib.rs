@@ -5,6 +5,8 @@
 //! `usage.json`, `fs4` inter-process `registry.lock`, ground-truth
 //! `prune_tombstones_to`, and exact-frame replay.
 
+#![forbid(unsafe_code)]
+
 pub mod audit_log;
 pub mod feedback_store;
 mod outcome_digest;
@@ -112,23 +114,53 @@ struct FileOutcomeSession {
     _lock: RegistryLock,
     usage_base: Option<(usize, u64)>,
     journal: OutcomeJournal,
+    state: JournalState,
+}
+
+const MAX_REJECTION_REASON_BYTES: usize = 4096;
+
+fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> &str {
+    if raw.len() <= max_bytes {
+        return raw;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    &raw[..end]
+}
+
+impl FileOutcomeSession {
+    fn transition(
+        &mut self,
+        next_state: JournalState,
+        kind: RecordKind,
+        payload: &[u8],
+    ) -> Result<(), AppError> {
+        if !outcome_registry::is_allowed_transition(self.state, next_state) {
+            return Err(AppError::OutcomeUnknown(format!(
+                "refusing illegal outcome journal transition '{}' -> '{}'",
+                self.state.as_str(),
+                next_state.as_str()
+            )));
+        }
+        self.journal
+            .append(kind, payload)
+            .map_err(|e| AppError::Io(e.to_string()))?;
+        self.state = next_state;
+        Ok(())
+    }
 }
 
 impl OutcomeSession for FileOutcomeSession {
-    fn record_executing(&mut self) -> Result<(), AppError> {
-        self.journal
-            .append(RecordKind::Prepared, b"")
-            .map_err(|e| AppError::Io(e.to_string()))?;
-        self.journal
-            .append(RecordKind::Executing, b"")
-            .map_err(|e| AppError::Io(e.to_string()))
+    fn record_prepared(&mut self) -> Result<(), AppError> {
+        self.transition(JournalState::Prepared, RecordKind::Prepared, b"")
     }
 
     fn finish_committed(mut self: Box<Self>, response_payload: &Value) -> Result<(), AppError> {
         let bytes = serde_json::to_vec(response_payload)
             .map_err(|e| AppError::OutcomeUnknown(format!("serialize outcome response: {e}")))?;
-        self.journal
-            .append(RecordKind::Committed, b"")
+        self.transition(JournalState::Committed, RecordKind::Committed, b"")
             .map_err(|e| AppError::OutcomeUnknown(format!("append committed record: {e}")))?;
         let resp_res = self
             .journal
@@ -140,10 +172,22 @@ impl OutcomeSession for FileOutcomeSession {
     }
 
     fn finish_rejected(mut self: Box<Self>, reason: &str) -> Result<(), AppError> {
-        let _ = self.journal.append(RecordKind::Rejected, reason.as_bytes());
+        let bounded = truncate_utf8_bytes(reason, MAX_REJECTION_REASON_BYTES);
+        let res = self.transition(
+            JournalState::Rejected,
+            RecordKind::Rejected,
+            bounded.as_bytes(),
+        );
         self.registry
             .commit_journal_append_locked(&self._lock, self.usage_base, &self.journal);
-        Ok(())
+        res
+    }
+
+    fn finish_unknown(mut self: Box<Self>) -> Result<(), AppError> {
+        let res = self.transition(JournalState::Executing, RecordKind::Executing, b"");
+        self.registry
+            .commit_journal_append_locked(&self._lock, self.usage_base, &self.journal);
+        res
     }
 }
 
@@ -229,6 +273,7 @@ impl OutcomePort for FileOutcomeStore {
                     _lock: lock,
                     usage_base,
                     journal,
+                    state: JournalState::Reserved,
                 })))
             }
             Reservation::Existing { state } => {
@@ -246,5 +291,96 @@ impl OutcomePort for FileOutcomeStore {
                 )))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn reserve_session(
+        store: &FileOutcomeStore,
+        id: &str,
+        op: &str,
+        path: &str,
+    ) -> Box<dyn OutcomeSession> {
+        let OutcomeBegin::Reserved(sess) = store
+            .begin_mutation(id, op, "vault", &json!({"path": path}), &json!({}))
+            .expect("begin mutation")
+        else {
+            panic!("expected fresh reservation");
+        };
+        sess
+    }
+
+    #[test]
+    fn outcome_session_pre_effect_rejection_preserves_d4_validity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_root = outcome_registry_root(dir.path());
+        enable(&state_root).expect("enable outcome registry");
+        let store = FileOutcomeStore::for_workspace(dir.path());
+        let reg = open_registry(&state_root);
+
+        let rej_id = "202612170200deadbeefcafebabe0130";
+        let mut sess = reserve_session(&store, rej_id, "create_file", "inbox/dup.md");
+        sess.record_prepared().expect("record_prepared");
+        let long_reason = format!("already_exists: {}", "я".repeat(3000));
+        sess.finish_rejected(&long_reason)
+            .expect("finish_rejected must follow D4 Prepared -> Rejected");
+
+        let obs = store.observe(rej_id).expect("observe rejected");
+        assert_eq!(obs.state, "rejected");
+        assert_eq!(obs.replay, "absent");
+
+        let insp = reg.inspect_readonly().expect("inspect_readonly");
+        assert_eq!(insp.live_records, 1);
+        assert_eq!(insp.corrupt, 0, "rejected journal must remain valid");
+        assert_eq!(insp.unresolved, 0);
+    }
+
+    #[test]
+    fn outcome_session_unknown_and_committed_preserve_d4_and_replay() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_root = outcome_registry_root(dir.path());
+        enable(&state_root).expect("enable outcome registry");
+        let store = FileOutcomeStore::for_workspace(dir.path());
+        let reg = open_registry(&state_root);
+
+        let unk_id = "202612170200deadbeefcafebabe0131";
+        let mut unk_sess = reserve_session(&store, unk_id, "write_file", "inbox/a.md");
+        unk_sess.record_prepared().expect("record_prepared");
+        unk_sess.finish_unknown().expect("finish_unknown");
+        assert_eq!(store.observe(unk_id).expect("observe").state, "executing");
+
+        let ok_id = "202612170200deadbeefcafebabe0132";
+        let mut ok_sess = reserve_session(&store, ok_id, "create_file", "inbox/ok.md");
+        ok_sess.record_prepared().expect("record_prepared");
+        ok_sess
+            .finish_committed(&json!({"create_file": {"ok": true}}))
+            .expect("finish_committed");
+
+        let insp = reg.inspect_readonly().expect("inspect_readonly");
+        assert_eq!(insp.live_records, 2);
+        assert_eq!(insp.corrupt, 0);
+        assert_eq!(insp.unresolved, 1);
+        assert_eq!(insp.reserved_recoverable, 0);
+
+        let replay = store
+            .begin_mutation(
+                ok_id,
+                "create_file",
+                "vault",
+                &json!({"path": "inbox/ok.md"}),
+                &json!({}),
+            )
+            .expect("replay committed");
+        assert!(matches!(
+            replay,
+            OutcomeBegin::Replay {
+                outcome_state: "committed",
+                ..
+            }
+        ));
     }
 }

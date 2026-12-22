@@ -10,6 +10,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod claim_grounding;
 pub mod cognitive;
 pub mod dlp;
 pub mod fsm;
@@ -22,6 +23,10 @@ pub mod sleep_delta;
 pub mod sleep_delta_merge;
 pub mod sleep_policy;
 
+pub use claim_grounding::{
+    ClaimGroundingReport, ClaimMeasureKind, ERR_UNGROUNDED_CLAIMS, GroundedClaim,
+    claim_scan_surface, extract_numeric_claims, verify_claim_grounding,
+};
 pub use cognitive::{
     CognitiveAction, CognitiveRecommendation, CognitiveState, CognitiveStateReport,
     DecayAssessment, DecayRecommendation, StalenessChange, assess_decay, classify_cognitive_state,
@@ -37,6 +42,7 @@ pub use fsm::{
     PredicateExpr, Progress, RunManifest, StageRole, StageSpec, StageTransition, Target, Usage,
     normalize_expected_score, render_meta_prompt,
 };
+pub use fsm_eval::{SpreadCheckInput, SpreadEscalation, evaluate_spread_escalation};
 pub use policy::{
     CognitiveStateThresholds, DEFAULT_MAX_MEDIA_BYTES, DlpPolicy, EntropyPolicy, FsmBudget,
     FsmPolicy, FsmThresholds, GardenerPolicy, HARD_MAX_MEDIA_BYTES, HygienePolicy, POLICY_SCHEMA,

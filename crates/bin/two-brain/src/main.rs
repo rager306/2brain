@@ -11,6 +11,7 @@ mod cmd_research;
 #[cfg(feature = "research")]
 mod cmd_research_writeback;
 mod cmd_sleep;
+mod cmd_sleep_activity;
 mod cmd_sleep_apply;
 mod cmd_sleep_store;
 mod cmd_workflows;

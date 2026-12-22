@@ -5,6 +5,8 @@
 //! compile-time typestate write gate (`WriteIntent<S>`), and the durable
 //! outcome state machine (`OutcomeState`).
 
+#![forbid(unsafe_code)]
+
 use std::fmt;
 use std::marker::PhantomData;
 

@@ -355,9 +355,36 @@ impl HttpClient {
         }
     }
 
+    /// Send a single HTTP attempt bounded by `timeout` (no automatic retry loop).
+    /// Used by fallback chains such as `gemini-decision-2 -> gemini-decision-1` so a 404/429
+    /// can fail over within remaining deadline headroom instead of retrying the same model.
+    pub async fn send_once_with_timeout(
+        &self,
+        req: &HttpRequest,
+        timeout: Duration,
+    ) -> Result<HttpResponse, LlmError> {
+        if !req.is_plain_http() && !req.url.starts_with("https://") {
+            return Err(LlmError::PolicyViolation(
+                "request URL must be http:// or https://".to_string(),
+            ));
+        }
+        match self.attempt_with_timeout(req, timeout).await {
+            Ok(resp) => Ok(resp),
+            Err(Failure::Fatal(e) | Failure::Retry { error: e, .. }) => Err(e),
+        }
+    }
+
     async fn attempt(&self, req: &HttpRequest) -> Result<HttpResponse, Failure> {
+        self.attempt_with_timeout(req, self.policy.request_timeout)
+            .await
+    }
+
+    async fn attempt_with_timeout(
+        &self,
+        req: &HttpRequest,
+        timeout: Duration,
+    ) -> Result<HttpResponse, Failure> {
         let request = req.build().map_err(Failure::Fatal)?;
-        let timeout = self.policy.request_timeout;
         let cap = self.policy.max_response_bytes;
         let work = async {
             let response = if req.is_plain_http() {

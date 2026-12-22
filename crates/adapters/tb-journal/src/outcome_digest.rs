@@ -14,10 +14,6 @@
 //!
 //! Only mutations reach this module, so `arguments` and `preconditions` must be
 //! JSON objects; a non-object is a malformed request, not a digest input.
-//!
-// The registry slice wires this to the mutation path; until then its API is
-// exercised by tests.
-#![allow(dead_code)]
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -35,6 +31,7 @@ pub struct RequestDigest([u8; 32]);
 
 impl RequestDigest {
     /// The raw 32 bytes the digest is.
+    #[cfg(test)]
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }

@@ -396,7 +396,12 @@ fn parse_dlp(obj: &Obj<'_>) -> Result<DlpPolicy, PolicyError> {
 
 fn parse_fsm_thresholds(obj: &Obj<'_>, policy: &mut FsmPolicy) -> Result<(), PolicyError> {
     if let Some(t) = obj.obj("thresholds")? {
-        t.only(&["decision_go_min", "decision_skip_max", "min_confidence"])?;
+        t.only(&[
+            "decision_go_min",
+            "decision_skip_max",
+            "min_confidence",
+            "min_confidence_spread",
+        ])?;
         if let Some(v) = t.float("decision_go_min")? {
             policy.thresholds.decision_go_min = v;
         }
@@ -405,6 +410,9 @@ fn parse_fsm_thresholds(obj: &Obj<'_>, policy: &mut FsmPolicy) -> Result<(), Pol
         }
         if let Some(v) = t.float("min_confidence")? {
             policy.thresholds.min_confidence = Some(v);
+        }
+        if let Some(v) = t.float("min_confidence_spread")? {
+            policy.thresholds.min_confidence_spread = Some(v);
         }
     }
     Ok(())

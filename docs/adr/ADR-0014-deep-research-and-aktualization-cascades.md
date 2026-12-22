@@ -1,6 +1,6 @@
 # ADR-0014: Knowledge Aktualization & Bounded Deep-Research Cascades (Waves 44–47)
 
-- **Status:** Implemented (Waves 44 `ae760ab`, 45B `8b3b641`, 46 `79be602`, 47 `6d12b7a`, & 45A live swap `14cfc40`)
+- **Status:** Implemented (Waves 44 `ae760ab`, 45B `8b3b641`, 46 `79be602`, 47 `6d12b7a`, & 45A live swap `14cfc40`, tagged `v0.9.0` at `f470c11`)
 - **Date:** 2026-12-08 (revised 2026-12-09)
 - **Extends:** [`ADR-0013`](ADR-0013-rust-gardener-agentic-layer.md)
 - **Scope:** `crates/domain/tb-cognition`, `crates/domain/tb-gardener`, `crates/domain/tb-research`, `crates/app/tb-app`, `crates/adapters/tb-web`, `crates/bin/two-brain`

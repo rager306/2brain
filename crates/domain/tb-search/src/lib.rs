@@ -13,6 +13,8 @@
 //!   exact-miss plural/singular `word_forms` fallback, and 240-char word-snapped excerpts
 //! - Separated literal `grep_text` (SEM-09: never conflated with conjunctive BM25 search)
 
+#![forbid(unsafe_code)]
+
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};

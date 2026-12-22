@@ -42,4 +42,4 @@ Four defects compounded in real client sessions (observed in Hermes agent logs):
 
 - **Positive:** Zero-config `2brain mcp <vault>` works reliably on call #1 across standard MCP clients; deferred-loading clients pay ~0 upfront tokens; any argument error self-heals on attempt #2 instead of tripping 3-strike circuit breakers; `ToolAnnotations` improve client safety UX without replacing server-side `SEM-02` / `--allow-mutations` enforcement.
 - **Tradeoff:** Clients without deferred tool loading running default read-only mode receive ~3.4K tokens instead of ~1.4K tokens (<1.7% of a 200K window), and can opt into `--tools facade` (~378 tokens) whenever needed.
-- **Reversibility:** Tier 1–2; preserves exact tool counts (`38` RO / `54` core / `15` cognitive / `1` ingest / `5` workflows) and passes the full `23 cases + SEM-48` semantic suite.
+- **Reversibility:** Tier 1–2; preserved the Wave 35A tool counts (`38` RO / `54` core / `15` cognitive / `1` ingest / `5` workflows; cognitive expanded to `16` in Wave 44 with `tb_actualization_queue`) and passes the full `23 cases + SEM-48` semantic suite.

@@ -24,8 +24,10 @@ pub use egress::{
     generation_request_local,
 };
 pub use gemini_decisions::{
-    GeminiDecisionsBackend, GeminiDecisionsClient, MAX_GEMINI_DECISION_QUESTIONS,
-    gemini_decision_body, parse_gemini_decision_response,
+    DecisionTarget, GEMINI_DECISION_V1_MODEL, GEMINI_DECISION_V2_MODEL,
+    GeminiDecisionFallbackConfig, GeminiDecisionsBackend, GeminiDecisionsClient,
+    MAX_GEMINI_DECISION_QUESTIONS, MIN_FALLBACK_DEADLINE_HEADROOM_MS, gemini_decision_body,
+    parse_gemini_decision_response,
 };
 pub use http_client::{HttpClient, RetryPolicy};
 pub use openai::{GenerationApi, OpenAiBackend, OpenAiClient};

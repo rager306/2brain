@@ -1,6 +1,8 @@
 //! Driving/Driven adapter: Unix-socket IPC daemon server and client with big-endian `u32`
 //! length-prefixed JSON framing (max 16 MiB) compatible with the Black-Box TCK and G4 wire tests.
 
+#![forbid(unsafe_code)]
+
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;

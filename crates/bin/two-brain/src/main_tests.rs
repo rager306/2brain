@@ -316,7 +316,7 @@ fn t10_clap_json_leaves_and_cli_schemas_are_in_strict_bijection() {
     collect_json_subcommands(&root, &mut prefix, &mut clap_json_cmds);
 
     let mut schema_cmds = std::collections::BTreeSet::new();
-    for spec in schema_cmd::CLI_SCHEMAS {
+    for spec in schema_cmd::all_schemas() {
         assert!(
             schema_cmds.insert(spec.command.to_owned()),
             "duplicate CLI_SCHEMAS entry '{}'",
