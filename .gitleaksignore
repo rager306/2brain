@@ -1,0 +1,3 @@
+# Verified synthetic non-secret test fixtures (DLP/redaction unit tests in commit 209c5fbc)
+209c5fbcba6299fb23793bc339e6d81d145521c9:crates/adapters/tb-llm/src/tests.rs:generic-api-key:779
+209c5fbcba6299fb23793bc339e6d81d145521c9:crates/bin/two-brain/tests/gardener_cli.rs:generic-api-key:451

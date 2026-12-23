@@ -169,23 +169,28 @@ pub enum IpcError {
     AlreadyRunning(PathBuf),
 }
 
-/// Resolve the runtime socket directory (`$2BRAIN_HOME/engine/run` or `$HOME/.2brain/engine/run`).
+/// Resolve the 2brain home directory (`$2BRAIN_HOME` or `$HOME/.2brain`).
 #[must_use]
-pub fn run_dir() -> PathBuf {
+pub fn two_brain_home_dir() -> Option<PathBuf> {
     if let Ok(home) = std::env::var("2BRAIN_HOME")
         && !home.is_empty()
     {
-        return PathBuf::from(home).join("engine").join("run");
+        return Some(PathBuf::from(home));
     }
     if let Ok(home) = std::env::var("HOME")
         && !home.is_empty()
     {
-        return PathBuf::from(home)
-            .join(".2brain")
-            .join("engine")
-            .join("run");
+        return Some(PathBuf::from(home).join(".2brain"));
     }
-    PathBuf::from("/tmp/.2brain/engine/run")
+    None
+}
+
+/// Resolve the runtime socket directory (`$2BRAIN_HOME/engine/run` or `$HOME/.2brain/engine/run`).
+#[must_use]
+pub fn run_dir() -> PathBuf {
+    two_brain_home_dir()
+        .map(|h| h.join("engine").join("run"))
+        .unwrap_or_else(|| PathBuf::from("/tmp/.2brain/engine/run"))
 }
 
 /// Deterministic Unix socket path for `canonical_workspace_root` (64-bit FNV-1a hex,

@@ -27,48 +27,6 @@ const MAX_COMBO_KEYS: usize = 2_048;
 const MAX_KEYWORD_KEYS: usize = 4_096;
 const MAX_LOCATORS_PER_KEY: usize = 16;
 
-const FEEDBACK_STOPWORDS: &[&str] = &[
-    "the",
-    "and",
-    "for",
-    "with",
-    "that",
-    "this",
-    "from",
-    "into",
-    "about",
-    "how",
-    "why",
-    "what",
-    "when",
-    "where",
-    "which",
-    "who",
-    "does",
-    "not",
-    "can",
-    "are",
-    "was",
-    "were",
-    "use",
-    "как",
-    "что",
-    "где",
-    "когда",
-    "почему",
-    "для",
-    "при",
-    "без",
-    "или",
-    "это",
-    "все",
-    "над",
-    "под",
-    "через",
-    "чтобы",
-    "если",
-];
-
 /// Summary counters for diagnostic inspection of a [`FeedbackLedger`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct FeedbackStats {
@@ -265,7 +223,7 @@ impl FeedbackLedger {
 fn significant_terms(query: &str) -> Vec<String> {
     let mut set = BTreeSet::new();
     for tok in tokenize(query) {
-        if tok.term.chars().count() >= 3 && !FEEDBACK_STOPWORDS.contains(&tok.term.as_str()) {
+        if tok.term.chars().count() >= 3 && !tb_syntax::is_core_stopword(&tok.term) {
             set.insert(tok.term);
         }
     }

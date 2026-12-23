@@ -181,6 +181,47 @@ impl RunReceiptStore {
         Ok((dir_fd, lock_file))
     }
 
+    /// Read-only inspection returning `(file_name, reason)` for every corrupt or unexpectedly
+    /// named regular `.json` file under `runs/`. Never creates files or directories.
+    pub fn inspect_corrupt_files(&self) -> Result<Vec<(String, String)>, AppError> {
+        let Some(dir_fd) = self.open_dir_confined_ro()? else {
+            return Ok(Vec::new());
+        };
+        let _shared_lock = acquire_optional_shared_lock(dir_fd.as_fd())?;
+        scan_corrupt_run_entries(dir_fd.as_fd())
+    }
+
+    /// Acquire exclusive `runs.lock` on an existing `runs/` directory (never creating `runs/`
+    /// when absent) and move every corrupt or unexpectedly named regular `.json` file into
+    /// sibling `<engine>/quarantine/runs/` (`O_NOFOLLOW`, `RenameFlags::NOREPLACE`).
+    pub fn quarantine_corrupt_files(&self) -> Result<Vec<crate::QuarantinedFile>, AppError> {
+        let Some((parent_fd, dir_fd)) = crate::quarantine::open_parent_and_leaf_ro(
+            self.workspace_root.as_deref(),
+            &self.runs_dir,
+            "runs",
+        )?
+        else {
+            return Ok(Vec::new());
+        };
+        let _lock = crate::quarantine::lock_existing_store(dir_fd.as_fd(), "runs.lock")?;
+        let corrupt = scan_corrupt_run_entries(dir_fd.as_fd())?;
+        if corrupt.is_empty() {
+            return Ok(Vec::new());
+        }
+        let q_dir =
+            crate::quarantine::open_quarantine_subdir_from_parent(parent_fd.as_fd(), "runs")?;
+        let mut moved = Vec::with_capacity(corrupt.len());
+        for (name, reason) in corrupt {
+            moved.push(crate::quarantine::move_corrupt_regular_file(
+                dir_fd.as_fd(),
+                q_dir.as_fd(),
+                (&name, "runs"),
+                reason,
+            )?);
+        }
+        Ok(moved)
+    }
+
     fn read_receipt_fd(
         dir_fd: BorrowedFd<'_>,
         file_name: &str,
@@ -388,6 +429,56 @@ fn enumerate_entries_fd(dir_fd: BorrowedFd<'_>) -> Result<Vec<(u64, String, Stri
         entries.push((ts_ms, sha16.to_owned(), name.to_owned()));
     }
     Ok(entries)
+}
+
+fn is_skipped_run_entry(name: &str) -> bool {
+    matches!(name, "." | ".." | "runs.lock") || name.starts_with(".tmp.")
+}
+
+fn list_run_json_names(dir_fd: BorrowedFd<'_>) -> Result<Vec<String>, AppError> {
+    let mut dir =
+        Dir::read_from(dir_fd).map_err(|e| AppError::Io(format!("read runs dir: {e}")))?;
+    let mut names = Vec::new();
+    while let Some(entry_res) = dir.read() {
+        let entry = entry_res.map_err(|e| AppError::Io(format!("read runs dir entry: {e}")))?;
+        let name = entry
+            .file_name()
+            .to_str()
+            .map_err(|_| AppError::Io("non-UTF-8 filename in runs dir".into()))?;
+        if !is_skipped_run_entry(name) && name.ends_with(".json") {
+            names.push(name.to_owned());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+fn inspect_run_json_entry(dir_fd: BorrowedFd<'_>, name: &str) -> Result<Option<String>, AppError> {
+    let st = statat(dir_fd, name, AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|e| AppError::Io(format!("statat run receipt '{name}': {e}")))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Err(AppError::Io(format!(
+            "run receipt '{name}' is not a regular file (symlink or special file refused)"
+        )));
+    }
+    let Some((ts_ms, sha16)) = parse_receipt_filename(name) else {
+        return Ok(Some(
+            "unexpected run receipt filename (expected '<unix_ms>-<sha16>.json')".to_owned(),
+        ));
+    };
+    Ok(RunReceiptStore::read_receipt_fd(dir_fd, name, ts_ms, sha16)
+        .err()
+        .map(|e| e.to_string()))
+}
+
+fn scan_corrupt_run_entries(dir_fd: BorrowedFd<'_>) -> Result<Vec<(String, String)>, AppError> {
+    let mut corrupt = Vec::new();
+    for name in list_run_json_names(dir_fd)? {
+        if let Some(reason) = inspect_run_json_entry(dir_fd, &name)? {
+            corrupt.push((name, reason));
+        }
+    }
+    Ok(corrupt)
 }
 
 fn parse_receipt_filename(name: &str) -> Option<(u64, &str)> {
@@ -960,5 +1051,35 @@ mod tests {
                 "inconsistent verified_success must not create runs/"
             );
         }
+    }
+
+    #[test]
+    fn wave52c_run_receipts_inspect_and_quarantine_restores_readiness() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = RunReceiptStore::for_workspace(tmp.path());
+        let saved = store
+            .record_receipt(sample_receipt("good", "committed", "verified"))
+            .unwrap();
+        fs::write(store.runs_dir().join("rogue.json"), "{bad").unwrap();
+        fs::write(
+            store.runs_dir().join("1700000000000-0123456789abcdef.json"),
+            "{corrupt",
+        )
+        .unwrap();
+
+        assert!(store.check_ready().is_err());
+        let corrupt = store.inspect_corrupt_files().unwrap();
+        let moved = store.quarantine_corrupt_files().unwrap();
+        store.check_ready().expect("check_ready restored");
+        let hist = store.list_receipts(10).unwrap();
+        assert_eq!(
+            (
+                corrupt.len(),
+                moved.len(),
+                hist.total,
+                hist.receipts[0].receipt_sha256 == saved.receipt_sha256,
+            ),
+            (2, 2, 1, true)
+        );
     }
 }

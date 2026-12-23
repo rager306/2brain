@@ -78,6 +78,16 @@ FORBIDDEN_IN_APP = (
 FORBIDDEN_IN_ADAPTERS = BIN_CRATES
 FORBIDDEN_NETWORK_FOR_PLAIN_ADAPTERS = NETWORK_ADAPTER_CRATES | TLS_CRATES
 
+# Only these two files may call `std::env::var` / `std::env::var_os` in production code
+# (`Slice G` EnvConfig SSOT).
+ENV_VAR_SSOT_ALLOWLIST = {
+    "crates/adapters/tb-ipc/src/lib.rs",
+    "crates/bin/two-brain/src/env_config.rs",
+}
+_ENV_VAR_CALL = re.compile(r"\b(?:std::)?env::var(?:_os)?\s*\(")
+_RAW_STR_START = re.compile(r'b?r(#*)"')
+_CFG_TEST_ATTR = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+
 
 def check_bin_package(name: str, pkg: dict) -> list[str]:
     issues: list[str] = []
@@ -190,6 +200,114 @@ def check_forbid_unsafe(pkg: dict) -> list[str]:
     ]
 
 
+def _skip_raw_string(text: str, pos: int) -> int | None:
+    m = _RAW_STR_START.match(text, pos)
+    if not m:
+        return None
+    end_delim = '"' + m.group(1)
+    idx = text.find(end_delim, m.end())
+    return len(text) if idx == -1 else idx + len(end_delim)
+
+
+def _match_comment_or_string(source: str, pos: int) -> int | None:
+    if source.startswith("//", pos):
+        nl = source.find("\n", pos)
+        return len(source) if nl == -1 else nl
+    if source.startswith("/*", pos):
+        return _skip_block_comment(source, pos)
+    if source[pos] == '"':
+        return _skip_quoted_string(source, pos)
+    return _skip_raw_string(source, pos)
+
+
+def _strip_comments_and_strings(source: str) -> str:
+    """Replace comments and string literals with spaces so lexical scans ignore them."""
+    out: list[str] = []
+    pos = 0
+    n = len(source)
+    while pos < n:
+        end = _match_comment_or_string(source, pos)
+        if end is not None:
+            out.append(" ")
+            pos = end
+        else:
+            out.append(source[pos])
+            pos += 1
+    return "".join(out)
+
+
+def _skip_brace_block(cleaned: str, pos: int) -> int:
+    depth = 1
+    n = len(cleaned)
+    while pos < n and depth > 0:
+        ch = cleaned[pos]
+        depth += (ch == "{") - (ch == "}")
+        pos += 1
+    return pos
+
+
+def _skip_one_item(cleaned: str, pos: int) -> int:
+    """Skip one Rust item following `#[cfg(test)]` (outer attrs + `;` or `{ ... }` block)."""
+    n = len(cleaned)
+    while pos < n:
+        ch = cleaned[pos]
+        pos += 1
+        if ch == "{":
+            return _skip_brace_block(cleaned, pos)
+        if ch == ";":
+            return pos
+    return n
+
+
+def prod_source_without_tests(source: str) -> str:
+    """Return production Rust source with comments, strings, and `#[cfg(test)]` items stripped."""
+    cleaned = _strip_comments_and_strings(source)
+    out: list[str] = []
+    pos = 0
+    for m in _CFG_TEST_ATTR.finditer(cleaned):
+        if m.start() < pos:
+            continue
+        out.append(cleaned[pos : m.start()])
+        pos = _skip_one_item(cleaned, m.end())
+    out.append(cleaned[pos:])
+    return "".join(out)
+
+
+def _is_env_ssot_exempt(rel: str, parts: tuple[str, ...], file_name: str) -> bool:
+    if rel in ENV_VAR_SSOT_ALLOWLIST or "tests" in parts:
+        return True
+    return file_name == "tests.rs" or file_name.endswith("_tests.rs")
+
+
+def _check_one_env_file(root: Path, crates_dir: Path, rs_path: Path) -> str | None:
+    rel = rs_path.relative_to(root).as_posix()
+    parts = rs_path.relative_to(crates_dir).parts
+    if _is_env_ssot_exempt(rel, parts, rs_path.name):
+        return None
+    try:
+        text = rs_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return f"unreadable Rust source `{rel}`: {exc}"
+    if _ENV_VAR_CALL.search(prod_source_without_tests(text)):
+        return (
+            f"production source `{rel}` calls env::var/var_os outside EnvConfig SSOT "
+            f"({sorted(ENV_VAR_SSOT_ALLOWLIST)})"
+        )
+    return None
+
+
+def check_env_var_ssot(root: Path) -> list[str]:
+    crates_dir = root / "crates"
+    if not crates_dir.is_dir():
+        return []
+    issues: list[str] = []
+    for rs_path in sorted(crates_dir.rglob("*.rs")):
+        err = _check_one_env_file(root, crates_dir, rs_path)
+        if err:
+            issues.append(err)
+    return issues
+
+
 def run_selftest() -> int:
     assert has_crate_root_forbid_unsafe("//! doc\n\n#![forbid(unsafe_code)]\npub mod a;\n")
     assert has_crate_root_forbid_unsafe("\ufeff//! bom\n#![forbid(unsafe_code)] // trailing\npub mod a;\n")
@@ -199,6 +317,18 @@ def run_selftest() -> int:
     assert not has_crate_root_forbid_unsafe("// #![forbid(unsafe_code)]\npub mod a;\n")
     assert not has_crate_root_forbid_unsafe('pub const S: &str = "#![forbid(unsafe_code)]";\n')
     assert not has_crate_root_forbid_unsafe("pub mod a;\n#![forbid(unsafe_code)]\n")
+    assert _ENV_VAR_CALL.search(prod_source_without_tests('fn f() { let _ = std::env::var("X"); }\n'))
+    assert _ENV_VAR_CALL.search(
+        prod_source_without_tests(
+            '#[cfg(test)]\n#[path = "t.rs"]\nmod t;\nfn prod() { let _ = std::env::var("X"); }\n'
+        )
+    )
+    assert not _ENV_VAR_CALL.search(
+        prod_source_without_tests(
+            '/* #[cfg(test)] std::env::var("A") */\nconst S: &str = "std::env::var(X)";\n'
+            '#[cfg(test)]\nmod t { fn g() { let _ = std::env::var("X"); } }\nfn ok() {}\n'
+        )
+    )
     print("check_layer_deps selftest ok")
     return 0
 
@@ -257,6 +387,8 @@ def main() -> int:
     missing = sorted(expected - seen)
     if missing:
         violations.append(f"missing expected workspace crates: {missing}")
+
+    violations.extend(check_env_var_ssot(root))
 
     if violations:
         for line in violations:

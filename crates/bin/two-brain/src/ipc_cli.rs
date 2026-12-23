@@ -70,10 +70,7 @@ pub(crate) fn verify_socket_path_confined(sock: &Path) -> bool {
 ///    within `250 ms`.
 #[must_use]
 pub fn try_verified_ipc_client(workspace: &Path, in_process: bool) -> Option<IpcClient> {
-    if in_process
-        || std::env::var_os("TWOBRAIN_IN_PROCESS")
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-    {
+    if in_process || crate::env_config::force_in_process() {
         return None;
     }
     let canonical = std::fs::canonicalize(workspace).ok()?;

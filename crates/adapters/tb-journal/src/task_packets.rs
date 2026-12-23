@@ -17,8 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use fs4::fs_std::FileExt;
-use rustix::fs::{AtFlags, Mode, OFlags, fstat, fsync, openat, renameat, statat, unlinkat};
+use rustix::fs::{AtFlags, Mode, OFlags, fsync, openat, renameat, statat, unlinkat};
 use tb_app::{AppError, TaskScopeGuard, TaskStorePort};
 use tb_contracts::{TASK_PACKET_SCHEMA_VERSION, TaskPacket};
 
@@ -28,25 +27,76 @@ static TMP_NONCE: AtomicU64 = AtomicU64::new(1);
 /// File-backed crash-safe `TaskPacket` store rooted at `<workspace>/.2brain/engine/tasks`.
 #[derive(Clone, Debug)]
 pub struct FileTaskStore {
+    workspace_root: Option<PathBuf>,
     tasks_dir: PathBuf,
 }
 
 impl FileTaskStore {
     #[must_use]
     pub fn for_workspace(workspace_root: &Path) -> Self {
+        let ws_clean = crate::quarantine::strip_trailing_slashes(workspace_root.to_path_buf());
         Self {
-            tasks_dir: workspace_root.join(".2brain").join("engine").join("tasks"),
+            tasks_dir: ws_clean.join(".2brain").join("engine").join("tasks"),
+            workspace_root: Some(ws_clean),
         }
     }
 
     #[must_use]
     pub fn at_dir(tasks_dir: PathBuf) -> Self {
-        Self { tasks_dir }
+        Self {
+            workspace_root: None,
+            tasks_dir: crate::quarantine::strip_trailing_slashes(tasks_dir),
+        }
     }
 
     #[must_use]
     pub fn tasks_dir(&self) -> &Path {
         &self.tasks_dir
+    }
+
+    /// Read-only inspection returning `(file_name, reason)` for every corrupt regular `.json`
+    /// file in `tasks/`. Never creates files or directories; refuses symlinked directories/files.
+    pub fn inspect_corrupt_files(&self) -> Result<Vec<(String, String)>, AppError> {
+        let Some((_, dir_fd)) = crate::quarantine::open_parent_and_leaf_ro(
+            self.workspace_root.as_deref(),
+            &self.tasks_dir,
+            "tasks",
+        )?
+        else {
+            return Ok(Vec::new());
+        };
+        scan_corrupt_task_entries(&dir_fd)
+    }
+
+    /// Acquire exclusive `tasks.lock` on an existing `tasks/` directory (never creating `tasks/`
+    /// when absent) and move every corrupt regular `.json` file into sibling
+    /// `<engine>/quarantine/tasks/` (`O_NOFOLLOW`, `RenameFlags::NOREPLACE`).
+    pub fn quarantine_corrupt_files(&self) -> Result<Vec<crate::QuarantinedFile>, AppError> {
+        let Some((parent_fd, dir_fd)) = crate::quarantine::open_parent_and_leaf_ro(
+            self.workspace_root.as_deref(),
+            &self.tasks_dir,
+            "tasks",
+        )?
+        else {
+            return Ok(Vec::new());
+        };
+        let _lock = crate::quarantine::lock_existing_store(dir_fd.as_fd(), "tasks.lock")?;
+        let corrupt = scan_corrupt_task_entries(&dir_fd)?;
+        if corrupt.is_empty() {
+            return Ok(Vec::new());
+        }
+        let q_dir =
+            crate::quarantine::open_quarantine_subdir_from_parent(parent_fd.as_fd(), "tasks")?;
+        let mut moved = Vec::with_capacity(corrupt.len());
+        for (name, reason) in corrupt {
+            moved.push(crate::quarantine::move_corrupt_regular_file(
+                dir_fd.as_fd(),
+                q_dir.as_fd(),
+                (&name, "tasks"),
+                reason,
+            )?);
+        }
+        Ok(moved)
     }
 
     fn acquire_lock(&self) -> Result<(OwnedFd, File), AppError> {
@@ -55,33 +105,11 @@ impl FileTaskStore {
         let dir_fd = openat(
             rustix::fs::CWD,
             &self.tasks_dir,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+            crate::quarantine::DIR_OPEN_FLAGS,
             Mode::empty(),
         )
         .map_err(|e| AppError::Io(format!("open tasks dir (O_NOFOLLOW): {e}")))?;
-
-        let lock_fd = openat(
-            dir_fd.as_fd(),
-            "tasks.lock",
-            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW,
-            Mode::from_raw_mode(0o600),
-        )
-        .map_err(|e| AppError::Io(format!("open tasks.lock: {e}")))?;
-        let lock_file = File::from(lock_fd);
-        lock_file
-            .lock_exclusive()
-            .map_err(|e| AppError::Io(format!("lock tasks.lock: {e}")))?;
-
-        // Verify post-lock path identity matches locked fd (Rule #18).
-        let fd_st =
-            fstat(&lock_file).map_err(|e| AppError::Io(format!("fstat tasks.lock: {e}")))?;
-        let path_st = statat(dir_fd.as_fd(), "tasks.lock", AtFlags::SYMLINK_NOFOLLOW)
-            .map_err(|e| AppError::Io(format!("statat tasks.lock: {e}")))?;
-        if fd_st.st_dev != path_st.st_dev || fd_st.st_ino != path_st.st_ino {
-            return Err(AppError::Io(
-                "tasks.lock inode changed concurrently while acquiring lock".into(),
-            ));
-        }
+        let lock_file = crate::quarantine::lock_existing_store(dir_fd.as_fd(), "tasks.lock")?;
         Ok((dir_fd, lock_file))
     }
 
@@ -167,6 +195,47 @@ impl FileTaskStore {
         let _ = fsync(dir_fd);
         Ok(())
     }
+}
+
+fn list_task_json_names(dir_fd: BorrowedFd<'_>) -> Result<Vec<String>, AppError> {
+    let mut dir = rustix::fs::Dir::read_from(dir_fd)
+        .map_err(|e| AppError::Io(format!("read tasks dir: {e}")))?;
+    let mut names = Vec::new();
+    while let Some(entry_res) = dir.read() {
+        let entry = entry_res.map_err(|e| AppError::Io(format!("read tasks entry: {e}")))?;
+        let name = entry
+            .file_name()
+            .to_str()
+            .map_err(|_| AppError::Io("non-UTF-8 filename in tasks dir".into()))?;
+        if name.ends_with(".json") && !name.starts_with('.') {
+            names.push(name.to_owned());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+fn inspect_task_json_entry(dir_fd: &OwnedFd, name: &str) -> Result<Option<String>, AppError> {
+    let st = statat(dir_fd.as_fd(), name, AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|e| AppError::Io(format!("statat task '{name}': {e}")))?;
+    if rustix::fs::FileType::from_raw_mode(st.st_mode) != rustix::fs::FileType::RegularFile {
+        return Err(AppError::Io(format!(
+            "task file '{name}' is not a regular file (symlink or special file refused)"
+        )));
+    }
+    Ok(FileTaskStore::read_packet_fd(dir_fd, name)
+        .err()
+        .map(|e| e.to_string()))
+}
+
+fn scan_corrupt_task_entries(dir_fd: &OwnedFd) -> Result<Vec<(String, String)>, AppError> {
+    let mut corrupt = Vec::new();
+    for name in list_task_json_names(dir_fd.as_fd())? {
+        if let Some(reason) = inspect_task_json_entry(dir_fd, &name)? {
+            corrupt.push((name, reason));
+        }
+    }
+    Ok(corrupt)
 }
 
 fn now_unix_secs() -> u64 {
@@ -452,5 +521,27 @@ mod tests {
             .expect("legacy task repairable");
         assert_eq!(saved.revision, 4);
         assert_eq!(saved.status, TaskStatus::Open);
+    }
+
+    #[test]
+    fn wave52c_task_store_inspect_and_quarantine_restores_list_tasks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FileTaskStore::for_workspace(tmp.path());
+        let created = store.create_task(seed_packet()).unwrap();
+        fs::write(store.tasks_dir().join("broken-task.json"), "{not-json").unwrap();
+
+        assert!(store.list_tasks().is_err());
+        let corrupt = store.inspect_corrupt_files().unwrap();
+        let moved = store.quarantine_corrupt_files().unwrap();
+        let tasks = store.list_tasks().expect("list_tasks restored");
+        assert_eq!(
+            (
+                corrupt.len(),
+                moved.len(),
+                tasks.len(),
+                tasks[0].task_id == created.task_id,
+            ),
+            (1, 1, 1, true)
+        );
     }
 }

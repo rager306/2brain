@@ -34,57 +34,11 @@ pub struct QueryChannelProfile {
     pub prose_mode: bool,
 }
 
-const COMMON_STOPWORDS: &[&str] = &[
-    "the",
-    "and",
-    "for",
-    "with",
-    "that",
-    "this",
-    "from",
-    "into",
-    "about",
-    "how",
-    "why",
-    "what",
-    "when",
-    "where",
-    "which",
-    "who",
-    "does",
-    "not",
-    "without",
-    "can",
-    "are",
-    "was",
-    "were",
-    "use",
-    "как",
-    "что",
-    "где",
-    "когда",
-    "почему",
-    "для",
-    "при",
-    "без",
-    "или",
-    "это",
-    "все",
-    "над",
-    "под",
-    "через",
-    "чтобы",
-    "если",
-    "его",
-    "она",
-    "они",
-];
-
 fn is_stopword(token: &str) -> bool {
     let cleaned = token
         .trim_matches(|c: char| !c.is_alphanumeric())
         .to_lowercase();
-    !cleaned.is_empty() && COMMON_STOPWORDS.contains(&cleaned.as_str())
+    !cleaned.is_empty() && tb_syntax::is_core_stopword(&cleaned)
 }
 
 fn looks_like_identifier(token: &str) -> bool {

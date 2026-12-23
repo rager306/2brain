@@ -4,6 +4,9 @@
 
 #![forbid(unsafe_code)]
 
+mod stopwords;
+pub use stopwords::{CORE_STOPWORDS, ENRICH_EXTRA_STOPWORDS, is_core_stopword, is_enrich_stopword};
+
 use std::collections::BTreeMap;
 
 use memchr::memmem;
