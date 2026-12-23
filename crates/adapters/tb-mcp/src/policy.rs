@@ -17,6 +17,7 @@ use crate::{ToolTier, TwoBrainMcp, catalog, opt_str};
 
 pub(crate) const READ_RECEIPT_TTL_SECS: u64 = 900;
 pub(crate) const RISK_ACK_TTL_SECS: u64 = 4 * 3600;
+pub(crate) const MAX_ARMED_READS: usize = 1024;
 
 pub(crate) fn is_mutating_tool(name: &str) -> bool {
     catalog::is_mutating_tool(name)
@@ -173,18 +174,53 @@ pub struct LaunchPolicy {
 struct ArmedRead {
     short_hash: String,
     sha256: String,
+    seq: u64,
 }
 
-/// Process-local ledger of complete, non-truncated `tb_content` reads (SEM-02).
-#[derive(Default)]
+/// Session-local bounded ledger of complete, non-truncated `tb_content` reads (SEM-02).
 pub(crate) struct ReadLedger {
     armed: HashMap<(String, String), ArmedRead>,
+    next_seq: u64,
+    max_entries: usize,
+}
+
+impl Default for ReadLedger {
+    fn default() -> Self {
+        Self::with_capacity(MAX_ARMED_READS)
+    }
 }
 
 impl ReadLedger {
+    pub(crate) fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            armed: HashMap::new(),
+            next_seq: 0,
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.armed.len()
+    }
+
     pub(crate) fn clear(&mut self) {
         self.armed.clear();
     }
+    fn evict_oldest_if_full(&mut self, incoming: &(String, String)) {
+        if self.armed.len() < self.max_entries || self.armed.contains_key(incoming) {
+            return;
+        }
+        if let Some(evict_key) = self
+            .armed
+            .iter()
+            .min_by(|(ka, va), (kb, vb)| va.seq.cmp(&vb.seq).then_with(|| ka.cmp(kb)))
+            .map(|(k, _)| k.clone())
+        {
+            self.armed.remove(&evict_key);
+        }
+    }
+
     pub(crate) fn record_whole_read(
         &mut self,
         repo: &str,
@@ -192,9 +228,16 @@ impl ReadLedger {
         short_hash: String,
         sha256: String,
     ) {
+        let key = (repo.to_owned(), path.to_owned());
+        self.evict_oldest_if_full(&key);
+        self.next_seq = self.next_seq.saturating_add(1);
         self.armed.insert(
-            (repo.to_owned(), path.to_owned()),
-            ArmedRead { short_hash, sha256 },
+            key,
+            ArmedRead {
+                short_hash,
+                sha256,
+                seq: self.next_seq,
+            },
         );
     }
 

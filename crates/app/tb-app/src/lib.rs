@@ -696,6 +696,8 @@ pub trait FeedbackStorePort: Send + Sync {
     fn append_event(&self, event: &FeedbackEventRecord) -> Result<(), AppError>;
 }
 
+type GenerationListener = Arc<dyn Fn(u64) + Send + Sync>;
+
 /// Application composition shell parameterized over static-dispatch driven ports.
 pub struct App<W: WorkspaceStore> {
     pub(crate) store: W,
@@ -714,6 +716,7 @@ pub struct App<W: WorkspaceStore> {
     #[cfg(feature = "hybrid-rerank")]
     pub(crate) hybrid_runtime: Mutex<Option<hybrid::HybridRerankRuntime>>,
     pub(crate) watch_notify: (Mutex<u64>, Condvar),
+    pub(crate) on_generation_change: Mutex<Vec<GenerationListener>>,
     /// Serializes snapshot reloads and swaps so concurrent mutations and filesystem watcher
     /// incremental refreshes chain monotonically without lost updates (Rule #2/#14/#22/#45).
     pub(crate) refresh_lock: Mutex<()>,
@@ -745,8 +748,20 @@ impl<W: WorkspaceStore> App<W> {
             #[cfg(feature = "hybrid-rerank")]
             hybrid_runtime: Mutex::new(None),
             watch_notify: (Mutex::new(gen0), Condvar::new()),
+            on_generation_change: Mutex::new(Vec::new()),
             refresh_lock: Mutex::new(()),
         }
+    }
+
+    /// Register a synchronous listener invoked whenever `App` advances its `VaultSnapshot`
+    /// generation (e.g., to drive an async `tokio::sync::watch::Sender<u64>` without adding
+    /// `tokio` to `tb-app`).
+    pub fn register_generation_listener(&self, listener: Arc<dyn Fn(u64) + Send + Sync>) {
+        let mut listeners = self
+            .on_generation_change
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        listeners.push(listener);
     }
 
     /// Attach a durable [`TaskStorePort`] so daemon-backed `App::doctor` can inspect
@@ -912,6 +927,14 @@ impl<W: WorkspaceStore> App<W> {
         if let Ok(mut guard) = lock.lock() {
             *guard = next_gen;
             cvar.notify_all();
+        }
+        let listeners: Vec<GenerationListener> = self
+            .on_generation_change
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        for cb in listeners {
+            cb(next_gen);
         }
     }
 

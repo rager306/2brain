@@ -3324,3 +3324,129 @@ fn register_own_test_repos(snap: &mut VaultSnapshot, repos: &[&str]) {
     }
     snap.generation = tb_contracts::Generation(1);
 }
+
+struct SingleFileStore {
+    loc: Locator,
+    bytes: Vec<u8>,
+}
+
+impl WorkspaceStore for SingleFileStore {
+    fn read_exact(&self, locator: &Locator) -> Result<(Vec<u8>, EvidenceReceipt), StoreError> {
+        if locator != &self.loc {
+            return Err(StoreError::NotFound(locator.path.clone()));
+        }
+        Ok((
+            self.bytes.clone(),
+            EvidenceReceipt {
+                locator: locator.clone(),
+                sha256: tb_contracts::RevisionDigest::of_bytes(&self.bytes),
+                write_guard: tb_contracts::WriteGuardHash::of_bytes(&self.bytes),
+                total_bytes: self.bytes.len(),
+                byte_start: 0,
+                byte_end: self.bytes.len(),
+                truncated: false,
+                generation: tb_contracts::Generation(1),
+            },
+        ))
+    }
+
+    fn commit_verified(&self, _intent: WriteIntent<CasVerified>) -> Result<String, StoreError> {
+        Err(StoreError::Unsupported("single-file-store".into()))
+    }
+}
+
+#[test]
+fn wave51a_for_session_isolates_read_ledger_across_http_sessions() {
+    let mut snap = VaultSnapshot::empty();
+    register_own_test_repos(&mut snap, &["vault"]);
+    let loc = Locator::new("vault", "notes/a.md").unwrap();
+    let body = "# Alpha\n";
+    insert_indexed_test_file(&mut snap, &loc, body);
+    let expected_hash = tb_contracts::WriteGuardHash::of_bytes(body.as_bytes()).to_hex();
+
+    let app = Arc::new(App::new(
+        SingleFileStore {
+            loc: loc.clone(),
+            bytes: body.as_bytes().to_vec(),
+        },
+        snap,
+    ));
+    let base = TwoBrainMcp::new(
+        app,
+        LaunchPolicy {
+            allow_mutations: true,
+            ..LaunchPolicy::default()
+        },
+    );
+    let (sess_a, sess_b) = (base.for_session(), base.for_session());
+
+    let read_res = sess_a.dispatch_tool(
+        "tb_content",
+        json!({ "repo": "vault", "path": "notes/a.md" })
+            .as_object()
+            .unwrap(),
+    );
+    assert_ne!(
+        read_res.is_error,
+        Some(true),
+        "tb_content failed: {read_res:?}"
+    );
+
+    let write_args = json!({
+        "repo": "vault",
+        "path": "notes/a.md",
+        "content": "# Updated\n",
+        "expected_hash": expected_hash,
+    });
+    let write_b = sess_b.dispatch_tool("tb_write_file", write_args.as_object().unwrap());
+    assert_eq!(write_b.is_error, Some(true));
+    assert!(
+        write_b.structured_content.as_ref().unwrap()["error"]
+            .as_str()
+            .unwrap()
+            .contains("policy/prior_read")
+    );
+
+    let write_a = sess_a.dispatch_tool("tb_write_file", write_args.as_object().unwrap());
+    let err_a = write_a
+        .structured_content
+        .as_ref()
+        .and_then(|v| v.get("error"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    assert!(!err_a.contains("policy/prior_read"), "got: {write_a:?}");
+}
+
+#[test]
+fn wave51a_read_ledger_evicts_oldest_entries_at_capacity() {
+    let mut zero = crate::policy::ReadLedger::with_capacity(0);
+    zero.record_whole_read("vault", "x.md", "hx".into(), "sx".into());
+    zero.record_whole_read("vault", "y.md", "hy".into(), "sy".into());
+    assert_eq!(zero.len(), 1);
+    assert!(zero.verify_write("vault", "y.md", "hy").is_ok());
+
+    let mut ledger = crate::policy::ReadLedger::with_capacity(2);
+    ledger.record_whole_read("vault", "a.md", "h1".into(), "s1".into());
+    ledger.record_whole_read("vault", "b.md", "h2".into(), "s2".into());
+    ledger.record_whole_read("vault", "a.md", "h1b".into(), "s1b".into());
+    ledger.record_whole_read("vault", "c.md", "h3".into(), "s3".into());
+    assert_eq!(ledger.len(), 2);
+    assert!(ledger.verify_write("vault", "a.md", "h1b").is_ok());
+    assert!(ledger.verify_write("vault", "c.md", "h3").is_ok());
+    assert!(
+        ledger
+            .verify_write("vault", "b.md", "h2")
+            .unwrap_err()
+            .contains("policy/prior_read")
+    );
+}
+
+#[test]
+fn wave51a_resource_update_hub_notify_lagged_emits_sentinel() {
+    let hub = ResourceUpdateHub::new();
+    let mut rx = hub.subscribe();
+    hub.notify_lagged();
+    let msg = rx.try_recv().expect("lagged sentinel should be published");
+    assert_eq!(msg, crate::subscriptions::LAGGED_SENTINEL);
+    assert!(parse_note_resource_uri(&msg).is_err());
+}

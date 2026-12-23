@@ -29,19 +29,20 @@ mod scanner;
 #[cfg(test)]
 #[path = "fs_tests.rs"]
 mod tests;
+mod write_lock;
 
-pub use confinement::WorkspaceWriteLock;
 pub use git_ops::load_snapshot_at_git_ref;
 pub use scanner::{
     CheckSummary, check_workspace, check_workspace_with_descriptions, load_snapshot,
     load_snapshot_with_generation, refresh_snapshot_incremental,
 };
 pub use tb_app::ingest::IngestWriteOp;
+pub use write_lock::WorkspaceWriteLock;
 
 use confinement::{
-    acquire_workspace_write_lock, atomic_write_in_dirfd, confined_read_bytes,
-    confined_read_bytes_from_dirfd, open_confined_parent_dir, open_confined_parent_dir_from_dirfd,
-    open_confined_subdir_nofollow, reject_symlink_leaf, verify_live_cas_from_dirfd,
+    atomic_write_in_dirfd, confined_read_bytes, confined_read_bytes_from_dirfd,
+    open_confined_parent_dir, open_confined_parent_dir_from_dirfd, open_confined_subdir_nofollow,
+    reject_symlink_leaf, verify_live_cas_from_dirfd,
 };
 use git_ops::git_commit_paths;
 use scanner::{
@@ -49,6 +50,7 @@ use scanner::{
     refresh_snapshot_incremental_with_flag, resolve_confined_member_path, splice_repo_yaml_deps,
     splice_yaml_top_level_section, validate_rendered_yaml_mapping, yaml_safe_scalar,
 };
+use write_lock::acquire_workspace_write_lock;
 
 /// Maximum single-note blob size (8 MiB) hydrated from Git object storage (`tb_content(at_commit=...)`).
 pub const MAX_NOTE_BYTES: usize = 8 * 1024 * 1024;

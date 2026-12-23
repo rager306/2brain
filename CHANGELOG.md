@@ -4,6 +4,11 @@ All notable changes to `2brain` (clean-room MIT single-binary typed knowledge gr
 
 ## [Unreleased]
 
+- **Wave 51A — Concurrency, HTTP Session Isolation, Zero-TOCTOU Locking & Outcome Auto-Compaction (`tb-app`, `tb-fs-git`, `tb-journal`, `tb-ipc`, `tb-mcp`, `two-brain`):**
+  - Isolated `ReadLedger` per HTTP session in `TwoBrainMcp::for_session()` and bounded it to `MAX_ARMED_READS = 1024` with deterministic oldest-sequence eviction (eliminating cross-session SEM-02 bleed and unbounded growth).
+  - Moved daemon `tb_watch` long-polls off `build_daemon_runtime()`'s 32-thread `spawn_blocking` pool onto cancel-safe `tokio::sync::watch::Receiver<u64>` driven by `App::register_generation_listener` (keeping `tb-app` `tokio`-free), added drop-guarded `CancellationToken` + `rmcp` `RequestContext.ct` pre-execution checks on blocking MCP/IPC request workers, and bounded concurrent `tb-ipc` socket connections via `Semaphore(128)`.
+  - Hardened `FsWorkspaceStore` `acquire_workspace_write_lock` (`write_lock.rs`) to `openat(O_DIRECTORY | O_NOFOLLOW)` + `openat(O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)` + fail-closed `fsync(engine_fd)` + post-lock `(st_dev, st_ino)` verification, added `fsync(parent_fd)` when creating `audit.jsonl`, fixed `App::analyze_topology` to verify `snapshot.generation` and monotonic `cached_gen` inside `topology_cache.lock()` (Rule #31), wired startup + 6-hour periodic `tb_journal::auto_compact_outcome_registry` in `2brain daemon start`, failed closed on `"2brain-watcher"` thread spawn failure, deduplicated `--in-process` MCP resource notifications through a single monotonic `PublishedSnapshotCursor`, and propagated `RecvError::Lagged` / IPC `lagged` frames (`ResourceBridgeEvent::Lagged`) into `notifications/resources/list_changed` and `subscriptions/listen` resync.
+
 ## [v0.10.0] - 2026-12-22
 
 ### Highlights

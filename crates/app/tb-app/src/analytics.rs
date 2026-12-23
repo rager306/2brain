@@ -446,37 +446,64 @@ impl<W: WorkspaceStore> App<W> {
         Ok(json!({ "wakeup": Value::Object(wakeup_obj) }))
     }
 
+    fn lookup_topology_cache(
+        &self,
+        key: (Generation, usize, usize),
+    ) -> Result<Option<tb_cognition::TopologyReport>, AppError> {
+        let Ok(guard) = self.topology_cache.lock() else {
+            return Ok(None);
+        };
+        let Some((g, pk, lim, report)) = guard.as_ref() else {
+            return Ok(None);
+        };
+        if (*g, *pk, *lim) != key {
+            return Ok(None);
+        }
+        if self.snapshot.load().generation != key.0 {
+            return Err(AppError::SnapshotStale);
+        }
+        Ok(Some(report.clone()))
+    }
+
+    fn store_topology_cache(
+        &self,
+        key: (Generation, usize, usize),
+        report: &tb_cognition::TopologyReport,
+    ) -> Result<(), AppError> {
+        let Ok(mut guard) = self.topology_cache.lock() else {
+            if self.snapshot.load().generation != key.0 {
+                return Err(AppError::SnapshotStale);
+            }
+            return Ok(());
+        };
+        if self.snapshot.load().generation != key.0 {
+            return Err(AppError::SnapshotStale);
+        }
+        if !guard
+            .as_ref()
+            .is_some_and(|(cached_gen, _, _, _)| *cached_gen > key.0)
+        {
+            *guard = Some((key.0, key.1, key.2, report.clone()));
+        }
+        Ok(())
+    }
+
     /// `tb_analyze_topology`: generation-fenced Brandes, Gateways, Leiden+NMI+Null, Callon, Peel.
     pub fn analyze_topology(&self, peel_top_k: usize, limit: usize) -> Result<Value, AppError> {
         let snap = self.snapshot();
-        let gen_before = snap.generation;
-        let peel_k = peel_top_k.clamp(1, 20);
-        let top_n = limit.clamp(1, 30);
-        if let Ok(guard) = self.topology_cache.lock()
-            && let Some((g, pk, lim, report)) = guard.as_ref()
-            && *g == gen_before
-            && *pk == peel_k
-            && *lim == top_n
-        {
-            if self.snapshot.load().generation != gen_before {
-                return Err(AppError::SnapshotStale);
-            }
+        let key = (snap.generation, peel_top_k.clamp(1, 20), limit.clamp(1, 30));
+        if let Some(report) = self.lookup_topology_cache(key)? {
             return Ok(json!({
                 "analyze_topology": report,
-                "generation": gen_before.0,
+                "generation": key.0.0,
                 "cached": true,
             }));
         }
-        let report = run_topology(&snap.graph, peel_k, top_n);
-        if self.snapshot.load().generation != gen_before {
-            return Err(AppError::SnapshotStale);
-        }
-        if let Ok(mut guard) = self.topology_cache.lock() {
-            *guard = Some((gen_before, peel_k, top_n, report.clone()));
-        }
+        let report = run_topology(&snap.graph, key.1, key.2);
+        self.store_topology_cache(key, &report)?;
         Ok(json!({
             "analyze_topology": report,
-            "generation": gen_before.0,
+            "generation": key.0.0,
             "cached": false,
         }))
     }

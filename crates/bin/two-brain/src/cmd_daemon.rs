@@ -104,10 +104,29 @@ pub(crate) fn snapshot_digest_cursor(snap: &tb_app::VaultSnapshot) -> PublishedS
     )
 }
 
+#[derive(Clone)]
+pub(crate) enum SnapshotEventSink {
+    Ipc(tb_ipc::IpcEventHub),
+    Hub(ResourceUpdateHub),
+}
+
+impl SnapshotEventSink {
+    fn emit(&self, changed: &[tb_contracts::Locator]) {
+        match self {
+            Self::Ipc(events) => events.publish_locators(changed),
+            Self::Hub(hub) => {
+                for loc in changed {
+                    hub.notify_locator(loc);
+                }
+            }
+        }
+    }
+}
+
 fn publish_snapshot_delta(
     app: &App<tb_fs_git::FsWorkspaceStore>,
     last_published: &std::sync::Mutex<PublishedSnapshotCursor>,
-    events: &tb_ipc::IpcEventHub,
+    sink: &SnapshotEventSink,
 ) {
     let changed = {
         let Ok(mut guard) = last_published.lock() else {
@@ -122,14 +141,40 @@ fn publish_snapshot_delta(
         delta
     };
     if !changed.is_empty() {
-        events.publish_locators(&changed);
+        sink.emit(&changed);
     }
 }
 
 pub(crate) struct EventNotifyingDispatcher {
-    pub(crate) app: Arc<App<tb_fs_git::FsWorkspaceStore>>,
-    pub(crate) last_published: Arc<std::sync::Mutex<PublishedSnapshotCursor>>,
-    pub(crate) events: tb_ipc::IpcEventHub,
+    app: Arc<App<tb_fs_git::FsWorkspaceStore>>,
+    last_published: Arc<std::sync::Mutex<PublishedSnapshotCursor>>,
+    sink: SnapshotEventSink,
+}
+
+impl EventNotifyingDispatcher {
+    pub(crate) fn for_ipc(
+        app: Arc<App<tb_fs_git::FsWorkspaceStore>>,
+        last_published: Arc<std::sync::Mutex<PublishedSnapshotCursor>>,
+        events: tb_ipc::IpcEventHub,
+    ) -> Self {
+        Self {
+            app,
+            last_published,
+            sink: SnapshotEventSink::Ipc(events),
+        }
+    }
+
+    pub(crate) fn for_hub(
+        app: Arc<App<tb_fs_git::FsWorkspaceStore>>,
+        last_published: Arc<std::sync::Mutex<PublishedSnapshotCursor>>,
+        hub: ResourceUpdateHub,
+    ) -> Self {
+        Self {
+            app,
+            last_published,
+            sink: SnapshotEventSink::Hub(hub),
+        }
+    }
 }
 
 impl AppDispatcher for EventNotifyingDispatcher {
@@ -153,7 +198,7 @@ impl AppDispatcher for EventNotifyingDispatcher {
             Err(_) => false,
         };
         if may_have_mutated {
-            publish_snapshot_delta(&self.app, &self.last_published, &self.events);
+            publish_snapshot_delta(&self.app, &self.last_published, &self.sink);
         }
         res
     }
@@ -788,8 +833,84 @@ fn init_app_with_stores_or_exit(
     (app, task_store)
 }
 
+const OUTCOME_AUTO_COMPACT_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+
+fn spawn_outcome_auto_compactor(workspace: PathBuf) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(OUTCOME_AUTO_COMPACT_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let root = workspace.clone();
+            match tokio::task::spawn_blocking(move || {
+                tb_journal::auto_compact_outcome_registry(&root)
+            })
+            .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    eprintln!("warning: periodic outcome registry compaction failed: {err}");
+                }
+                Err(err) => {
+                    eprintln!("warning: outcome registry compaction task panicked: {err}");
+                }
+            }
+        }
+    })
+}
+
+async fn serve_daemon_with_workers(
+    canonical: PathBuf,
+    app: Arc<App<tb_fs_git::FsWorkspaceStore>>,
+    hybrid_sweep_ttl: Option<u64>,
+) -> Result<(), tb_ipc::IpcError> {
+    let (gen_tx, gen_rx) = tokio::sync::watch::channel(app.generation().0);
+    app.register_generation_listener(Arc::new(move |next_gen| {
+        let _ = gen_tx.send(next_gen);
+    }));
+    let sock_path = tb_ipc::socket_path_for(&canonical);
+    let event_hub = tb_ipc::IpcEventHub::new();
+    let last_published = Arc::new(std::sync::Mutex::new(snapshot_digest_cursor(
+        &app.snapshot(),
+    )));
+    let watch_app = Arc::clone(&app);
+    let watch_last = Arc::clone(&last_published);
+    let watch_sink = SnapshotEventSink::Ipc(event_hub.clone());
+    let (_watcher, refresh_task) = spawn_watcher(
+        canonical.clone(),
+        Arc::clone(&app),
+        Some(Arc::new(move |_loc: &tb_contracts::Locator| {
+            publish_snapshot_delta(&watch_app, &watch_last, &watch_sink);
+        })),
+    )
+    .map_err(|err| {
+        tb_ipc::IpcError::Protocol(format!("failed to start daemon watcher worker: {err}"))
+    })?;
+    let hybrid_sweep_task =
+        hybrid_sweep_ttl.map(|ttl| spawn_hybrid_idle_sweeper(Arc::clone(&app), ttl));
+    let compact_task = spawn_outcome_auto_compactor(canonical);
+    let disp: Arc<dyn AppDispatcher> = Arc::new(EventNotifyingDispatcher::for_ipc(
+        app,
+        last_published,
+        event_hub.clone(),
+    ));
+    let res = tb_ipc::serve_unix_socket_with_events_and_watch(
+        &sock_path,
+        disp,
+        Some(event_hub),
+        Some(gen_rx),
+    )
+    .await;
+    compact_task.abort();
+    if let Some(task) = hybrid_sweep_task {
+        task.abort();
+    }
+    refresh_task.abort();
+    res
+}
+
 pub(crate) fn run_daemon_start(workspace: &std::path::Path, hybrid: &HybridCliArgs) {
-    // Validate CLI flags & model JSON BEFORE any disk side effects or workspace load.
     let prepared_hybrid = match prepare_hybrid_cli_config(hybrid) {
         Ok(p) => p,
         Err(err) => {
@@ -804,10 +925,12 @@ pub(crate) fn run_daemon_start(workspace: &std::path::Path, hybrid: &HybridCliAr
             std::process::exit(1);
         }
     };
-    // Run G4 crash-safe startup recovery (rebuilds usage.json if usage.dirty is present).
     if let Err(err) = tb_journal::recover_outcome_registry(&canonical) {
         eprintln!("error recovering outcome registry: {err}");
         std::process::exit(1);
+    }
+    if let Err(err) = tb_journal::auto_compact_outcome_registry(&canonical) {
+        eprintln!("warning: startup outcome registry compaction failed: {err}");
     }
 
     let (app, _) = init_app_with_stores_or_exit(&canonical);
@@ -818,40 +941,9 @@ pub(crate) fn run_daemon_start(workspace: &std::path::Path, hybrid: &HybridCliAr
             std::process::exit(2);
         }
     };
-    let sock_path = tb_ipc::socket_path_for(&canonical);
-    let event_hub = tb_ipc::IpcEventHub::new();
-    let last_published = Arc::new(std::sync::Mutex::new(snapshot_digest_cursor(
-        &app.snapshot(),
-    )));
-
     let runtime = build_daemon_runtime();
-    let watch_root = canonical.clone();
-    let result = runtime.block_on(async move {
-        let watch_app = Arc::clone(&app);
-        let watch_last = Arc::clone(&last_published);
-        let watch_hub = event_hub.clone();
-        let (_watcher, refresh_task) = spawn_watcher(
-            watch_root,
-            Arc::clone(&app),
-            Some(Arc::new(move |_loc: &tb_contracts::Locator| {
-                publish_snapshot_delta(&watch_app, &watch_last, &watch_hub);
-            })),
-        );
-        let hybrid_sweep_task =
-            hybrid_sweep_ttl.map(|ttl| spawn_hybrid_idle_sweeper(Arc::clone(&app), ttl));
-        let disp: Arc<dyn AppDispatcher> = Arc::new(EventNotifyingDispatcher {
-            app,
-            last_published,
-            events: event_hub.clone(),
-        });
-        let res = tb_ipc::serve_unix_socket_with_events(&sock_path, disp, Some(event_hub)).await;
-        if let Some(task) = hybrid_sweep_task {
-            task.abort();
-        }
-        refresh_task.abort();
-        res
-    });
-    if let Err(err) = result {
+    if let Err(err) = runtime.block_on(serve_daemon_with_workers(canonical, app, hybrid_sweep_ttl))
+    {
         eprintln!("daemon error: {err}");
         std::process::exit(1);
     }
@@ -1166,13 +1258,18 @@ fn run_mcp_over_socket(
             let resource_hub = ResourceUpdateHub::new();
             server = server.with_remote_resource_updates(resource_hub.clone());
             let hub_for_bridge = resource_hub.clone();
-            Some(tb_ipc::spawn_resource_event_bridge_with_initial(
+            Some(tb_ipc::spawn_resource_event_bridge_events(
                 sock_for_bridge,
                 Some(initial_stream),
                 bridge_cancel.clone(),
-                move |loc| {
-                    if locator_allowed_by_egress(egress_for_bridge.as_ref(), &loc) {
-                        hub_for_bridge.notify_locator(&loc);
+                move |ev| match ev {
+                    tb_ipc::ResourceBridgeEvent::Updated(loc) => {
+                        if locator_allowed_by_egress(egress_for_bridge.as_ref(), &loc) {
+                            hub_for_bridge.notify_locator(&loc);
+                        }
+                    }
+                    tb_ipc::ResourceBridgeEvent::Lagged(_) => {
+                        hub_for_bridge.notify_lagged();
                     }
                 },
             ))
@@ -1195,6 +1292,36 @@ fn run_mcp_over_socket(
     }
 }
 
+struct InProcessMcpRun {
+    canonical: PathBuf,
+    app: Arc<App<tb_fs_git::FsWorkspaceStore>>,
+    server: TwoBrainMcp,
+    watcher_cb: Option<LocatorNotifyCallback>,
+    hybrid_sweep_ttl: Option<u64>,
+    http_cfg: Option<HttpServerConfig>,
+}
+
+async fn serve_in_process_mcp(run: InProcessMcpRun) -> Result<(), tb_mcp::McpServerError> {
+    let (_watcher, refresh_task) =
+        spawn_watcher(run.canonical, Arc::clone(&run.app), run.watcher_cb).map_err(|err| {
+            tb_mcp::McpServerError::Transport(format!(
+                "failed to start workspace watcher worker: {err}"
+            ))
+        })?;
+    let hybrid_sweep_task = run
+        .hybrid_sweep_ttl
+        .map(|ttl| spawn_hybrid_idle_sweeper(Arc::clone(&run.app), ttl));
+    let res = match run.http_cfg {
+        Some(cfg) => run.server.serve_http(cfg).await,
+        None => run.server.serve_stdio().await,
+    };
+    if let Some(task) = hybrid_sweep_task {
+        task.abort();
+    }
+    refresh_task.abort();
+    res
+}
+
 fn run_mcp_in_process(
     workspace: &std::path::Path,
     policy: LaunchPolicy,
@@ -1202,7 +1329,6 @@ fn run_mcp_in_process(
     audit: Option<Arc<dyn AuditRecorder>>,
     hybrid: &HybridCliArgs,
 ) {
-    // Validate CLI flags & model JSON BEFORE any disk side effects or workspace load.
     let prepared_hybrid = match prepare_hybrid_cli_config(hybrid) {
         Ok(p) => p,
         Err(err) => {
@@ -1229,15 +1355,21 @@ fn run_mcp_in_process(
             std::process::exit(2);
         }
     };
-    let disp: Arc<dyn AppDispatcher> = Arc::clone(&app) as Arc<dyn AppDispatcher>;
     let egress_blocked = policy
         .egress
         .as_ref()
         .is_some_and(EgressPolicy::is_egress_blocked);
-    let resource_hub = if egress_blocked {
-        None
-    } else {
-        Some(ResourceUpdateHub::new())
+    let resource_hub = (!egress_blocked).then(ResourceUpdateHub::new);
+    let last_published = Arc::new(std::sync::Mutex::new(snapshot_digest_cursor(
+        &app.snapshot(),
+    )));
+    let disp: Arc<dyn AppDispatcher> = match resource_hub.as_ref() {
+        Some(hub) => Arc::new(EventNotifyingDispatcher::for_hub(
+            Arc::clone(&app),
+            Arc::clone(&last_published),
+            hub.clone(),
+        )),
+        None => Arc::clone(&app) as Arc<dyn AppDispatcher>,
     };
     let mut server = match TwoBrainMcp::try_new_with_audit(disp, policy, audit) {
         Ok(s) => s.with_task_store(task_store),
@@ -1246,30 +1378,26 @@ fn run_mcp_in_process(
             std::process::exit(1);
         }
     };
-    if let Some(ref hub) = resource_hub {
-        server = server.with_resource_updates(hub.clone());
-    }
+    let watcher_cb: Option<LocatorNotifyCallback> = if let Some(hub) = resource_hub {
+        server = server.with_remote_resource_updates(hub.clone());
+        let watch_app = Arc::clone(&app);
+        let watch_last = Arc::clone(&last_published);
+        let watch_sink = SnapshotEventSink::Hub(hub);
+        Some(Arc::new(move |_loc: &tb_contracts::Locator| {
+            publish_snapshot_delta(&watch_app, &watch_last, &watch_sink);
+        }))
+    } else {
+        None
+    };
     let runtime = build_runtime();
-    let result = runtime.block_on(async move {
-        let watcher_cb: Option<LocatorNotifyCallback> = resource_hub.map(|hub| {
-            Arc::new(move |loc: &tb_contracts::Locator| {
-                hub.notify_locator(loc);
-            }) as LocatorNotifyCallback
-        });
-        let (_watcher, refresh_task) = spawn_watcher(canonical, Arc::clone(&app), watcher_cb);
-        let hybrid_sweep_task =
-            hybrid_sweep_ttl.map(|ttl| spawn_hybrid_idle_sweeper(Arc::clone(&app), ttl));
-        let res = match http_cfg {
-            Some(cfg) => server.serve_http(cfg).await,
-            None => server.serve_stdio().await,
-        };
-        if let Some(task) = hybrid_sweep_task {
-            task.abort();
-        }
-        refresh_task.abort();
-        res
-    });
-    if let Err(err) = result {
+    if let Err(err) = runtime.block_on(serve_in_process_mcp(InProcessMcpRun {
+        canonical,
+        app,
+        server,
+        watcher_cb,
+        hybrid_sweep_ttl,
+        http_cfg,
+    })) {
         eprintln!("mcp server error: {err}");
         std::process::exit(1);
     }
@@ -1430,10 +1558,13 @@ pub(crate) fn spawn_watcher(
     watch_root: PathBuf,
     app: Arc<App<tb_fs_git::FsWorkspaceStore>>,
     on_locator_changed: Option<LocatorNotifyCallback>,
-) -> (
-    Option<notify::RecommendedWatcher>,
-    tokio::task::JoinHandle<()>,
-) {
+) -> Result<
+    (
+        Option<notify::RecommendedWatcher>,
+        tokio::task::JoinHandle<()>,
+    ),
+    String,
+> {
     use std::sync::atomic::{AtomicBool, Ordering};
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<PathBuf>>(64);
     let overflowed = Arc::new(AtomicBool::new(false));
@@ -1489,7 +1620,7 @@ pub(crate) fn spawn_watcher(
     let _worker_root = watch_root.clone();
     let worker_app = Arc::clone(&app);
     let worker_cb = on_locator_changed;
-    if let Err(err) = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("2brain-watcher".to_owned())
         .spawn(move || {
             while let Ok((force_full, changed, done_tx)) = reload_rx.recv() {
@@ -1508,9 +1639,7 @@ pub(crate) fn spawn_watcher(
                 let _ = done_tx.send(());
             }
         })
-    {
-        eprintln!("warning: watcher reload worker failed to start: {err}");
-    }
+        .map_err(|err| format!("failed to spawn 2brain-watcher thread: {err}"))?;
 
     let task = tokio::spawn(async move {
         loop {
@@ -1535,5 +1664,5 @@ pub(crate) fn spawn_watcher(
             let _ = done_rx.await;
         }
     });
-    (watcher, task)
+    Ok((watcher, task))
 }
