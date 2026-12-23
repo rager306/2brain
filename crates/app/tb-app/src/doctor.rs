@@ -47,6 +47,7 @@ pub const HOST_CHECK_IDS: &[&str] = &[
     "journals/outcome-registry",
     "journals/audit-log",
     "journals/sleep-tombstones",
+    "journals/json-stores",
 ];
 
 /// Maximum number of Git commits inspected for rename history during doctor runs.

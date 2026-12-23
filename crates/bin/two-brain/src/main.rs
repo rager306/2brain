@@ -17,10 +17,12 @@ mod cmd_sleep_store;
 mod cmd_workflows;
 mod daemon_log;
 mod doctor;
+mod doctor_quarantine;
 mod doctor_tombstones;
 mod enrich;
 #[cfg(feature = "gardener")]
 mod enrich_llm;
+mod env_config;
 mod eval_common;
 #[cfg(feature = "gardener")]
 mod garden;

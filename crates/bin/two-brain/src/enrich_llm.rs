@@ -264,8 +264,12 @@ fn validate_and_resolve_llm_config(args: &EnrichLlmArgs) -> ResolvedLlmConfig {
 fn parse_endpoint_target(kind: LlmProviderKind, raw: Option<&str>) -> LlmEndpointTarget {
     let url = match (kind, raw) {
         (_, Some(u)) => u.trim().to_owned(),
-        (LlmProviderKind::OpenAi, None) => "https://api.openai.com".to_owned(),
-        (LlmProviderKind::Anthropic, None) => "https://api.anthropic.com".to_owned(),
+        (LlmProviderKind::OpenAi, None) => crate::garden::providers::resolve_endpoint_url("openai")
+            .unwrap_or_else(|_| "https://api.openai.com".to_owned()),
+        (LlmProviderKind::Anthropic, None) => {
+            crate::garden::providers::resolve_endpoint_url("anthropic")
+                .unwrap_or_else(|_| "https://api.anthropic.com".to_owned())
+        }
         (LlmProviderKind::Loopback, None) => {
             eprintln!("error: --endpoint is required when --provider loopback");
             std::process::exit(2);
@@ -287,29 +291,11 @@ fn resolve_llm_secret(
     api_key_file: Option<&Path>,
     required: bool,
 ) -> Result<Option<RedactedSecret>, String> {
-    if let Some(path) = api_key_file {
-        return RedactedSecret::from_file_nofollow(path)
-            .map(Some)
-            .map_err(|e| format!("invalid --api-key-file '{}': {e}", path.display()));
-    }
-    let env_name = match kind {
-        LlmProviderKind::Anthropic => "ANTHROPIC_API_KEY",
-        LlmProviderKind::OpenAi | LlmProviderKind::Loopback => "OPENAI_API_KEY",
+    let kind_str = match kind {
+        LlmProviderKind::Anthropic => "anthropic",
+        LlmProviderKind::OpenAi | LlmProviderKind::Loopback => "openai",
     };
-    if let Ok(raw) = std::env::var(env_name)
-        && !raw.trim().is_empty()
-    {
-        return RedactedSecret::new(raw.trim())
-            .map(Some)
-            .map_err(|e| format!("invalid API key in {env_name}: {e}"));
-    }
-    if required {
-        Err(format!(
-            "cloud endpoint requires an API key via --api-key-file or {env_name}"
-        ))
-    } else {
-        Ok(None)
-    }
+    crate::garden::providers::resolve_secret(api_key_file, None, kind_str, required)
 }
 
 fn resolve_workspace_path(args: &EnrichLlmArgs) -> PathBuf {

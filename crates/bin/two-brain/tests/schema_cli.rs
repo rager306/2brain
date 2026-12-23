@@ -1571,8 +1571,8 @@ fn w41_init_cli_scaffolds_strict_doctor_clean_vault_and_fails_closed() {
         doc["healthy"], true,
         "fresh vault doctor not healthy: {doc}"
     );
-    assert_eq!(doc["summary"]["total_checks"], 14, "doctor summary: {doc}");
-    assert_eq!(doc["summary"]["passed"], 14, "expected 14/14 PASS: {doc}");
+    assert_eq!(doc["summary"]["total_checks"], 15, "doctor summary: {doc}");
+    assert_eq!(doc["summary"]["passed"], 15, "expected 15/15 PASS: {doc}");
     assert_eq!(doc["summary"]["warned"], 0, "expected 0 WARN: {doc}");
     assert_eq!(doc["summary"]["errored"], 0, "expected 0 ERR: {doc}");
     assert_eq!(doc["summary"]["skipped"], 0, "expected 0 SKIP: {doc}");

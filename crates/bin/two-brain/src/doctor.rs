@@ -222,6 +222,18 @@ fn run_host_checks(
     if filter_matches(&args.only, "journals/audit-log", CheckCategory::Journals) {
         host_checks.push(check_audit_log(canonical, args.audit_log.as_deref()));
     }
+    if filter_matches(&args.only, "journals/json-stores", CheckCategory::Journals) {
+        host_checks.push(crate::doctor_quarantine::check_json_stores(
+            canonical,
+            crate::doctor_quarantine::QuarantineCheckOpts {
+                fix: args.fix,
+                unsafe_fixes: args.unsafe_fixes,
+                dry_run: args.dry_run,
+                repo_filter: args.repo.as_deref(),
+            },
+            host_fixes_applied,
+        ));
+    }
     host_checks
 }
 
@@ -634,17 +646,7 @@ fn check_daemon_socket(
 }
 
 fn two_brain_home_dir() -> Option<PathBuf> {
-    if let Ok(home) = std::env::var("2BRAIN_HOME")
-        && !home.is_empty()
-    {
-        return Some(PathBuf::from(home));
-    }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.is_empty()
-    {
-        return Some(PathBuf::from(home).join(".2brain"));
-    }
-    None
+    crate::env_config::two_brain_home_dir()
 }
 
 fn check_legacy_drift(canonical: &Path) -> DoctorCheck {
@@ -1342,8 +1344,8 @@ mod tests {
             host_checks,
         )
         .unwrap();
-        assert_eq!(clean_out.report.summary.total_checks, 13);
-        assert_eq!(clean_out.report.summary.passed, 12);
+        assert_eq!(clean_out.report.summary.total_checks, 14);
+        assert_eq!(clean_out.report.summary.passed, 13);
         assert_eq!(clean_out.report.summary.skipped, 1);
         assert_eq!(clean_out.report.summary.warned, 0);
         assert_eq!(clean_out.report.summary.errored, 0);
@@ -1525,8 +1527,8 @@ mod tests {
             host_checks,
         )
         .unwrap();
-        assert_eq!(full_clean.report.summary.total_checks, 13);
-        assert_eq!(full_clean.report.summary.passed, 13);
+        assert_eq!(full_clean.report.summary.total_checks, 14);
+        assert_eq!(full_clean.report.summary.passed, 14);
         assert_eq!(full_clean.report.summary.skipped, 0);
         assert_eq!(full_clean.report.summary.exit_code, 0);
 

@@ -1035,19 +1035,7 @@ pub(crate) fn resolve_http_token(
         }
         return Ok(Some(token));
     }
-    match std::env::var("TWOBRAIN_HTTP_TOKEN") {
-        Ok(raw) => {
-            let token = raw.trim_end_matches(['\r', '\n']).to_owned();
-            if token.trim().is_empty() {
-                return Err("TWOBRAIN_HTTP_TOKEN is set but empty".to_owned());
-            }
-            Ok(Some(token))
-        }
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(std::env::VarError::NotUnicode(_)) => {
-            Err("TWOBRAIN_HTTP_TOKEN is not valid UTF-8".to_owned())
-        }
-    }
+    crate::env_config::http_bearer_token()
 }
 
 struct FileAuditAdapter {

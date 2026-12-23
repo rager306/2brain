@@ -68,3 +68,42 @@ jobs:
           toolchain: stable
       - name: Check compilation on macOS (--all-targets --all-features)
         run: cargo check --workspace --all-targets --all-features
+
+  workflow-and-secret-hygiene:
+    name: Workflow & Secret Hygiene (actionlint, zizmor, gitleaks)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install workflow and secret scanners
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: actionlint,zizmor,gitleaks
+      - name: Lint GitHub Actions workflows (actionlint)
+        run: actionlint .github/workflows/*.yml
+      - name: Audit GitHub Actions security (zizmor)
+        run: zizmor --offline .github/workflows/
+      - name: Scan repository history for secrets (gitleaks)
+        run: gitleaks detect --source . --no-banner --redact
+
+  miri:
+    name: Pure-Domain Miri UB & Determinism Check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: nightly-2026-08-21
+          components: miri, rust-src
+      - name: Run Miri on pure-domain crates (0 I/O)
+        run: |
+          cargo miri test -p tb-contracts -p tb-syntax -p tb-schema -p tb-graph -p tb-search -p tb-cognition -p tb-gardener -p tb-research
+          cargo miri test -p tb-search --features hybrid-rerank

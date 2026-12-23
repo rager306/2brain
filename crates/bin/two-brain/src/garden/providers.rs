@@ -198,10 +198,7 @@ fn upper_snake(s: &str) -> String {
 }
 
 fn env_nonempty(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+    crate::env_config::nonempty_var(name)
 }
 
 fn is_env_ident(raw: &str) -> bool {
@@ -211,7 +208,7 @@ fn is_env_ident(raw: &str) -> bool {
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
 }
 
-fn resolve_endpoint_url(endpoint_ref: &str) -> Result<String, String> {
+pub(crate) fn resolve_endpoint_url(endpoint_ref: &str) -> Result<String, String> {
     let key = upper_snake(endpoint_ref);
     for env_name in [
         format!("TWOBRAIN_GARDENER_ENDPOINT_{key}"),
@@ -264,7 +261,7 @@ fn default_env_for_kind(kind: &str) -> &'static str {
     }
 }
 
-fn resolve_secret(
+pub(crate) fn resolve_secret(
     api_key_file: Option<&Path>,
     api_key_env: Option<&str>,
     kind: &str,
@@ -276,14 +273,11 @@ fn resolve_secret(
             .map_err(|e| format!("invalid --api-key-file '{}': {e}", path.display()));
     }
     if let Some(env_name) = api_key_env {
-        return match std::env::var(env_name) {
-            Ok(raw) => RedactedSecret::new(raw.trim())
+        return match crate::env_config::secret_var(env_name, required)? {
+            Some(raw) => RedactedSecret::new(&raw)
                 .map(Some)
                 .map_err(|e| format!("invalid secret in env {env_name}: {e}")),
-            Err(_) if required => Err(format!(
-                "missing required API key env var '{env_name}' (or pass --api-key-file)"
-            )),
-            Err(_) => Ok(None),
+            None => Ok(None),
         };
     }
     let fallback_env = default_env_for_kind(kind);
