@@ -223,6 +223,8 @@ pub struct CommunityReport {
     pub top4_bc_entropy: f64,
     pub community_count: usize,
     pub communities: Vec<CommunitySummary>,
+    #[serde(default)]
+    pub communities_truncated: bool,
 }
 
 /// Peel-the-Onion report after masking the top-K highest-betweenness hubs.
@@ -230,6 +232,10 @@ pub struct CommunityReport {
 pub struct PeelReport {
     pub masked_hubs: Vec<Locator>,
     pub residual_gateways: Vec<GatewayRow>,
+    #[serde(default)]
+    pub residual_gateways_total: usize,
+    #[serde(default)]
+    pub residual_gateways_truncated: bool,
     pub residual_community_count: usize,
 }
 
@@ -239,10 +245,20 @@ pub struct TopologyReport {
     pub node_count: usize,
     pub edge_count: usize,
     pub top_betweenness: Vec<GatewayRow>,
+    #[serde(default)]
+    pub top_betweenness_truncated: bool,
     pub top_gateways: Vec<GatewayRow>,
+    #[serde(default)]
+    pub top_gateways_total: usize,
+    #[serde(default)]
+    pub top_gateways_truncated: bool,
     pub communities: CommunityReport,
     pub peel: PeelReport,
     pub fragile_hubs: Vec<FragileHub>,
+    #[serde(default)]
+    pub fragile_hubs_total: usize,
+    #[serde(default)]
+    pub fragile_hubs_truncated: bool,
     #[serde(default)]
     pub discourse: DiscourseStateReport,
 }
@@ -630,6 +646,7 @@ pub fn analyze_topology(
             .then_with(|| a.locator.cmp(&b.locator))
     });
     let top_betweenness: Vec<GatewayRow> = rows.iter().take(top_limit).cloned().collect();
+    let top_betweenness_truncated = rows.len() > top_betweenness.len();
 
     let mut by_gateway = rows.clone();
     by_gateway.sort_by(|a, b| {
@@ -638,13 +655,56 @@ pub fn analyze_topology(
             .then_with(|| b.betweenness.total_cmp(&a.betweenness))
             .then_with(|| a.locator.cmp(&b.locator))
     });
-    let top_gateways: Vec<GatewayRow> = by_gateway
+    let positive_gateways: Vec<GatewayRow> = by_gateway
         .into_iter()
         .filter(|r| r.betweenness > 0.0)
-        .take(top_limit)
         .collect();
+    let top_gateways_total = positive_gateways.len();
+    let top_gateways: Vec<GatewayRow> = positive_gateways.into_iter().take(top_limit).collect();
+    let top_gateways_truncated = top_gateways_total > top_gateways.len();
 
-    // Peel-the-Onion: mask top-K highest-betweenness hubs without mutating the graph.
+    let peel = build_peel_report(graph, &rows, peel_top_k, top_limit);
+
+    // Multi-seed connected communities + NMI stability + null-model Z-score + Callon quadrants.
+    let adj = build_masked_adj(graph, None);
+    let communities = analyze_communities(graph, &adj, &cb, 5, 5, top_limit);
+
+    let frag_locs = graph.health().articulation_points;
+    let (fragile_hubs, fragile_hubs_total) =
+        collect_sorted_fragile_hubs(graph, frag_locs, top_limit);
+    let fragile_hubs_truncated = fragile_hubs_total > fragile_hubs.len();
+    let discourse = classify_discourse_state(&DiscourseInput {
+        node_count: graph.node_count(),
+        communities: &communities,
+        top_gateways: &top_gateways,
+        fragile_hubs: &fragile_hubs,
+        thresholds: &DiscourseThresholds::default(),
+    });
+
+    TopologyReport {
+        node_count: graph.node_count(),
+        edge_count: graph.edge_count(),
+        top_betweenness,
+        top_betweenness_truncated,
+        top_gateways,
+        top_gateways_total,
+        top_gateways_truncated,
+        communities,
+        peel,
+        fragile_hubs,
+        fragile_hubs_total,
+        fragile_hubs_truncated,
+        discourse,
+    }
+}
+
+fn build_peel_report(
+    graph: &TypedLinkGraph,
+    rows: &[GatewayRow],
+    peel_top_k: usize,
+    top_limit: usize,
+) -> PeelReport {
+    let n = graph.node_count();
     let mut mask = vec![false; n];
     let mut masked_hubs = Vec::new();
     for r in rows.iter().take(peel_top_k) {
@@ -686,35 +746,15 @@ pub fn analyze_topology(
     let (residual_labels, _) = detect_connected_communities(&residual_adj, 0x5eed_cafe_0001);
     let residual_community_count = count_active_communities(&residual_labels, Some(&mask));
 
-    let peel = PeelReport {
+    let residual_gateways_total = residual_rows.len();
+    let residual_gateways: Vec<GatewayRow> = residual_rows.into_iter().take(top_limit).collect();
+    let residual_gateways_truncated = residual_gateways_total > residual_gateways.len();
+    PeelReport {
         masked_hubs,
-        residual_gateways: residual_rows.into_iter().take(top_limit).collect(),
+        residual_gateways,
+        residual_gateways_total,
+        residual_gateways_truncated,
         residual_community_count,
-    };
-
-    // Multi-seed connected communities + NMI stability + null-model Z-score + Callon quadrants.
-    let adj = build_masked_adj(graph, None);
-    let communities = analyze_communities(graph, &adj, &cb, 5, 5, top_limit);
-
-    let frag_locs = graph.health().articulation_points;
-    let fragile_hubs = collect_sorted_fragile_hubs(graph, frag_locs, top_limit);
-    let discourse = classify_discourse_state(&DiscourseInput {
-        node_count: graph.node_count(),
-        communities: &communities,
-        top_gateways: &top_gateways,
-        fragile_hubs: &fragile_hubs,
-        thresholds: &DiscourseThresholds::default(),
-    });
-
-    TopologyReport {
-        node_count: graph.node_count(),
-        edge_count: graph.edge_count(),
-        top_betweenness,
-        top_gateways,
-        communities,
-        peel,
-        fragile_hubs,
-        discourse,
     }
 }
 
@@ -722,7 +762,7 @@ fn collect_sorted_fragile_hubs(
     graph: &TypedLinkGraph,
     points: Vec<Locator>,
     top_limit: usize,
-) -> Vec<FragileHub> {
+) -> (Vec<FragileHub>, usize) {
     let mut hubs: Vec<FragileHub> = points
         .into_iter()
         .filter_map(|loc| {
@@ -739,8 +779,9 @@ fn collect_sorted_fragile_hubs(
             .cmp(&a.degree)
             .then_with(|| a.locator.cmp(&b.locator))
     });
+    let total = hubs.len();
     hubs.truncate(top_limit);
-    hubs
+    (hubs, total)
 }
 
 /// Dual-Layer Discrepancy (`TypedLinkGraph ⊕ Rare-IDF`) with Template Detector,
@@ -1747,19 +1788,7 @@ fn analyze_communities(
         .map_or(0, |(i, _)| i);
     let (best_labels, observed_q) = (&runs[best_idx].0, runs[best_idx].1);
 
-    // Pairwise NMI across all seed runs.
-    let mut nmi_vals = Vec::new();
-    for i in 0..runs.len() {
-        for j in (i + 1)..runs.len() {
-            nmi_vals.push(normalized_mutual_information(&runs[i].0, &runs[j].0));
-        }
-    }
-    let mean_nmi = if nmi_vals.is_empty() {
-        1.0
-    } else {
-        nmi_vals.iter().sum::<f64>() / nmi_vals.len() as f64
-    };
-    let min_nmi = nmi_vals.iter().copied().fold(1.0f64, f64::min);
+    let (mean_nmi, min_nmi) = compute_seed_nmi(&runs);
 
     let null_trials_res = evaluate_null_z_score(adj, observed_q, null_trials);
     let members = group_community_members(best_labels);
@@ -1777,6 +1806,7 @@ fn analyze_communities(
     });
 
     let top4_bc_entropy = compute_top4_bc_entropy(betweenness, best_labels, graph);
+    let total_raw_communities = raws.len();
     let communities = finalize_community_summaries(
         &CommunityFormatCtx {
             graph,
@@ -1787,6 +1817,7 @@ fn analyze_communities(
         },
         raws.into_iter().take(top_limit).collect(),
     );
+    let communities_truncated = total_raw_communities > communities.len();
 
     CommunityReport {
         modularity: observed_q,
@@ -1798,7 +1829,24 @@ fn analyze_communities(
         top4_bc_entropy,
         community_count,
         communities,
+        communities_truncated,
     }
+}
+
+fn compute_seed_nmi(runs: &[(Vec<usize>, f64)]) -> (f64, f64) {
+    let mut nmi_vals = Vec::new();
+    for i in 0..runs.len() {
+        for j in (i + 1)..runs.len() {
+            nmi_vals.push(normalized_mutual_information(&runs[i].0, &runs[j].0));
+        }
+    }
+    let mean_nmi = if nmi_vals.is_empty() {
+        1.0
+    } else {
+        nmi_vals.iter().sum::<f64>() / nmi_vals.len() as f64
+    };
+    let min_nmi = nmi_vals.iter().copied().fold(1.0f64, f64::min);
+    (mean_nmi, min_nmi)
 }
 
 struct RawComm {
@@ -2250,5 +2298,37 @@ mod tests {
         assert!(r3.gaps[0].reopened);
         assert_eq!(r3.gaps[0].prior_decision.as_deref(), Some("keep_separate"));
         assert_ne!(r3.gaps[0].evidence_fingerprint, fp1);
+    }
+
+    #[test]
+    fn wave52b_topology_report_surfaces_truncation_totals() {
+        let nodes: Vec<Locator> = (0..8).map(|i| loc(&format!("chain{i}.md"))).collect();
+        let edges: Vec<_> = (0..7)
+            .map(|i| {
+                (
+                    nodes[i].clone(),
+                    nodes[i + 1].clone(),
+                    EdgeKind::Navigational,
+                )
+            })
+            .collect();
+        let graph = TypedLinkGraph::build(nodes, &edges);
+        let rep = analyze_topology(&graph, 1, 2);
+        assert_eq!(
+            (
+                rep.top_betweenness.len(),
+                rep.top_betweenness_truncated,
+                rep.top_gateways.len(),
+                rep.top_gateways_total,
+                rep.top_gateways_truncated,
+                rep.fragile_hubs.len(),
+                rep.fragile_hubs_total,
+                rep.fragile_hubs_truncated,
+                rep.peel.residual_gateways.len(),
+                rep.peel.residual_gateways_truncated,
+            ),
+            (2, true, 2, 6, true, 2, 6, true, 2, true)
+        );
+        assert!(rep.peel.residual_gateways_total > 2);
     }
 }

@@ -568,6 +568,10 @@ impl WorkspaceStore for FsWorkspaceStore {
         FsWorkspaceStore::commit_ingest_batch(self, repo, items, commit_message)
     }
 
+    fn supports_atomic_batch(&self) -> bool {
+        true
+    }
+
     fn commit_atomic_batch(
         &self,
         repo: &str,

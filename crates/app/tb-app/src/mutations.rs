@@ -613,7 +613,7 @@ impl<W: WorkspaceStore + 'static> App<W> {
             let receipt =
                 self.store
                     .write_file_cas(locator, expected_hash, &updated, &commit_msg)?;
-            self.refresh_after_mutation();
+            self.refresh_after_mutation_for(std::slice::from_ref(locator));
             Ok(json!({
                 "assign_block_id": {
                     "repo": locator.repo,
@@ -659,6 +659,27 @@ impl<W: WorkspaceStore + 'static> App<W> {
         new_id_raw: &str,
         request_id: Option<&str>,
     ) -> Result<IdempotentOutcome, AppError> {
+        self.rename_block_id_scoped(
+            locator,
+            expected_hash,
+            old_id_raw,
+            new_id_raw,
+            request_id,
+            None,
+        )
+    }
+
+    /// Rule #18 repo-scoped variant of [`App::rename_block_id`]: when `scope_repo` is `Some(r)`,
+    /// only inbound wikilinks inside `r` are scanned, rewritten, and surfaced.
+    pub fn rename_block_id_scoped(
+        &self,
+        locator: &Locator,
+        expected_hash: &str,
+        old_id_raw: &str,
+        new_id_raw: &str,
+        request_id: Option<&str>,
+        scope_repo: Option<&str>,
+    ) -> Result<IdempotentOutcome, AppError> {
         let old_id = validate_block_id(old_id_raw)?.to_owned();
         let new_id = validate_block_id(new_id_raw)?.to_owned();
         if old_id == new_id {
@@ -700,10 +721,10 @@ impl<W: WorkspaceStore + 'static> App<W> {
         let updated_owner = replace_block_id_definition(&file.raw_text, &old_marker, &new_marker)?;
 
         // Collect ONLY exact parsed wikilink byte spans whose resolved target is `locator`
-        // AND whose anchor matches `^old_id` (never touching links to other notes).
+        // AND whose anchor matches `^old_id` (respecting Rule #18 `scope_repo` isolation).
         let mut inbound_updates: Vec<(Locator, String, String)> = Vec::new();
         for other in snap.files.values() {
-            if &other.locator == locator {
+            if &other.locator == locator || scope_repo.is_some_and(|sr| other.locator.repo != sr) {
                 continue;
             }
             let matching_spans: Vec<(usize, usize)> = other
@@ -734,49 +755,15 @@ impl<W: WorkspaceStore + 'static> App<W> {
 
         let commit_msg = format!("2brain: rename ^{old_id} -> ^{new_id} in {}", locator.path);
         let run = || {
-            let receipt =
-                self.store
-                    .write_file_cas(locator, expected_hash, &updated_owner, &commit_msg)?;
-            let mut updated_refs = Vec::new();
-            let mut failed_refs = Vec::new();
-            for (ref_loc, ref_hash, ref_content) in &inbound_updates {
-                let ref_msg = format!(
-                    "2brain: update ^{old_id} -> ^{new_id} ref in {}",
-                    ref_loc.path
-                );
-                match self
-                    .store
-                    .write_file_cas(ref_loc, ref_hash, ref_content, &ref_msg)
-                {
-                    Ok(_) => {
-                        updated_refs.push(json!({ "repo": ref_loc.repo, "path": ref_loc.path }));
-                    }
-                    Err(err) => {
-                        failed_refs.push(format!("{}/{}: {err}", ref_loc.repo, ref_loc.path));
-                    }
-                }
-            }
-            self.refresh_after_mutation();
-            if !failed_refs.is_empty() {
-                return Err(AppError::OutcomeUnknown(format!(
-                    "owner '{}/{}' updated ({}), but {} dependent reference update(s) failed: [{}]",
-                    locator.repo,
-                    locator.path,
-                    receipt.hash,
-                    failed_refs.len(),
-                    failed_refs.join("; ")
-                )));
-            }
-            Ok(json!({
-                "rename_block_id": {
-                    "repo": locator.repo,
-                    "path": locator.path,
-                    "old_id": old_id,
-                    "new_id": new_id,
-                    "receipt": receipt,
-                    "updated_references": updated_refs,
-                }
-            }))
+            self.execute_rename_block_id_commit(&RenameBlockCommitCtx {
+                locator,
+                expected_hash,
+                old_id: &old_id,
+                new_id: &new_id,
+                updated_owner: &updated_owner,
+                inbound_updates: &inbound_updates,
+                commit_msg: &commit_msg,
+            })
         };
         if let Some(req_id) = request_id {
             let args = json!({
@@ -802,8 +789,8 @@ impl<W: WorkspaceStore + 'static> App<W> {
         })
     }
 
-    /// `tb_rename_type`: rename `type/<old>.type.yaml` -> `type/<new>.type.yaml`,
-    /// update `type:` frontmatter in all instances, and update `extends:` in subtypes.
+    /// `tb_rename_type`: rename `type/<old>.type.yaml` -> `type/<new>.type.yaml`
+    /// and update `type:` frontmatter in all instances within `repo`.
     pub fn rename_type(
         &self,
         repo: &str,
@@ -841,8 +828,9 @@ impl<W: WorkspaceStore + 'static> App<W> {
             .map_err(|e| AppError::InvalidArguments(e.to_string()))?;
         let to_type = Locator::new(repo, format!("type/{new_name}.type.yaml"))
             .map_err(|e| AppError::InvalidArguments(e.to_string()))?;
-        let (_, type_receipt) = self.store.read_exact(&from_type)?;
+        let (type_bytes, type_receipt) = self.store.read_exact(&from_type)?;
         let type_guard = type_receipt.write_guard.to_hex();
+        let type_text_opt = String::from_utf8(type_bytes).ok();
 
         let mut instance_updates: Vec<(Locator, String, String)> = Vec::new();
         for f in snap.files.values() {
@@ -857,48 +845,17 @@ impl<W: WorkspaceStore + 'static> App<W> {
 
         let commit_msg = format!("2brain: rename type {old_name} -> {new_name}");
         let run = || {
-            let receipt =
-                self.store
-                    .rename_file_cas(&from_type, &to_type, &type_guard, &commit_msg)?;
-            let mut updated_instances = Vec::new();
-            let mut failed_instances = Vec::new();
-            for (inst_loc, inst_hash, inst_content) in &instance_updates {
-                let inst_msg = format!(
-                    "2brain: update type {old_name} -> {new_name} in {}",
-                    inst_loc.path
-                );
-                match self
-                    .store
-                    .write_file_cas(inst_loc, inst_hash, inst_content, &inst_msg)
-                {
-                    Ok(_) => {
-                        updated_instances
-                            .push(json!({ "repo": inst_loc.repo, "path": inst_loc.path }));
-                    }
-                    Err(err) => {
-                        failed_instances
-                            .push(format!("{}/{}: {err}", inst_loc.repo, inst_loc.path));
-                    }
-                }
-            }
-            self.refresh_after_mutation();
-            if !failed_instances.is_empty() {
-                return Err(AppError::OutcomeUnknown(format!(
-                    "type definition renamed to '{}', but {} instance update(s) failed: [{}]",
-                    to_type.path,
-                    failed_instances.len(),
-                    failed_instances.join("; ")
-                )));
-            }
-            Ok(json!({
-                "rename_type": {
-                    "repo": repo,
-                    "old_name": old_name,
-                    "new_name": new_name,
-                    "type_receipt": receipt,
-                    "updated_instances": updated_instances,
-                }
-            }))
+            self.execute_rename_type_commit(&RenameTypeCommitCtx {
+                repo,
+                old_name: &old_name,
+                new_name: &new_name,
+                from_type: &from_type,
+                to_type: &to_type,
+                type_guard: &type_guard,
+                type_text: type_text_opt.as_deref(),
+                instance_updates: &instance_updates,
+                commit_msg: &commit_msg,
+            })
         };
         if let Some(req_id) = request_id {
             let args = json!({ "repo": repo, "old_name": old_name, "new_name": new_name });
@@ -976,7 +933,7 @@ impl<W: WorkspaceStore + 'static> App<W> {
             let receipt =
                 self.store
                     .write_file_cas(locator, expected_hash, &updated, &commit_msg)?;
-            self.refresh_after_mutation();
+            self.refresh_after_mutation_for(std::slice::from_ref(locator));
             Ok(json!({
                 "inline": {
                     "repo": locator.repo,
@@ -1062,56 +1019,15 @@ impl<W: WorkspaceStore + 'static> App<W> {
             locator.path
         );
         let run = || {
-            // Verify source CAS first so we never create an orphan note if CAS is stale!
-            let (_, live_receipt) = self.store.read_exact(locator)?;
-            let live_guard = live_receipt.write_guard.to_hex();
-            let live_sha = live_receipt.sha256.to_hex();
-            let norm = expected_hash
-                .strip_prefix("sha256:")
-                .unwrap_or(expected_hash);
-            if norm != live_guard && !norm.eq_ignore_ascii_case(&live_sha) {
-                return Err(AppError::CasMismatch(format!(
-                    "expected_hash '{expected_hash}' does not match live '{live_guard}'"
-                )));
-            }
-            let created = self
-                .store
-                .create_file(&new_loc, &new_content, &create_msg)?;
-            let updated = match self.store.write_file_cas(
+            self.execute_promote_commit(&PromoteCommitCtx {
                 locator,
                 expected_hash,
-                &updated_source,
-                &update_msg,
-            ) {
-                Ok(r) => r,
-                Err(source_err) => {
-                    let rollback_msg =
-                        format!("2brain: rollback failed promote of {}", new_loc.path);
-                    match self
-                        .store
-                        .delete_file_cas(&new_loc, &created.hash, &rollback_msg)
-                    {
-                        Ok(_) => {
-                            self.refresh_after_mutation();
-                            return Err(source_err.into());
-                        }
-                        Err(rb_err) => {
-                            self.refresh_after_mutation();
-                            return Err(AppError::OutcomeUnknown(format!(
-                                "source update failed ({source_err}) after creating '{}/{}', and rollback delete failed ({rb_err})",
-                                new_loc.repo, new_loc.path
-                            )));
-                        }
-                    }
-                }
-            };
-            self.refresh_after_mutation();
-            Ok(json!({
-                "promote": {
-                    "source": updated,
-                    "created": created,
-                }
-            }))
+                new_loc: &new_loc,
+                new_content: &new_content,
+                updated_source: &updated_source,
+                create_msg: &create_msg,
+                update_msg: &update_msg,
+            })
         };
         if let Some(req_id) = request_id {
             let args = json!({
@@ -1196,24 +1112,7 @@ impl<W: WorkspaceStore + 'static> App<W> {
             .cloned()
             .unwrap_or_else(|| "workspace".to_owned());
         let run = || {
-            let mut results = Vec::with_capacity(parsed_ops.len());
-            for (idx, (verb, op_args)) in parsed_ops.iter().enumerate() {
-                match self.execute_batch_step(verb, op_args, scope_to_op_repo) {
-                    Ok(res) => results.push(res.payload),
-                    Err(e) => {
-                        if results.is_empty() {
-                            return Err(e);
-                        }
-                        // Earlier steps have already durably mutated disk: report OutcomeUnknown
-                        // (never a pre-effect Rejected state) with exact completed count.
-                        return Err(AppError::OutcomeUnknown(format!(
-                            "batch partially committed {}/{} step(s) before failing at step {idx} ({verb}): {e}",
-                            results.len(),
-                            parsed_ops.len()
-                        )));
-                    }
-                }
-            }
+            let results = self.run_batch_operations(&parsed_ops, scope_to_op_repo)?;
             let completed = results.len();
             let total = parsed_ops.len();
             let gen_now = self.generation().0;
@@ -1419,11 +1318,462 @@ impl<W: WorkspaceStore + 'static> App<W> {
             replayed: false,
         })
     }
+
+    fn execute_rename_block_id_commit(
+        &self,
+        ctx: &RenameBlockCommitCtx<'_>,
+    ) -> Result<Value, AppError> {
+        let mut changed_locs = Vec::with_capacity(1 + ctx.inbound_updates.len());
+        changed_locs.push(ctx.locator.clone());
+        changed_locs.extend(ctx.inbound_updates.iter().map(|(loc, _, _)| loc.clone()));
+
+        let (receipt, updated_refs, failed_refs) = match self.try_commit_rename_block_atomic(ctx) {
+            Ok(Some(res)) => res,
+            Ok(None) => self.commit_rename_block_sequential(ctx)?,
+            Err(err) => {
+                if err.is_post_effect() {
+                    let _ = self.refresh_after_mutation_for(&changed_locs);
+                }
+                return Err(err);
+            }
+        };
+        self.refresh_after_mutation_for(&changed_locs);
+        if !failed_refs.is_empty() {
+            return Err(AppError::OutcomeUnknown(format!(
+                "owner '{}/{}' updated ({}), but {} dependent reference update(s) failed: [{}]",
+                ctx.locator.repo,
+                ctx.locator.path,
+                receipt.hash,
+                failed_refs.len(),
+                failed_refs.join("; ")
+            )));
+        }
+        Ok(json!({
+            "rename_block_id": {
+                "repo": ctx.locator.repo,
+                "path": ctx.locator.path,
+                "old_id": ctx.old_id,
+                "new_id": ctx.new_id,
+                "receipt": receipt,
+                "updated_references": updated_refs,
+            }
+        }))
+    }
+
+    fn try_commit_rename_block_atomic(
+        &self,
+        ctx: &RenameBlockCommitCtx<'_>,
+    ) -> Result<Option<DependentCommitOutcome>, AppError> {
+        if !self.store.supports_atomic_batch() {
+            return Ok(None);
+        }
+        let (owner_ops, same_refs, cross_repo) = partition_rename_block_ops(ctx);
+        let owner_receipt =
+            match self
+                .store
+                .commit_atomic_batch(&ctx.locator.repo, &owner_ops, ctx.commit_msg)
+            {
+                Ok(mut receipts) if !receipts.is_empty() => receipts.remove(0),
+                Ok(_) => {
+                    return Err(AppError::OutcomeUnknown(
+                        "atomic rename_block_id returned 0 receipts".into(),
+                    ));
+                }
+                Err(crate::StoreError::Unsupported(_)) => return Ok(None),
+                Err(err) => return Err(err.into()),
+            };
+        let mut updated_refs: Vec<Value> = same_refs
+            .into_iter()
+            .map(|loc| json!({ "repo": loc.repo, "path": loc.path }))
+            .collect();
+        let mut failed_refs = Vec::new();
+        for (other_repo, group) in cross_repo {
+            self.commit_cross_repo_ref_group(
+                other_repo,
+                &group,
+                ctx.commit_msg,
+                &mut updated_refs,
+                &mut failed_refs,
+            );
+        }
+        Ok(Some((owner_receipt, updated_refs, failed_refs)))
+    }
+
+    fn commit_cross_repo_ref_group(
+        &self,
+        other_repo: &str,
+        group: &[&(Locator, String, String)],
+        commit_msg: &str,
+        updated_refs: &mut Vec<Value>,
+        failed_refs: &mut Vec<String>,
+    ) {
+        let group_ops: Vec<crate::AtomicWriteOp> = group
+            .iter()
+            .map(|(loc, hash, content)| crate::AtomicWriteOp::WriteCas {
+                locator: loc.clone(),
+                expected_hash: hash.clone(),
+                content: content.clone(),
+            })
+            .collect();
+        match self
+            .store
+            .commit_atomic_batch(other_repo, &group_ops, commit_msg)
+        {
+            Ok(_) => {
+                updated_refs.extend(
+                    group
+                        .iter()
+                        .map(|(loc, _, _)| json!({ "repo": loc.repo, "path": loc.path })),
+                );
+            }
+            Err(err) => {
+                failed_refs.extend(
+                    group
+                        .iter()
+                        .map(|(loc, _, _)| format!("{}/{}: {err}", loc.repo, loc.path)),
+                );
+            }
+        }
+    }
+
+    fn commit_rename_block_sequential(
+        &self,
+        ctx: &RenameBlockCommitCtx<'_>,
+    ) -> Result<DependentCommitOutcome, AppError> {
+        let receipt = self.store.write_file_cas(
+            ctx.locator,
+            ctx.expected_hash,
+            ctx.updated_owner,
+            ctx.commit_msg,
+        )?;
+        let mut updated_refs = Vec::new();
+        let mut failed_refs = Vec::new();
+        for (ref_loc, ref_hash, ref_content) in ctx.inbound_updates {
+            let ref_msg = format!(
+                "2brain: update ^{} -> ^{} ref in {}",
+                ctx.old_id, ctx.new_id, ref_loc.path
+            );
+            match self
+                .store
+                .write_file_cas(ref_loc, ref_hash, ref_content, &ref_msg)
+            {
+                Ok(_) => updated_refs.push(json!({ "repo": ref_loc.repo, "path": ref_loc.path })),
+                Err(err) => failed_refs.push(format!("{}/{}: {err}", ref_loc.repo, ref_loc.path)),
+            }
+        }
+        Ok((receipt, updated_refs, failed_refs))
+    }
+
+    fn execute_rename_type_commit(&self, ctx: &RenameTypeCommitCtx<'_>) -> Result<Value, AppError> {
+        let mut changed_locs = Vec::with_capacity(2 + ctx.instance_updates.len());
+        changed_locs.push(ctx.from_type.clone());
+        changed_locs.push(ctx.to_type.clone());
+        changed_locs.extend(ctx.instance_updates.iter().map(|(loc, _, _)| loc.clone()));
+
+        let (receipt, updated_instances, failed_instances) =
+            match self.try_commit_rename_type_atomic(ctx) {
+                Ok(Some((r, upd))) => (r, upd, Vec::new()),
+                Ok(None) => self.commit_rename_type_sequential(ctx)?,
+                Err(err) => {
+                    if err.is_post_effect() {
+                        let _ = self.refresh_after_mutation_for(&changed_locs);
+                    }
+                    return Err(err);
+                }
+            };
+        self.refresh_after_mutation_for(&changed_locs);
+        if !failed_instances.is_empty() {
+            return Err(AppError::OutcomeUnknown(format!(
+                "type definition renamed to '{}', but {} instance update(s) failed: [{}]",
+                ctx.to_type.path,
+                failed_instances.len(),
+                failed_instances.join("; ")
+            )));
+        }
+        Ok(json!({
+            "rename_type": {
+                "repo": ctx.repo,
+                "old_name": ctx.old_name,
+                "new_name": ctx.new_name,
+                "type_receipt": receipt,
+                "updated_instances": updated_instances,
+            }
+        }))
+    }
+
+    fn try_commit_rename_type_atomic(
+        &self,
+        ctx: &RenameTypeCommitCtx<'_>,
+    ) -> Result<Option<(crate::MutationReceipt, Vec<Value>)>, AppError> {
+        let Some(type_text) = ctx.type_text else {
+            return Ok(None);
+        };
+        if !self.store.supports_atomic_batch() {
+            return Ok(None);
+        }
+        let mut ops = Vec::with_capacity(2 + ctx.instance_updates.len());
+        ops.push(crate::AtomicWriteOp::Create {
+            locator: ctx.to_type.clone(),
+            content: type_text.to_owned(),
+        });
+        ops.push(crate::AtomicWriteOp::DeleteCas {
+            locator: ctx.from_type.clone(),
+            expected_hash: ctx.type_guard.to_owned(),
+        });
+        for (inst_loc, inst_hash, inst_content) in ctx.instance_updates {
+            ops.push(crate::AtomicWriteOp::WriteCas {
+                locator: inst_loc.clone(),
+                expected_hash: inst_hash.clone(),
+                content: inst_content.clone(),
+            });
+        }
+        match self
+            .store
+            .commit_atomic_batch(ctx.repo, &ops, ctx.commit_msg)
+        {
+            Ok(mut receipts) if !receipts.is_empty() => {
+                let type_receipt = receipts.remove(0);
+                let updated = ctx
+                    .instance_updates
+                    .iter()
+                    .map(|(loc, _, _)| json!({ "repo": loc.repo, "path": loc.path }))
+                    .collect();
+                Ok(Some((type_receipt, updated)))
+            }
+            Ok(_) => Err(AppError::OutcomeUnknown(
+                "atomic rename_type returned 0 receipts".into(),
+            )),
+            Err(crate::StoreError::Unsupported(_)) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn commit_rename_type_sequential(
+        &self,
+        ctx: &RenameTypeCommitCtx<'_>,
+    ) -> Result<DependentCommitOutcome, AppError> {
+        let receipt = self.store.rename_file_cas(
+            ctx.from_type,
+            ctx.to_type,
+            ctx.type_guard,
+            ctx.commit_msg,
+        )?;
+        let mut updated_instances = Vec::new();
+        let mut failed_instances = Vec::new();
+        for (inst_loc, inst_hash, inst_content) in ctx.instance_updates {
+            let inst_msg = format!(
+                "2brain: update type {} -> {} in {}",
+                ctx.old_name, ctx.new_name, inst_loc.path
+            );
+            match self
+                .store
+                .write_file_cas(inst_loc, inst_hash, inst_content, &inst_msg)
+            {
+                Ok(_) => {
+                    updated_instances.push(json!({ "repo": inst_loc.repo, "path": inst_loc.path }))
+                }
+                Err(err) => {
+                    failed_instances.push(format!("{}/{}: {err}", inst_loc.repo, inst_loc.path));
+                }
+            }
+        }
+        Ok((receipt, updated_instances, failed_instances))
+    }
+
+    fn execute_promote_commit(&self, ctx: &PromoteCommitCtx<'_>) -> Result<Value, AppError> {
+        let changed_locs = [ctx.locator.clone(), ctx.new_loc.clone()];
+        match self.try_commit_promote_atomic(ctx) {
+            Ok(Some((created, updated))) => {
+                self.refresh_after_mutation_for(&changed_locs);
+                return Ok(json!({ "promote": { "source": updated, "created": created } }));
+            }
+            Ok(None) => {}
+            Err(err) => {
+                if err.is_post_effect() {
+                    let _ = self.refresh_after_mutation_for(&changed_locs);
+                }
+                return Err(err);
+            }
+        }
+        let (created, updated) = self.commit_promote_sequential(ctx, &changed_locs)?;
+        self.refresh_after_mutation_for(&changed_locs);
+        Ok(json!({ "promote": { "source": updated, "created": created } }))
+    }
+
+    fn try_commit_promote_atomic(
+        &self,
+        ctx: &PromoteCommitCtx<'_>,
+    ) -> Result<Option<(crate::MutationReceipt, crate::MutationReceipt)>, AppError> {
+        if !self.store.supports_atomic_batch() {
+            return Ok(None);
+        }
+        let ops = [
+            crate::AtomicWriteOp::Create {
+                locator: ctx.new_loc.clone(),
+                content: ctx.new_content.to_owned(),
+            },
+            crate::AtomicWriteOp::WriteCas {
+                locator: ctx.locator.clone(),
+                expected_hash: ctx.expected_hash.to_owned(),
+                content: ctx.updated_source.to_owned(),
+            },
+        ];
+        match self
+            .store
+            .commit_atomic_batch(&ctx.locator.repo, &ops, ctx.create_msg)
+        {
+            Ok(mut receipts) if receipts.len() == 2 => {
+                let updated = receipts.remove(1);
+                let created = receipts.remove(0);
+                Ok(Some((created, updated)))
+            }
+            Ok(receipts) => Err(AppError::OutcomeUnknown(format!(
+                "atomic promote returned {} receipt(s), expected 2",
+                receipts.len()
+            ))),
+            Err(crate::StoreError::Unsupported(_)) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn commit_promote_sequential(
+        &self,
+        ctx: &PromoteCommitCtx<'_>,
+        changed_locs: &[Locator],
+    ) -> Result<(crate::MutationReceipt, crate::MutationReceipt), AppError> {
+        let (_, live_receipt) = self.store.read_exact(ctx.locator)?;
+        let live_guard = live_receipt.write_guard.to_hex();
+        let live_sha = live_receipt.sha256.to_hex();
+        if !crate::batch_atomic::matches_live_cas(ctx.expected_hash, &live_guard, &live_sha) {
+            return Err(AppError::CasMismatch(format!(
+                "expected_hash '{}' does not match live '{live_guard}'",
+                ctx.expected_hash
+            )));
+        }
+        let created = self
+            .store
+            .create_file(ctx.new_loc, ctx.new_content, ctx.create_msg)?;
+        match self.store.write_file_cas(
+            ctx.locator,
+            ctx.expected_hash,
+            ctx.updated_source,
+            ctx.update_msg,
+        ) {
+            Ok(updated) => Ok((created, updated)),
+            Err(source_err) => {
+                let rollback_msg =
+                    format!("2brain: rollback failed promote of {}", ctx.new_loc.path);
+                let rb = self
+                    .store
+                    .delete_file_cas(ctx.new_loc, &created.hash, &rollback_msg);
+                self.refresh_after_mutation_for(changed_locs);
+                match rb {
+                    Ok(_) => Err(source_err.into()),
+                    Err(rb_err) => Err(AppError::OutcomeUnknown(format!(
+                        "source update failed ({source_err}) after creating '{}/{}', and rollback delete failed ({rb_err})",
+                        ctx.new_loc.repo, ctx.new_loc.path
+                    ))),
+                }
+            }
+        }
+    }
+
+    fn run_batch_operations(
+        &self,
+        parsed_ops: &[(String, Map<String, Value>)],
+        scope_to_op_repo: bool,
+    ) -> Result<Vec<Value>, AppError> {
+        if let Some(atomic_results) = self.try_execute_batch_atomic(parsed_ops, scope_to_op_repo)? {
+            return Ok(atomic_results);
+        }
+        let mut results = Vec::with_capacity(parsed_ops.len());
+        for (idx, (verb, op_args)) in parsed_ops.iter().enumerate() {
+            match self.execute_batch_step(verb, op_args, scope_to_op_repo) {
+                Ok(res) => results.push(res.payload),
+                Err(e) if results.is_empty() => return Err(e),
+                Err(e) => {
+                    return Err(AppError::OutcomeUnknown(format!(
+                        "batch partially committed {}/{} step(s) before failing at step {idx} ({verb}): {e}",
+                        results.len(),
+                        parsed_ops.len()
+                    )));
+                }
+            }
+        }
+        Ok(results)
+    }
+}
+
+type DependentCommitOutcome = (crate::MutationReceipt, Vec<Value>, Vec<String>);
+
+struct RenameBlockCommitCtx<'a> {
+    locator: &'a Locator,
+    expected_hash: &'a str,
+    old_id: &'a str,
+    new_id: &'a str,
+    updated_owner: &'a str,
+    inbound_updates: &'a [(Locator, String, String)],
+    commit_msg: &'a str,
+}
+
+struct RenameTypeCommitCtx<'a> {
+    repo: &'a str,
+    old_name: &'a str,
+    new_name: &'a str,
+    from_type: &'a Locator,
+    to_type: &'a Locator,
+    type_guard: &'a str,
+    type_text: Option<&'a str>,
+    instance_updates: &'a [(Locator, String, String)],
+    commit_msg: &'a str,
+}
+
+struct PromoteCommitCtx<'a> {
+    locator: &'a Locator,
+    expected_hash: &'a str,
+    new_loc: &'a Locator,
+    new_content: &'a str,
+    updated_source: &'a str,
+    create_msg: &'a str,
+    update_msg: &'a str,
+}
+
+type PartitionedRenameOps<'a> = (
+    Vec<crate::AtomicWriteOp>,
+    Vec<&'a Locator>,
+    std::collections::BTreeMap<&'a str, Vec<&'a (Locator, String, String)>>,
+);
+
+fn partition_rename_block_ops<'a>(ctx: &'a RenameBlockCommitCtx<'a>) -> PartitionedRenameOps<'a> {
+    let mut owner_ops = vec![crate::AtomicWriteOp::WriteCas {
+        locator: ctx.locator.clone(),
+        expected_hash: ctx.expected_hash.to_owned(),
+        content: ctx.updated_owner.to_owned(),
+    }];
+    let mut same_refs = Vec::new();
+    let mut cross_repo: std::collections::BTreeMap<&'a str, Vec<&'a (Locator, String, String)>> =
+        std::collections::BTreeMap::new();
+    for item in ctx.inbound_updates {
+        if item.0.repo == ctx.locator.repo {
+            same_refs.push(&item.0);
+            owner_ops.push(crate::AtomicWriteOp::WriteCas {
+                locator: item.0.clone(),
+                expected_hash: item.1.clone(),
+                content: item.2.clone(),
+            });
+        } else {
+            cross_repo
+                .entry(item.0.repo.as_str())
+                .or_default()
+                .push(item);
+        }
+    }
+    (owner_ops, same_refs, cross_repo)
 }
 
 // === Pure Markdown / Frontmatter Mutation Helpers ===
 
-fn insert_block_id_into_content(
+pub(crate) fn insert_block_id_into_content(
     raw: &str,
     block_id: &str,
     line: Option<usize>,

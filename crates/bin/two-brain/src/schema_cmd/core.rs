@@ -214,6 +214,12 @@ pub(super) const SCHEMAS: &[CliCommandSchema] = &[
                 description: "Whether the digest was truncated to fit max_tokens",
             },
             CliFieldSpec {
+                path: "wakeup.section_limits",
+                kind: "object",
+                optional: false,
+                description: "Per-section shown/total/truncated counts for hubs, diagnostics, and review decisions",
+            },
+            CliFieldSpec {
                 path: "wakeup.digest",
                 kind: "string",
                 optional: false,

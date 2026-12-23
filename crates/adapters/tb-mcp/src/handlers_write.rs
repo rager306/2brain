@@ -466,7 +466,7 @@ impl TwoBrainMcp {
             return err_text(reason);
         }
 
-        let res = if matches!(verb, "write_file" | "edit_file")
+        let res = if matches!(verb, "write_file" | "edit_file" | "rename_block_id")
             && self
                 .policy
                 .egress

@@ -132,6 +132,10 @@ pub struct DiscourseStateReport {
     pub insight_clusters: Vec<InsightTriad>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub latent_topics: Vec<LatentTopic>,
+    #[serde(default)]
+    pub latent_topics_total: usize,
+    #[serde(default)]
+    pub latent_topics_truncated: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recommendations: Vec<DiscourseRecommendation>,
 }
@@ -251,7 +255,8 @@ pub fn classify_discourse_state(input: &DiscourseInput<'_>) -> DiscourseStateRep
         modularity: comms.modularity,
     };
     let state = pick_discourse_state(&signals, input.thresholds);
-    let latent_topics = build_latent_topics(&comms.communities);
+    let (latent_topics, latent_topics_total) = build_latent_topics(&comms.communities);
+    let latent_topics_truncated = latent_topics_total > latent_topics.len();
     let insight_clusters = if insufficient {
         Vec::new()
     } else {
@@ -268,6 +273,8 @@ pub fn classify_discourse_state(input: &DiscourseInput<'_>) -> DiscourseStateRep
         community_count: comms.community_count,
         insight_clusters,
         latent_topics,
+        latent_topics_total,
+        latent_topics_truncated,
         recommendations,
     }
 }
@@ -288,7 +295,7 @@ fn pick_discourse_state(sig: &DiscourseSignals, t: &DiscourseThresholds) -> Disc
     DiscourseState::Focused
 }
 
-fn build_latent_topics(communities: &[CommunitySummary]) -> Vec<LatentTopic> {
+fn build_latent_topics(communities: &[CommunitySummary]) -> (Vec<LatentTopic>, usize) {
     let mut latent: Vec<&CommunitySummary> = communities
         .iter()
         .filter(|c| {
@@ -304,7 +311,8 @@ fn build_latent_topics(communities: &[CommunitySummary]) -> Vec<LatentTopic> {
             .then_with(|| a.size.cmp(&b.size))
             .then_with(|| a.id.cmp(&b.id))
     });
-    latent
+    let total = latent.len();
+    let items = latent
         .into_iter()
         .take(5)
         .map(|c| {
@@ -324,7 +332,8 @@ fn build_latent_topics(communities: &[CommunitySummary]) -> Vec<LatentTopic> {
                 ),
             }
         })
-        .collect()
+        .collect();
+    (items, total)
 }
 
 fn build_insight_triads(
@@ -979,5 +988,44 @@ mod tests {
         ];
         let anchors = extract_passage_anchors(body, &terms, 3);
         assert_eq!(anchors, vec!["^epoch-proof", "#fallback"]);
+    }
+
+    #[test]
+    fn wave52b_discourse_latent_topics_reports_total_and_truncated() {
+        let communities: Vec<CommunitySummary> = (0..7)
+            .map(|i| CommunitySummary {
+                id: i,
+                size: 3,
+                internal_edges: 3,
+                external_edges: 0,
+                density: 1.0,
+                centrality: 0.1,
+                influence_share: 0.05 + (i as f64) * 0.01,
+                quadrant: CallonQuadrant::Niche,
+                representatives: vec![loc("v", &format!("c{i}.md"))],
+            })
+            .collect();
+        let report = CommunityReport {
+            modularity: 0.7,
+            null_mean_modularity: 0.1,
+            null_std_modularity: 0.05,
+            modularity_z_score: 12.0,
+            mean_nmi: 1.0,
+            min_nmi: 1.0,
+            top4_bc_entropy: 1.8,
+            community_count: communities.len(),
+            communities,
+            communities_truncated: false,
+        };
+        let discourse = classify_discourse_state(&DiscourseInput {
+            node_count: 21,
+            communities: &report,
+            top_gateways: &[],
+            fragile_hubs: &[],
+            thresholds: &DiscourseThresholds::default(),
+        });
+        assert_eq!(discourse.latent_topics.len(), 5);
+        assert_eq!(discourse.latent_topics_total, 7);
+        assert!(discourse.latent_topics_truncated);
     }
 }

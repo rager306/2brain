@@ -30,8 +30,16 @@ pub enum ReasoningSteeringMode {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CrossLayerDiff {
     pub shared_concepts: Vec<String>,
+    #[serde(default)]
+    pub shared_concepts_total: usize,
     pub vault_only_blind_spots: Vec<String>,
+    #[serde(default)]
+    pub vault_only_blind_spots_total: usize,
     pub trace_only_novel_concepts: Vec<String>,
+    #[serde(default)]
+    pub trace_only_novel_concepts_total: usize,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 /// Diagnostic report returned by [`optimize_reasoning`].
@@ -243,28 +251,40 @@ fn compute_cross_layer_diff<'a>(
 ) -> CrossLayerDiff {
     let source_terms = collect_significant_source_terms(sources);
     let draft_set: HashSet<&str> = draft_tokens.iter().map(String::as_str).collect();
-    let shared_concepts: Vec<String> = source_terms
+    let shared_all: Vec<&String> = source_terms
         .iter()
         .filter(|t| draft_set.contains(t.as_str()))
-        .take(12)
-        .cloned()
         .collect();
-    let vault_only_blind_spots: Vec<String> = source_terms
+    let shared_concepts_total = shared_all.len();
+    let shared_concepts: Vec<String> = shared_all.into_iter().take(12).cloned().collect();
+
+    let blind_all: Vec<&String> = source_terms
         .iter()
         .filter(|t| !draft_set.contains(t.as_str()))
-        .take(12)
-        .cloned()
         .collect();
+    let vault_only_blind_spots_total = blind_all.len();
+    let vault_only_blind_spots: Vec<String> = blind_all.into_iter().take(12).cloned().collect();
+
     let novel_set: BTreeSet<String> = draft_tokens
         .iter()
         .filter(|tok| !source_terms.contains(tok.as_str()))
         .cloned()
         .collect();
-    let trace_only_novel_concepts = novel_set.into_iter().take(12).collect();
+    let trace_only_novel_concepts_total = novel_set.len();
+    let trace_only_novel_concepts: Vec<String> = novel_set.into_iter().take(12).collect();
+
+    let truncated = shared_concepts_total > shared_concepts.len()
+        || vault_only_blind_spots_total > vault_only_blind_spots.len()
+        || trace_only_novel_concepts_total > trace_only_novel_concepts.len();
+
     CrossLayerDiff {
         shared_concepts,
+        shared_concepts_total,
         vault_only_blind_spots,
+        vault_only_blind_spots_total,
         trace_only_novel_concepts,
+        trace_only_novel_concepts_total,
+        truncated,
     }
 }
 
@@ -357,5 +377,29 @@ mod tests {
                 .contains(&"byzantine".to_owned())
         );
         assert!(!rep.steering_prompts.is_empty());
+        assert!(!rep.cross_layer.truncated);
+        assert_eq!(
+            rep.cross_layer.vault_only_blind_spots_total,
+            rep.cross_layer.vault_only_blind_spots.len()
+        );
+    }
+
+    #[test]
+    fn wave52b_cross_layer_diff_reports_totals_and_truncated() {
+        let s1 = loc("evidence/wide.md");
+        let shared: Vec<String> = (0..14).map(|i| format!("sharedterm{i:02}")).collect();
+        let blind: Vec<String> = (0..15).map(|i| format!("blindterm{i:02}")).collect();
+        let novel: Vec<String> = (0..16).map(|i| format!("novelterm{i:02}")).collect();
+        let source_body = format!("{} {}", shared.join(" "), blind.join(" "));
+        let draft_body = format!("{} {}", shared.join(" "), novel.join(" "));
+
+        let rep = optimize_reasoning([(&s1, source_body.as_str())], &draft_body);
+        assert_eq!(rep.cross_layer.shared_concepts.len(), 12);
+        assert_eq!(rep.cross_layer.shared_concepts_total, 14);
+        assert_eq!(rep.cross_layer.vault_only_blind_spots.len(), 12);
+        assert_eq!(rep.cross_layer.vault_only_blind_spots_total, 15);
+        assert_eq!(rep.cross_layer.trace_only_novel_concepts.len(), 12);
+        assert_eq!(rep.cross_layer.trace_only_novel_concepts_total, 16);
+        assert!(rep.cross_layer.truncated);
     }
 }
