@@ -20,13 +20,15 @@ use tb_contracts::Locator;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, watch};
 use tokio_util::sync::CancellationToken;
 
 /// Maximum wire frame size (16 MiB).
 pub const MAX_WIRE_FRAME: usize = 16 * 1024 * 1024;
 /// Wire protocol version required for transparent read-only CLI-over-IPC fast paths.
 pub const CLI_IPC_PROTOCOL_VERSION: u32 = tb_app::CLI_IPC_PROTOCOL_VERSION;
+/// Maximum simultaneous Unix-socket IPC client connections accepted by the daemon.
+pub const MAX_CONCURRENT_IPC_CONNECTIONS: usize = 128;
 const IPC_EVENT_BUFFER: usize = 512;
 const MAX_EVENT_SUBSCRIBERS: usize = 64;
 const EVENT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -160,6 +162,46 @@ impl DaemonLock {
     }
 }
 
+/// Events emitted by the daemon push resource-update stream bridge.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ResourceBridgeEvent {
+    /// A workspace note changed on the daemon.
+    Updated(Locator),
+    /// The daemon broadcast channel dropped `skipped` events under load.
+    Lagged(u64),
+}
+
+#[derive(Clone)]
+struct SocketServerCtx {
+    dispatcher: Arc<dyn AppDispatcher>,
+    events: Option<IpcEventHub>,
+    watch_rx: Option<watch::Receiver<u64>>,
+    sub_slots: Arc<Semaphore>,
+    shutdown: CancellationToken,
+}
+
+impl SocketServerCtx {
+    fn new(
+        dispatcher: Arc<dyn AppDispatcher>,
+        events: Option<IpcEventHub>,
+        watch_rx: Option<watch::Receiver<u64>>,
+        max_event_subscribers: usize,
+    ) -> (Self, tokio_util::sync::DropGuard) {
+        let shutdown = CancellationToken::new();
+        let guard = shutdown.clone().drop_guard();
+        (
+            Self {
+                dispatcher,
+                events,
+                watch_rx,
+                sub_slots: Arc::new(Semaphore::new(max_event_subscribers)),
+                shutdown,
+            },
+            guard,
+        )
+    }
+}
+
 /// Serve big-endian `u32` framed requests over a Unix domain socket until cancelled/shutdown.
 pub async fn serve_unix_socket(
     socket_path: &Path,
@@ -175,14 +217,27 @@ pub async fn serve_unix_socket_with_events(
     dispatcher: Arc<dyn AppDispatcher>,
     events: Option<IpcEventHub>,
 ) -> Result<(), IpcError> {
-    serve_unix_socket_inner(socket_path, dispatcher, events, MAX_EVENT_SUBSCRIBERS).await
+    serve_unix_socket_with_events_and_watch(socket_path, dispatcher, events, None).await
+}
+
+/// Serve big-endian `u32` framed requests, optional push resource update streams, and an
+/// async `tokio::sync::watch::Receiver<u64>` generation channel so `tb_watch` long-polls
+/// execute asynchronously without consuming `spawn_blocking` threads.
+pub async fn serve_unix_socket_with_events_and_watch(
+    socket_path: &Path,
+    dispatcher: Arc<dyn AppDispatcher>,
+    events: Option<IpcEventHub>,
+    watch_rx: Option<watch::Receiver<u64>>,
+) -> Result<(), IpcError> {
+    let (ctx, _shutdown_guard) =
+        SocketServerCtx::new(dispatcher, events, watch_rx, MAX_EVENT_SUBSCRIBERS);
+    serve_unix_socket_inner(socket_path, ctx, MAX_CONCURRENT_IPC_CONNECTIONS).await
 }
 
 async fn serve_unix_socket_inner(
     socket_path: &Path,
-    dispatcher: Arc<dyn AppDispatcher>,
-    events: Option<IpcEventHub>,
-    max_event_subscribers: usize,
+    ctx: SocketServerCtx,
+    max_connections: usize,
 ) -> Result<(), IpcError> {
     let _daemon_lock = DaemonLock::try_acquire(socket_path)?;
     if fs::symlink_metadata(socket_path).is_ok() {
@@ -190,31 +245,139 @@ async fn serve_unix_socket_inner(
     }
     let listener = UnixListener::bind(socket_path)?;
     let _ = fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600));
-    let sub_slots = Arc::new(Semaphore::new(max_event_subscribers));
-    let shutdown = CancellationToken::new();
-    let _shutdown_guard = shutdown.clone().drop_guard();
+    let conn_slots = Arc::new(Semaphore::new(max_connections.max(1)));
     loop {
         let (stream, _) = listener.accept().await?;
-        let disp = Arc::clone(&dispatcher);
-        let ev = events.clone();
-        let slots = Arc::clone(&sub_slots);
-        let cancel = shutdown.clone();
+        let Ok(conn_permit) = Arc::clone(&conn_slots).try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
+        let conn_ctx = ctx.clone();
         tokio::spawn(async move {
-            let _ = handle_connection(stream, disp, ev, slots, cancel).await;
+            let _conn_permit = conn_permit;
+            let _ = handle_connection(stream, conn_ctx).await;
         });
     }
 }
 
-async fn handle_connection(
+async fn handle_subscribe_request(
     mut stream: UnixStream,
-    dispatcher: Arc<dyn AppDispatcher>,
-    events: Option<IpcEventHub>,
-    sub_slots: Arc<Semaphore>,
-    shutdown: CancellationToken,
+    obj: &Map<String, Value>,
+    stream_kind: &str,
+    ctx: &SocketServerCtx,
 ) -> Result<(), IpcError> {
+    let id = obj.get("id").cloned().unwrap_or_else(|| json!(1));
+    let err_msg = if stream_kind != "resources" {
+        Some(format!("unsupported subscribe stream '{stream_kind}'"))
+    } else if ctx.events.is_none() {
+        Some("resource event stream unavailable".to_owned())
+    } else {
+        None
+    };
+    if let Some(msg) = err_msg {
+        let reply = json!({ "type": "error", "id": id, "error": msg });
+        let _ =
+            tokio::time::timeout(EVENT_WRITE_TIMEOUT, write_async_frame(&mut stream, &reply)).await;
+        return Ok(());
+    }
+    let Ok(permit) = Arc::clone(&ctx.sub_slots).try_acquire_owned() else {
+        let reply = json!({
+            "type": "error",
+            "id": id,
+            "error": "policy/subscription_quota: too many active IPC resource subscribers",
+        });
+        let _ =
+            tokio::time::timeout(EVENT_WRITE_TIMEOUT, write_async_frame(&mut stream, &reply)).await;
+        return Ok(());
+    };
+    let rx = ctx.events.as_ref().expect("checked above").subscribe();
+    let ack = json!({ "type": "subscribed", "id": id, "stream": "resources" });
+    tokio::time::timeout(EVENT_WRITE_TIMEOUT, write_async_frame(&mut stream, &ack))
+        .await
+        .map_err(|_| IpcError::Protocol("timed out writing subscribe ack".into()))??;
+    stream_resource_events_to_client(stream, rx, permit, ctx.shutdown.clone()).await
+}
+
+async fn handle_async_watch_request(
+    stream: &mut UnixStream,
+    obj: &Map<String, Value>,
+    base_rx: &watch::Receiver<u64>,
+    shutdown: &CancellationToken,
+) -> Result<bool, IpcError> {
+    let id = obj.get("id").cloned().unwrap_or_else(|| json!(1));
+    let mut rx = base_rx.clone();
+    let target = obj
+        .get("since_generation")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| *rx.borrow_and_update());
+    let timeout_ms = obj
+        .get("timeout_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(5_000)
+        .clamp(10, 30_000);
+    let wait_fut = async {
+        while *rx.borrow_and_update() <= target {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        () = shutdown.cancelled() => return Ok(false),
+        _ = tokio::time::timeout(Duration::from_millis(timeout_ms), wait_fut) => {}
+    }
+    let current = *rx.borrow();
+    let reply = json!({
+        "type": "response",
+        "id": id,
+        "ready": true,
+        "result": {
+            "watch": {
+                "changed": current > target,
+                "since_generation": target,
+                "generation": current,
+            }
+        }
+    });
+    write_async_frame(stream, &reply).await?;
+    Ok(true)
+}
+
+async fn dispatch_blocking_request(ctx: &SocketServerCtx, req: Value) -> Value {
+    let req_id = req
+        .as_object()
+        .and_then(|o| o.get("id"))
+        .cloned()
+        .unwrap_or_else(|| json!(1));
+    let req_cancel = CancellationToken::new();
+    let _req_cancel_guard = req_cancel.clone().drop_guard();
+    let cancel_worker = req_cancel.clone();
+    let shutdown_worker = ctx.shutdown.clone();
+    let disp = Arc::clone(&ctx.dispatcher);
+    tokio::task::spawn_blocking(move || {
+        if cancel_worker.is_cancelled() || shutdown_worker.is_cancelled() {
+            return json!({
+                "type": "error",
+                "id": req_id,
+                "error": "cancelled: IPC request cancelled before execution",
+            });
+        }
+        dispatch_wire_frame(disp.as_ref(), &req)
+    })
+    .await
+    .unwrap_or_else(|e| {
+        json!({
+            "type": "error",
+            "id": 0,
+            "error": format!("worker task panicked: {e}"),
+        })
+    })
+}
+
+async fn handle_connection(mut stream: UnixStream, ctx: SocketServerCtx) -> Result<(), IpcError> {
     loop {
         let body = tokio::select! {
-            () = shutdown.cancelled() => return Ok(()),
+            () = ctx.shutdown.cancelled() => return Ok(()),
             res = read_async_frame(&mut stream) => match res? {
                 Some(b) => b,
                 None => return Ok(()),
@@ -234,75 +397,24 @@ async fn handle_connection(
             }
         };
 
-        if let Some(obj) = req.as_object()
-            && obj.get("read").is_none()
-            && obj.get("mutation").is_none()
-            && let Some(stream_kind) = obj.get("subscribe").and_then(Value::as_str)
-        {
-            let id = obj.get("id").cloned().unwrap_or_else(|| json!(1));
-            if stream_kind != "resources" {
-                let reply = json!({
-                    "type": "error",
-                    "id": id,
-                    "error": format!("unsupported subscribe stream '{stream_kind}'"),
-                });
-                let _ = tokio::time::timeout(
-                    EVENT_WRITE_TIMEOUT,
-                    write_async_frame(&mut stream, &reply),
-                )
-                .await;
-                return Ok(());
+        if let Some(obj) = req.as_object() {
+            if obj.get("read").is_none()
+                && obj.get("mutation").is_none()
+                && let Some(stream_kind) = obj.get("subscribe").and_then(Value::as_str)
+            {
+                return handle_subscribe_request(stream, obj, stream_kind, &ctx).await;
             }
-            let Some(ref hub) = events else {
-                let reply = json!({
-                    "type": "error",
-                    "id": id,
-                    "error": "resource event stream unavailable",
-                });
-                let _ = tokio::time::timeout(
-                    EVENT_WRITE_TIMEOUT,
-                    write_async_frame(&mut stream, &reply),
-                )
-                .await;
-                return Ok(());
-            };
-            let Ok(permit) = sub_slots.clone().try_acquire_owned() else {
-                let reply = json!({
-                    "type": "error",
-                    "id": id,
-                    "error": "policy/subscription_quota: too many active IPC resource subscribers",
-                });
-                let _ = tokio::time::timeout(
-                    EVENT_WRITE_TIMEOUT,
-                    write_async_frame(&mut stream, &reply),
-                )
-                .await;
-                return Ok(());
-            };
-            // Subscribe BEFORE writing the ack frame so no event emitted after ack can be missed.
-            let rx = hub.subscribe();
-            let ack = json!({
-                "type": "subscribed",
-                "id": id,
-                "stream": "resources",
-            });
-            tokio::time::timeout(EVENT_WRITE_TIMEOUT, write_async_frame(&mut stream, &ack))
-                .await
-                .map_err(|_| IpcError::Protocol("timed out writing subscribe ack".into()))??;
-            return stream_resource_events_to_client(stream, rx, permit, shutdown).await;
+            if obj.get("read").and_then(Value::as_str) == Some("watch")
+                && let Some(ref base_rx) = ctx.watch_rx
+            {
+                if !handle_async_watch_request(&mut stream, obj, base_rx, &ctx.shutdown).await? {
+                    return Ok(());
+                }
+                continue;
+            }
         }
 
-        let disp = Arc::clone(&dispatcher);
-        let reply = tokio::task::spawn_blocking(move || dispatch_wire_frame(disp.as_ref(), &req))
-            .await
-            .unwrap_or_else(|e| {
-                json!({
-                    "type": "error",
-                    "id": 0,
-                    "error": format!("worker task panicked: {e}"),
-                })
-            });
-
+        let reply = dispatch_blocking_request(&ctx, req).await;
         write_async_frame(&mut stream, &reply).await?;
     }
 }
@@ -432,87 +544,105 @@ where
 /// returned by [`connect_resource_event_stream`] so capability checks do not consume a second slot.
 pub fn spawn_resource_event_bridge_with_initial<F>(
     socket_path: PathBuf,
-    mut initial_stream: Option<UnixStream>,
+    initial_stream: Option<UnixStream>,
     cancel: CancellationToken,
     on_locator: F,
 ) -> tokio::task::JoinHandle<()>
 where
     F: Fn(Locator) + Send + Sync + 'static,
 {
+    spawn_resource_event_bridge_events(socket_path, initial_stream, cancel, move |ev| {
+        if let ResourceBridgeEvent::Updated(loc) = ev {
+            on_locator(loc);
+        }
+    })
+}
+
+fn decode_bridge_event(bytes: &[u8]) -> Option<ResourceBridgeEvent> {
+    let val = serde_json::from_slice::<Value>(bytes).ok()?;
+    let obj = val.as_object()?;
+    if obj.get("type").and_then(Value::as_str) != Some("event")
+        || obj.get("stream").and_then(Value::as_str) != Some("resources")
+    {
+        return None;
+    }
+    if let Some(skipped) = obj.get("lagged").and_then(Value::as_u64) {
+        return Some(ResourceBridgeEvent::Lagged(skipped));
+    }
+    let repo = obj.get("repo").and_then(Value::as_str)?;
+    let path = obj.get("path").and_then(Value::as_str)?;
+    Locator::new(repo, path)
+        .ok()
+        .map(ResourceBridgeEvent::Updated)
+}
+
+async fn connect_bridge_stream(
+    socket_path: &Path,
+    initial_stream: &mut Option<UnixStream>,
+    cancel: &CancellationToken,
+    backoff: &mut Duration,
+) -> Option<UnixStream> {
+    loop {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        if let Some(stream) = initial_stream.take() {
+            *backoff = BRIDGE_INITIAL_BACKOFF;
+            return Some(stream);
+        }
+        let res = tokio::select! {
+            () = cancel.cancelled() => return None,
+            r = connect_resource_event_stream(socket_path) => r,
+        };
+        match res {
+            Ok(stream) => {
+                *backoff = BRIDGE_INITIAL_BACKOFF;
+                return Some(stream);
+            }
+            Err(IpcError::Protocol(_)) => {
+                if sleep_or_cancel(cancel, BRIDGE_UNSUPPORTED_BACKOFF).await {
+                    return None;
+                }
+            }
+            Err(_) => {
+                if sleep_or_cancel(cancel, *backoff).await {
+                    return None;
+                }
+                *backoff = (*backoff * 2).min(BRIDGE_MAX_BACKOFF);
+            }
+        }
+    }
+}
+
+/// Same as [`spawn_resource_event_bridge_with_initial`], delivering both note updates
+/// (`ResourceBridgeEvent::Updated`) and dropped-event lag frames (`ResourceBridgeEvent::Lagged`).
+pub fn spawn_resource_event_bridge_events<F>(
+    socket_path: PathBuf,
+    mut initial_stream: Option<UnixStream>,
+    cancel: CancellationToken,
+    on_event: F,
+) -> tokio::task::JoinHandle<()>
+where
+    F: Fn(ResourceBridgeEvent) + Send + Sync + 'static,
+{
     tokio::spawn(async move {
         let mut backoff = BRIDGE_INITIAL_BACKOFF;
-        loop {
-            if cancel.is_cancelled() {
-                break;
-            }
-            let mut stream = if let Some(s) = initial_stream.take() {
-                backoff = BRIDGE_INITIAL_BACKOFF;
-                s
-            } else {
-                let connect_res = tokio::select! {
-                    () = cancel.cancelled() => break,
-                    res = connect_resource_event_stream(&socket_path) => res,
-                };
-                match connect_res {
-                    Ok(s) => {
-                        backoff = BRIDGE_INITIAL_BACKOFF;
-                        s
-                    }
-                    Err(IpcError::Protocol(_)) => {
-                        // Older daemon or quota refusal — avoid tight reconnect loops.
-                        if sleep_or_cancel(&cancel, BRIDGE_UNSUPPORTED_BACKOFF).await {
-                            break;
-                        }
-                        continue;
-                    }
-                    Err(_) => {
-                        if sleep_or_cancel(&cancel, backoff).await {
-                            break;
-                        }
-                        backoff = (backoff * 2).min(BRIDGE_MAX_BACKOFF);
-                        continue;
-                    }
-                }
-            };
-
+        while let Some(mut stream) =
+            connect_bridge_stream(&socket_path, &mut initial_stream, &cancel, &mut backoff).await
+        {
             loop {
                 let next_frame = tokio::select! {
                     () = cancel.cancelled() => return,
                     res = read_async_frame(&mut stream) => res,
                 };
                 match next_frame {
-                    Ok(Some(bytes)) => {
-                        let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
-                            // Fail closed on corrupt frames: drop stream and reconnect.
-                            break;
-                        };
-                        let Some(obj) = val.as_object() else {
-                            break;
-                        };
-                        if obj.get("type").and_then(Value::as_str) != Some("event")
-                            || obj.get("stream").and_then(Value::as_str) != Some("resources")
-                        {
-                            break;
-                        }
-                        if obj.get("lagged").and_then(Value::as_u64).is_some() {
-                            // Valid server backpressure indicator.
-                            continue;
-                        }
-                        let (Some(repo), Some(path)) = (
-                            obj.get("repo").and_then(Value::as_str),
-                            obj.get("path").and_then(Value::as_str),
-                        ) else {
-                            break;
-                        };
-                        match Locator::new(repo, path) {
-                            Ok(loc) => on_locator(loc),
-                            Err(_) => break,
-                        }
-                    }
+                    Ok(Some(bytes)) => match decode_bridge_event(&bytes) {
+                        Some(ev) => on_event(ev),
+                        None => break,
+                    },
                     Ok(None) | Err(_) => break,
                 }
             }
-
             if sleep_or_cancel(&cancel, backoff).await {
                 break;
             }
@@ -861,63 +991,53 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    async fn wait_for_socket_file(sock: &Path) {
+        for _ in 0..40 {
+            if sock.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn send_subscribe_and_read(sock: &Path, id: u64) -> (UnixStream, Value) {
+        let mut s = UnixStream::connect(sock).await.unwrap();
+        write_async_frame(&mut s, &json!({ "subscribe": "resources", "id": id }))
+            .await
+            .unwrap();
+        let raw = read_async_frame(&mut s).await.unwrap().unwrap();
+        (s, serde_json::from_slice(&raw).unwrap())
+    }
+
     #[tokio::test]
     async fn ipc_subscribe_fails_closed_when_disabled_or_quota_exceeded() {
         let dir = std::env::temp_dir().join(format!("tb-ipc-quota-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        // 1. Disabled events -> explicit error frame
         let sock_off = dir.join("off.sock");
         let disp: Arc<dyn AppDispatcher> = Arc::new(DummyDispatcher);
-        let sock_off_c = sock_off.clone();
-        let disp_c = Arc::clone(&disp);
+        let (sock_off_c, disp_c) = (sock_off.clone(), Arc::clone(&disp));
         let srv_off = tokio::spawn(async move {
             let _ = serve_unix_socket(&sock_off_c, disp_c).await;
         });
-        for _ in 0..40 {
-            if sock_off.exists() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        let mut s = UnixStream::connect(&sock_off).await.unwrap();
-        write_async_frame(&mut s, &json!({ "subscribe": "resources", "id": 7 }))
-            .await
-            .unwrap();
-        let raw = read_async_frame(&mut s).await.unwrap().unwrap();
-        let val: Value = serde_json::from_slice(&raw).unwrap();
+        wait_for_socket_file(&sock_off).await;
+        let (_s, val) = send_subscribe_and_read(&sock_off, 7).await;
         assert_eq!(val["type"], "error");
         assert!(val["error"].as_str().unwrap().contains("unavailable"));
         srv_off.abort();
 
-        // 2. Quota = 1 -> second subscriber rejected fail-closed
         let sock_q = dir.join("quota.sock");
         let hub = IpcEventHub::new();
         let sock_q_c = sock_q.clone();
         let srv_q = tokio::spawn(async move {
-            let _ = serve_unix_socket_inner(&sock_q_c, disp, Some(hub), 1).await;
+            let (ctx, _guard) = SocketServerCtx::new(disp, Some(hub), None, 1);
+            let _ = serve_unix_socket_inner(&sock_q_c, ctx, MAX_CONCURRENT_IPC_CONNECTIONS).await;
         });
-        for _ in 0..40 {
-            if sock_q.exists() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        let mut s1 = UnixStream::connect(&sock_q).await.unwrap();
-        write_async_frame(&mut s1, &json!({ "subscribe": "resources", "id": 1 }))
-            .await
-            .unwrap();
-        let ack1: Value =
-            serde_json::from_slice(&read_async_frame(&mut s1).await.unwrap().unwrap()).unwrap();
+        wait_for_socket_file(&sock_q).await;
+        let (s1, ack1) = send_subscribe_and_read(&sock_q, 1).await;
         assert_eq!(ack1["type"], "subscribed");
-
-        let mut s2 = UnixStream::connect(&sock_q).await.unwrap();
-        write_async_frame(&mut s2, &json!({ "subscribe": "resources", "id": 2 }))
-            .await
-            .unwrap();
-        let rej2: Value =
-            serde_json::from_slice(&read_async_frame(&mut s2).await.unwrap().unwrap()).unwrap();
+        let (s2, rej2) = send_subscribe_and_read(&sock_q, 2).await;
         assert_eq!(rej2["type"], "error");
         assert!(
             rej2["error"]
@@ -926,8 +1046,7 @@ mod tests {
                 .contains("subscription_quota")
         );
 
-        drop(s1);
-        drop(s2);
+        drop((s1, s2));
         srv_q.abort();
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1460,6 +1579,168 @@ mod tests {
         assert!(matches!(err, AppError::InvalidArguments(_)));
 
         srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    struct AsyncWatchTestDispatcher;
+    impl AppDispatcher for AsyncWatchTestDispatcher {
+        fn call_read(&self, verb: &str, _args: &Map<String, Value>) -> Result<Value, AppError> {
+            assert_ne!(
+                verb, "watch",
+                "async watch fast-path must not fall through to spawn_blocking"
+            );
+            Ok(json!({ "overview": { "ok": true } }))
+        }
+        fn call_mutation(
+            &self,
+            verb: &str,
+            _args: &Map<String, Value>,
+        ) -> Result<IdempotentOutcome, AppError> {
+            Err(AppError::Unsupported(verb.to_owned()))
+        }
+    }
+
+    #[tokio::test]
+    async fn wave51a_async_watch_does_not_starve_blocking_pool_and_wakes_on_generation() {
+        let dir = std::env::temp_dir().join(format!("tb-ipc-w51a-watch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("w51a-watch.sock");
+        let (gen_tx, gen_rx) = watch::channel(1u64);
+        let disp: Arc<dyn AppDispatcher> = Arc::new(AsyncWatchTestDispatcher);
+        let sock_c = sock.clone();
+        let srv = tokio::spawn(async move {
+            let _ =
+                serve_unix_socket_with_events_and_watch(&sock_c, disp, None, Some(gen_rx)).await;
+        });
+        wait_for_socket_file(&sock).await;
+
+        let mut watchers = Vec::new();
+        for i in 0..36u64 {
+            let s = sock.clone();
+            watchers.push(tokio::spawn(async move {
+                let mut stream = UnixStream::connect(&s).await.unwrap();
+                let req = json!({ "id": i + 1, "read": "watch", "since_generation": 1, "timeout_ms": 5000 });
+                write_async_frame(&mut stream, &req).await.unwrap();
+                let raw = read_async_frame(&mut stream).await.unwrap().unwrap();
+                serde_json::from_slice::<Value>(&raw).unwrap()
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let t0 = std::time::Instant::now();
+        let client = IpcClient::new(sock.clone());
+        let ov = tokio::task::spawn_blocking(move || client.call_read("overview", &Map::new()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ov["overview"]["ok"], json!(true));
+        assert!(t0.elapsed() < Duration::from_millis(500));
+
+        gen_tx.send(2).unwrap();
+        for handle in watchers {
+            let reply = tokio::time::timeout(Duration::from_secs(2), handle)
+                .await
+                .expect("watcher timed out")
+                .unwrap();
+            assert_eq!(reply["result"]["watch"]["changed"], json!(true));
+            assert_eq!(reply["result"]["watch"]["generation"], json!(2));
+        }
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wave51a_ipc_connection_cap_enforced_by_semaphore() {
+        let dir = std::env::temp_dir().join(format!("tb-ipc-w51a-cap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("w51a-cap.sock");
+        let disp: Arc<dyn AppDispatcher> = Arc::new(AsyncWatchTestDispatcher);
+        let sock_c = sock.clone();
+        let srv = tokio::spawn(async move {
+            let (ctx, _guard) = SocketServerCtx::new(disp, None, None, 4);
+            let _ = serve_unix_socket_inner(&sock_c, ctx, 2).await;
+        });
+        wait_for_socket_file(&sock).await;
+
+        let c1 = UnixStream::connect(&sock).await.unwrap();
+        let c2 = UnixStream::connect(&sock).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let mut c3 = UnixStream::connect(&sock).await.unwrap();
+        let probe = tokio::time::timeout(Duration::from_secs(1), read_async_frame(&mut c3))
+            .await
+            .expect("3rd connection should close promptly");
+        assert!(matches!(probe, Ok(None) | Err(_)), "got: {probe:?}");
+
+        drop(c1);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let client = IpcClient::new(sock.clone());
+        let ok = tokio::task::spawn_blocking(move || client.call_read("overview", &Map::new()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ok["overview"]["ok"], json!(true));
+
+        drop(c2);
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wave51a_resource_event_bridge_propagates_lagged_callback() {
+        let dir = std::env::temp_dir().join(format!("tb-ipc-w51a-lag-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("w51a-lag.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _sub = read_async_frame(&mut stream).await.unwrap().unwrap();
+            write_async_frame(
+                &mut stream,
+                &json!({ "type": "subscribed", "id": 1, "stream": "resources" }),
+            )
+            .await
+            .unwrap();
+            write_async_frame(
+                &mut stream,
+                &json!({ "type": "event", "stream": "resources", "lagged": 7 }),
+            )
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+
+        let initial = connect_resource_event_stream(&sock).await.unwrap();
+        let cancel = CancellationToken::new();
+        let lagged_total = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let lagged_cb = Arc::clone(&lagged_total);
+        let bridge = spawn_resource_event_bridge_events(
+            sock.clone(),
+            Some(initial),
+            cancel.clone(),
+            move |ev| {
+                if let ResourceBridgeEvent::Lagged(skipped) = ev {
+                    lagged_cb.fetch_add(skipped, std::sync::atomic::Ordering::SeqCst);
+                }
+            },
+        );
+
+        for _ in 0..40 {
+            if lagged_total.load(std::sync::atomic::Ordering::SeqCst) == 7 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(lagged_total.load(std::sync::atomic::Ordering::SeqCst), 7);
+
+        cancel.cancel();
+        let _ = bridge.await;
+        let _ = server.await;
         let _ = fs::remove_dir_all(&dir);
     }
 }

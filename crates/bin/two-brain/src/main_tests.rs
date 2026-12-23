@@ -102,11 +102,11 @@ async fn socket_bridge_enforces_egress_revocation_and_forwards_daemon_mutations(
     let last_published = Arc::new(std::sync::Mutex::new(snapshot_digest_cursor(
         &app.snapshot(),
     )));
-    let disp: Arc<dyn AppDispatcher> = Arc::new(EventNotifyingDispatcher {
-        app: Arc::clone(&app),
+    let disp: Arc<dyn AppDispatcher> = Arc::new(EventNotifyingDispatcher::for_ipc(
+        Arc::clone(&app),
         last_published,
-        events: event_hub.clone(),
-    });
+        event_hub.clone(),
+    ));
     let sock = dir.path().join("daemon.sock");
     let sock_srv = sock.clone();
     let hub_srv = event_hub.clone();
@@ -630,7 +630,8 @@ fn w38_b2_four_concurrent_tb_watch_never_starve_watcher_reload() {
 
     let rt = build_daemon_runtime();
     rt.block_on(async move {
-        let (_watcher, refresh_task) = spawn_watcher(canonical.clone(), Arc::clone(&app), None);
+        let (_watcher, refresh_task) =
+            spawn_watcher(canonical.clone(), Arc::clone(&app), None).expect("watcher must start");
 
         // Park 4 concurrent long-polling `tb_watch` calls on Tokio's blocking pool.
         let mut watch_handles = Vec::new();

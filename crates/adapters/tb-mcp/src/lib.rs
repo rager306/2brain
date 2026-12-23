@@ -167,12 +167,14 @@ impl TwoBrainMcp {
     }
 
     /// Create a session-isolated clone sharing dispatcher/policy/hub while giving each
-    /// HTTP session its own `LegacySubscriptionStore`, `CancellationToken`, and fan-out lifecycle.
+    /// HTTP session its own `ReadLedger`, `ResponseRing`, `SavingsLedger`,
+    /// `LegacySubscriptionStore`, `CancellationToken`, and fan-out lifecycle.
     #[must_use]
     pub fn for_session(&self) -> Self {
         let session_cancel = CancellationToken::new();
         let session_guard = Arc::new(session_cancel.clone().drop_guard());
         let mut cloned = self.clone();
+        cloned.ledger = Arc::new(Mutex::new(policy::ReadLedger::default()));
         cloned.ring = Arc::new(Mutex::new(ring::ResponseRing::default()));
         cloned.savings = Arc::new(Mutex::new(savings::SavingsLedger::default()));
         cloned.legacy_subscriptions = Arc::new(Mutex::new(LegacySubscriptionStore::default()));
@@ -575,6 +577,31 @@ impl TwoBrainMcp {
             }
         }
     }
+    async fn dispatch_cancellable_blocking(
+        &self,
+        name: String,
+        args: Map<String, Value>,
+        rpc_cancel: CancellationToken,
+    ) -> CallToolResult {
+        let req_cancel = CancellationToken::new();
+        let _req_cancel_guard = req_cancel.clone().drop_guard();
+        let cancel_for_worker = req_cancel.clone();
+        let session_cancel = self.session_cancel.clone();
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || {
+            if cancel_for_worker.is_cancelled()
+                || session_cancel.is_cancelled()
+                || rpc_cancel.is_cancelled()
+            {
+                return err_text(
+                    "cancelled: request was cancelled or timed out before tool execution",
+                );
+            }
+            this.dispatch_tool(&name, &args)
+        })
+        .await
+        .unwrap_or_else(|e| err_text(format!("tool worker panicked: {e}")))
+    }
 }
 
 impl ServerHandler for TwoBrainMcp {
@@ -730,10 +757,9 @@ impl ServerHandler for TwoBrainMcp {
             return Ok(CallToolResponse::Task(CreateTaskResult::new(task)));
         }
 
-        let this = self.clone();
-        let result = tokio::task::spawn_blocking(move || this.dispatch_tool(&name, &args))
-            .await
-            .unwrap_or_else(|e| err_text(format!("tool worker panicked: {e}")));
+        let result = self
+            .dispatch_cancellable_blocking(name, args, context.ct.clone())
+            .await;
         Ok(CallToolResponse::Complete(result))
     }
 
@@ -998,27 +1024,22 @@ impl ServerHandler for TwoBrainMcp {
         loop {
             tokio::select! {
                 () = context.cancelled() => break,
-                recv = rx.recv() => match recv {
-                    Ok(uri) => {
-                        if !accepted.contains(&uri) {
-                            continue;
+                recv = rx.recv() => {
+                    let keep_running = match recv {
+                        Ok(uri) if uri == subscriptions::LAGGED_SENTINEL => {
+                            self.resync_accepted_subscriptions(&accepted, &context).await
                         }
-                        if let Some(ref egress) = self.policy.egress {
-                            if egress.is_egress_blocked() {
-                                break;
-                            }
-                            if let Ok(loc) = parse_note_resource_uri(&uri)
-                                && egress.is_repo_revoked(&loc.repo)
-                            {
-                                continue;
-                            }
+                        Ok(uri) => {
+                            self.forward_subscription_update(uri, &accepted, &context).await
                         }
-                        if context.sink().notify_resource_updated(uri).await.is_err() {
-                            break;
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            self.resync_accepted_subscriptions(&accepted, &context).await
                         }
+                        Err(broadcast::error::RecvError::Closed) => false,
+                    };
+                    if !keep_running {
+                        break;
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
         }

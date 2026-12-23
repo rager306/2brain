@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fs4::fs_std::FileExt;
-use rustix::fs::{AtFlags, Mode, OFlags, fstat, openat, statat};
+use rustix::fs::{AtFlags, Mode, OFlags, fstat, fsync, openat, statat};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -124,6 +124,7 @@ impl FileAuditLog {
             ));
         }
 
+        let existed = statat(&parent_fd, file_name, AtFlags::SYMLINK_NOFOLLOW).is_ok();
         let log_fd = openat(
             &parent_fd,
             file_name,
@@ -137,6 +138,10 @@ impl FileAuditLog {
                 io::ErrorKind::PermissionDenied,
                 "audit log path is not a regular file",
             ));
+        }
+        if !existed {
+            fsync(&parent_fd)
+                .map_err(|e| io::Error::other(format!("fsync audit parent dir: {e}")))?;
         }
         Ok((lock_file, log_file))
     }

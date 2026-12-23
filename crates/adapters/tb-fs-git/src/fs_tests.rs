@@ -2546,3 +2546,37 @@ fn w48b_atomic_batch_preflight_symlink_and_delete_cas_rollback() {
         "# Keep\n"
     );
 }
+
+#[test]
+fn wave51a_write_lock_rejects_symlink_leaf_and_symlink_engine_dir() {
+    let ws = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(ws.path()).unwrap();
+    let mutex = std::sync::Mutex::new(());
+
+    // Case 1: `.2brain/engine/write.lock` is a symlink to an outside file -> SymlinkEscape.
+    fs::create_dir_all(root.join(".2brain/engine")).unwrap();
+    let target_file = outside.path().join("outside.lock");
+    fs::write(&target_file, b"").unwrap();
+    std::os::unix::fs::symlink(&target_file, root.join(".2brain/engine/write.lock")).unwrap();
+    let err = crate::confinement::acquire_workspace_write_lock(&mutex, &root)
+        .err()
+        .expect("symlink write.lock must fail closed");
+    assert!(matches!(err, StoreError::SymlinkEscape(_)), "got: {err:?}");
+
+    // Case 2: `.2brain/engine` itself is a symlink directory -> SymlinkEscape.
+    fs::remove_dir_all(root.join(".2brain/engine")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), root.join(".2brain/engine")).unwrap();
+    let err2 = crate::confinement::acquire_workspace_write_lock(&mutex, &root)
+        .err()
+        .expect("symlink .2brain/engine must fail closed");
+    assert!(
+        matches!(err2, StoreError::SymlinkEscape(_)),
+        "got: {err2:?}"
+    );
+
+    // Case 3: Clean regular directory acquires lock cleanly.
+    fs::remove_file(root.join(".2brain/engine")).unwrap();
+    let _guard = crate::confinement::acquire_workspace_write_lock(&mutex, &root)
+        .expect("clean write.lock acquisition should succeed");
+}

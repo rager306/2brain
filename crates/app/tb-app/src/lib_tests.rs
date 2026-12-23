@@ -2101,3 +2101,30 @@ fn w40_t7_live_hub_overload_reflex_parity_dedup_scope_sorting_and_replay() {
     assert_eq!(d_leaf[1].severity, tb_schema::Severity::Warning);
     assert_eq!(d_leaf[1].byte_start, 6);
 }
+
+#[test]
+fn wave51a_generation_listener_invoked_on_snapshot_swap() {
+    let app = App::new(NoopStore, VaultSnapshot::empty());
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+    let seen_cb = Arc::clone(&seen);
+    app.register_generation_listener(Arc::new(move |g| {
+        seen_cb.lock().unwrap().push(g);
+    }));
+
+    let mut next1 = VaultSnapshot::empty();
+    next1.generation = Generation(2);
+    app.swap_snapshot(next1);
+
+    let mut next2 = VaultSnapshot::empty();
+    next2.generation = Generation(3);
+    app.swap_snapshot(next2);
+
+    assert_eq!(*seen.lock().unwrap(), vec![2, 3]);
+
+    // analyze_topology populates cache for generation 3 and rejects regressing cached_gen.
+    let res = app.analyze_topology(5, 10).unwrap();
+    assert_eq!(res["generation"], serde_json::json!(3));
+    assert_eq!(res["cached"], serde_json::json!(false));
+    let res2 = app.analyze_topology(5, 10).unwrap();
+    assert_eq!(res2["cached"], serde_json::json!(true));
+}

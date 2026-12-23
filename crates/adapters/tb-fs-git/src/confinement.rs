@@ -1,17 +1,15 @@
 //! Zero-TOCTOU dirfd/`O_NOFOLLOW` confinement, confined byte reads,
-//! atomic temp-file writes, symlink checks, and interprocess `write.lock`.
+//! atomic temp-file writes, and symlink checks.
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use fs4::fs_std::FileExt;
 use rustix::fs::{
     AtFlags, Mode, OFlags, fsync, mkdirat, open, openat, readlinkat, renameat, statat, unlinkat,
 };
@@ -21,44 +19,9 @@ use tb_contracts::{Locator, RevisionDigest, WriteGuardHash};
 
 use crate::FsError;
 
+pub(crate) use crate::write_lock::acquire_workspace_write_lock;
+
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-pub struct WorkspaceWriteLock<'a> {
-    _in_proc: std::sync::MutexGuard<'a, ()>,
-    _file_lock: fs::File,
-}
-
-/// Acquire BOTH the in-process mutex and the interprocess `fs4` lock on `<root>/.2brain/engine/write.lock`.
-pub(crate) fn acquire_workspace_write_lock<'a>(
-    in_proc_mutex: &'a Mutex<()>,
-    canonical_root: &Path,
-) -> Result<WorkspaceWriteLock<'a>, StoreError> {
-    let in_proc = in_proc_mutex
-        .lock()
-        .map_err(|_| StoreError::Io("workspace write lock poisoned".into()))?;
-    let engine_dir = canonical_root.join(".2brain").join("engine");
-    fs::create_dir_all(&engine_dir)
-        .map_err(|e| StoreError::Io(format!("{}: {e}", engine_dir.display())))?;
-    let lock_path = engine_dir.join("write.lock");
-    if let Ok(meta) = fs::symlink_metadata(&lock_path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(StoreError::SymlinkEscape(lock_path.display().to_string()));
-    }
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)
-        .map_err(|e| StoreError::Io(format!("{}: {e}", lock_path.display())))?;
-    file.lock_exclusive()
-        .map_err(|e| StoreError::Io(format!("lock_exclusive {}: {e}", lock_path.display())))?;
-    Ok(WorkspaceWriteLock {
-        _in_proc: in_proc,
-        _file_lock: file,
-    })
-}
 
 pub(crate) fn verify_live_cas_from_dirfd(
     root_fd: BorrowedFd<'_>,
