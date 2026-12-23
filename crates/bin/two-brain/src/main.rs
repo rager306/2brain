@@ -15,6 +15,7 @@ mod cmd_sleep_activity;
 mod cmd_sleep_apply;
 mod cmd_sleep_store;
 mod cmd_workflows;
+mod daemon_log;
 mod doctor;
 mod doctor_tombstones;
 mod enrich;

@@ -11,7 +11,7 @@
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_TYPE, WWW_AUTHENTICATE};
@@ -174,12 +174,19 @@ impl TwoBrainMcp {
                             Ok(pair) => pair,
                             Err(err) => {
                                 // Transient accept errors (e.g. EMFILE/ECONNRESET) should not kill the listener.
-                                eprintln!("2brain http accept error: {err}");
+                                emit_http_lifecycle_event(
+                                    "http.accept_error",
+                                    json!({ "error": err.to_string() }),
+                                );
                                 tokio::time::sleep(Duration::from_millis(25)).await;
                                 continue;
                             }
                         };
                         let Ok(permit) = Arc::clone(&conn_slots).try_acquire_owned() else {
+                            emit_http_lifecycle_event(
+                                "http.connection_shed",
+                                json!({ "max_concurrent_connections": config.max_concurrent_connections }),
+                            );
                             drop(stream);
                             continue;
                         };
@@ -249,17 +256,153 @@ impl TwoBrainMcp {
             "stateless-json"
         };
         let bound = self.bind_http(config).await?;
-        eprintln!(
-            "2brain mcp http listening on http://{}/mcp (health=http://{}/healthz, auth={}, mode={})",
-            bound.local_addr, bound.local_addr, auth_mode, session_mode
+        emit_http_lifecycle_event(
+            "http.listen",
+            json!({
+                "addr": bound.local_addr.to_string(),
+                "auth": auth_mode,
+                "mode": session_mode,
+                "version": env!("CARGO_PKG_VERSION"),
+            }),
         );
 
         wait_for_shutdown_signal().await;
         bound.shutdown.cancel();
-        bound
+        let res = bound
             .handle
             .await
-            .map_err(|e| McpServerError::Transport(format!("HTTP server task panicked: {e}")))?
+            .map_err(|e| McpServerError::Transport(format!("HTTP server task panicked: {e}")))?;
+        emit_http_lifecycle_event(
+            "http.shutdown",
+            json!({ "outcome": if res.is_ok() { "ok" } else { "error" } }),
+        );
+        res
+    }
+}
+
+struct HttpRequestMeta {
+    method: String,
+    path: String,
+    has_session_id: bool,
+    protocol_version: Option<String>,
+    mcp_method: Option<String>,
+    mcp_tool: Option<String>,
+}
+
+impl HttpRequestMeta {
+    fn from_request(req: &Request<Incoming>) -> Self {
+        let headers = req.headers();
+        let hdr = |name: &str| {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(ToOwned::to_owned)
+        };
+        Self {
+            method: req.method().as_str().to_owned(),
+            path: req.uri().path().to_owned(),
+            has_session_id: headers.contains_key("mcp-session-id"),
+            protocol_version: hdr("mcp-protocol-version"),
+            mcp_method: hdr("mcp-method"),
+            mcp_tool: hdr("mcp-name"),
+        }
+    }
+}
+
+fn format_http_access_event(
+    meta: &HttpRequestMeta,
+    status: StatusCode,
+    elapsed_ms: u64,
+    reason: Option<&str>,
+) -> String {
+    let ts_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let outcome = if status.is_success() {
+        "ok"
+    } else {
+        "rejected"
+    };
+    let mut obj = serde_json::Map::new();
+    obj.insert("schema".into(), json!("2brain.log/v1"));
+    obj.insert("ts_unix".into(), json!(ts_unix));
+    obj.insert("component".into(), json!("http"));
+    obj.insert("event".into(), json!("http.request"));
+    obj.insert("method".into(), json!(meta.method));
+    obj.insert("path".into(), json!(meta.path));
+    obj.insert("status".into(), json!(status.as_u16()));
+    obj.insert("outcome".into(), json!(outcome));
+    obj.insert("elapsed_ms".into(), json!(elapsed_ms));
+    obj.insert("has_session_id".into(), json!(meta.has_session_id));
+    if let Some(ref pv) = meta.protocol_version {
+        obj.insert("protocol_version".into(), json!(pv));
+    }
+    if let Some(ref mm) = meta.mcp_method {
+        obj.insert("mcp_method".into(), json!(mm));
+    }
+    if let Some(ref mt) = meta.mcp_tool {
+        obj.insert("mcp_tool".into(), json!(mt));
+    }
+    if let Some(r) = reason {
+        obj.insert("reason".into(), json!(r));
+    }
+    serde_json::Value::Object(obj).to_string()
+}
+
+fn emit_http_lifecycle_event(event: &str, details: serde_json::Value) {
+    let ts_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mut obj = serde_json::Map::new();
+    obj.insert("schema".into(), json!("2brain.log/v1"));
+    obj.insert("ts_unix".into(), json!(ts_unix));
+    obj.insert("component".into(), json!("http"));
+    obj.insert("event".into(), json!(event));
+    if let serde_json::Value::Object(map) = details {
+        for (k, v) in map {
+            obj.insert(k, v);
+        }
+    }
+    eprintln!("{}", serde_json::Value::Object(obj));
+}
+
+async fn handle_mcp_route(
+    req: Request<Incoming>,
+    mcp_service: &StreamableHttpService<TwoBrainMcp, LocalSessionManager>,
+    bearer_token: Option<&str>,
+    post_timeout: Duration,
+) -> (Response<BoxBody<Bytes, Infallible>>, Option<&'static str>) {
+    if let Some(expected) = bearer_token
+        && !verify_bearer_header(req.headers(), expected)
+    {
+        return (
+            json_response(
+                StatusCode::UNAUTHORIZED,
+                json!({ "error": "unauthorized" }),
+                Some((WWW_AUTHENTICATE.as_str(), "Bearer realm=\"2brain\"")),
+            ),
+            Some("unauthorized"),
+        );
+    }
+    if req.method() == Method::POST {
+        match tokio::time::timeout(post_timeout, mcp_service.handle(req)).await {
+            Ok(resp) => {
+                let reason = (resp.status() == StatusCode::FORBIDDEN).then_some("forbidden");
+                (resp, reason)
+            }
+            Err(_) => (
+                json_response(
+                    StatusCode::REQUEST_TIMEOUT,
+                    json!({ "error": "request_timeout" }),
+                    Some((CONNECTION.as_str(), "close")),
+                ),
+                Some("request_timeout"),
+            ),
+        }
+    } else {
+        let resp = mcp_service.handle(req).await;
+        let reason = (resp.status() == StatusCode::FORBIDDEN).then_some("forbidden");
+        (resp, reason)
     }
 }
 
@@ -269,51 +412,60 @@ async fn route_request(
     bearer_token: Option<&str>,
     post_timeout: Duration,
 ) -> Response<BoxBody<Bytes, Infallible>> {
-    match req.uri().path() {
+    let started = Instant::now();
+    let meta = HttpRequestMeta::from_request(&req);
+    let (resp, reason, should_log) = match req.uri().path() {
         "/healthz" => {
             if req.method() != Method::GET {
-                return json_response(
-                    StatusCode::METHOD_NOT_ALLOWED,
-                    json!({ "error": "method_not_allowed" }),
-                    Some(("Allow", "GET")),
-                );
+                (
+                    json_response(
+                        StatusCode::METHOD_NOT_ALLOWED,
+                        json!({ "error": "method_not_allowed" }),
+                        Some(("Allow", "GET")),
+                    ),
+                    Some("method_not_allowed"),
+                    true,
+                )
+            } else {
+                (
+                    json_response(
+                        StatusCode::OK,
+                        json!({
+                            "status": "ok",
+                            "version": env!("CARGO_PKG_VERSION"),
+                            "transport": "streamable-http",
+                            "protocol": "2026-07-28",
+                        }),
+                        None,
+                    ),
+                    None,
+                    false,
+                )
             }
-            json_response(
-                StatusCode::OK,
-                json!({
-                    "status": "ok",
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "transport": "streamable-http",
-                    "protocol": "2026-07-28",
-                }),
-                None,
-            )
         }
         "/mcp" | "/" => {
-            if let Some(expected) = bearer_token
-                && !verify_bearer_header(req.headers(), expected)
-            {
-                return json_response(
-                    StatusCode::UNAUTHORIZED,
-                    json!({ "error": "unauthorized" }),
-                    Some((WWW_AUTHENTICATE.as_str(), "Bearer realm=\"2brain\"")),
-                );
-            }
-            if req.method() == Method::POST {
-                match tokio::time::timeout(post_timeout, mcp_service.handle(req)).await {
-                    Ok(resp) => resp,
-                    Err(_) => json_response(
-                        StatusCode::REQUEST_TIMEOUT,
-                        json!({ "error": "request_timeout" }),
-                        Some((CONNECTION.as_str(), "close")),
-                    ),
-                }
-            } else {
-                mcp_service.handle(req).await
-            }
+            let (resp, reason) =
+                handle_mcp_route(req, mcp_service, bearer_token, post_timeout).await;
+            (resp, reason, true)
         }
-        _ => json_response(StatusCode::NOT_FOUND, json!({ "error": "not_found" }), None),
+        _ => (
+            json_response(StatusCode::NOT_FOUND, json!({ "error": "not_found" }), None),
+            Some("not_found"),
+            true,
+        ),
+    };
+    if should_log {
+        eprintln!(
+            "{}",
+            format_http_access_event(
+                &meta,
+                resp.status(),
+                started.elapsed().as_millis() as u64,
+                reason
+            )
+        );
     }
+    resp
 }
 
 fn verify_bearer_header(headers: &http::HeaderMap, expected_token: &str) -> bool {
@@ -621,5 +773,152 @@ mod tests {
         bound.shutdown.cancel();
         let res = bound.handle.await.expect("join");
         assert!(res.is_ok());
+    }
+
+    #[test]
+    fn wave51b_http_access_log_formats_jsonl_and_redacts_secrets() {
+        let meta = HttpRequestMeta {
+            method: "POST".to_owned(),
+            path: "/mcp".to_owned(),
+            has_session_id: true,
+            protocol_version: Some("2026-07-28".to_owned()),
+            mcp_method: Some("tools/call".to_owned()),
+            mcp_tool: Some("tb_search".to_owned()),
+        };
+        let line =
+            format_http_access_event(&meta, StatusCode::UNAUTHORIZED, 4, Some("unauthorized"));
+        let parsed: serde_json::Value = serde_json::from_str(&line).expect("valid JSONL");
+        assert_eq!(parsed["schema"], "2brain.log/v1");
+        assert_eq!(parsed["component"], "http");
+        assert_eq!(parsed["event"], "http.request");
+        assert_eq!(parsed["status"], 401);
+        assert_eq!(parsed["outcome"], "rejected");
+        assert_eq!(parsed["reason"], "unauthorized");
+        assert_eq!(parsed["mcp_tool"], "tb_search");
+        assert!(!line.contains("Authorization"));
+    }
+
+    async fn legacy_http_post(addr: SocketAddr, session_id: Option<&str>, body: &str) -> String {
+        let sess_hdr = session_id
+            .map(|id| format!("Mcp-Session-Id: {id}\r\n"))
+            .unwrap_or_default();
+        raw_http_request(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{sess_hdr}Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                addr.port(),
+                body.len(),
+                body
+            ),
+        )
+        .await
+    }
+
+    fn extract_header_ci(raw_http: &str, name: &str) -> Option<String> {
+        let head = raw_http.split("\r\n\r\n").next()?;
+        for line in head.lines().skip(1) {
+            if let Some((k, v)) = line.split_once(':')
+                && k.trim().eq_ignore_ascii_case(name)
+            {
+                return Some(v.trim().to_owned());
+            }
+        }
+        None
+    }
+
+    struct OneNoteStore(Locator, Vec<u8>);
+    impl WorkspaceStore for OneNoteStore {
+        fn read_exact(&self, loc: &Locator) -> Result<(Vec<u8>, EvidenceReceipt), StoreError> {
+            if loc != &self.0 {
+                return Err(StoreError::NotFound(loc.path.clone()));
+            }
+            Ok((
+                self.1.clone(),
+                EvidenceReceipt {
+                    locator: loc.clone(),
+                    sha256: tb_contracts::RevisionDigest::of_bytes(&self.1),
+                    write_guard: tb_contracts::WriteGuardHash::of_bytes(&self.1),
+                    total_bytes: self.1.len(),
+                    byte_start: 0,
+                    byte_end: self.1.len(),
+                    truncated: false,
+                    generation: tb_contracts::Generation(1),
+                },
+            ))
+        }
+        fn commit_verified(&self, _: WriteIntent<CasVerified>) -> Result<String, StoreError> {
+            Err(StoreError::Unsupported("one-note-store".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn wave51b_http_legacy_sessions_isolate_read_ledger_end_to_end() {
+        let mut snap = VaultSnapshot::empty();
+        let loc = Locator::new("vault", "notes/a.md").unwrap();
+        let body = b"# Alpha\n";
+        let expected_hash = tb_contracts::WriteGuardHash::of_bytes(body).to_hex();
+        Arc::make_mut(&mut snap.members).insert(
+            "vault".into(),
+            tb_app::MemberMeta {
+                repo: "vault".into(),
+                root: "/tmp/vault".into(),
+                role: "own".into(),
+                deps: Vec::new(),
+            },
+        );
+        snap.generation = tb_contracts::Generation(1);
+
+        let app = Arc::new(App::new(OneNoteStore(loc, body.to_vec()), snap));
+        let server = TwoBrainMcp::new(
+            app,
+            LaunchPolicy {
+                allow_mutations: true,
+                ..LaunchPolicy::default()
+            },
+        );
+        let mut cfg =
+            HttpServerConfig::loopback(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+        cfg.legacy_session_mode = true;
+        let bound = server.bind_http(cfg).await.expect("bind legacy http");
+
+        let init_body = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": { "name": "test", "version": "1" } }
+        })
+        .to_string();
+        let init_a = legacy_http_post(bound.local_addr, None, &init_body).await;
+        let init_b = legacy_http_post(bound.local_addr, None, &init_body).await;
+        let sid_a = extract_header_ci(&init_a, "mcp-session-id").expect("session A header");
+        let sid_b = extract_header_ci(&init_b, "mcp-session-id").expect("session B header");
+        assert_ne!(sid_a, sid_b);
+
+        let notif = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }).to_string();
+        let _ = legacy_http_post(bound.local_addr, Some(&sid_a), &notif).await;
+        let _ = legacy_http_post(bound.local_addr, Some(&sid_b), &notif).await;
+
+        let read_req = json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": { "name": "tb_content", "arguments": { "repo": "vault", "path": "notes/a.md" } }
+        })
+        .to_string();
+        let read_a = legacy_http_post(bound.local_addr, Some(&sid_a), &read_req).await;
+        assert!(read_a.contains("# Alpha"), "read_a={read_a}");
+
+        let write_req = json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": { "name": "tb_write_file", "arguments": { "repo": "vault", "path": "notes/a.md", "content": "# New\n", "expected_hash": expected_hash } }
+        })
+        .to_string();
+        let write_b = legacy_http_post(bound.local_addr, Some(&sid_b), &write_req).await;
+        assert!(write_b.contains("policy/prior_read"), "write_b={write_b}");
+        let write_a = legacy_http_post(bound.local_addr, Some(&sid_a), &write_req).await;
+        assert!(!write_a.contains("policy/prior_read"), "write_a={write_a}");
+        assert!(
+            write_a.contains("write_file_cas unsupported"),
+            "Session A must pass SEM-02 and reach WorkspaceStore::write_file_cas, got: {write_a}"
+        );
+
+        bound.shutdown.cancel();
+        let _ = bound.handle.await;
     }
 }
