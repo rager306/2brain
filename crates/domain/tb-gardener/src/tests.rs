@@ -1722,7 +1722,10 @@ mod cognitive_tests {
             node_count: sizes.iter().sum(),
             edge_count: 10,
             top_betweenness: Vec::new(),
+            top_betweenness_truncated: false,
             top_gateways: vec![gateway("gw1"), gateway("gw2"), gateway("gw3")],
+            top_gateways_total: 3,
+            top_gateways_truncated: false,
             communities: CommunityReport {
                 modularity,
                 null_mean_modularity: 0.0,
@@ -1733,10 +1736,13 @@ mod cognitive_tests {
                 top4_bc_entropy: 1.5,
                 community_count: communities.len(),
                 communities,
+                communities_truncated: false,
             },
             peel: PeelReport {
                 masked_hubs: Vec::new(),
                 residual_gateways: Vec::new(),
+                residual_gateways_total: 0,
+                residual_gateways_truncated: false,
                 residual_community_count: 0,
             },
             fragile_hubs: fragile
@@ -1746,6 +1752,8 @@ mod cognitive_tests {
                     degree: 9,
                 })
                 .collect(),
+            fragile_hubs_total: fragile.len(),
+            fragile_hubs_truncated: false,
             discourse: Default::default(),
         }
     }

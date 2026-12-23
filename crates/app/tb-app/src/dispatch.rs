@@ -39,6 +39,30 @@ impl<W: WorkspaceStore + 'static> App<W> {
         self.snapshot().members.keys().next().cloned()
     }
 
+    fn dispatch_rename_block_id(
+        &self,
+        args: &serde_json::Map<String, Value>,
+        request_id: Option<&str>,
+    ) -> Result<IdempotentOutcome, AppError> {
+        let opt = |k: &str| {
+            args.get(k)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        };
+        let req = |k: &str| {
+            opt(k).ok_or_else(|| AppError::InvalidArguments(format!("'{k}' is required")))
+        };
+        let loc = self.parse_locator_arg(args)?;
+        self.rename_block_id_scoped(
+            &loc,
+            req("expected_hash")?,
+            req("old_id")?,
+            req("new_id")?,
+            request_id,
+            opt("scope_repo"),
+        )
+    }
+
     pub(crate) fn parse_locator_arg(
         &self,
         args: &serde_json::Map<String, Value>,
@@ -823,13 +847,7 @@ impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
                 };
                 self.assign_block_id(&loc, expected_hash, block_id, target, request_id)
             }
-            "rename_block_id" => {
-                let loc = self.parse_locator_arg(args)?;
-                let expected_hash = req_str("expected_hash")?;
-                let old_id = req_str("old_id")?;
-                let new_id = req_str("new_id")?;
-                self.rename_block_id(&loc, expected_hash, old_id, new_id, request_id)
-            }
+            "rename_block_id" => self.dispatch_rename_block_id(args, request_id),
             "rename_type" => {
                 let repo = opt_str("repo")
                     .map(str::to_owned)

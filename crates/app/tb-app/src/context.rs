@@ -14,7 +14,6 @@ use tb_cognition::{
     run_kernel_seeded_ppr_with_cochange, select_orthogonal_slots,
 };
 use tb_contracts::{Assessment, Generation, Locator, RevisionDigest};
-use tb_graph::Direction;
 use tb_search::{
     QueryClass, SearchHit, distinct_terms, excerpt, query_channel_profile, split_keyword_soup,
 };
@@ -30,6 +29,237 @@ struct ContextBudgetTracker<'a> {
     used_chars: &'a mut usize,
     any_note_truncated: &'a mut bool,
     rationale_etag_keys: &'a mut Vec<String>,
+}
+
+fn is_rationale_note_kind(dtype_lower: &str, path: &str) -> bool {
+    let path_lower = path.to_ascii_lowercase();
+    matches!(
+        dtype_lower,
+        "error-fix" | "error_fix" | "decision" | "adr" | "postmortem"
+    ) || path_lower.contains("error-fix")
+        || path_lower.contains("decisions/")
+        || path_lower.contains("adr/")
+}
+
+fn collect_scoped_rationale_candidates(
+    snap: &VaultSnapshot,
+    selected: &BTreeSet<Locator>,
+    repo: Option<&str>,
+    not_yet_known_locs: &BTreeSet<Locator>,
+    gate: ContextFpaGate<'_>,
+) -> Vec<(Locator, String)> {
+    let mut seen: BTreeSet<Locator> = BTreeSet::new();
+    let mut out: Vec<(Locator, String)> = Vec::new();
+    for sel in selected {
+        let Some(nid) = snap.graph.node_id(sel) else {
+            continue;
+        };
+        let neighbors: BTreeSet<Locator> = snap
+            .graph
+            .out_neighbors(nid)
+            .0
+            .iter()
+            .chain(snap.graph.in_neighbors(nid).0.iter())
+            .filter_map(|&v| snap.graph.locator(v))
+            .filter(|loc| {
+                *loc != sel
+                    && !selected.contains(*loc)
+                    && !not_yet_known_locs.contains(*loc)
+                    && !is_context_fpa_excluded(snap, loc, gate)
+                    && repo.is_none_or(|r| loc.repo == r)
+            })
+            .cloned()
+            .collect();
+        for neighbor in neighbors {
+            let Some(file) = snap.files.get(&neighbor) else {
+                continue;
+            };
+            let dtype_lower = file
+                .declared_type
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            if is_rationale_note_kind(&dtype_lower, &neighbor.path) && seen.insert(neighbor.clone())
+            {
+                out.push((neighbor, dtype_lower));
+            }
+        }
+    }
+    out
+}
+
+fn build_rationale_note_entry(
+    neighbor: &Locator,
+    file: &IndexedFile,
+    dtype_lower: String,
+) -> (String, Value) {
+    let summary: String = file
+        .description
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| file.body().trim())
+        .chars()
+        .take(160)
+        .collect();
+    let kind = if dtype_lower.is_empty() {
+        "rationale_note".to_owned()
+    } else {
+        dtype_lower
+    };
+    let etag_key = format!(
+        "note:{}/{}:{}",
+        neighbor.repo,
+        neighbor.path,
+        file.sha256.to_hex()
+    );
+    let hint = json!({
+        "source": "note",
+        "kind": kind,
+        "repo": neighbor.repo,
+        "path": neighbor.path,
+        "summary": summary,
+    });
+    (etag_key, hint)
+}
+
+fn matching_latest_decisions(
+    all_decisions: Vec<crate::ReviewDecision>,
+    selected: &BTreeSet<Locator>,
+) -> Vec<crate::ReviewDecision> {
+    let mut latest: BTreeMap<(String, String), crate::ReviewDecision> = BTreeMap::new();
+    for d in all_decisions {
+        latest.insert((d.target_kind.clone(), d.id.clone()), d);
+    }
+    let needles: Vec<String> = selected
+        .iter()
+        .flat_map(|loc| {
+            let mut out = vec![loc.path.to_ascii_lowercase()];
+            let stem = file_stem(&loc.path).to_ascii_lowercase();
+            if stem.chars().count() >= 4 {
+                out.push(stem);
+            }
+            out
+        })
+        .collect();
+    latest
+        .into_values()
+        .filter(|d| {
+            if d.rationale.trim().is_empty() {
+                return false;
+            }
+            let hay = format!("{} {}", d.id, d.rationale).to_ascii_lowercase();
+            needles.iter().any(|n| hay.contains(n.as_str()))
+        })
+        .collect()
+}
+
+fn build_rationale_decision_entry(d: &crate::ReviewDecision) -> (String, Value) {
+    let summary: String = d.rationale.chars().take(160).collect();
+    let rationale_digest = RevisionDigest::of_bytes(d.rationale.as_bytes()).to_hex();
+    let etag_key = format!(
+        "decision:{}:{}:{}:{}:{}",
+        d.target_kind, d.id, d.decision, d.decided_at, rationale_digest
+    );
+    let hint = json!({
+        "source": "review_decision",
+        "kind": d.target_kind,
+        "id": d.id,
+        "decision": d.decision,
+        "summary": summary,
+    });
+    (etag_key, hint)
+}
+
+fn unavailable_decision_assessment(
+    err: &crate::StoreError,
+    etag_keys: &mut Vec<String>,
+) -> (Assessment<usize>, usize, bool) {
+    let err_s = err.to_string();
+    let err_digest = RevisionDigest::of_bytes(err_s.as_bytes()).to_hex();
+    etag_keys.push(format!("decision_error:{err_digest}"));
+    (
+        Assessment::Unavailable {
+            reason: format!("review-decisions.jsonl unreadable or malformed: {err_s}"),
+        },
+        0,
+        false,
+    )
+}
+
+fn build_decision_assessment(
+    added: usize,
+    decisions_total: usize,
+    omitted_more: bool,
+    etag_keys: &mut Vec<String>,
+) -> Assessment<usize> {
+    if omitted_more {
+        etag_keys.push("decision_truncated".to_owned());
+        etag_keys.push(format!("rationale_decisions_total:{decisions_total}"));
+        Assessment::Incomplete {
+            partial: added,
+            reason: "matching review decisions exceeded rationale hint cap (5)".to_owned(),
+        }
+    } else if added > 0 {
+        Assessment::Available { items: added }
+    } else {
+        Assessment::AssessedEmpty
+    }
+}
+
+fn collect_candidate_neighbors(
+    snap: &VaultSnapshot,
+    cand_loc: &Locator,
+    repo: Option<&str>,
+    (not_yet_known_locs, gate, neighbor_set): (
+        &BTreeSet<Locator>,
+        ContextFpaGate<'_>,
+        &mut BTreeSet<Locator>,
+    ),
+) {
+    let Some(nid) = snap.graph.node_id(cand_loc) else {
+        return;
+    };
+    for &v in snap
+        .graph
+        .out_neighbors(nid)
+        .0
+        .iter()
+        .chain(snap.graph.in_neighbors(nid).0.iter())
+    {
+        if let Some(loc) = snap.graph.locator(v)
+            && loc != cand_loc
+            && repo.is_none_or(|r| loc.repo == r)
+            && !not_yet_known_locs.contains(loc)
+            && !is_context_fpa_excluded(snap, loc, gate)
+        {
+            neighbor_set.insert(loc.clone());
+        }
+    }
+}
+
+fn insert_neighbors_and_rationale(
+    context_obj: &mut serde_json::Map<String, Value>,
+    neighbor_set: BTreeSet<Locator>,
+    rationale_hints: Vec<Value>,
+    (rationale_total, rationale_truncated): (usize, bool),
+) {
+    let related_neighbors_total = neighbor_set.len();
+    let related_neighbors: Vec<_> = neighbor_set.into_iter().take(10).collect();
+    context_obj.insert("related_neighbors".into(), json!(related_neighbors));
+    context_obj.insert(
+        "related_neighbors_total".into(),
+        json!(related_neighbors_total),
+    );
+    context_obj.insert(
+        "related_neighbors_truncated".into(),
+        json!(related_neighbors_total > related_neighbors.len()),
+    );
+    context_obj.insert("rationale_hints".into(), json!(rationale_hints));
+    context_obj.insert("rationale_hints_total".into(), json!(rationale_total));
+    context_obj.insert(
+        "rationale_hints_truncated".into(),
+        json!(rationale_truncated),
+    );
 }
 
 fn insert_rejected_approaches_fields(
@@ -141,7 +371,24 @@ impl ContextStrategy {
     }
 }
 
-type RationaleProjection = (Vec<Value>, Vec<String>, Assessment<usize>);
+struct RationaleProjection {
+    hints: Vec<Value>,
+    etag_keys: Vec<String>,
+    decisions_assessment: Assessment<usize>,
+    notes_total: usize,
+    notes_truncated: bool,
+    decisions_total: usize,
+    decisions_truncated: bool,
+}
+
+impl RationaleProjection {
+    fn completeness(&self) -> (usize, bool) {
+        (
+            self.notes_total + self.decisions_total,
+            self.notes_truncated || self.decisions_truncated,
+        )
+    }
+}
 
 /// Parameters for [`App::context_with_options`].
 #[derive(Clone, Debug)]
@@ -493,26 +740,15 @@ impl<W: WorkspaceStore> App<W> {
                 let wbytes = window.len();
                 used_chars = used_chars.saturating_add(wlen);
                 used_utf8_bytes = used_utf8_bytes.saturating_add(wbytes);
-                // NB4: collect a wider 1-hop neighborhood before repo-filtering so cross-repo
-                // neighbors cannot crowd out valid same-repo neighbors under the cap.
-                if let Some(sub) = snap
-                    .graph
-                    .neighborhood(&cand.locator, 1, Direction::Both, 32)
-                {
-                    for loc in sub
-                        .nodes
-                        .into_iter()
-                        .filter(|loc| {
-                            loc != &cand.locator
-                                && repo.is_none_or(|r| loc.repo == r)
-                                && !not_yet_known_locs.contains(loc)
-                                && !is_context_fpa_excluded(&snap, loc, gate)
-                        })
-                        .take(6)
-                    {
-                        neighbor_set.insert(loc);
-                    }
-                }
+                // Rule #18 / Wave 52B: iterate direct 1-hop CSR neighbors and filter by `repo` /
+                // `as_of` / FPA BEFORE capping so revoked-repo edges cannot starve valid neighbors
+                // and `related_neighbors_total` reflects the exact pre-cap count.
+                collect_candidate_neighbors(
+                    &snap,
+                    &cand.locator,
+                    repo,
+                    (&not_yet_known_locs, gate, &mut neighbor_set),
+                );
                 let sha_hex = file.sha256.to_hex();
                 selected_locators.insert(file.locator.clone());
                 frag_locs.push(file.locator.clone());
@@ -818,13 +1054,16 @@ impl<W: WorkspaceStore> App<W> {
         // notes (live-disk SHA-256 verified, Rule #2) plus (when unrestricted) persisted
         // `review-decisions.jsonl` rationales (AE8 typed `why.rationale_decisions` on corrupt
         // JSONL without coercing to `[]` or aborting primary context retrieval).
-        let (rationale_hints, mut rationale_etag_keys, rationale_decisions_assessment) = self
-            .project_rationale_hints(
-                &snap,
-                &selected_locators,
-                repo,
-                (&not_yet_known_locs, gate),
-            )?;
+        let rationale = self.project_rationale_hints(
+            &snap,
+            &selected_locators,
+            repo,
+            (&not_yet_known_locs, gate),
+        )?;
+        let rationale_meta = rationale.completeness();
+        let rationale_hints = rationale.hints;
+        let mut rationale_etag_keys = rationale.etag_keys;
+        let rationale_decisions_assessment = rationale.decisions_assessment;
 
         // Surface matching active `rejected_approach` notes (Rule #2 live-disk SHA-256 verified,
         // Rule #18 repo-scoped, `as_of`-isolated, charged against `max_tokens` content budget,
@@ -1067,11 +1306,12 @@ impl<W: WorkspaceStore> App<W> {
             json!(contradiction_report.temporal_summary),
         );
         context_obj.insert("fragments".into(), json!(fragments));
-        context_obj.insert(
-            "related_neighbors".into(),
-            json!(neighbor_set.into_iter().take(10).collect::<Vec<_>>()),
+        insert_neighbors_and_rationale(
+            &mut context_obj,
+            neighbor_set,
+            rationale_hints,
+            rationale_meta,
         );
-        context_obj.insert("rationale_hints".into(), json!(rationale_hints));
         insert_rejected_approaches_fields(&mut context_obj, &rejected_approaches);
         context_obj.insert("why".into(), Value::Object(why_obj));
         context_obj.insert("retention".into(), json!({ "retained": false }));
@@ -1139,189 +1379,110 @@ impl<W: WorkspaceStore> App<W> {
         (not_yet_known_locs, gate): (&BTreeSet<Locator>, ContextFpaGate<'_>),
     ) -> Result<RationaleProjection, AppError> {
         if selected.is_empty() {
-            return Ok((Vec::new(), Vec::new(), Assessment::Unassessed));
+            return Ok(RationaleProjection {
+                hints: Vec::new(),
+                etag_keys: Vec::new(),
+                decisions_assessment: Assessment::Unassessed,
+                notes_total: 0,
+                notes_truncated: false,
+                decisions_total: 0,
+                decisions_truncated: false,
+            });
         }
         let mut hints: Vec<Value> = Vec::new();
         let mut etag_keys: Vec<String> = Vec::new();
-        let mut seen_notes: BTreeSet<Locator> = BTreeSet::new();
+        let (notes_total, notes_truncated) = self.collect_rationale_note_hints(
+            snap,
+            selected,
+            repo,
+            (not_yet_known_locs, gate, &mut hints, &mut etag_keys),
+        )?;
+        let (decisions_assessment, decisions_total, decisions_truncated) =
+            self.collect_rationale_decision_hints(selected, repo, &mut hints, &mut etag_keys);
 
-        // 1. Project same-repo 1-hop linked `error-fix`, `decision`, or `adr` rationale notes.
-        //    Filter direct neighbors by `repo` BEFORE capping (Rule #18/#26) and verify live
-        //    disk SHA-256 via `read_exact` before emitting note text (Rule #2).
-        for sel in selected {
-            let Some(nid) = snap.graph.node_id(sel) else {
+        Ok(RationaleProjection {
+            hints,
+            etag_keys,
+            decisions_assessment,
+            notes_total,
+            notes_truncated,
+            decisions_total,
+            decisions_truncated,
+        })
+    }
+
+    fn collect_rationale_note_hints(
+        &self,
+        snap: &VaultSnapshot,
+        selected: &BTreeSet<Locator>,
+        repo: Option<&str>,
+        ctx: (
+            &BTreeSet<Locator>,
+            ContextFpaGate<'_>,
+            &mut Vec<Value>,
+            &mut Vec<String>,
+        ),
+    ) -> Result<(usize, bool), AppError> {
+        let (not_yet_known_locs, gate, hints, etag_keys) = ctx;
+        let candidates =
+            collect_scoped_rationale_candidates(snap, selected, repo, not_yet_known_locs, gate);
+        let notes_total = candidates.len();
+        let mut notes_emitted = 0usize;
+
+        for (neighbor, dtype_lower) in candidates.into_iter().take(4) {
+            let Some(file) = snap.files.get(&neighbor) else {
                 continue;
             };
-            let mut scoped_neighbors: BTreeSet<Locator> = BTreeSet::new();
-            for &v in snap
-                .graph
-                .out_neighbors(nid)
-                .0
-                .iter()
-                .chain(snap.graph.in_neighbors(nid).0.iter())
-            {
-                if let Some(loc) = snap.graph.locator(v)
-                    && loc != sel
-                    && !selected.contains(loc)
-                    && !not_yet_known_locs.contains(loc)
-                    && !is_context_fpa_excluded(snap, loc, gate)
-                    && repo.is_none_or(|r| loc.repo == r)
-                {
-                    scoped_neighbors.insert(loc.clone());
-                }
+            let (_, live_receipt) = self
+                .store
+                .read_exact(&file.locator)
+                .map_err(|_| AppError::SnapshotStale)?;
+            if live_receipt.sha256 != file.sha256 {
+                return Err(AppError::SnapshotStale);
             }
-            for neighbor in scoped_neighbors {
-                if seen_notes.contains(&neighbor) {
-                    continue;
-                }
-                let Some(file) = snap.files.get(&neighbor) else {
-                    continue;
-                };
-                let dtype_lower = file
-                    .declared_type
-                    .as_deref()
-                    .map(str::to_ascii_lowercase)
-                    .unwrap_or_default();
-                let path_lower = neighbor.path.to_ascii_lowercase();
-                let is_rationale_note = matches!(
-                    dtype_lower.as_str(),
-                    "error-fix" | "error_fix" | "decision" | "adr" | "postmortem"
-                ) || path_lower.contains("error-fix")
-                    || path_lower.contains("decisions/")
-                    || path_lower.contains("adr/");
-                if !is_rationale_note {
-                    continue;
-                }
-                // Rule #2: verify live disk revision before releasing rationale note text.
-                let (_, live_receipt) = self
-                    .store
-                    .read_exact(&file.locator)
-                    .map_err(|_| AppError::SnapshotStale)?;
-                if live_receipt.sha256 != file.sha256 {
-                    return Err(AppError::SnapshotStale);
-                }
-                seen_notes.insert(neighbor.clone());
-                let summary: String = file
-                    .description
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| file.body().trim())
-                    .chars()
-                    .take(160)
-                    .collect();
-                let kind = if !dtype_lower.is_empty() {
-                    dtype_lower
-                } else {
-                    "rationale_note".to_owned()
-                };
-                etag_keys.push(format!(
-                    "note:{}/{}:{}",
-                    neighbor.repo,
-                    neighbor.path,
-                    file.sha256.to_hex()
-                ));
-                hints.push(json!({
-                    "source": "note",
-                    "kind": kind,
-                    "repo": neighbor.repo,
-                    "path": neighbor.path,
-                    "summary": summary,
-                }));
-                if hints.len() >= 4 {
-                    break;
-                }
-            }
-            if hints.len() >= 4 {
+            let (etag_key, hint) = build_rationale_note_entry(&neighbor, file, dtype_lower);
+            etag_keys.push(etag_key);
+            hints.push(hint);
+            notes_emitted += 1;
+        }
+        let notes_truncated = notes_total > notes_emitted;
+        if notes_truncated {
+            etag_keys.push(format!("rationale_notes_total:{notes_total}"));
+        }
+        Ok((notes_total, notes_truncated))
+    }
+
+    fn collect_rationale_decision_hints(
+        &self,
+        selected: &BTreeSet<Locator>,
+        repo: Option<&str>,
+        hints: &mut Vec<Value>,
+        etag_keys: &mut Vec<String>,
+    ) -> (Assessment<usize>, usize, bool) {
+        if repo.is_some() {
+            return (Assessment::Unassessed, 0, false);
+        }
+        let all_decisions = match self.store.load_review_decisions() {
+            Ok(d) if d.is_empty() => return (Assessment::AssessedEmpty, 0, false),
+            Ok(d) => d,
+            Err(err) => return unavailable_decision_assessment(&err, etag_keys),
+        };
+        let matching = matching_latest_decisions(all_decisions, selected);
+        let decisions_total = matching.len();
+        let mut added = 0usize;
+        let mut omitted_more = false;
+        for d in matching {
+            if hints.len() >= 5 {
+                omitted_more = true;
                 break;
             }
+            let (key, hint) = build_rationale_decision_entry(&d);
+            etag_keys.push(key);
+            hints.push(hint);
+            added += 1;
         }
-
-        // 2. When unrestricted (Rule #18), also project persisted `review-decisions.jsonl`
-        //    rationales mentioning any selected note path or stem. Under `AE8`, corrupt or
-        //    unreadable `review-decisions.jsonl` degrades `why.rationale_decisions` to
-        //    `Assessment::Unavailable` (never silently coerced to `AssessedEmpty`, and hashing
-        //    the error digest into ETag so corruption and repair always bust cache), while
-        //    keeping `parse_review_decisions_strict` fail-closed everywhere else (Rule #13).
-        let rationale_decisions_assessment = if repo.is_some() {
-            Assessment::Unassessed
-        } else {
-            match self.store.load_review_decisions() {
-                Ok(all_decisions) => {
-                    if all_decisions.is_empty() {
-                        Assessment::AssessedEmpty
-                    } else {
-                        let mut latest: BTreeMap<(String, String), crate::ReviewDecision> =
-                            BTreeMap::new();
-                        for d in all_decisions {
-                            latest.insert((d.target_kind.clone(), d.id.clone()), d);
-                        }
-                        let needles: Vec<String> = selected
-                            .iter()
-                            .flat_map(|loc| {
-                                let mut out = vec![loc.path.to_ascii_lowercase()];
-                                let stem = file_stem(&loc.path).to_ascii_lowercase();
-                                if stem.chars().count() >= 4 {
-                                    out.push(stem);
-                                }
-                                out
-                            })
-                            .collect();
-                        let mut added = 0usize;
-                        let mut omitted_more = false;
-                        for d in latest.into_values() {
-                            if d.rationale.trim().is_empty() {
-                                continue;
-                            }
-                            let hay = format!("{} {}", d.id, d.rationale).to_ascii_lowercase();
-                            if !needles.iter().any(|n| hay.contains(n.as_str())) {
-                                continue;
-                            }
-                            if hints.len() >= 5 {
-                                omitted_more = true;
-                                break;
-                            }
-                            let summary: String = d.rationale.chars().take(160).collect();
-                            let rationale_digest =
-                                RevisionDigest::of_bytes(d.rationale.as_bytes()).to_hex();
-                            etag_keys.push(format!(
-                                "decision:{}:{}:{}:{}:{}",
-                                d.target_kind, d.id, d.decision, d.decided_at, rationale_digest
-                            ));
-                            hints.push(json!({
-                                "source": "review_decision",
-                                "kind": d.target_kind,
-                                "id": d.id,
-                                "decision": d.decision,
-                                "summary": summary,
-                            }));
-                            added += 1;
-                        }
-                        if omitted_more {
-                            etag_keys.push("decision_truncated".to_owned());
-                            Assessment::Incomplete {
-                                partial: added,
-                                reason: "matching review decisions exceeded rationale hint cap (5)"
-                                    .to_owned(),
-                            }
-                        } else if added > 0 {
-                            Assessment::Available { items: added }
-                        } else {
-                            Assessment::AssessedEmpty
-                        }
-                    }
-                }
-                Err(err) => {
-                    let err_s = err.to_string();
-                    let err_digest = RevisionDigest::of_bytes(err_s.as_bytes()).to_hex();
-                    etag_keys.push(format!("decision_error:{err_digest}"));
-                    Assessment::Unavailable {
-                        reason: format!("review-decisions.jsonl unreadable or malformed: {err_s}"),
-                    }
-                }
-            }
-        };
-
-        Ok((hints, etag_keys, rationale_decisions_assessment))
+        let assessment = build_decision_assessment(added, decisions_total, omitted_more, etag_keys);
+        (assessment, decisions_total, omitted_more)
     }
 
     fn select_context_v2(

@@ -714,3 +714,258 @@ fn wave51b_daemon_log_jsonl_and_in_process_delta_dedup() {
         "monotonic PublishedSnapshotCursor must deduplicate subsequent watcher callback"
     );
 }
+
+fn git_ok(root: &std::path::Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .expect("git spawn");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn init_wave52a_git_workspace(
+    root: &std::path::Path,
+) -> (tb_app::App<tb_fs_git::FsWorkspaceStore>, String) {
+    std::fs::create_dir_all(root.join("type")).unwrap();
+    std::fs::write(root.join("type/draft.type.yaml"), "name: draft\n").unwrap();
+    std::fs::write(root.join("a.md"), "---\ntype: draft\n---\n\nAlpha body\n").unwrap();
+    std::fs::write(
+        root.join("b.md"),
+        "---\ntype: draft\n---\n\nBeta old text\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("c.md"), "Charlie delete me\n").unwrap();
+    std::fs::write(root.join("d.md"), "Delta rename source\n").unwrap();
+    std::fs::write(
+        root.join("owner.md"),
+        "# Owner\n\nFact line ^old-blk\n\n## MoveMe\nPromoted body\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("ref1.md"), "See [[owner#^old-blk]].\n").unwrap();
+
+    git_ok(root, &["init", "-q"]);
+    git_ok(root, &["config", "user.name", "Test"]);
+    git_ok(root, &["config", "user.email", "test@example.com"]);
+    git_ok(root, &["add", "."]);
+    git_ok(root, &["commit", "-q", "-m", "init"]);
+
+    let canonical = std::fs::canonicalize(root).unwrap();
+    let (store, snap) = tb_fs_git::load_snapshot(&canonical).expect("load_snapshot");
+    let repo = snap.members.keys().next().unwrap().clone();
+    (tb_app::App::new(store, snap), repo)
+}
+
+fn git_commit_count(root: &std::path::Path) -> usize {
+    git_ok(root, &["rev-list", "--count", "HEAD"])
+        .parse()
+        .unwrap()
+}
+
+fn snap_short_hash(
+    app: &tb_app::App<tb_fs_git::FsWorkspaceStore>,
+    repo: &str,
+    path: &str,
+) -> String {
+    let loc = tb_contracts::Locator::new(repo, path).unwrap();
+    app.snapshot().files[&loc].short_hash.clone()
+}
+
+#[test]
+fn wave52a_atomic_batch_commits_once_and_rolls_back_on_cas_mismatch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, repo) = init_wave52a_git_workspace(tmp.path());
+
+    let c0 = git_commit_count(tmp.path());
+    let ops = vec![
+        serde_json::json!({ "op": "create_file", "repo": repo, "path": "new1.md", "content": "New note\n" }),
+        serde_json::json!({ "op": "write_file", "repo": repo, "path": "a.md", "expected_hash": snap_short_hash(&app, &repo, "a.md"), "content": "---\ntype: draft\n---\n\nAlpha rewritten\n" }),
+        serde_json::json!({ "op": "edit_file", "repo": repo, "path": "b.md", "expected_hash": snap_short_hash(&app, &repo, "b.md"), "old_str": "old text", "new_str": "new text" }),
+        serde_json::json!({ "op": "delete_file", "repo": repo, "path": "c.md", "expected_hash": snap_short_hash(&app, &repo, "c.md") }),
+        serde_json::json!({ "op": "rename", "repo": repo, "path": "d.md", "new_path": "d_moved.md", "expected_hash": snap_short_hash(&app, &repo, "d.md") }),
+        serde_json::json!({ "op": "assign_block_id", "repo": repo, "path": "ref1.md", "expected_hash": snap_short_hash(&app, &repo, "ref1.md"), "block_id": "ref-anchor" }),
+    ];
+    let batch_res = app
+        .batch_mutations(&ops, None)
+        .expect("atomic batch succeeds");
+    let ref_body = std::fs::read_to_string(tmp.path().join("ref1.md")).unwrap();
+    assert_eq!(
+        (
+            batch_res.payload["batch"]["completed"].as_u64(),
+            git_commit_count(tmp.path()),
+            tmp.path().join("new1.md").exists(),
+            tmp.path().join("c.md").exists(),
+            tmp.path().join("d_moved.md").exists(),
+            ref_body.contains("^ref-anchor"),
+        ),
+        (Some(6), c0 + 1, true, false, true, true)
+    );
+
+    let c1 = git_commit_count(tmp.path());
+    let bad_ops = vec![
+        serde_json::json!({ "op": "create_file", "repo": repo, "path": "should_not_exist.md", "content": "orphan\n" }),
+        serde_json::json!({ "op": "write_file", "repo": repo, "path": "b.md", "expected_hash": "00000000", "content": "bad\n" }),
+    ];
+    let err = app.batch_mutations(&bad_ops, None).unwrap_err();
+    assert_eq!(
+        (
+            matches!(err, tb_app::AppError::CasMismatch(_)),
+            tmp.path().join("should_not_exist.md").exists(),
+            git_commit_count(tmp.path()),
+        ),
+        (true, false, c1)
+    );
+}
+
+#[test]
+fn wave52a_promote_and_renames_commit_atomically() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, repo) = init_wave52a_git_workspace(tmp.path());
+    let owner_loc = tb_contracts::Locator::new(&repo, "owner.md").unwrap();
+
+    let c0 = git_commit_count(tmp.path());
+    let promo = app
+        .promote_block(
+            &owner_loc,
+            &snap_short_hash(&app, &repo, "owner.md"),
+            tb_app::PromoteSource::Heading("MoveMe"),
+            "promoted.md",
+            None,
+            None,
+        )
+        .expect("promote succeeds");
+    assert_eq!(
+        (
+            git_commit_count(tmp.path()),
+            promo.payload["promote"]["source"]["commit"]
+                == promo.payload["promote"]["created"]["commit"],
+        ),
+        (c0 + 1, true)
+    );
+
+    let c1 = git_commit_count(tmp.path());
+    std::fs::write(
+        tmp.path().join("ref1.md"),
+        "See [[owner#^old-blk]].\nExtra drift\n",
+    )
+    .unwrap();
+    let drift_err = app
+        .rename_block_id(
+            &owner_loc,
+            &snap_short_hash(&app, &repo, "owner.md"),
+            "old-blk",
+            "new-blk",
+            None,
+        )
+        .unwrap_err();
+    let owner_after_drift = std::fs::read_to_string(tmp.path().join("owner.md")).unwrap();
+    assert_eq!(
+        (
+            matches!(drift_err, tb_app::AppError::CasMismatch(_)),
+            owner_after_drift.contains("^old-blk"),
+            git_commit_count(tmp.path()),
+        ),
+        (true, true, c1)
+    );
+
+    let canonical = std::fs::canonicalize(tmp.path()).unwrap();
+    let (_, fresh) = tb_fs_git::load_snapshot(&canonical).unwrap();
+    app.swap_snapshot(fresh);
+    app.rename_block_id(
+        &owner_loc,
+        &snap_short_hash(&app, &repo, "owner.md"),
+        "old-blk",
+        "new-blk",
+        None,
+    )
+    .expect("atomic rename_block_id succeeds");
+    assert_eq!(
+        (
+            git_commit_count(tmp.path()),
+            std::fs::read_to_string(tmp.path().join("ref1.md"))
+                .unwrap()
+                .contains("[[owner#^new-blk]]"),
+        ),
+        (c1 + 1, true)
+    );
+}
+
+#[test]
+fn wave52a_rename_type_commits_atomically_and_rebuilds_schema() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, repo) = init_wave52a_git_workspace(tmp.path());
+    let c0 = git_commit_count(tmp.path());
+    app.rename_type(&repo, "draft", "note", None)
+        .expect("atomic rename_type succeeds");
+    let snap = app.snapshot();
+    assert_eq!(
+        (
+            git_commit_count(tmp.path()),
+            tmp.path().join("type/note.type.yaml").exists(),
+            tmp.path().join("type/draft.type.yaml").exists(),
+            std::fs::read_to_string(tmp.path().join("a.md"))
+                .unwrap()
+                .contains("type: note"),
+            snap.registry.iter().any(|t| t.name == "note"),
+            snap.registry.iter().any(|t| t.name == "draft"),
+        ),
+        (c0 + 1, true, false, true, true, false)
+    );
+}
+
+#[test]
+fn wave52a_batch_overlap_falls_back_sequentially_and_rename_block_id_scopes_repo() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, repo) = init_wave52a_git_workspace(tmp.path());
+
+    // Overlapping same-path ops in one batch fall back cleanly to sequential execution.
+    let c0 = git_commit_count(tmp.path());
+    let h_a = snap_short_hash(&app, &repo, "a.md");
+    let created = serde_json::json!([
+        { "op": "edit_file", "repo": repo, "path": "a.md", "expected_hash": h_a, "old_str": "Alpha body", "new_str": "Alpha v2" },
+        { "op": "create_file", "repo": repo, "path": "x.md", "content": "x\n" },
+        { "op": "delete_file", "repo": repo, "path": "a.md", "expected_hash": "00000000" }
+    ]);
+    let err = app
+        .batch_mutations(created.as_array().unwrap(), None)
+        .unwrap_err();
+    assert_eq!(
+        (
+            matches!(err, tb_app::AppError::OutcomeUnknown(_)),
+            git_commit_count(tmp.path()) > c0,
+        ),
+        (true, true)
+    );
+
+    // `rename_block_id_scoped` ignores references outside `scope_repo`.
+    let owner_loc = tb_contracts::Locator::new(&repo, "owner.md").unwrap();
+    let res = app
+        .rename_block_id_scoped(
+            &owner_loc,
+            &snap_short_hash(&app, &repo, "owner.md"),
+            "old-blk",
+            "scoped-blk",
+            None,
+            Some("other_repo"),
+        )
+        .expect("scoped rename succeeds");
+    assert_eq!(
+        (
+            res.payload["rename_block_id"]["updated_references"]
+                .as_array()
+                .unwrap()
+                .len(),
+            std::fs::read_to_string(tmp.path().join("ref1.md"))
+                .unwrap()
+                .contains("^old-blk"),
+        ),
+        (0, true)
+    );
+}

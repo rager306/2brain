@@ -301,6 +301,13 @@ impl TypedLinkGraph {
     /// Top `limit` hubs ranked by total inbound edges (split structural vs navigational).
     #[must_use]
     pub fn hubs(&self, limit: usize) -> Vec<HubRow> {
+        self.hubs_with_total(limit).0
+    }
+
+    /// Top `limit` hubs ranked by total inbound edges plus the total count of nodes with
+    /// `inbound_total > 0` before truncation.
+    #[must_use]
+    pub fn hubs_with_total(&self, limit: usize) -> (Vec<HubRow>, usize) {
         let mut rows = Vec::with_capacity(self.nodes.len());
         for (i, loc) in self.nodes.iter().enumerate() {
             #[expect(clippy::cast_possible_truncation, reason = "node index fits u32")]
@@ -323,8 +330,9 @@ impl TypedLinkGraph {
                 .cmp(&a.inbound_total)
                 .then_with(|| a.locator.cmp(&b.locator))
         });
+        let total = rows.len();
         rows.truncate(limit);
-        rows
+        (rows, total)
     }
 
     /// Compute directed cycles (non-trivial SCCs), dead ends, sources, bridges,

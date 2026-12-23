@@ -182,7 +182,7 @@ impl<W: WorkspaceStore> App<W> {
         let snap = self.snapshot();
         let gen_before = snap.generation;
 
-        let (shape, hubs) = if let Some(allowed) = repo_filter {
+        let (shape, hubs, hubs_total) = if let Some(allowed) = repo_filter {
             let scoped_nodes: Vec<Locator> = (0..snap.graph.node_count())
                 .filter_map(|i| {
                     #[expect(clippy::cast_possible_truncation, reason = "node index fits u32")]
@@ -210,9 +210,11 @@ impl<W: WorkspaceStore> App<W> {
                 }
             }
             let scoped_graph = TypedLinkGraph::build(scoped_nodes, &scoped_edges);
-            (scoped_graph.shape(), scoped_graph.hubs(5))
+            let (hubs, hubs_total) = scoped_graph.hubs_with_total(5);
+            (scoped_graph.shape(), hubs, hubs_total)
         } else {
-            (snap.graph.shape(), snap.graph.hubs(5))
+            let (hubs, hubs_total) = snap.graph.hubs_with_total(5);
+            (snap.graph.shape(), hubs, hubs_total)
         };
 
         let communities = fast_top_communities_scoped(&snap.graph, repo_filter, 4);
@@ -328,56 +330,11 @@ impl<W: WorkspaceStore> App<W> {
             }
         }
 
-        if !hubs.is_empty() {
-            md.push_str("\n## Top Hubs\n");
-            for h in hubs.iter().take(5) {
-                let _ = std::fmt::Write::write_fmt(
-                    &mut md,
-                    format_args!(
-                        "- `{}` (in: {}, structural: {}, nav: {})\n",
-                        h.locator.path,
-                        h.inbound_total,
-                        h.inbound_structural,
-                        h.inbound_navigational
-                    ),
-                );
-            }
-        }
-
-        if !scoped_diags.is_empty() {
-            md.push_str("\n## Attention (Diagnostics)\n");
-            for d in scoped_diags.iter().take(5) {
-                let _ = std::fmt::Write::write_fmt(
-                    &mut md,
-                    format_args!("- [{}] `{}`: {}\n", d.code, d.path, d.message),
-                );
-            }
-        }
-
-        // Rule #18 / Rule #30: omit workspace-wide review-decisions.jsonl under repo_filter.
-        if repo_filter.is_none()
-            && let Ok(decisions) = self.store.load_review_decisions()
-            && !decisions.is_empty()
-        {
-            let mut latest: BTreeMap<(String, String), ReviewDecision> = BTreeMap::new();
-            for d in decisions {
-                latest.insert((d.target_kind.clone(), d.id.clone()), d);
-            }
-            let _ = std::fmt::Write::write_fmt(
-                &mut md,
-                format_args!("\n## Review Decisions ({} active)\n", latest.len()),
-            );
-            for d in latest.values().take(3) {
-                let brief: String = d.rationale.chars().take(80).collect();
-                let _ = std::fmt::Write::write_fmt(
-                    &mut md,
-                    format_args!(
-                        "- [{}] `{}` -> {}: {}\n",
-                        d.target_kind, d.id, d.decision, brief
-                    ),
-                );
-            }
-        }
+        let diagnostics_total = scoped_diags.len();
+        let diagnostics_shown = diagnostics_total.min(5);
+        append_wakeup_hubs_and_diags(&mut md, &hubs, hubs_total, &scoped_diags);
+        let (review_decisions_shown, review_decisions_total) =
+            append_wakeup_review_decisions(&mut md, &self.store, repo_filter);
 
         const TRUNC_NOTICE: &str = "\n_… digest truncated to fit token budget …_\n";
         let max_chars = max_tokens.saturating_mul(4);
@@ -417,6 +374,20 @@ impl<W: WorkspaceStore> App<W> {
         wakeup_obj.insert("max_tokens".into(), json!(max_tokens));
         wakeup_obj.insert("estimated_tokens".into(), json!(estimated_tokens));
         wakeup_obj.insert("truncated".into(), json!(truncated));
+        wakeup_obj.insert(
+            "section_limits".into(),
+            json!({
+                "hubs_shown": hubs.len(),
+                "hubs_total": hubs_total,
+                "hubs_truncated": hubs_total > hubs.len(),
+                "diagnostics_shown": diagnostics_shown,
+                "diagnostics_total": diagnostics_total,
+                "diagnostics_truncated": diagnostics_total > diagnostics_shown,
+                "review_decisions_shown": review_decisions_shown,
+                "review_decisions_total": review_decisions_total,
+                "review_decisions_truncated": review_decisions_total > review_decisions_shown,
+            }),
+        );
         wakeup_obj.insert("digest".into(), json!(digest));
         if let Some(matches) = matched_notes {
             wakeup_obj.insert("matched_notes".into(), json!(matches));
@@ -1501,4 +1472,93 @@ pub fn compute_snapshot_health(
         stale_or_superseded_notes,
     };
     compute_health_grade(&snap.graph, &input, repo_filter)
+}
+
+fn append_wakeup_hubs_and_diags(
+    md: &mut String,
+    hubs: &[tb_graph::HubRow],
+    hubs_total: usize,
+    scoped_diags: &[&Diagnostic],
+) {
+    if !hubs.is_empty() {
+        md.push_str("\n## Top Hubs\n");
+        for h in hubs.iter().take(5) {
+            let _ = std::fmt::Write::write_fmt(
+                md,
+                format_args!(
+                    "- `{}` (in: {}, structural: {}, nav: {})\n",
+                    h.locator.path, h.inbound_total, h.inbound_structural, h.inbound_navigational
+                ),
+            );
+        }
+        if hubs_total > hubs.len() {
+            let rem = hubs_total - hubs.len();
+            let _ = std::fmt::Write::write_fmt(md, format_args!("- _… +{rem} more hub(s)_\n"));
+        }
+    }
+    if !scoped_diags.is_empty() {
+        md.push_str("\n## Attention (Diagnostics)\n");
+        for d in scoped_diags.iter().take(5) {
+            let _ = std::fmt::Write::write_fmt(
+                md,
+                format_args!("- [{}] `{}`: {}\n", d.code, d.path, d.message),
+            );
+        }
+        if scoped_diags.len() > 5 {
+            let rem = scoped_diags.len() - 5;
+            let _ = std::fmt::Write::write_fmt(
+                md,
+                format_args!("- _… +{rem} more diagnostic(s); run `2brain doctor`_\n"),
+            );
+        }
+    }
+}
+
+fn append_wakeup_review_decisions<W: WorkspaceStore>(
+    md: &mut String,
+    store: &W,
+    repo_filter: Option<&str>,
+) -> (usize, usize) {
+    // Rule #18 / Rule #30: omit workspace-wide review-decisions.jsonl under repo_filter.
+    if repo_filter.is_some() {
+        return (0, 0);
+    }
+    let Ok(decisions) = store.load_review_decisions() else {
+        return (0, 0);
+    };
+    if decisions.is_empty() {
+        return (0, 0);
+    }
+    let mut latest: BTreeMap<(String, String), ReviewDecision> = BTreeMap::new();
+    for d in decisions {
+        latest.insert((d.target_kind.clone(), d.id.clone()), d);
+    }
+    let total = latest.len();
+    let shown = total.min(3);
+    let _ =
+        std::fmt::Write::write_fmt(md, format_args!("\n## Review Decisions ({total} active)\n"));
+    for d in latest.values().take(3) {
+        let brief: String = if d.rationale.chars().count() > 80 {
+            let mut s: String = d.rationale.chars().take(79).collect();
+            s.push('…');
+            s
+        } else {
+            d.rationale.clone()
+        };
+        let _ = std::fmt::Write::write_fmt(
+            md,
+            format_args!(
+                "- [{}] `{}` -> {}: {}\n",
+                d.target_kind, d.id, d.decision, brief
+            ),
+        );
+    }
+    if total > shown {
+        let rem = total - shown;
+        let _ = std::fmt::Write::write_fmt(
+            md,
+            format_args!("- _… +{rem} more active review decision(s)_\n"),
+        );
+    }
+    (shown, total)
 }

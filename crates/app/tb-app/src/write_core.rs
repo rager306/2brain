@@ -512,7 +512,7 @@ pub fn collect_post_write_diagnostics(
     (items, total, truncated)
 }
 
-fn attach_post_write_diagnostics(
+pub(crate) fn attach_post_write_diagnostics(
     payload: &mut Value,
     fresh: Option<Arc<VaultSnapshot>>,
     locator: &Locator,
@@ -772,10 +772,11 @@ impl<W: WorkspaceStore> App<W> {
             }
 
             let commit_msg = format!("2brain: ingest {} note(s)", ops.len());
+            let changed_locs: Vec<Locator> = ops.iter().map(|o| o.locator.clone()).collect();
             let receipts = self
                 .store
                 .commit_ingest_batch(&repo_for_commit, &ops, &commit_msg)?;
-            self.refresh_after_mutation();
+            self.refresh_after_mutation_for(&changed_locs);
 
             let commit_sha = receipts.first().and_then(|r| r.commit.clone());
             let full_payload = json!({

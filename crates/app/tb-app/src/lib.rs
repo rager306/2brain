@@ -12,6 +12,7 @@ use std::sync::{Arc, Condvar, Mutex};
 pub mod actualize;
 mod analytics;
 pub mod atomic_batch;
+mod batch_atomic;
 pub mod context;
 mod dispatch;
 mod dispatch_read;
@@ -340,6 +341,12 @@ pub trait WorkspaceStore: Send + Sync {
         Err(StoreError::Unsupported(
             "commit_ingest_batch unsupported".into(),
         ))
+    }
+
+    /// Whether this store natively implements [`WorkspaceStore::commit_atomic_batch`]
+    /// (allowing single-repo multi-file mutations to plan and commit atomically under one lock).
+    fn supports_atomic_batch(&self) -> bool {
+        false
     }
 
     /// Atomically commit a heterogeneous multi-file batch (`Create` / `WriteCas` / `DeleteCas`)
@@ -1002,3 +1009,7 @@ pub(crate) fn file_stem(rel_path: &str) -> &str {
 #[cfg(test)]
 #[path = "lib_tests.rs"]
 mod wave12_tests;
+
+#[cfg(test)]
+#[path = "completeness_tests.rs"]
+mod completeness_tests;
