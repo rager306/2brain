@@ -3,13 +3,15 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fs4::fs_std::FileExt;
 use rustix::fs::{CWD, Mode, OFlags, openat};
@@ -36,6 +38,88 @@ const BRIDGE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const BRIDGE_INITIAL_BACKOFF: Duration = Duration::from_millis(200);
 const BRIDGE_MAX_BACKOFF: Duration = Duration::from_secs(5);
 const BRIDGE_UNSUPPORTED_BACKOFF: Duration = Duration::from_secs(30);
+const SLOW_IPC_LOG_MS: u64 = 250;
+const MAX_IPC_LOG_DETAIL_CHARS: usize = 256;
+const TRACE_ENVELOPE_KEY: &str = "_trace";
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct IpcTraceMeta {
+    trace_id: Option<String>,
+    principal: Option<String>,
+}
+
+fn extract_trace_meta(obj: &Map<String, Value>) -> IpcTraceMeta {
+    let Some(meta) = obj.get(TRACE_ENVELOPE_KEY).and_then(Value::as_object) else {
+        return IpcTraceMeta::default();
+    };
+    IpcTraceMeta {
+        trace_id: meta
+            .get("trace_id")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        principal: meta
+            .get("principal")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+    }
+}
+
+fn strip_trace_meta(obj: &Map<String, Value>) -> Cow<'_, Map<String, Value>> {
+    if !obj.contains_key(TRACE_ENVELOPE_KEY) {
+        return Cow::Borrowed(obj);
+    }
+    let mut cleaned = obj.clone();
+    cleaned.remove(TRACE_ENVELOPE_KEY);
+    Cow::Owned(cleaned)
+}
+
+struct IpcLogRecord<'a> {
+    verb: &'a str,
+    trace: &'a IpcTraceMeta,
+    outcome: &'a str,
+    elapsed_ms: u64,
+    detail: Option<&'a str>,
+}
+
+fn format_ipc_wide_event(rec: &IpcLogRecord<'_>) -> String {
+    let ts_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mut obj = Map::new();
+    obj.insert("schema".into(), json!("2brain.log/v1"));
+    obj.insert("ts_unix".into(), json!(ts_unix));
+    obj.insert("component".into(), json!("ipc"));
+    obj.insert("event".into(), json!("ipc.dispatch"));
+    obj.insert("verb".into(), json!(rec.verb));
+    obj.insert("outcome".into(), json!(rec.outcome));
+    obj.insert("elapsed_ms".into(), json!(rec.elapsed_ms));
+    if let Some(ref tid) = rec.trace.trace_id {
+        obj.insert("trace_id".into(), json!(tid));
+    }
+    if let Some(ref principal) = rec.trace.principal {
+        obj.insert("principal".into(), json!(principal));
+    }
+    if let Some(msg) = rec.detail {
+        let bounded: String = if msg.chars().count() > MAX_IPC_LOG_DETAIL_CHARS {
+            let mut s: String = msg.chars().take(MAX_IPC_LOG_DETAIL_CHARS).collect();
+            s.push_str("...");
+            s
+        } else {
+            msg.to_owned()
+        };
+        obj.insert("detail".into(), json!(bounded));
+    }
+    Value::Object(obj).to_string()
+}
+
+fn jittered_backoff(base: Duration) -> Duration {
+    let base_ms = u64::try_from(base.as_millis()).unwrap_or(u64::MAX);
+    let max_jitter = (base_ms / 4).max(1);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::from(d.subsec_nanos()));
+    base.saturating_add(Duration::from_millis(nanos % max_jitter))
+}
 
 /// Broadcast hub for workspace note change events streamed from `2brain daemon`
 /// to connected Unix-socket clients (`{"subscribe": "resources"}`).
@@ -605,7 +689,7 @@ async fn connect_bridge_stream(
                 }
             }
             Err(_) => {
-                if sleep_or_cancel(cancel, *backoff).await {
+                if sleep_or_cancel(cancel, jittered_backoff(*backoff)).await {
                     return None;
                 }
                 *backoff = (*backoff * 2).min(BRIDGE_MAX_BACKOFF);
@@ -643,7 +727,7 @@ where
                     Ok(None) | Err(_) => break,
                 }
             }
-            if sleep_or_cancel(&cancel, backoff).await {
+            if sleep_or_cancel(&cancel, jittered_backoff(backoff)).await {
                 break;
             }
             backoff = (backoff * 2).min(BRIDGE_MAX_BACKOFF);
@@ -674,14 +758,38 @@ async fn write_async_frame(stream: &mut UnixStream, value: &Value) -> Result<(),
     Ok(())
 }
 
+fn maybe_log_ipc_dispatch(verb: &str, trace: &IpcTraceMeta, reply: &Value, elapsed_ms: u64) {
+    let is_err = reply.get("type").and_then(Value::as_str) == Some("error");
+    if !is_err && elapsed_ms < SLOW_IPC_LOG_MS {
+        return;
+    }
+    let outcome = if is_err { "error" } else { "slow" };
+    let detail = is_err
+        .then(|| reply.get("error").and_then(Value::as_str))
+        .flatten();
+    eprintln!(
+        "{}",
+        format_ipc_wide_event(&IpcLogRecord {
+            verb,
+            trace,
+            outcome,
+            elapsed_ms,
+            detail,
+        })
+    );
+}
+
 fn dispatch_wire_frame(dispatcher: &dyn AppDispatcher, req: &Value) -> Value {
+    let started = Instant::now();
     let Some(obj) = req.as_object() else {
         return json!({ "type": "error", "id": 0, "error": "request must be a JSON object" });
     };
     let id = obj.get("id").cloned().unwrap_or_else(|| json!(1));
+    let trace = extract_trace_meta(obj);
+    let clean_args = strip_trace_meta(obj);
 
     if let Some(read_verb) = obj.get("read").and_then(Value::as_str) {
-        return match dispatcher.call_read(read_verb, obj) {
+        let reply = match dispatcher.call_read(read_verb, clean_args.as_ref()) {
             Ok(result) => json!({
                 "type": "response",
                 "id": id,
@@ -690,10 +798,17 @@ fn dispatch_wire_frame(dispatcher: &dyn AppDispatcher, req: &Value) -> Value {
             }),
             Err(err) => error_frame(&id, &err),
         };
+        maybe_log_ipc_dispatch(
+            read_verb,
+            &trace,
+            &reply,
+            started.elapsed().as_millis() as u64,
+        );
+        return reply;
     }
 
     if let Some(mut_verb) = obj.get("mutation").and_then(Value::as_str) {
-        return match dispatcher.call_mutation(mut_verb, obj) {
+        let reply = match dispatcher.call_mutation(mut_verb, clean_args.as_ref()) {
             Ok(outcome) => {
                 let mut frame = Map::new();
                 frame.insert("type".into(), json!("response"));
@@ -710,13 +825,27 @@ fn dispatch_wire_frame(dispatcher: &dyn AppDispatcher, req: &Value) -> Value {
             }
             Err(err) => error_frame(&id, &err),
         };
+        maybe_log_ipc_dispatch(
+            mut_verb,
+            &trace,
+            &reply,
+            started.elapsed().as_millis() as u64,
+        );
+        return reply;
     }
 
-    json!({
+    let reply = json!({
         "type": "error",
         "id": id,
         "error": "wire frame must specify either 'read' or 'mutation'",
-    })
+    });
+    maybe_log_ipc_dispatch(
+        "unknown",
+        &trace,
+        &reply,
+        started.elapsed().as_millis() as u64,
+    );
+    reply
 }
 
 fn error_frame(id: &Value, err: &AppError) -> Value {
@@ -735,6 +864,8 @@ fn error_frame(id: &Value, err: &AppError) -> Value {
 pub struct IpcClient {
     socket_path: PathBuf,
     timeout: Duration,
+    principal: Option<String>,
+    trace_seq: Arc<AtomicU64>,
 }
 
 impl IpcClient {
@@ -748,7 +879,40 @@ impl IpcClient {
         Self {
             socket_path,
             timeout,
+            principal: None,
+            trace_seq: Arc::new(AtomicU64::new(1)),
         }
+    }
+
+    /// Attach a caller `principal` forwarded inside the internal `_trace` envelope for daemon logs.
+    #[must_use]
+    pub fn with_principal(mut self, principal: impl Into<String>) -> Self {
+        self.principal = Some(principal.into());
+        self
+    }
+
+    /// Conditionally attach an optional caller `principal` for daemon IPC logs.
+    #[must_use]
+    pub fn with_optional_principal(mut self, principal: Option<&str>) -> Self {
+        self.principal = principal.map(ToOwned::to_owned);
+        self
+    }
+
+    fn build_request_frame(&self, kind: &str, verb: &str, args: &Map<String, Value>) -> Value {
+        let mut req = args.clone();
+        req.insert(kind.into(), json!(verb));
+        req.insert("id".into(), json!(1));
+        let seq = self.trace_seq.fetch_add(1, Ordering::Relaxed);
+        let mut trace = Map::new();
+        trace.insert(
+            "trace_id".into(),
+            json!(format!("ipc-{}-{seq}", std::process::id())),
+        );
+        if let Some(ref p) = self.principal {
+            trace.insert("principal".into(), json!(p));
+        }
+        req.insert(TRACE_ENVELOPE_KEY.into(), Value::Object(trace));
+        Value::Object(req)
     }
 
     fn exchange(&self, frame: &Value) -> Result<Value, AppError> {
@@ -796,10 +960,8 @@ impl IpcClient {
 
 impl AppDispatcher for IpcClient {
     fn call_read(&self, verb: &str, args: &Map<String, Value>) -> Result<Value, AppError> {
-        let mut req = args.clone();
-        req.insert("read".into(), json!(verb));
-        req.insert("id".into(), json!(1));
-        let reply = self.exchange(&Value::Object(req))?;
+        let frame = self.build_request_frame("read", verb, args);
+        let reply = self.exchange(&frame)?;
         if reply.get("type").and_then(Value::as_str) == Some("response") {
             return Ok(reply.get("result").cloned().unwrap_or(Value::Null));
         }
@@ -811,10 +973,8 @@ impl AppDispatcher for IpcClient {
         verb: &str,
         args: &Map<String, Value>,
     ) -> Result<IdempotentOutcome, AppError> {
-        let mut req = args.clone();
-        req.insert("mutation".into(), json!(verb));
-        req.insert("id".into(), json!(1));
-        let reply = self.exchange(&Value::Object(req))?;
+        let frame = self.build_request_frame("mutation", verb, args);
+        let reply = self.exchange(&frame)?;
         if reply.get("type").and_then(Value::as_str) == Some("response") {
             let outcome_state = match reply.get("outcome_state").and_then(Value::as_str) {
                 Some("committed") => Some("committed"),
@@ -1742,5 +1902,52 @@ mod tests {
         let _ = bridge.await;
         let _ = server.await;
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave51b_ipc_trace_envelope_stripped_from_args_and_formatted_as_jsonl() {
+        struct TraceCheckingDispatcher;
+        impl AppDispatcher for TraceCheckingDispatcher {
+            fn call_read(&self, _verb: &str, args: &Map<String, Value>) -> Result<Value, AppError> {
+                assert!(
+                    !args.contains_key(TRACE_ENVELOPE_KEY),
+                    "_trace must be stripped before dispatching to AppDispatcher"
+                );
+                Ok(json!({ "seen_path": args.get("path") }))
+            }
+            fn call_mutation(
+                &self,
+                verb: &str,
+                _args: &Map<String, Value>,
+            ) -> Result<IdempotentOutcome, AppError> {
+                Err(AppError::Unsupported(verb.to_owned()))
+            }
+        }
+
+        let client = IpcClient::new(PathBuf::from("/tmp/unused.sock")).with_principal("hermes");
+        let args = json!({ "path": "notes/a.md" }).as_object().unwrap().clone();
+        let frame = client.build_request_frame("read", "content", &args);
+        let meta = extract_trace_meta(frame.as_object().unwrap());
+        assert_eq!(meta.principal.as_deref(), Some("hermes"));
+        assert!(meta.trace_id.as_deref().unwrap().starts_with("ipc-"));
+
+        let reply = dispatch_wire_frame(&TraceCheckingDispatcher, &frame);
+        assert_eq!(reply["type"], "response");
+        assert_eq!(reply["result"]["seen_path"], "notes/a.md");
+
+        let line = format_ipc_wide_event(&IpcLogRecord {
+            verb: "content",
+            trace: &meta,
+            outcome: "error",
+            elapsed_ms: 12,
+            detail: Some("not found"),
+        });
+        let parsed: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(parsed["schema"], "2brain.log/v1");
+        assert_eq!(parsed["component"], "ipc");
+        assert_eq!(parsed["principal"], "hermes");
+        assert_eq!(parsed["verb"], "content");
+        assert_eq!(parsed["outcome"], "error");
+        assert!(jittered_backoff(Duration::from_millis(200)) >= Duration::from_millis(200));
     }
 }

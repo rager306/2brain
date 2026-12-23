@@ -666,3 +666,51 @@ fn w38_b2_four_concurrent_tb_watch_never_starve_watcher_reload() {
         refresh_task.abort();
     });
 }
+
+#[test]
+fn wave51b_daemon_log_jsonl_and_in_process_delta_dedup() {
+    let line = crate::daemon_log::format_daemon_event(
+        "daemon.start",
+        serde_json::json!({ "notes": 42, "generation": 1 }),
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&line).expect("valid daemon JSONL");
+    assert_eq!(parsed["schema"], "2brain.log/v1");
+    assert_eq!(parsed["component"], "daemon");
+    assert_eq!(parsed["event"], "daemon.start");
+    assert_eq!(parsed["notes"], 42);
+
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("a.md"), "---\ndescription: initial\n---\n\nhello\n").unwrap();
+    let canonical = std::fs::canonicalize(&ws).unwrap();
+    let (store, snap) = tb_fs_git::load_snapshot(&canonical).unwrap();
+    let app = Arc::new(App::new(store, snap));
+    let hub = tb_mcp::ResourceUpdateHub::new();
+    let mut rx = hub.subscribe();
+    let cursor = Arc::new(std::sync::Mutex::new(snapshot_digest_cursor(
+        &app.snapshot(),
+    )));
+    let disp =
+        EventNotifyingDispatcher::for_hub(Arc::clone(&app), Arc::clone(&cursor), hub.clone());
+
+    let repo = app.snapshot().members.keys().next().unwrap().clone();
+    let create_args = serde_json::json!({
+        "repo": repo,
+        "path": "b.md",
+        "content": "---\ndescription: second\n---\n\nworld\n",
+    });
+    disp.call_mutation("create_file", create_args.as_object().unwrap())
+        .expect("create_file succeeds");
+
+    // Watcher callback arriving for the exact same generation MUST NOT emit a duplicate notification.
+    let sink = crate::cmd_daemon::SnapshotEventSink::Hub(hub);
+    crate::cmd_daemon::publish_snapshot_delta(&app, &cursor, &sink);
+
+    let first = rx.try_recv().expect("exactly one notification expected");
+    assert_eq!(first, format!("2brain://{repo}/b.md"));
+    assert!(
+        rx.try_recv().is_err(),
+        "monotonic PublishedSnapshotCursor must deduplicate subsequent watcher callback"
+    );
+}

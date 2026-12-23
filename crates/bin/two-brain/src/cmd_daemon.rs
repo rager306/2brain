@@ -123,7 +123,7 @@ impl SnapshotEventSink {
     }
 }
 
-fn publish_snapshot_delta(
+pub(crate) fn publish_snapshot_delta(
     app: &App<tb_fs_git::FsWorkspaceStore>,
     last_published: &std::sync::Mutex<PublishedSnapshotCursor>,
     sink: &SnapshotEventSink,
@@ -848,12 +848,23 @@ fn spawn_outcome_auto_compactor(workspace: PathBuf) -> tokio::task::JoinHandle<(
             })
             .await
             {
-                Ok(Ok(_)) => {}
+                Ok(Ok(pruned)) => {
+                    crate::daemon_log::emit_daemon_event(
+                        "daemon.outcome_compaction",
+                        serde_json::json!({ "trigger": "periodic", "outcome": "ok", "pruned": pruned }),
+                    );
+                }
                 Ok(Err(err)) => {
-                    eprintln!("warning: periodic outcome registry compaction failed: {err}");
+                    crate::daemon_log::emit_daemon_event(
+                        "daemon.outcome_compaction",
+                        serde_json::json!({ "trigger": "periodic", "outcome": "error", "error": err }),
+                    );
                 }
                 Err(err) => {
-                    eprintln!("warning: outcome registry compaction task panicked: {err}");
+                    crate::daemon_log::emit_daemon_event(
+                        "daemon.outcome_compaction",
+                        serde_json::json!({ "trigger": "periodic", "outcome": "panic", "error": err.to_string() }),
+                    );
                 }
             }
         }
@@ -891,10 +902,20 @@ async fn serve_daemon_with_workers(
         hybrid_sweep_ttl.map(|ttl| spawn_hybrid_idle_sweeper(Arc::clone(&app), ttl));
     let compact_task = spawn_outcome_auto_compactor(canonical);
     let disp: Arc<dyn AppDispatcher> = Arc::new(EventNotifyingDispatcher::for_ipc(
-        app,
+        Arc::clone(&app),
         last_published,
         event_hub.clone(),
     ));
+    let snap = app.snapshot();
+    crate::daemon_log::emit_daemon_event(
+        "daemon.start",
+        serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "socket": sock_path.display().to_string(),
+            "notes": snap.files.len(),
+            "generation": snap.generation.0,
+        }),
+    );
     let res = tb_ipc::serve_unix_socket_with_events_and_watch(
         &sock_path,
         disp,
@@ -907,6 +928,13 @@ async fn serve_daemon_with_workers(
         task.abort();
     }
     refresh_task.abort();
+    crate::daemon_log::emit_daemon_event(
+        "daemon.shutdown",
+        serde_json::json!({
+            "outcome": if res.is_ok() { "ok" } else { "error" },
+            "error": res.as_ref().err().map(ToString::to_string),
+        }),
+    );
     res
 }
 
@@ -925,12 +953,40 @@ pub(crate) fn run_daemon_start(workspace: &std::path::Path, hybrid: &HybridCliAr
             std::process::exit(1);
         }
     };
-    if let Err(err) = tb_journal::recover_outcome_registry(&canonical) {
-        eprintln!("error recovering outcome registry: {err}");
-        std::process::exit(1);
+    match tb_journal::recover_outcome_registry(&canonical) {
+        Ok(rec) => {
+            crate::daemon_log::emit_daemon_event(
+                "daemon.outcome_recovery",
+                serde_json::json!({
+                    "outcome": "ok",
+                    "rejected": rec.rejected,
+                    "unresolved": rec.unresolved,
+                    "corrupt": rec.corrupt,
+                }),
+            );
+        }
+        Err(err) => {
+            crate::daemon_log::emit_daemon_event(
+                "daemon.outcome_recovery",
+                serde_json::json!({ "outcome": "error", "error": err }),
+            );
+            eprintln!("error recovering outcome registry: {err}");
+            std::process::exit(1);
+        }
     }
-    if let Err(err) = tb_journal::auto_compact_outcome_registry(&canonical) {
-        eprintln!("warning: startup outcome registry compaction failed: {err}");
+    match tb_journal::auto_compact_outcome_registry(&canonical) {
+        Ok(pruned) => {
+            crate::daemon_log::emit_daemon_event(
+                "daemon.outcome_compaction",
+                serde_json::json!({ "trigger": "startup", "outcome": "ok", "pruned": pruned }),
+            );
+        }
+        Err(err) => {
+            crate::daemon_log::emit_daemon_event(
+                "daemon.outcome_compaction",
+                serde_json::json!({ "trigger": "startup", "outcome": "error", "error": err }),
+            );
+        }
     }
 
     let (app, _) = init_app_with_stores_or_exit(&canonical);
@@ -1221,6 +1277,39 @@ pub(crate) fn locator_allowed_by_egress(
     }
 }
 
+async fn attach_socket_event_bridge(
+    server: &mut TwoBrainMcp,
+    sock_for_bridge: PathBuf,
+    egress: Option<EgressPolicy>,
+    bridge_cancel: tokio_util::sync::CancellationToken,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if egress.as_ref().is_some_and(EgressPolicy::is_egress_blocked) {
+        return None;
+    }
+    let initial_stream = tb_ipc::connect_resource_event_stream(&sock_for_bridge)
+        .await
+        .ok()?;
+    let resource_hub = ResourceUpdateHub::new();
+    *server = server
+        .clone()
+        .with_remote_resource_updates(resource_hub.clone());
+    Some(tb_ipc::spawn_resource_event_bridge_events(
+        sock_for_bridge,
+        Some(initial_stream),
+        bridge_cancel,
+        move |ev| match ev {
+            tb_ipc::ResourceBridgeEvent::Updated(loc) => {
+                if locator_allowed_by_egress(egress.as_ref(), &loc) {
+                    resource_hub.notify_locator(&loc);
+                }
+            }
+            tb_ipc::ResourceBridgeEvent::Lagged(_) => {
+                resource_hub.notify_lagged();
+            }
+        },
+    ))
+}
+
 fn run_mcp_over_socket(
     socket: &std::path::Path,
     policy: LaunchPolicy,
@@ -1228,11 +1317,9 @@ fn run_mcp_over_socket(
     audit: Option<Arc<dyn AuditRecorder>>,
     task_store: Option<Arc<dyn TaskStorePort>>,
 ) {
-    let client: Arc<dyn AppDispatcher> = Arc::new(IpcClient::new(socket.to_path_buf()));
-    let egress_blocked = policy
-        .egress
-        .as_ref()
-        .is_some_and(EgressPolicy::is_egress_blocked);
+    let client: Arc<dyn AppDispatcher> = Arc::new(
+        IpcClient::new(socket.to_path_buf()).with_optional_principal(policy.principal.as_deref()),
+    );
     let egress_for_bridge = policy.egress.clone();
     let mut server = match TwoBrainMcp::try_new_with_audit(client, policy, audit) {
         Ok(s) => s,
@@ -1248,34 +1335,13 @@ fn run_mcp_over_socket(
     let sock_for_bridge = socket.to_path_buf();
     let result = runtime.block_on(async move {
         let bridge_cancel = tokio_util::sync::CancellationToken::new();
-        // Probe & claim one live daemon event stream BEFORE advertising `resources.subscribe`
-        // so older daemons, exhausted quotas, or blocked-egress policies stay honest fail-closed.
-        let bridge_task = if egress_blocked {
-            None
-        } else if let Ok(initial_stream) =
-            tb_ipc::connect_resource_event_stream(&sock_for_bridge).await
-        {
-            let resource_hub = ResourceUpdateHub::new();
-            server = server.with_remote_resource_updates(resource_hub.clone());
-            let hub_for_bridge = resource_hub.clone();
-            Some(tb_ipc::spawn_resource_event_bridge_events(
-                sock_for_bridge,
-                Some(initial_stream),
-                bridge_cancel.clone(),
-                move |ev| match ev {
-                    tb_ipc::ResourceBridgeEvent::Updated(loc) => {
-                        if locator_allowed_by_egress(egress_for_bridge.as_ref(), &loc) {
-                            hub_for_bridge.notify_locator(&loc);
-                        }
-                    }
-                    tb_ipc::ResourceBridgeEvent::Lagged(_) => {
-                        hub_for_bridge.notify_lagged();
-                    }
-                },
-            ))
-        } else {
-            None
-        };
+        let bridge_task = attach_socket_event_bridge(
+            &mut server,
+            sock_for_bridge,
+            egress_for_bridge,
+            bridge_cancel.clone(),
+        )
+        .await;
         let res = match http_cfg {
             Some(cfg) => server.serve_http(cfg).await,
             None => server.serve_stdio().await,
@@ -1554,6 +1620,49 @@ fn diff_changed_locators_from_digests(
 
 type LocatorNotifyCallback = Arc<dyn Fn(&tb_contracts::Locator) + Send + Sync>;
 
+fn run_watcher_reload_step(
+    worker_app: &App<tb_fs_git::FsWorkspaceStore>,
+    worker_cb: Option<&LocatorNotifyCallback>,
+    changed: &[PathBuf],
+    force_full: bool,
+) {
+    let started = std::time::Instant::now();
+    let res = worker_app.refresh_snapshot_serialized(|prev, next_gen| {
+        worker_app
+            .store()
+            .refresh_for_watcher(prev, changed, force_full, next_gen)
+    });
+    match res {
+        Ok((prev, fresh)) => {
+            let delta = diff_changed_locators(&prev, &fresh);
+            crate::daemon_log::emit_daemon_event(
+                "daemon.watcher.reload",
+                serde_json::json!({
+                    "generation": fresh.generation.0,
+                    "changed_count": delta.len(),
+                    "force_full": force_full,
+                    "elapsed_ms": started.elapsed().as_millis() as u64,
+                }),
+            );
+            if let Some(notify_cb) = worker_cb {
+                for loc in &delta {
+                    notify_cb(loc);
+                }
+            }
+        }
+        Err(err) => {
+            crate::daemon_log::emit_daemon_event(
+                "daemon.watcher.error",
+                serde_json::json!({
+                    "force_full": force_full,
+                    "elapsed_ms": started.elapsed().as_millis() as u64,
+                    "error": err.to_string(),
+                }),
+            );
+        }
+    }
+}
+
 pub(crate) fn spawn_watcher(
     watch_root: PathBuf,
     app: Arc<App<tb_fs_git::FsWorkspaceStore>>,
@@ -1624,18 +1733,7 @@ pub(crate) fn spawn_watcher(
         .name("2brain-watcher".to_owned())
         .spawn(move || {
             while let Ok((force_full, changed, done_tx)) = reload_rx.recv() {
-                let res = worker_app.refresh_snapshot_serialized(|prev, next_gen| {
-                    worker_app
-                        .store()
-                        .refresh_for_watcher(prev, &changed, force_full, next_gen)
-                });
-                if let Ok((prev, fresh)) = res
-                    && let Some(ref notify_cb) = worker_cb
-                {
-                    for loc in &diff_changed_locators(&prev, &fresh) {
-                        notify_cb(loc);
-                    }
-                }
+                run_watcher_reload_step(&worker_app, worker_cb.as_ref(), &changed, force_full);
                 let _ = done_tx.send(());
             }
         })

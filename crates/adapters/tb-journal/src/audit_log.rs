@@ -8,6 +8,9 @@ use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fs4::fs_std::FileExt;
@@ -16,6 +19,62 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+const CACHE_TAIL_SAMPLE_BYTES: usize = 256;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct FileFingerprint {
+    dev: i128,
+    ino: i128,
+    size: i128,
+    mtime: i128,
+    mtime_nsec: i128,
+    ctime: i128,
+    ctime_nsec: i128,
+}
+
+#[derive(Clone, Debug)]
+struct CachedAuditHead {
+    fp: FileFingerprint,
+    head_bytes: Vec<u8>,
+    tail_bytes: Vec<u8>,
+    seq: u64,
+    head_hash: String,
+}
+
+fn stat_fingerprint(file: &File) -> io::Result<FileFingerprint> {
+    let st = fstat(file).map_err(|e| io::Error::other(format!("fstat audit log: {e}")))?;
+    Ok(FileFingerprint {
+        dev: i128::from(st.st_dev),
+        ino: i128::from(st.st_ino),
+        size: i128::from(st.st_size),
+        mtime: i128::from(st.st_mtime),
+        mtime_nsec: i128::from(st.st_mtime_nsec),
+        ctime: i128::from(st.st_ctime),
+        ctime_nsec: i128::from(st.st_ctime_nsec),
+    })
+}
+
+fn checked_file_size(fp: FileFingerprint) -> io::Result<u64> {
+    u64::try_from(fp.size)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "negative audit log size"))
+}
+
+fn read_edge_samples(file: &mut File, size: u64) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    let sample_len = size.min(CACHE_TAIL_SAMPLE_BYTES as u64) as usize;
+    file.seek(SeekFrom::Start(0))?;
+    let mut head = vec![0u8; sample_len];
+    file.read_exact(&mut head)?;
+    let tail_start = size.saturating_sub(sample_len as u64);
+    let tail = if tail_start == 0 {
+        head.clone()
+    } else {
+        file.seek(SeekFrom::Start(tail_start))?;
+        let mut buf = vec![0u8; sample_len];
+        file.read_exact(&mut buf)?;
+        buf
+    };
+    Ok((head, tail))
+}
 
 /// One hash-chained audit record persisted in `audit.jsonl`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -47,12 +106,20 @@ pub struct AuditEntryInput<'a> {
 #[derive(Clone, Debug)]
 pub struct FileAuditLog {
     path: PathBuf,
+    head_cache: Arc<Mutex<Option<CachedAuditHead>>>,
+    #[cfg(test)]
+    full_scans: Arc<AtomicUsize>,
 }
 
 impl FileAuditLog {
     #[must_use]
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            head_cache: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            full_scans: Arc::new(AtomicUsize::new(0)),
+        }
     }
 
     #[must_use]
@@ -60,13 +127,65 @@ impl FileAuditLog {
         &self.path
     }
 
+    fn try_cached_head(
+        &self,
+        log_file: &mut File,
+        fp: FileFingerprint,
+    ) -> io::Result<Option<(u64, String)>> {
+        let cached = self.head_cache.lock().ok().and_then(|g| g.clone());
+        let Some(entry) = cached else {
+            return Ok(None);
+        };
+        if entry.fp != fp {
+            return Ok(None);
+        }
+        let (head, tail) = read_edge_samples(log_file, checked_file_size(fp)?)?;
+        if head != entry.head_bytes || tail != entry.tail_bytes {
+            return Ok(None);
+        }
+        Ok(Some((entry.seq, entry.head_hash)))
+    }
+
+    fn store_cached_head(
+        &self,
+        log_file: &mut File,
+        seq: u64,
+        head_hash: String,
+    ) -> io::Result<()> {
+        let fp = stat_fingerprint(log_file)?;
+        let (head_bytes, tail_bytes) = read_edge_samples(log_file, checked_file_size(fp)?)?;
+        if let Ok(mut guard) = self.head_cache.lock() {
+            *guard = Some(CachedAuditHead {
+                fp,
+                head_bytes,
+                tail_bytes,
+                seq,
+                head_hash,
+            });
+        }
+        Ok(())
+    }
+
+    fn resolve_verified_head(&self, log_file: &mut File) -> io::Result<(u64, String)> {
+        let fp = stat_fingerprint(log_file)?;
+        if let Some(hit) = self.try_cached_head(log_file, fp)? {
+            return Ok(hit);
+        }
+        log_file.seek(SeekFrom::Start(0))?;
+        let mut existing = String::new();
+        log_file.read_to_string(&mut existing)?;
+        #[cfg(test)]
+        self.full_scans.fetch_add(1, Ordering::SeqCst);
+        let (seq, head_hash) = verify_chain_str(&existing)?;
+        self.store_cached_head(log_file, seq, head_hash.clone())?;
+        Ok((seq, head_hash))
+    }
+
     /// Validate that the audit log is writable, non-symlinked, lockable, and its existing hash
     /// chain is intact BEFORE executing a mutation.
     pub fn check_ready(&self) -> io::Result<(u64, String)> {
         let (_lock, mut log_file) = self.open_locked()?;
-        let mut existing = String::new();
-        log_file.read_to_string(&mut existing)?;
-        verify_chain_str(&existing)
+        self.resolve_verified_head(&mut log_file)
     }
 
     /// Return the verified chain head `(seq, hash)` for external checkpointing/anchoring.
@@ -99,7 +218,7 @@ impl FileAuditLog {
         let lock_fd = openat(
             &parent_fd,
             lock_name.as_str(),
-            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW,
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
             Mode::from_raw_mode(0o600),
         )
         .map_err(|e| io::Error::other(format!("open audit lock file: {e}")))?;
@@ -128,7 +247,7 @@ impl FileAuditLog {
         let log_fd = openat(
             &parent_fd,
             file_name,
-            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW,
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
             Mode::from_raw_mode(0o600),
         )
         .map_err(|e| io::Error::other(format!("open audit log file: {e}")))?;
@@ -151,10 +270,7 @@ impl FileAuditLog {
     /// log lines are corrupted.
     pub fn append(&self, input: &AuditEntryInput<'_>) -> io::Result<AuditEvent> {
         let (_lock, mut log_file) = self.open_locked()?;
-
-        let mut existing = String::new();
-        log_file.read_to_string(&mut existing)?;
-        let (prev_seq, prev_hash) = verify_chain_str(&existing)?;
+        let (prev_seq, prev_hash) = self.resolve_verified_head(&mut log_file)?;
 
         let seq = prev_seq.saturating_add(1);
         let ts_unix = SystemTime::now()
@@ -190,6 +306,7 @@ impl FileAuditLog {
         log_file.seek(SeekFrom::End(0))?;
         log_file.write_all(line.as_bytes())?;
         log_file.sync_all()?;
+        let _ = self.store_cached_head(&mut log_file, seq, event.hash.clone());
         Ok(event)
     }
 }
@@ -362,5 +479,63 @@ mod tests {
             .replace("\"denied\"", "\"allowed\"");
         fs::write(&path, tampered).unwrap();
         assert!(verify_audit_chain(&path).is_err());
+    }
+
+    #[test]
+    fn wave51b_audit_log_caches_verified_head_and_invalidates_on_external_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let log_a = FileAuditLog::new(path.clone());
+        let log_b = FileAuditLog::new(path.clone());
+
+        // Initial check_ready scans once; subsequent append + check_ready reuse cached head (0 extra scans).
+        let (seq0, _) = log_a.check_ready().unwrap();
+        assert_eq!(seq0, 0);
+        assert_eq!(log_a.full_scans.load(Ordering::SeqCst), 1);
+
+        let e1 = log_a
+            .append(&AuditEntryInput {
+                principal: "hermes",
+                tool: "tb_write_file",
+                repo: "vault",
+                path: "notes/a.md",
+                outcome: "allowed",
+                reason_code: "ok",
+            })
+            .unwrap();
+        assert_eq!(e1.seq, 1);
+        assert_eq!(log_a.check_ready().unwrap().0, 1);
+        assert_eq!(
+            log_a.full_scans.load(Ordering::SeqCst),
+            1,
+            "same-instance check_ready + append + check_ready should reuse cached chain head"
+        );
+
+        // External append by another FileAuditLog instance changes file size -> invalidates log_a cache.
+        let e2 = log_b
+            .append(&AuditEntryInput {
+                principal: "codex",
+                tool: "tb_edit_file",
+                repo: "vault",
+                path: "notes/b.md",
+                outcome: "allowed",
+                reason_code: "ok",
+            })
+            .unwrap();
+        assert_eq!(e2.seq, 2);
+        let (seq_after, hash_after) = log_a.check_ready().unwrap();
+        assert_eq!(seq_after, 2);
+        assert_eq!(hash_after, e2.hash);
+        assert_eq!(log_a.full_scans.load(Ordering::SeqCst), 2);
+
+        // External tamper of tail bytes -> even within same jiffy, tail sample mismatch forces rescan and fails closed.
+        let tampered = fs::read_to_string(&path)
+            .unwrap()
+            .replace("\"codex\"", "\"XXXXX\"");
+        fs::write(&path, tampered).unwrap();
+        assert!(
+            log_a.check_ready().is_err(),
+            "same-length tail tamper must invalidate cache and fail closed"
+        );
     }
 }
