@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStringExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -76,6 +76,48 @@ fn open_workspace_store_ro(
     Ok(Some((engine_fd, store_fd)))
 }
 
+fn extract_dir_walk_plan(path: &Path) -> Result<(bool, Vec<&std::ffi::OsStr>), AppError> {
+    if path.as_os_str().is_empty() {
+        return Err(AppError::Io("store parent path must not be empty".into()));
+    }
+    let mut is_abs = false;
+    let mut segs = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => is_abs = true,
+            Component::CurDir => {}
+            Component::Normal(s) => segs.push(s),
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err(AppError::Io(format!(
+                    "store parent '{}' contains disallowed path component",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok((is_abs, segs))
+}
+
+fn walk_dir_components_ro(path: &Path) -> Result<Option<OwnedFd>, AppError> {
+    let (is_abs, segs) = extract_dir_walk_plan(path)?;
+    let anchor = if is_abs { "/" } else { "." };
+    let mut cur = openat(CWD, anchor, DIR_OPEN_FLAGS, Mode::empty())
+        .map_err(|e| AppError::Io(format!("open store anchor '{anchor}' (O_NOFOLLOW): {e}")))?;
+    for seg in segs {
+        match openat(cur.as_fd(), seg, DIR_OPEN_FLAGS, Mode::empty()) {
+            Ok(next) => cur = next,
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(e) => {
+                return Err(AppError::Io(format!(
+                    "open store parent component '{}' (O_NOFOLLOW): {e}",
+                    seg.to_string_lossy()
+                )));
+            }
+        }
+    }
+    Ok(Some(cur))
+}
+
 fn open_standalone_store_ro(store_dir: &Path) -> Result<Option<(OwnedFd, OwnedFd)>, AppError> {
     let Some(file_name) = store_dir.file_name().and_then(|n| n.to_str()) else {
         return Err(AppError::Io(format!(
@@ -87,20 +129,8 @@ fn open_standalone_store_ro(store_dir: &Path) -> Result<Option<(OwnedFd, OwnedFd
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let parent_fd = match openat(
-        CWD,
-        parent,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NONBLOCK,
-        Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        Err(rustix::io::Errno::NOENT) => return Ok(None),
-        Err(e) => {
-            return Err(AppError::Io(format!(
-                "open store parent '{}': {e}",
-                parent.display()
-            )));
-        }
+    let Some(parent_fd) = walk_dir_components_ro(parent)? else {
+        return Ok(None);
     };
     let Some(store_fd) = open_child_dir_ro(parent_fd.as_fd(), file_name)? else {
         return Ok(None);
@@ -112,7 +142,7 @@ fn open_standalone_store_ro(store_dir: &Path) -> Result<Option<(OwnedFd, OwnedFd
 ///
 /// When `workspace_root` is `Some`, opens `workspace_root` directly (preserving macOS `/var`
 /// ancestor symlinks) and walks `.2brain` -> `engine` -> `leaf` with `O_NOFOLLOW`.
-/// Otherwise opens `store_dir.parent()` (empty parent -> `"."`) and `store_dir.file_name()`
+/// Otherwise walks `store_dir.parent()` and `store_dir.file_name()` component-by-component
 /// with `O_NOFOLLOW`. Returns `Ok(None)` strictly on `ENOENT`.
 pub(crate) fn open_parent_and_leaf_ro(
     workspace_root: Option<&Path>,
@@ -239,4 +269,28 @@ pub(crate) fn move_corrupt_regular_file(
         quarantine_rel: format!("quarantine/{subdir}/{dst_name}"),
         reason,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    #[test]
+    fn standalone_store_rejects_symlinked_parent_component() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = std::fs::canonicalize(dir.path()).expect("canonicalize tempdir");
+        let real_parent = base.join("real_parent");
+        std::fs::create_dir_all(real_parent.join("runs")).expect("create real runs");
+        let link_parent = base.join("link_parent");
+        symlink(&real_parent, &link_parent).expect("create parent symlink");
+
+        let err = open_parent_and_leaf_ro(None, &link_parent.join("runs"), "runs")
+            .expect_err("standalone at_dir path must refuse symlinked parent component");
+        assert!(
+            err.to_string().contains("O_NOFOLLOW"),
+            "unexpected error: {err}"
+        );
+    }
 }

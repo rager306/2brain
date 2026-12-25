@@ -38,14 +38,20 @@ fn parse_http_token_var(res: Result<String, VarError>) -> Result<Option<String>,
     }
 }
 
-/// Read a trimmed non-empty UTF-8 environment variable, returning `None` if unset or blank.
+/// Read a trimmed non-empty UTF-8 environment variable, returning `Ok(None)` if unset or blank
+/// and failing closed on non-UTF-8 values so malformed overrides never fall back to defaults.
 #[cfg(feature = "gardener")]
-#[must_use]
-pub(crate) fn nonempty_var(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+pub(crate) fn nonempty_var(name: &str) -> Result<Option<String>, String> {
+    parse_nonempty_var(name, std::env::var(name))
+}
+
+#[cfg(any(feature = "gardener", test))]
+fn parse_nonempty_var(name: &str, res: Result<String, VarError>) -> Result<Option<String>, String> {
+    match res {
+        Ok(raw) if !raw.trim().is_empty() => Ok(Some(raw.trim().to_owned())),
+        Ok(_) | Err(VarError::NotPresent) => Ok(None),
+        Err(VarError::NotUnicode(_)) => Err(format!("env var '{name}' is not valid UTF-8")),
+    }
 }
 
 /// Read a secret from `name`, always failing closed on non-UTF-8 values, treating unset or
@@ -99,5 +105,16 @@ mod tests {
             parse_secret_var("K", Ok(" secret ".to_owned()), true),
             Ok(Some("secret".to_owned()))
         );
+
+        assert_eq!(
+            parse_nonempty_var("EP", Err(VarError::NotPresent)),
+            Ok(None)
+        );
+        assert_eq!(parse_nonempty_var("EP", Ok("   ".to_owned())), Ok(None));
+        assert_eq!(
+            parse_nonempty_var("EP", Ok(" https://example.test ".to_owned())),
+            Ok(Some("https://example.test".to_owned()))
+        );
+        assert!(parse_nonempty_var("EP", Err(VarError::NotUnicode(OsString::new()))).is_err());
     }
 }

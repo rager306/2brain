@@ -197,7 +197,7 @@ fn upper_snake(s: &str) -> String {
         .collect()
 }
 
-fn env_nonempty(name: &str) -> Option<String> {
+fn env_nonempty(name: &str) -> Result<Option<String>, String> {
     crate::env_config::nonempty_var(name)
 }
 
@@ -214,12 +214,12 @@ pub(crate) fn resolve_endpoint_url(endpoint_ref: &str) -> Result<String, String>
         format!("TWOBRAIN_GARDENER_ENDPOINT_{key}"),
         format!("TWOBRAIN_ENDPOINT_{key}"),
     ] {
-        if let Some(val) = env_nonempty(&env_name) {
+        if let Some(val) = env_nonempty(&env_name)? {
             return Ok(val);
         }
     }
     if is_env_ident(endpoint_ref)
-        && let Some(val) = env_nonempty(endpoint_ref)
+        && let Some(val) = env_nonempty(endpoint_ref)?
     {
         return Ok(val);
     }
@@ -281,7 +281,7 @@ pub(crate) fn resolve_secret(
         };
     }
     let fallback_env = default_env_for_kind(kind);
-    if let Some(raw) = env_nonempty(fallback_env) {
+    if let Some(raw) = env_nonempty(fallback_env)? {
         return RedactedSecret::new(&raw)
             .map(Some)
             .map_err(|e| format!("invalid secret in env {fallback_env}: {e}"));
