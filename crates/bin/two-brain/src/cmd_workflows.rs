@@ -865,7 +865,10 @@ pub(crate) fn run_experiment_command(command: ExperimentCommand) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "dispatches flat clap CLI arguments for 2brain experiment context-eval"
+)]
 fn run_context_eval(
     workspace: &std::path::Path,
     suite: &std::path::Path,
@@ -1647,7 +1650,10 @@ fn run_replay_ranker(args: ReplayRankerArgs<'_>) {
 }
 
 #[cfg(not(feature = "hybrid-rerank"))]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches feature-gated run_hybrid_eval clap dispatch signature"
+)]
 fn run_hybrid_eval(
     _workspace: &std::path::Path,
     _suite: &std::path::Path,
@@ -1700,7 +1706,10 @@ fn run_hybrid_eval(
 }
 
 #[cfg(feature = "hybrid-rerank")]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "dispatches flat clap CLI arguments for 2brain experiment hybrid-eval"
+)]
 fn run_hybrid_eval(
     workspace: &std::path::Path,
     suite: &std::path::Path,

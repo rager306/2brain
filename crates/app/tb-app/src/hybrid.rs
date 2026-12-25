@@ -211,7 +211,10 @@ impl<W: WorkspaceStore> App<W> {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper carries snapshot, query, hits, scope, freshness, limit, and test clock explicitly"
+    )]
     fn hybrid_rerank_hits_on_snapshot_impl(
         &self,
         snap: &crate::VaultSnapshot,

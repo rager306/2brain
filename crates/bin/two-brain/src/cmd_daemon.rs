@@ -235,7 +235,13 @@ pub(crate) struct HybridModelVectorsJson {
     pub(crate) dim: usize,
     pub(crate) vectors: std::collections::BTreeMap<String, Vec<f32>>,
     #[serde(default = "default_true_hybrid")]
-    #[cfg_attr(not(feature = "hybrid-rerank"), allow(dead_code))]
+    #[cfg_attr(
+        not(feature = "hybrid-rerank"),
+        expect(
+            dead_code,
+            reason = "deserialized for strict schema validation even when hybrid-rerank feature is disabled"
+        )
+    )]
     pub(crate) use_char_ngram_fallback: bool,
 }
 
@@ -296,7 +302,10 @@ pub(crate) fn validate_semantic_recall_args(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors clap CLI hybrid-eval flags validated symmetrically across serving and offline eval"
+)]
 pub(crate) fn validate_hybrid_eval_args(
     alpha: Option<f64>,
     auto_alpha: bool,

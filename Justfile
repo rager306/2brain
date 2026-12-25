@@ -84,6 +84,26 @@ miri crate="":
         fi; \
     fi
 
+# Tier 2: architectural ratchet lint via deslop-please (serialized + cgroup-capped)
+arch-lint:
+    @command -v deslop-please >/dev/null || { echo "missing deslop-please@0.3.0"; exit 2; }
+    @rust-analyzer --version >/dev/null || { echo "missing rust-analyzer component"; exit 2; }
+    @if [ -f .deslop-please.allow ]; then \
+        rust-heavy-run -- deslop-please --allow .deslop-please.allow; \
+    else \
+        rust-heavy-run -- deslop-please; \
+    fi
+
+# Guard against silently adding new debt to .deslop-please.allow
+arch-lint-ratchet base="HEAD":
+    @if [ -f .deslop-please.allow ] && git diff "{{base}}" -- .deslop-please.allow | /usr/bin/grep -Eq '^\+[^+#]'; then \
+        echo "ERROR: new entries added to .deslop-please.allow require explicit human review"; \
+        exit 1; \
+    fi
+
+# Tier 2: composite deep verification (arch-lint + 8-crate Miri)
+verify: arch-lint miri
+
 # Tier 2: monomorphization & compile-time diagnostics
 llvm-lines crate="tb-search":
     KACHE_DISABLED=1 RUSTC_WRAPPER="" cargo llvm-lines -p {{crate}} --lib | head -n 25

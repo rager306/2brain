@@ -641,7 +641,10 @@ impl SearchIndex {
     /// Strict SEM-09 guarantee: when `exact == true` or `min_should_match` is explicitly supplied,
     /// `KeywordSoup` splitting is bypassed and exact/conjunctive semantics are preserved.
     #[must_use]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public domain search API taking explicit SEM-09, scope, freshness, and pagination controls"
+    )]
     pub fn query_with_options(
         &self,
         query: &str,
@@ -882,7 +885,10 @@ impl SearchIndex {
         hits
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal domain search helper taking explicit SEM-09, scope, freshness, and expansion flags"
+    )]
     fn query_single_with_options(
         &self,
         query: &str,
