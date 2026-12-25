@@ -886,7 +886,7 @@ fn record_budget_deferred(
 ) {
     let mut deferred_ids = BTreeSet::new();
     for (op_id, reason) in &budget.deferred {
-        let base_id = op_id.strip_suffix("::replacement").unwrap_or(op_id);
+        let base_id = op_id.trim_suffix("::replacement");
         if deferred_ids.insert(base_id.to_owned()) {
             deferred_ops.push(SkippedSleepOp {
                 op_id: base_id.to_owned(),

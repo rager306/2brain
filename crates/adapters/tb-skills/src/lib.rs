@@ -231,7 +231,7 @@ fn fm_as_str(v: &FrontmatterValue) -> Option<&str> {
 
 fn slug_from_path(path: &str) -> String {
     let file = path.rsplit('/').next().unwrap_or(path);
-    file.strip_suffix(".md").unwrap_or(file).to_owned()
+    file.trim_suffix(".md").to_owned()
 }
 
 fn sanitize_skill_name(raw: &str) -> String {

@@ -393,7 +393,7 @@ impl TwoBrainMcp {
                 "policy/launch_grant: cognitive analytics tools require --allow-cognitive",
             );
         }
-        let verb = name.strip_prefix("tb_").unwrap_or(name);
+        let verb = name.trim_prefix("tb_");
         map_app(self.dispatcher.call_read(verb, args))
     }
 
@@ -487,7 +487,7 @@ impl TwoBrainMcp {
                         "policy/launch_grant: composition mutations require --allow-mutations and --allow-composition",
                     );
                 }
-                let verb = name.strip_prefix("tb_").unwrap_or(name);
+                let verb = name.trim_prefix("tb_");
                 map_mutation(self.dispatcher.call_mutation(verb, args))
             }
             "tb_add_workspace_member"
@@ -498,7 +498,7 @@ impl TwoBrainMcp {
                         "policy/launch_grant: workspace-shape mutations require --allow-mutations and --allow-workspace-shape",
                     );
                 }
-                let verb = name.strip_prefix("tb_").unwrap_or(name);
+                let verb = name.trim_prefix("tb_");
                 map_mutation(self.dispatcher.call_mutation(verb, args))
             }
             "tb_record_decision" => {

@@ -1883,7 +1883,7 @@ pub(crate) fn splice_yaml_top_level_section(
     let mut replaced_in_place = false;
 
     for raw_line in existing_text.lines() {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let line = raw_line.trim_suffix('\r');
         if skipping {
             if flow_depth > 0 {
                 let next = (flow_depth as isize + flow_bracket_delta(line)).max(0) as usize;

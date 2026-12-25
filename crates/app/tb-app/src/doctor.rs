@@ -1111,7 +1111,7 @@ fn build_ambiguous_and_anchors_check(
         let suggestions: Vec<String> = cands
             .iter()
             .take(3)
-            .map(|c| format!("[[{}]]", c.path.strip_suffix(".md").unwrap_or(&c.path)))
+            .map(|c| format!("[[{}]]", c.path.trim_suffix(".md")))
             .collect();
         findings.push(DoctorFinding {
             check_id: "links/ambiguous-and-anchors".to_owned(),

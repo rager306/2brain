@@ -108,6 +108,17 @@ verify: arch-lint miri
 llvm-lines crate="tb-search":
     KACHE_DISABLED=1 RUSTC_WRAPPER="" cargo llvm-lines -p {{crate}} --lib | head -n 25
 
+# Opt-in full-DWARF debugging build with mold 3.1.0 compact debuginfo (-18..33% DWARF size)
+build-debug-compact:
+    RUSTFLAGS="-C link-arg=-fuse-ld=mold -C link-arg=-Wl,--compact-debug" \
+        cargo build --profile debugging -p two-brain --bin 2brain
+
+# Opt-in stable sample-based PGO release build (generate <prof> via perf record + llvm-profgen)
+build-pgo-sample prof:
+    KACHE_DISABLED=1 RUSTC_WRAPPER="" \
+        RUSTFLAGS="-C profile-sample-use={{prof}}" \
+        cargo build --release -p two-brain --bin 2brain
+
 # Release build of the single `2brain` binary
 build-release:
     cargo build --release -p two-brain --bin 2brain

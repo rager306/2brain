@@ -58,7 +58,7 @@ fn superseded_target_stem(fm: Option<&BTreeMap<String, FrontmatterValue>>) -> Op
     )?;
     let target_clean = strip_wikilink_decoration(raw_target);
     let last_seg = target_clean.rsplit('/').next().unwrap_or(target_clean);
-    let stem = last_seg.strip_suffix(".md").unwrap_or(last_seg);
+    let stem = last_seg.trim_suffix(".md");
     (!stem.is_empty()).then_some(stem)
 }
 
@@ -155,7 +155,7 @@ fn resolve_topic_moc(
     promo: &PlannedPromotion,
 ) -> Option<Locator> {
     let last_seg = topic.rsplit('/').next().unwrap_or(topic);
-    let stem_only = last_seg.strip_suffix(".md").unwrap_or(last_seg);
+    let stem_only = last_seg.trim_suffix(".md");
     let resolved_topic = ctx
         .superseded_map
         .get(stem_only)

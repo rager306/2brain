@@ -202,7 +202,7 @@ impl<'a> DocText<'a> {
 
     fn sha_matches_expected(self, expected: &str) -> Result<(), String> {
         let actual = RevisionDigest::of_bytes(self.0.as_bytes()).to_hex();
-        let norm = expected.strip_prefix("sha256:").unwrap_or(expected).trim();
+        let norm = expected.trim_prefix("sha256:").trim();
         let valid_hex = norm.len() == 64 && norm.bytes().all(|b| b.is_ascii_hexdigit());
         if valid_hex && actual.eq_ignore_ascii_case(norm) {
             Ok(())
