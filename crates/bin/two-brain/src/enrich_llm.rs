@@ -567,7 +567,10 @@ async fn execute_worker_pool(
 
     let mut join_set = tokio::task::JoinSet::new();
     for job in jobs {
-        let permit = sem.clone().acquire_owned().await.expect("semaphore open");
+        let permit = Arc::clone(&sem)
+            .acquire_owned()
+            .await
+            .expect("semaphore open");
         let openai = Arc::clone(&openai);
         let anthropic = Arc::clone(&anthropic);
         let ep = Arc::clone(&ep_arc);

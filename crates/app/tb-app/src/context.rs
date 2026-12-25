@@ -576,7 +576,7 @@ impl<W: WorkspaceStore> App<W> {
         &self,
         snap: &VaultSnapshot,
         repo: Option<&str>,
-    ) -> Arc<Vec<CochangeEdge>> {
+    ) -> Arc<[CochangeEdge]> {
         let gen_before = snap.generation;
         let repo_key = repo.map(str::to_owned);
         if let Ok(guard) = self.cochange_cache.lock()
@@ -605,7 +605,7 @@ impl<W: WorkspaceStore> App<W> {
             .filter(|c| c.len() >= 2)
             .collect();
         let cfg = CochangeConfig::default();
-        let computed = Arc::new(compute_cochange_edges(&live_commits, &cfg));
+        let computed: Arc<[CochangeEdge]> = Arc::from(compute_cochange_edges(&live_commits, &cfg));
         if self.snapshot.load().generation == gen_before
             && let Ok(mut guard) = self.cochange_cache.lock()
         {
@@ -1630,9 +1630,7 @@ impl<W: WorkspaceStore> App<W> {
                         filtered.as_slice(),
                         CochangeConfig::default().provenance_scale,
                     ),
-                    (None, Some(edges)) => {
-                        (edges.as_slice(), CochangeConfig::default().provenance_scale)
-                    }
+                    (None, Some(edges)) => (edges, CochangeConfig::default().provenance_scale),
                     (None, None) => (&[][..], 0.0),
                 };
             if use_cochange {

@@ -801,7 +801,7 @@ pub fn load_snapshot_at_git_ref(root: &Path, git_ref: &str) -> Result<VaultSnaps
     // silently produce a partial historical snapshot.
     if !ls_out.stdout.is_empty() && !ls_out.stdout.ends_with(&[0]) {
         return Err(FsError::Io {
-            path: canonical_root.clone(),
+            path: canonical_root,
             source: std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 "git ls-tree output was not NUL-terminated",
@@ -814,7 +814,7 @@ pub fn load_snapshot_at_git_ref(root: &Path, git_ref: &str) -> Result<VaultSnaps
         for entry in raw_entries.split(|&b| b == 0) {
             let Some(tab_pos) = entry.iter().position(|&b| b == b'\t') else {
                 return Err(FsError::Io {
-                    path: canonical_root.clone(),
+                    path: canonical_root,
                     source: std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         "malformed git ls-tree record: missing tab delimiter",

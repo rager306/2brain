@@ -310,6 +310,10 @@ impl HttpClient {
     }
 
     pub fn with_policy(policy: RetryPolicy) -> Result<Self, LlmError> {
+        #[expect(
+            deprecated,
+            reason = "ring avoids aws-lc-sys CMake and OpenSSL-licensed build deps in MIT-only workspace"
+        )]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let connector = HttpsConnectorBuilder::new()
             .with_provider_and_webpki_roots(provider)

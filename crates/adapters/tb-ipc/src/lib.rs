@@ -1749,10 +1749,11 @@ mod tests {
     struct AsyncWatchTestDispatcher;
     impl AppDispatcher for AsyncWatchTestDispatcher {
         fn call_read(&self, verb: &str, _args: &Map<String, Value>) -> Result<Value, AppError> {
-            assert_ne!(
-                verb, "watch",
-                "async watch fast-path must not fall through to spawn_blocking"
-            );
+            if verb == "watch" {
+                return Err(AppError::InvalidArguments(
+                    "async watch fast-path must not fall through to spawn_blocking".to_owned(),
+                ));
+            }
             Ok(json!({ "overview": { "ok": true } }))
         }
         fn call_mutation(
@@ -1913,10 +1914,11 @@ mod tests {
         struct TraceCheckingDispatcher;
         impl AppDispatcher for TraceCheckingDispatcher {
             fn call_read(&self, _verb: &str, args: &Map<String, Value>) -> Result<Value, AppError> {
-                assert!(
-                    !args.contains_key(TRACE_ENVELOPE_KEY),
-                    "_trace must be stripped before dispatching to AppDispatcher"
-                );
+                if args.contains_key(TRACE_ENVELOPE_KEY) {
+                    return Err(AppError::InvalidArguments(
+                        "_trace must be stripped before dispatching to AppDispatcher".to_owned(),
+                    ));
+                }
                 Ok(json!({ "seen_path": args.get("path") }))
             }
             fn call_mutation(

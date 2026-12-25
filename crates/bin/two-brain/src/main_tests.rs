@@ -69,7 +69,7 @@ fn diff_changed_locators_detects_added_modified_and_removed_notes() {
     let (la, fa) = make_indexed("a.md", "unchanged");
     let (lb, fb) = make_indexed("b.md", "v1");
     let (lc, fc) = make_indexed("c.md", "removed");
-    prev.files.insert(la.clone(), fa.clone());
+    prev.files.insert(la.clone(), Arc::clone(&fa));
     prev.files.insert(lb.clone(), fb);
     prev.files.insert(lc.clone(), fc);
 

@@ -37,41 +37,41 @@ fn run_json(args: &[&str]) -> Value {
 }
 
 fn init_git_workspace(root: &Path) {
-    fs::create_dir_all(root.join(".2brain")).unwrap();
-    fs::create_dir_all(root.join("templates")).unwrap();
-    fs::create_dir_all(root.join("ops")).unwrap();
-    fs::create_dir_all(root.join("notes")).unwrap();
+    fs::create_dir_all(root.join(".2brain")).expect("create .2brain dir");
+    fs::create_dir_all(root.join("templates")).expect("create templates dir");
+    fs::create_dir_all(root.join("ops")).expect("create ops dir");
+    fs::create_dir_all(root.join("notes")).expect("create notes dir");
 
     fs::write(
         root.join(".2brain/repo.yaml"),
         "name: primary\nrole: primary\ndeps: []\n",
     )
-    .unwrap();
+    .expect("write repo.yaml");
     fs::write(
         root.join("templates/t.md"),
         "---\ndescription: Template note with placeholder content.\n---\n\n# Template\n\nPlaceholder template body.\n",
     )
-    .unwrap();
+    .expect("write template note");
     fs::write(
         root.join("ops/runbook.md"),
         "---\ndescription: Operations runbook covering deployment rollbacks.\n---\n\n# Ops Runbook\n\nRollback steps for operators.\n",
     )
-    .unwrap();
+    .expect("write ops runbook");
     fs::write(
         root.join("notes/alpha.md"),
         "---\ndescription: Alpha note describing retry backoff with [[beta|Beta Service]] and jitter.\n---\n\n# Alpha\n\n## Recovery Flow\nUse exponential backoff when calling [[beta]].\n",
     )
-    .unwrap();
+    .expect("write alpha.md");
     fs::write(
         root.join("notes/beta.md"),
         "---\ndescription: Beta service note with custom search question.\nsearch_questions:\n  - \"How does Beta service keep its custom question?\"\n---\n\n# Beta Service\n\nSocket confinement and jitter.\n",
     )
-    .unwrap();
+    .expect("write beta.md");
     fs::write(
         root.join("notes/ru-note.md"),
         "---\ndescription: Архитектура детерминированного индекса и проверки свежести заметок.\n---\n\n# Архитектура детерминированного индекса\n\n## Ссылки\n- [[alpha]]\n\n## Проверка свежести заметок\nАрхитектура детерминированного индекса использует раздельную нормализацию полей и проверку свежести заметок.\n",
     )
-    .unwrap();
+    .expect("write ru-note.md");
 
     for git_args in [
         vec!["init", "-q"],

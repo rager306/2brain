@@ -61,22 +61,22 @@ fn git_in(root: &Path, args: &[&str]) -> String {
 }
 
 fn init_vault(root: &Path, notes: &[(&str, &str)]) {
-    fs::create_dir_all(root.join(".2brain")).unwrap();
-    fs::create_dir_all(root.join("type")).unwrap();
+    fs::create_dir_all(root.join(".2brain")).expect("create .2brain dir");
+    fs::create_dir_all(root.join("type")).expect("create type dir");
     fs::write(
         root.join(".2brain/repo.yaml"),
         "name: primary\nrole: primary\ndeps: []\n",
     )
-    .unwrap();
+    .expect("write repo.yaml");
     fs::write(
         root.join("type/note.type.yaml"),
         "fields:\n  description: String\n  topics?: String[]\n",
     )
-    .unwrap();
+    .expect("write note.type.yaml");
     for &(rel, body) in notes {
         let p = root.join(rel);
-        fs::create_dir_all(p.parent().unwrap()).unwrap();
-        fs::write(p, body).unwrap();
+        fs::create_dir_all(p.parent().expect("note parent dir")).expect("create note parent");
+        fs::write(p, body).expect("write fixture note");
     }
     git_in(root, &["init", "-q"]);
     git_in(root, &["config", "user.email", "test@2brain.local"]);
@@ -94,8 +94,10 @@ async fn spawn_mock<F>(handler: F) -> (SocketAddr, Arc<Mutex<Vec<ReqLog>>>)
 where
     F: Fn(&str, &Value) -> (u16, Value) + Send + Sync + 'static,
 {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock listener");
+    let addr = listener.local_addr().expect("mock local_addr");
     let logs = Arc::new(Mutex::new(Vec::new()));
     let handler = Arc::new(handler);
     let logs_c = Arc::clone(&logs);
@@ -112,16 +114,23 @@ where
                     let l = Arc::clone(&l);
                     async move {
                         let path = req.uri().path().to_owned();
-                        let bytes = req.into_body().collect().await.unwrap().to_bytes();
+                        let bytes = req
+                            .into_body()
+                            .collect()
+                            .await
+                            .expect("collect mock body")
+                            .to_bytes();
                         let body_str = String::from_utf8_lossy(&bytes).to_string();
                         let val: Value = serde_json::from_str(&body_str).unwrap_or(Value::Null);
-                        l.lock().unwrap().push(ReqLog { path: path.clone() });
+                        l.lock()
+                            .expect("lock mock logs")
+                            .push(ReqLog { path: path.clone() });
                         let (st, reply) = h(&path, &val);
                         Ok::<_, Infallible>(
                             Response::builder()
                                 .status(st)
                                 .body(Full::new(Bytes::from(reply.to_string())))
-                                .unwrap(),
+                                .expect("build mock response"),
                         )
                     }
                 });
@@ -176,11 +185,11 @@ fn run_intake_dry(
     let mut args = vec![
         "garden",
         "intake",
-        ws.to_str().unwrap(),
+        ws.to_str().expect("ws utf8"),
         "--policy",
-        pol.to_str().unwrap(),
+        pol.to_str().expect("policy utf8"),
         "--stage-dir",
-        stage.to_str().unwrap(),
+        stage.to_str().expect("stage utf8"),
         "--dry-run",
         "--json",
     ];
@@ -216,7 +225,7 @@ fn setup_resume_fixture(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
             ),
         ],
     );
-    fs::write(&pol, "schema: 2brain.gardener-policy/v1\nproviders:\n  local:\n    kind: openai-compatible\n    endpoint_ref: mock\n    model: m1\n").unwrap();
+    fs::write(&pol, "schema: 2brain.gardener-policy/v1\nproviders:\n  local:\n    kind: openai-compatible\n    endpoint_ref: mock\n    model: m1\n").expect("write policy yaml");
     (ws, pol, stage)
 }
 
@@ -740,16 +749,17 @@ fn setup_two_repo_actualize_ws(ws: &Path) {
             ),
         ],
     );
-    fs::write(primary.join("type/note.type.yaml"), "fields:\n  description: String\n  topics?: String[]\n  freshness?: String\n  date?: String\n  source_note?: String\n  source_sha256?: String\n").unwrap();
-    fs::write(primary.join("type/principle.type.yaml"), "extends: note\n").unwrap();
-    fs::create_dir_all(secret.join(".2brain")).unwrap();
+    fs::write(primary.join("type/note.type.yaml"), "fields:\n  description: String\n  topics?: String[]\n  freshness?: String\n  date?: String\n  source_note?: String\n  source_sha256?: String\n").expect("write note.type.yaml");
+    fs::write(primary.join("type/principle.type.yaml"), "extends: note\n")
+        .expect("write principle.type.yaml");
+    fs::create_dir_all(secret.join(".2brain")).expect("create secret .2brain");
     fs::write(
         secret.join(".2brain/repo.yaml"),
         "name: secret\nrole: dependency\ndeps: []\n",
     )
-    .unwrap();
-    fs::write(secret.join("dep.md"), "---\ntype: note\ndescription: Secret dep\nfreshness: transient\ndate: \"2020-01-01\"\n---\n\nDepends on [[primary::guide]].\n").unwrap();
-    fs::write(ws.join("workspace.yaml"), "members:\n  - name: primary\n    path: primary\n    role: own\n  - name: secret\n    path: secret\n    role: dependency\n").unwrap();
+    .expect("write secret repo.yaml");
+    fs::write(secret.join("dep.md"), "---\ntype: note\ndescription: Secret dep\nfreshness: transient\ndate: \"2020-01-01\"\n---\n\nDepends on [[primary::guide]].\n").expect("write dep.md");
+    fs::write(ws.join("workspace.yaml"), "members:\n  - name: primary\n    path: primary\n    role: own\n  - name: secret\n    path: secret\n    role: dependency\n").expect("write workspace.yaml");
 }
 
 #[test]
@@ -816,7 +826,7 @@ fn extend_note_schema_and_commit(ws: &Path, extra_fields: &str) {
         ws.join("type/note.type.yaml"),
         format!("fields:\n  description: String\n{extra_fields}"),
     )
-    .unwrap();
+    .expect("write extended note.type.yaml");
     git_in(ws, &["add", "."]);
     git_in(ws, &["commit", "-q", "-m", "extend note schema"]);
 }

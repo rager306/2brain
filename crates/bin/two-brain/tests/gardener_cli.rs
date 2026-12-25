@@ -57,24 +57,24 @@ fn git_in(root: &Path, args: &[&str]) -> String {
 }
 
 fn init_typed_git_vault(root: &Path) {
-    fs::create_dir_all(root.join(".2brain")).unwrap();
-    fs::create_dir_all(root.join("type")).unwrap();
+    fs::create_dir_all(root.join(".2brain")).expect("create .2brain dir");
+    fs::create_dir_all(root.join("type")).expect("create type dir");
     fs::write(
         root.join(".2brain/repo.yaml"),
         "name: primary\nrole: primary\ndeps: []\n",
     )
-    .unwrap();
+    .expect("write repo.yaml");
     fs::write(
         root.join("type/note.type.yaml"),
         "fields:\n  description: String\n  topics?: String[]\n  tags?: String[]\n  keywords?: String[]\n  search_questions?: String[]\n",
     )
-    .unwrap();
+    .expect("write note.type.yaml");
     fs::write(
         root.join("type/moc.type.yaml"),
         "extends: note\nfields:\n  status?: \"[active, superseded]\"\n  superseded_by?: String\n",
     )
-    .unwrap();
-    fs::write(root.join("type/adr.type.yaml"), "extends: note\n").unwrap();
+    .expect("write moc.type.yaml");
+    fs::write(root.join("type/adr.type.yaml"), "extends: note\n").expect("write adr.type.yaml");
     git_in(root, &["init", "-q"]);
     git_in(root, &["config", "user.email", "test@2brain.local"]);
     git_in(root, &["config", "user.name", "Test"]);
@@ -96,8 +96,10 @@ async fn spawn_mock_server<F>(handler: F) -> (SocketAddr, Arc<Mutex<Vec<Captured
 where
     F: Fn(&str, &Value) -> MockReply + Send + Sync + 'static,
 {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock listener");
+    let addr = listener.local_addr().expect("mock local_addr");
     let captured = Arc::new(Mutex::new(Vec::new()));
     let handler = Arc::new(handler);
     let log = Arc::clone(&captured);
@@ -114,12 +116,12 @@ where
                     let log = Arc::clone(&log);
                     async move {
                         let (parts, body) = req.into_parts();
-                        let bytes = body.collect().await.unwrap().to_bytes();
+                        let bytes = body.collect().await.expect("collect mock body").to_bytes();
                         let body_str = String::from_utf8_lossy(&bytes).to_string();
                         let json_val: Value =
                             serde_json::from_str(&body_str).unwrap_or(Value::Null);
                         let path = parts.uri.path().to_string();
-                        log.lock().unwrap().push(CapturedReq {
+                        log.lock().expect("lock mock log").push(CapturedReq {
                             path: path.clone(),
                             body: body_str,
                         });
@@ -128,7 +130,7 @@ where
                             Response::builder()
                                 .status(reply.status)
                                 .body(Full::new(Bytes::from(reply.body)))
-                                .unwrap(),
+                                .expect("build mock response"),
                         )
                     }
                 });
@@ -153,7 +155,7 @@ fn assert_matches_schema(schema_args: &[&str], payload: &Value) {
     let obj = payload.as_object().expect("JSON payload must be object");
     let required: Vec<&str> = schema["top_level_keys"]
         .as_array()
-        .unwrap()
+        .expect("top_level_keys array")
         .iter()
         .filter_map(Value::as_str)
         .collect();

@@ -2,7 +2,7 @@
 //!
 //! Stored under `<workspace>/.2brain/engine/tasks/<task_id>.json`.
 //! Security & concurrency invariants:
-//! - Exclusive inter-process `fs4` lock on `tasks.lock` with post-lock `(st_dev, st_ino)`
+//! - Exclusive inter-process `std::fs::File::lock` on `tasks.lock` with post-lock `(st_dev, st_ino)`
 //!   identity verification.
 //! - Directory & file opens strictly use `O_NOFOLLOW` (`rustix::fs::openat`).
 //! - Writes go through a temp file (`sync_all`) + atomic `rename` + parent dir sync.

@@ -33,6 +33,9 @@ test-clif crate="tb-app" filter="":
 # Fast local check (<10s)
 gate-fast:
     cargo fmt --all -- --check
+    @if command -v gitleaks >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then \
+        gitleaks protect --staged --no-banner --redact; \
+    fi
     python3 scripts/check_layer_deps.py --selftest
     python3 scripts/check_layer_deps.py
     cargo clippy --workspace --all-targets -- -D warnings

@@ -17,27 +17,27 @@ fn bin() -> Command {
 }
 
 fn setup_workspace(root: &Path) {
-    fs::create_dir_all(root.join(".2brain")).unwrap();
+    fs::create_dir_all(root.join(".2brain")).expect("create .2brain dir");
     fs::write(
         root.join(".2brain/repo.yaml"),
         "name: primary\nrole: primary\ndeps: []\n",
     )
-    .unwrap();
+    .expect("write repo.yaml");
     fs::write(
         root.join("release-index.md"),
         "---\ndescription: Release index note tracking verified 2brain release waves.\n---\n\n# Release Index\n",
     )
-    .unwrap();
+    .expect("write release-index.md");
     fs::write(
         root.join("a-generic.md"),
         "---\ndescription: General network status diagnostics overview.\n---\n\nTransient network status overview network diagnostics.\n",
     )
-    .unwrap();
+    .expect("write a-generic.md");
     fs::write(
         root.join("b-backoff.md"),
         "---\ndescription: Retry policy with exponential backoff and jitter.\n---\n\nNetwork exponential backoff with jitter prevents thundering herds.\n",
     )
-    .unwrap();
+    .expect("write b-backoff.md");
 }
 
 #[test]

@@ -677,7 +677,7 @@ type CochangeCache = Mutex<
     Option<(
         Generation,
         Option<String>,
-        Arc<Vec<tb_cognition::CochangeEdge>>,
+        Arc<[tb_cognition::CochangeEdge]>,
     )>,
 >;
 type DedupCache = Mutex<
