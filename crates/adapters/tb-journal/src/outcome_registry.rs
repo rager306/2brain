@@ -2052,6 +2052,10 @@ mod tests {
         age_file(path, 1);
     }
 
+    fn cutoff() -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(100_000)
+    }
+
     #[test]
     fn a_terminal_tombstone_answers_after_the_journal_is_gone() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2069,10 +2073,7 @@ mod tests {
         drop(journal);
         age_journal(&journal_path(root, ID));
 
-        assert_eq!(
-            registry.compact_before(SystemTime::now()).expect("compact"),
-            1
-        );
+        assert_eq!(registry.compact_before(cutoff()).expect("compact"), 1);
         assert!(!journal_path(root, ID).exists(), "the journal was replaced");
         assert!(tombstone_path(root, &id).is_file(), "tombstone exists");
 
@@ -2264,7 +2265,7 @@ mod tests {
             .expect("reserve");
         age_journal(&journal_path(root, ID));
         assert_eq!(
-            registry.compact_before(SystemTime::now()).expect("compact"),
+            registry.compact_before(cutoff()).expect("compact"),
             0,
             "a reserved journal is live recovery evidence"
         );
@@ -2475,10 +2476,7 @@ mod tests {
 
         // Compact aged id1 into a tombstone -> live records drop to 1, freeing admission.
         age_journal(&journal_path(root, id1.as_str()));
-        assert_eq!(
-            registry.compact_before(SystemTime::now()).expect("compact"),
-            1
-        );
+        assert_eq!(registry.compact_before(cutoff()).expect("compact"), 1);
         assert!(!outcomes_dir(root).join(USAGE_DIRTY_FILE).exists());
         let after_compact = Registry::at(root);
         let (recs, bytes_after_compact) = after_compact.usage().expect("usage after compact");
@@ -2679,7 +2677,7 @@ mod tests {
         let root_bg = root.clone();
         let compactor = thread::spawn(move || {
             let count = Registry::at(&root_bg)
-                .compact_before(SystemTime::now())
+                .compact_before(cutoff())
                 .expect("compact");
             finished_bg.store(true, Ordering::SeqCst);
             count
