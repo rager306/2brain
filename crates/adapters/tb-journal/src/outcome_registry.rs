@@ -1257,7 +1257,7 @@ fn acquire_registry_lock(root: &Path) -> io::Result<RegistryLock> {
         }
         Err(error) => return Err(error),
     };
-    fs4::fs_std::FileExt::lock_exclusive(&file)?;
+    file.lock()?;
     Ok(RegistryLock { _file: file })
 }
 

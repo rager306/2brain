@@ -4,7 +4,7 @@ Thank you for your interest in contributing to **2brain**, an independent **MIT-
 
 ## Repository Boundaries
 
-- **Clean-room MIT licensing:** Every third-party dependency must pass `deny.toml` (permissive licenses only: MIT, Apache-2.0, BSD, ISC, Zlib, Unicode-3.0, CDLA-Permissive-2.0). Never copy non-MIT source code into any crate.
+- **Clean-room MIT licensing:** Every third-party dependency must pass `deny.toml` (permissive licenses only: MIT, Apache-2.0, BSD, BSL-1.0, ISC, Zlib, Unicode-3.0, CDLA-Permissive-2.0). Never copy non-MIT source code into any crate.
 - **17-crate hexagonal architecture:** Compile-time layer dependencies are enforced automatically by `python3 scripts/check_layer_deps.py` (see [`ARCHITECTURE.md`](ARCHITECTURE.md)):
   - `crates/domain/*` (8 crates): pure domain logic, zero I/O, zero `tokio`/`rmcp`/`notify`/`fs4`/`clap`, Miri-clean (`tb-contracts`, `tb-syntax`, `tb-schema`, `tb-graph`, `tb-search`, `tb-cognition`, `tb-gardener`, `tb-research`).
   - `crates/app/tb-app`: application orchestration depending only on `crates/domain/*`, exposing port traits.

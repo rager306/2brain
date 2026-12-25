@@ -8,9 +8,9 @@
 //!   on `at_dir` so POSIX `O_NOFOLLOW` never follows a trailing-slash symlink).
 //! - Read-only `check_ready()` pre-effect gate (never creates `runs/` or `runs.lock`): validates
 //!   directory confinement, any existing `runs.lock`, AND all existing entries via
-//!   `enumerate_entries_fd` under an optional read-only shared `fs4` lock.
-//! - Exclusive inter-process `fs4` lock on `runs.lock` (writes) and optional read-only shared
-//!   `fs4` lock on `runs.lock` (reads/readiness), each verified post-lock by `(st_dev, st_ino)`.
+//!   `enumerate_entries_fd` under an optional read-only shared file lock.
+//! - Exclusive inter-process file lock on `runs.lock` (writes) and optional read-only shared
+//!   file lock on `runs.lock` (reads/readiness), each verified post-lock by `(st_dev, st_ino)`.
 //! - Pre-lock `RunReceipt::validate_for_persistence()` so malformed inputs never touch disk.
 //! - Strictly monotonic `unix_ms` filenames under lock, atomic `openat(O_CREAT|O_EXCL|O_NOFOLLOW)`
 //!   + `sync_all` + `renameat` + `fsync(dir_fd)`, and bounded pruning at `max_receipts` (`1000`).
@@ -27,7 +27,6 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use fs4::fs_std::FileExt;
 use rustix::fs::{
     AtFlags, CWD, Dir, FileType, Mode, OFlags, fstat, fsync, mkdirat, openat, renameat, statat,
     unlinkat,
@@ -164,7 +163,7 @@ impl RunReceiptStore {
             return Err(AppError::Io("runs.lock is not a regular file".into()));
         }
         lock_file
-            .lock_exclusive()
+            .lock()
             .map_err(|e| AppError::Io(format!("lock runs.lock: {e}")))?;
 
         let fd_st = fstat(&lock_file).map_err(|e| AppError::Io(format!("fstat runs.lock: {e}")))?;
@@ -356,7 +355,7 @@ fn walk_path_confined_create(path: &Path) -> Result<OwnedFd, AppError> {
     Ok(cur)
 }
 
-/// Acquire an optional read-only shared `fs4` lock on an existing `runs.lock` inside `dir_fd`.
+/// Acquire an optional read-only shared file lock on an existing `runs.lock` inside `dir_fd`.
 /// Never creates `runs.lock` (returns `Ok(None)` strictly on `ENOENT`), refuses symlinks /
 /// non-regular files, and verifies post-lock `(st_dev, st_ino)` identity (Rule #18/#46).
 fn acquire_optional_shared_lock(dir_fd: BorrowedFd<'_>) -> Result<Option<File>, AppError> {

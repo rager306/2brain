@@ -124,7 +124,7 @@ with zero concrete I/O dependencies.
 
 - **`tb-fs-git`**: `FsWorkspaceStore` (`lib.rs`) implementing zero-TOCTOU
   dirfd-relative confinement (`confinement.rs`: `openat`/`O_NOFOLLOW`, atomic
-  temp writes, `fs4` `write.lock`), workspace/manifest scanning and incremental
+  temp writes, `std::fs::File::lock` `write.lock`), workspace/manifest scanning and incremental
   `Arc`-sharing reloads (`scanner.rs`: `.2brain/ignore`, `collect_note_edges`,
   `load_snapshot*`, `refresh_snapshot_incremental`, `check_workspace*`), and
   local-only Git operations (`git_ops.rs`: `O(1)`-FD atomic batch commits with
@@ -212,8 +212,8 @@ and `cmd_research.rs` / `cmd_research_writeback.rs`).
   while `spawn_watcher` runs incremental reloads on a dedicated `"2brain-watcher"`
   OS thread with an atomic overflow flag so long-polling `tb_watch` clients can
   never starve filesystem refreshes.
-- **Interprocess coordination:** Cross-process safety relies on `fs4` file
-  locks acquired on `O_NOFOLLOW`-verified regular files: `<member>/.2brain/engine/write.lock`
+- **Interprocess coordination:** Cross-process safety relies on standard-library
+  `std::fs::File::lock` / `lock_shared` / `try_lock` locks acquired on `O_NOFOLLOW`-verified regular files: `<member>/.2brain/engine/write.lock`
   for CAS + disk write + Git commit atomicity, `<ws>/.2brain/engine/runs/runs.lock`
   for `RunReceipt` persistence/pruning, and `<socket>.lock` before unlinking or
   binding any daemon Unix socket.

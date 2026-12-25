@@ -9,7 +9,6 @@ publish.workspace = true
 [dependencies]
 tb-contracts = { workspace = true }
 tb-app = { workspace = true }
-fs4 = { workspace = true }
 rustix = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

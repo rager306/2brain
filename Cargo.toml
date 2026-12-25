@@ -49,7 +49,6 @@ aho-corasick = "1.1"
 arc-swap = "1.9"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
-fs4 = "0.12"
 getrandom = "0.4"
 http = "1"
 http-body-util = "0.1"
@@ -58,13 +57,13 @@ hyper-rustls = { version = "0.27", default-features = false, features = ["ring",
 hyper-util = { version = "0.1", features = ["tokio", "http1"] }
 ignore = "0.4"
 memchr = "2.8"
-notify = "8"
+notify = "9"
 regex-automata = "0.4"
 rmcp = { version = "3.9", features = ["transport-io", "transport-streamable-http-server"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1"
 rustix = { version = "1.1", features = ["fs", "process"] }
-saphyr = "0.0.6"
+saphyr = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"

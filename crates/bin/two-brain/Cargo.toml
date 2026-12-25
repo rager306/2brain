@@ -33,7 +33,6 @@ tb-mcp = { workspace = true }
 tb-llm = { workspace = true, optional = true }
 tb-web = { workspace = true, optional = true }
 clap = { workspace = true }
-fs4 = { workspace = true }
 notify = { workspace = true }
 regex-automata = { workspace = true }
 rustix = { workspace = true }

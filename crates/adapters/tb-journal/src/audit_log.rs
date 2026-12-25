@@ -1,7 +1,7 @@
 //! Hash-chained, zero-TOCTOU JSONL audit log for MCP mutations and policy refusals (Issue #7 R24 / spec §5.2).
 //!
 //! Every entry is cryptographically chained to the previous entry via SHA-256 over a
-//! length-prefixed canonical encoding, serialized under an exclusive `fs4` interprocess lock,
+//! length-prefixed canonical encoding, serialized under an exclusive interprocess file lock,
 //! opened strictly with `O_NOFOLLOW`, and synced to disk on append.
 
 use std::fmt::Write as _;
@@ -13,7 +13,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use fs4::fs_std::FileExt;
 use rustix::fs::{AtFlags, Mode, OFlags, fstat, fsync, openat, statat};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -230,7 +229,7 @@ impl FileAuditLog {
                 "audit lock path is not a regular file",
             ));
         }
-        lock_file.lock_exclusive()?;
+        lock_file.lock()?;
         // Verify lock inode identity under the lock so unlinked/replaced lock files fail closed.
         let lock_stat = fstat(&lock_file)
             .map_err(|e| io::Error::other(format!("fstat audit lock after locking: {e}")))?;
