@@ -1,4 +1,4 @@
 uses:
   - source: https://github.com/rager306/agy-ce-packs
-    ref: v1.6.0
+    ref: v1.7.0
     pack: [agy-harness-discipline, rust-workspace-harness]
