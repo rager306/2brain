@@ -1363,7 +1363,7 @@ checksum = "38e2e59f9899319b8392d162b49e5c1aa92bea310f46378de43eba6e47f5aebb"
 
 [[package]]
 name = "tb-app"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "arc-swap",
  "serde",
@@ -1381,7 +1381,7 @@ dependencies = [
 
 [[package]]
 name = "tb-cognition"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "serde",
  "sha2",
@@ -1393,7 +1393,7 @@ dependencies = [
 
 [[package]]
 name = "tb-contracts"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "serde",
  "sha2",
@@ -1402,7 +1402,7 @@ dependencies = [
 
 [[package]]
 name = "tb-fs-git"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "ignore",
  "rustix",
@@ -1421,7 +1421,7 @@ dependencies = [
 
 [[package]]
 name = "tb-gardener"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "aho-corasick",
  "regex-automata",
@@ -1436,7 +1436,7 @@ dependencies = [
 
 [[package]]
 name = "tb-graph"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "serde",
  "tb-contracts",
@@ -1445,7 +1445,7 @@ dependencies = [
 
 [[package]]
 name = "tb-ipc"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "rustix",
  "serde_json",
@@ -1458,7 +1458,7 @@ dependencies = [
 
 [[package]]
 name = "tb-journal"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "rustix",
  "serde",
@@ -1471,7 +1471,7 @@ dependencies = [
 
 [[package]]
 name = "tb-llm"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "bytes",
  "http",
@@ -1490,7 +1490,7 @@ dependencies = [
 
 [[package]]
 name = "tb-mcp"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "bytes",
  "getrandom 0.4.4",
@@ -1514,7 +1514,7 @@ dependencies = [
 
 [[package]]
 name = "tb-research"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1527,7 +1527,7 @@ dependencies = [
 
 [[package]]
 name = "tb-schema"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "saphyr",
  "serde",
@@ -1537,7 +1537,7 @@ dependencies = [
 
 [[package]]
 name = "tb-search"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "serde",
  "tb-contracts",
@@ -1546,7 +1546,7 @@ dependencies = [
 
 [[package]]
 name = "tb-skills"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "serde",
  "sha2",
@@ -1557,7 +1557,7 @@ dependencies = [
 
 [[package]]
 name = "tb-syntax"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "memchr",
  "saphyr",
@@ -1567,7 +1567,7 @@ dependencies = [
 
 [[package]]
 name = "tb-web"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "bytes",
  "http",
@@ -1729,7 +1729,7 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "two-brain"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "bytes",
  "clap",
