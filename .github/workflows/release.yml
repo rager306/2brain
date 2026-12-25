@@ -110,7 +110,7 @@ jobs:
       - name: Consolidate SHA256SUMS
         run: |
           cd release-assets
-          cat *.sha256 > SHA256SUMS.txt
+          cat ./*.sha256 > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
       - name: Extract release notes from CHANGELOG.md
         env:
