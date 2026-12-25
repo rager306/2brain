@@ -394,7 +394,7 @@ fn stem_english_token(tok: &str) -> String {
 /// Split a wikilink target or note stem into normalized lowercase tokens with light English stemming.
 #[must_use]
 pub fn normalize_slug_tokens(raw: &str) -> Vec<String> {
-    let trimmed = raw.trim_suffix(".md");
+    let trimmed = raw.strip_suffix(".md").unwrap_or(raw);
     let mut out = Vec::new();
     let mut current = String::new();
     for ch in trimmed.chars() {
@@ -512,7 +512,7 @@ pub fn classify_broken_link(
     inbound_count: usize,
 ) -> BrokenLinkFinding {
     let trimmed_target = target.trim();
-    let target_no_ext = trimmed_target.trim_suffix(".md");
+    let target_no_ext = trimmed_target.strip_suffix(".md").unwrap_or(trimmed_target);
     let target_lower = target_no_ext.to_ascii_lowercase();
     let target_stem = target_no_ext.rsplit('/').next().unwrap_or(target_no_ext);
     let target_stem_lower = target_stem.to_ascii_lowercase();

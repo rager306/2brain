@@ -194,7 +194,7 @@ impl TwoBrainMcp {
                 .or_else(|| obj.get("tool"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let verb = op_name.trim_prefix("tb_");
+            let verb = op_name.strip_prefix("tb_").unwrap_or(op_name);
             if matches!(
                 verb,
                 "write_file" | "edit_file" | "delete_file" | "rename" | "assign_block_id"

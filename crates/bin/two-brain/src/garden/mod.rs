@@ -319,7 +319,7 @@ fn dispatch_intake(command: GardenCommand) {
 
 pub(crate) fn file_stem(rel_path: &str) -> &str {
     let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
-    name.trim_suffix(".md")
+    name.strip_suffix(".md").unwrap_or(name)
 }
 
 pub(crate) fn load_gardener_policy_or_exit(policy_path: Option<&Path>) -> GardenerPolicy {

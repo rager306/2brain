@@ -739,8 +739,8 @@ pub fn heuristic_enrich(
         if questions.len() >= 4 {
             break;
         }
-        let no_lf = raw_line.trim_suffix('\n');
-        let line = no_lf.trim_suffix('\r');
+        let no_lf = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+        let line = no_lf.strip_suffix('\r').unwrap_or(no_lf);
         let lead = line.len() - line.trim_start().len();
         let content_start = this_offset + lead;
         if !prose_spans

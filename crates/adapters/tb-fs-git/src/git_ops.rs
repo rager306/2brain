@@ -156,7 +156,7 @@ pub(crate) fn read_exact_at_git_ref_impl(
 
     let mut ignore_entry: Option<(String, String, String)> = None;
     let mut target_entry: Option<(String, String, String)> = None;
-    let raw_entries = ls_out.stdout.trim_suffix(&[0]);
+    let raw_entries = ls_out.stdout.strip_suffix(&[0]).unwrap_or(&ls_out.stdout);
     if !raw_entries.is_empty() {
         for entry in raw_entries.split(|&b| b == 0) {
             let Some(tab_pos) = entry.iter().position(|&b| b == b'\t') else {
@@ -809,7 +809,7 @@ pub fn load_snapshot_at_git_ref(root: &Path, git_ref: &str) -> Result<VaultSnaps
         });
     }
     let mut selected: Vec<(String, String)> = Vec::new(); // (rel_posix_path, oid)
-    let raw_entries = ls_out.stdout.trim_suffix(&[0]);
+    let raw_entries = ls_out.stdout.strip_suffix(&[0]).unwrap_or(&ls_out.stdout);
     if !raw_entries.is_empty() {
         for entry in raw_entries.split(|&b| b == 0) {
             let Some(tab_pos) = entry.iter().position(|&b| b == b'\t') else {
