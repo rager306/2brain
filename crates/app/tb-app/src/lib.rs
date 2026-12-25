@@ -1003,7 +1003,7 @@ impl<W: WorkspaceStore> App<W> {
 
 pub(crate) fn file_stem(rel_path: &str) -> &str {
     let file = rel_path.rsplit('/').next().unwrap_or(rel_path);
-    file.trim_suffix(".md")
+    file.strip_suffix(".md").unwrap_or(file)
 }
 
 #[cfg(test)]

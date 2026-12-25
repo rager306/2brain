@@ -451,7 +451,7 @@ fn append_draft_postconditions(
     });
     for support in &draft.support_links {
         let target = support.split('#').next().unwrap_or(support);
-        let target = target.trim_suffix(".md");
+        let target = target.strip_suffix(".md").unwrap_or(target);
         out.push(Postcondition::LinkResolves {
             repo: repo.to_owned(),
             path: draft.relative_path.clone(),

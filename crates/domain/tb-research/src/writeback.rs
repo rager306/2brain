@@ -234,7 +234,7 @@ fn append_support_wikilink(out: &mut String, link: &str) {
         Some((p, a)) => (p, Some(a)),
         None => (link, None),
     };
-    let target_no_ext = path_part.trim_suffix(".md");
+    let target_no_ext = path_part.strip_suffix(".md").unwrap_or(path_part);
     match anchor_part {
         Some(anchor) => out.push_str(&format!("- [[{target_no_ext}#{anchor}]]\n")),
         None => out.push_str(&format!("- [[{target_no_ext}]]\n")),

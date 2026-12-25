@@ -3,7 +3,7 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/rager306/2brain/ci.yml?branch=main&label=CI)](https://github.com/rager306/2brain/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/rager306/2brain)](https://github.com/rager306/2brain/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Rust 1.100.1+](https://img.shields.io/badge/rust-1.100.1%2B-orange.svg)](rust-toolchain.toml)
+[![Rust 1.99+](https://img.shields.io/badge/rust-1.99%2B-orange.svg)](rust-toolchain.toml)
 
 Clean-room, **MIT-licensed**, single-binary typed knowledge graph engine and **MCP 2.0 (`2026-07-28`)** server written in Rust (Edition 2024).
 
@@ -23,7 +23,7 @@ Markdown files are the source of truth: notes declare YAML frontmatter schemas (
 ### 1. Build
 
 ```bash
-# Requires Rust 1.100.1+ (pinned in rust-toolchain.toml)
+# Requires Rust 1.99+ (pinned to 1.100.1 in rust-toolchain.toml)
 cargo build --release -p two-brain --bin 2brain
 # Optional flat-slab F16 hybrid reranker + semantic recall:
 cargo build --release -p two-brain --bin 2brain --features hybrid-rerank

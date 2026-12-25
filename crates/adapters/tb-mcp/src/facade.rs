@@ -154,7 +154,7 @@ pub fn resolve_facade_action(
     action: &str,
     policy: &LaunchPolicy,
 ) -> Result<String, String> {
-    let clean = action.trim().trim_prefix("tb_");
+    let clean = action.trim().strip_prefix("tb_").unwrap_or(action.trim());
     let expected_router = match router {
         "tb_query" => FacadeRouter::Query,
         "tb_mutate" => FacadeRouter::Mutate,

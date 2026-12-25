@@ -205,7 +205,7 @@ impl<W: WorkspaceStore> App<W> {
 
         let total_chars = text.chars().count();
         if let Some(expected) = &req.expected_sha256 {
-            let expected_norm = expected.trim_prefix("sha256:");
+            let expected_norm = expected.strip_prefix("sha256:").unwrap_or(expected);
             if !expected_norm.eq_ignore_ascii_case(&sha256_hex) {
                 let payload = json!({
                     "content": {

@@ -271,7 +271,7 @@ fn parse_frontmatter(
         let line_end =
             memchr::memchr(b'\n', &bytes[offset..]).map_or(bytes.len(), |rel| offset + rel);
         let raw_line = &text[offset..line_end];
-        let trimmed = raw_line.trim_suffix('\r');
+        let trimmed = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if trimmed == "---" {
             let yaml_src = &text[after_open..offset];
             let body_offset = if line_end < bytes.len() {
@@ -427,7 +427,7 @@ fn scan_body_inner(
         let line_end =
             memchr::memchr(b'\n', &bytes[offset..]).map_or(bytes.len(), |rel| offset + rel);
         let raw_line = &body[offset..line_end];
-        let line = raw_line.trim_suffix('\r');
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         let abs_start = base_offset + offset;
 
         if let Some((fc, flen)) = fence_char {

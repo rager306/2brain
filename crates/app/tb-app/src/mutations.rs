@@ -46,7 +46,7 @@ pub enum WorkspaceMemberAction {
 
 /// Validate a `^block-id` slug (`1..=64` ASCII alphanumeric, `-`, `_`).
 pub fn validate_block_id(raw: &str) -> Result<&str, AppError> {
-    let trimmed = raw.trim().trim_prefix('^');
+    let trimmed = raw.trim().strip_prefix('^').unwrap_or(raw.trim());
     if trimmed.is_empty() || trimmed.len() > 64 {
         return Err(AppError::InvalidArguments(
             "block_id must be 1..=64 characters".into(),
@@ -256,7 +256,7 @@ impl<W: WorkspaceStore + 'static> App<W> {
             "write_file" => {
                 if let Some(file) = existing {
                     if let Some(exp) = args.get("expected_hash").and_then(Value::as_str) {
-                        let norm = exp.trim_prefix("sha256:");
+                        let norm = exp.strip_prefix("sha256:").unwrap_or(exp);
                         if norm != file.short_hash
                             && !norm.eq_ignore_ascii_case(&file.sha256.to_hex())
                         {
@@ -278,7 +278,7 @@ impl<W: WorkspaceStore + 'static> App<W> {
             "edit_file" => {
                 if let Some(file) = existing {
                     if let Some(exp) = args.get("expected_hash").and_then(Value::as_str) {
-                        let norm = exp.trim_prefix("sha256:");
+                        let norm = exp.strip_prefix("sha256:").unwrap_or(exp);
                         if norm != file.short_hash
                             && !norm.eq_ignore_ascii_case(&file.sha256.to_hex())
                         {
@@ -319,7 +319,7 @@ impl<W: WorkspaceStore + 'static> App<W> {
             "delete_file" | "rename" => {
                 if let Some(file) = existing {
                     if let Some(exp) = args.get("expected_hash").and_then(Value::as_str) {
-                        let norm = exp.trim_prefix("sha256:");
+                        let norm = exp.strip_prefix("sha256:").unwrap_or(exp);
                         if norm != file.short_hash
                             && !norm.eq_ignore_ascii_case(&file.sha256.to_hex())
                         {
@@ -476,7 +476,7 @@ impl<W: WorkspaceStore + 'static> App<W> {
                 let snapshot_hash = snap_file.map(|f| f.short_hash.clone());
                 let matches_snapshot = snapshot_hash.as_deref() == Some(disk_hash.as_str());
                 let matches_expected = expected_hash.map(|exp| {
-                    let norm = exp.trim_prefix("sha256:");
+                    let norm = exp.strip_prefix("sha256:").unwrap_or(exp);
                     norm == disk_hash || norm.eq_ignore_ascii_case(&disk_sha256)
                 });
                 let status = if matches_snapshot {
@@ -999,7 +999,7 @@ impl<W: WorkspaceStore + 'static> App<W> {
             let ty_clean = validate_slug("new_type", ty)?;
             new_content.push_str(&format!(
                 "---\ntype: {ty_clean}\npromoted_from: \"[[{}]]\"\n---\n\n",
-                locator.path.trim_suffix(".md")
+                locator.path.strip_suffix(".md").unwrap_or(&locator.path)
             ));
         }
         new_content.push_str(extracted.trim());
@@ -1087,7 +1087,7 @@ impl<W: WorkspaceStore + 'static> App<W> {
                     "operation[{idx}] missing 'op' field"
                 )));
             };
-            let verb = op.trim_prefix("tb_");
+            let verb = op.strip_prefix("tb_").unwrap_or(op);
             if !matches!(
                 verb,
                 "create_file"

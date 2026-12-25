@@ -607,7 +607,7 @@ fn build_skipped_postconditions(
 }
 
 fn matches_snapshot_cas(expected: &str, file: &crate::IndexedFile) -> bool {
-    let norm = expected.trim_prefix("sha256:");
+    let norm = expected.strip_prefix("sha256:").unwrap_or(expected);
     norm == file.short_hash || norm.eq_ignore_ascii_case(&file.sha256.to_hex())
 }
 
