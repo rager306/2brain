@@ -23,8 +23,12 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
-          toolchain: stable
+          toolchain: "1.100.1"
           components: rustfmt, clippy
+      - name: Install cargo-shear
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-shear
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Verify hexagonal layer boundaries
@@ -37,6 +41,12 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Run workspace test suite
         run: cargo test --workspace --all-features
+      - name: Check rustdoc (-D warnings)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --no-deps
+      - name: Check unused dependencies (cargo-shear)
+        run: cargo shear
       - name: Validate truthful capability registry (U1/R23)
         run: python3 tools/check_capabilities.py
       - name: Run offline tooling selftests (U13/governance)
@@ -49,10 +59,10 @@ jobs:
           cargo build -p two-brain --bin 2brain
           BIN="$(cargo metadata --format-version=1 --no-deps | python3 -c 'import sys,json; print(json.load(sys.stdin)["target_directory"])')/debug/2brain"
           python3 tools/semantic/run_semantic_suite.py --bin "$BIN"
-      - name: Check MIT-compatible licenses (cargo-deny)
+      - name: Check advisories & MIT-compatible licenses (cargo-deny)
         uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         with:
-          command: check licenses bans sources
+          command: check -D unsound advisories licenses bans sources
 
   macos-check:
     name: macOS Portability Check (aarch64-apple-darwin)
@@ -65,7 +75,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
-          toolchain: stable
+          toolchain: "1.100.1"
       - name: Check compilation on macOS (--all-targets --all-features)
         run: cargo check --workspace --all-targets --all-features
 

@@ -24,9 +24,10 @@ Enforced automatically by `python3 scripts/check_layer_deps.py`:
 
 ## Dev Loop & Verification Tiers
 
-- **Inner edit loop:** Run `just check <crate>` (`cargo check -p <crate> --all-targets`) and `just test <crate> [filter]` during edits. Do not run full workspace `just gate` after every small edit.
-- **Pre-commit / milestone gate:** Run `just gate-fast` (`fmt`, layer check, workspace `clippy -D warnings`) and `just gate` (adds `nextest --workspace`, `check_capabilities.py`, tooling `--selftest`s, and `cargo deny --offline -L error`) once before committing.
-- **Pure domain UB check:** `just miri [crate]` (default `tb-contracts`; also run `just miri tb-search` and `just miri tb-cognition` on domain edits).
+- **Toolchain:** Pinned to Rust `1.100.1` in `rust-toolchain.toml` (`rustfmt`, `clippy`, `rust-analyzer`, `rust-src`, `llvm-tools`; verification nightly `nightly-2026-08-21`). Keep host-local paths such as `/root/.config/rust-standard/STANDARD.md` as inline code spans, never Markdown links.
+- **Inner edit loop:** Run `just check <crate>` (`cargo check -p <crate> --all-targets`), `just test <crate> [filter]`, or `just test-clif <crate> [filter]` during edits. Do not run full workspace `just gate` after every small edit.
+- **Pre-commit / milestone gate:** Run `just gate-fast` (`fmt`, layer check, workspace `clippy -D warnings`) and `just gate` (adds `nextest --workspace --profile ci`, doc tests, `rustdoc -D warnings`, `check_capabilities.py`, tooling `--selftest`s, semantic suite, `cargo deny --offline -L error check -D unsound advisories licenses bans sources`, and `cargo shear`) once before committing.
+- **Pure domain UB check:** `just miri` runs all 8 pure-domain crates plus `tb-search --features hybrid-rerank` via `rust-heavy-run --no-kache` (`just miri <crate>` targets one crate).
 - **Release build:** `just build-release` (or `cargo build --release -p two-brain --bin 2brain --features hybrid-rerank`).
 
 ## AGY & Compound Engineering Workflow

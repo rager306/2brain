@@ -532,7 +532,7 @@ enum Command {
         /// Optional audit principal label (accepted for client compatibility; not authentication).
         #[arg(long = "principal")]
         principal: Option<String>,
-        /// Tool list schema verbosity (`full` [default], `concise` compact typed schemas, or `facade` 2–4 router surface).
+        /// Tool list schema verbosity (`full` (default), `concise` compact typed schemas, or `facade` 2–4 router surface).
         #[arg(long = "tools", default_value = "full")]
         tools: String,
         /// Tool payload representation (`both`, `text`, or `structured`).

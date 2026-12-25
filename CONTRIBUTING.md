@@ -14,7 +14,7 @@ Thank you for your interest in contributing to **2brain**, an independent **MIT-
 
 ## Local Development Workflow
 
-Requires Rust `1.99+` (pinned in `rust-toolchain.toml`), `just`, `cargo-nextest`, and `cargo-deny`.
+Requires Rust `1.99+` (pinned to `1.100.1` in `rust-toolchain.toml`), `just`, `cargo-nextest`, `cargo-deny`, and `cargo-shear`.
 
 ```bash
 # Fast crate-scoped edit loop

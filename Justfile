@@ -1,6 +1,13 @@
-export CARGO_BUILD_JOBS := "4"
-export NEXTEST_TEST_THREADS := "4"
+set shell := ["bash", "-euo", "pipefail", "-c"]
+
+export CARGO_BUILD_JOBS := env("CARGO_BUILD_JOBS", "4")
+export NEXTEST_TEST_THREADS := env("NEXTEST_TEST_THREADS", "4")
 export COLUMNS := "120"
+
+# Opt-in CLIF loop: portable defaults, override via env on any host
+cargo_bin := env("CARGO", "cargo")
+clif_toolchain := env("TB_CLIF_TOOLCHAIN", "nightly-2026-08-21")
+clif_target := env("TB_CLIF_TARGET_DIR", ".cargo-target-clif")
 
 default: gate-fast
 
@@ -15,6 +22,13 @@ test crate="tb-app" filter="":
     else \
         cargo nextest run -p {{crate}}; \
     fi
+
+# Opt-in WF-1 turbo test loop: Cranelift + parallel frontend + embed-metadata=no
+test-clif crate="tb-app" filter="":
+    KACHE_DISABLED=1 RUSTC_WRAPPER="" CARGO_BUILD_RUSTC_WRAPPER="" \
+        CARGO_TARGET_DIR="{{clif_target}}" \
+        RUSTFLAGS="-Zcodegen-backend=cranelift -Zthreads=4 -Zembed-metadata=no -C link-arg=-fuse-ld=mold" \
+        {{cargo_bin}} +{{clif_toolchain}} nextest run -p {{crate}} --lib {{filter}}
 
 # Fast local check (<10s)
 gate-fast:
@@ -35,24 +49,44 @@ setup-hooks:
 
 # Full Tier-1 verification gate (run once at commit/milestone boundaries)
 gate: gate-fast
-    cargo nextest run --workspace
+    cargo nextest run --workspace --profile ci
+    cargo test --workspace --doc
+    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
     python3 tools/check_capabilities.py --selftest
     python3 tools/check_capabilities.py
     python3 tools/build_u13_lesson_bundle.py --selftest
     python3 tools/extract_transcript_corrections.py --selftest
     cargo build -p two-brain --bin 2brain
     python3 tools/semantic/run_semantic_suite.py --bin "$(cargo metadata --format-version=1 --no-deps | python3 -c 'import sys,json; print(json.load(sys.stdin)["target_directory"])')/debug/2brain"
-    cargo deny --offline -L error check licenses bans sources
+    cargo deny --offline -L error check -D unsound advisories licenses bans sources
+    @if command -v cargo-shear >/dev/null 2>&1; then cargo shear; fi
 
 # Combined optional-features gate (`--all-features`: gardener + research + hybrid-rerank) + workflow lint
 gate-all-features:
     cargo clippy --workspace --all-targets --all-features -- -D warnings
-    cargo nextest run --workspace --all-features
+    cargo nextest run --workspace --all-features --profile ci
     just lint-workflows
 
-# Miri UB check on pure domain crates (0 I/O)
-miri crate="tb-contracts":
-    KACHE_DISABLED=1 cargo +nightly-2026-08-21 miri test -p {{crate}}
+# Miri UB check on pure domain crates (0 I/O); defaults to all 8 domain crates + hybrid-rerank
+miri crate="":
+    @if [ -n "{{crate}}" ]; then \
+        if command -v rust-heavy-run >/dev/null 2>&1; then \
+            rust-heavy-run --no-kache -- cargo +nightly-2026-08-21 miri test -p {{crate}}; \
+        else \
+            KACHE_DISABLED=1 RUSTC_WRAPPER="" cargo +nightly-2026-08-21 miri test -p {{crate}}; \
+        fi; \
+    else \
+        if command -v rust-heavy-run >/dev/null 2>&1; then \
+            rust-heavy-run --no-kache -- bash -euo pipefail -c 'cargo +nightly-2026-08-21 miri test -p tb-contracts -p tb-syntax -p tb-schema -p tb-graph -p tb-search -p tb-cognition -p tb-gardener -p tb-research && cargo +nightly-2026-08-21 miri test -p tb-search --features hybrid-rerank'; \
+        else \
+            KACHE_DISABLED=1 RUSTC_WRAPPER="" cargo +nightly-2026-08-21 miri test -p tb-contracts -p tb-syntax -p tb-schema -p tb-graph -p tb-search -p tb-cognition -p tb-gardener -p tb-research; \
+            KACHE_DISABLED=1 RUSTC_WRAPPER="" cargo +nightly-2026-08-21 miri test -p tb-search --features hybrid-rerank; \
+        fi; \
+    fi
+
+# Tier 2: monomorphization & compile-time diagnostics
+llvm-lines crate="tb-search":
+    KACHE_DISABLED=1 RUSTC_WRAPPER="" cargo llvm-lines -p {{crate}} --lib | head -n 25
 
 # Release build of the single `2brain` binary
 build-release:
@@ -60,7 +94,7 @@ build-release:
 
 # Tier 3: auditable release binary + binary audit + CycloneDX 1.5 SBOM + SHA-256 checksums
 release-artifacts:
-    cargo deny --offline -L error check licenses bans sources
+    cargo deny --offline -L error check -D unsound advisories licenses bans sources
     cargo auditable build --release --locked -p two-brain --bin 2brain
     cargo audit --no-fetch bin "$(cargo metadata --format-version=1 --no-deps | python3 -c 'import sys,json; print(json.load(sys.stdin)["target_directory"])')/release/2brain"
     mkdir -p dist

@@ -2,9 +2,14 @@
 all-features = true
 
 [advisories]
+version = 2
+yanked = "warn"
+unsound = "all"
+unmaintained = "workspace"
 ignore = []
 
 [licenses]
+version = 2
 confidence-threshold = 0.8
 unused-allowed-license = "allow"
 allow = [
