@@ -162,7 +162,7 @@ fn write_sample_episodes_jsonl(dir: &std::path::Path, count: usize) -> std::path
             })
         ));
     }
-    fs::write(&ep_path, lines).unwrap();
+    fs::write(&ep_path, lines).expect("write episodes.jsonl");
     ep_path
 }
 
@@ -177,7 +177,11 @@ fn write_crit_t0_bundle(dir: &std::path::Path) -> std::path::PathBuf {
             "tokens_used": 100
         }]
     });
-    fs::write(&bundle_path, serde_json::to_string_pretty(&body).unwrap()).unwrap();
+    fs::write(
+        &bundle_path,
+        serde_json::to_string_pretty(&body).expect("serialize bundle"),
+    )
+    .expect("write bundle.json");
     bundle_path
 }
 

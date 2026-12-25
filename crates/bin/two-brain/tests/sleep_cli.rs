@@ -55,8 +55,8 @@ fn git(root: &Path, args: &[&str]) -> Output {
 }
 
 fn init_in_repo_fixture(root: &Path) {
-    fs::create_dir_all(root.join("src")).unwrap();
-    fs::write(root.join("src/auth.rs"), "pub fn verify_token() {}\n").unwrap();
+    fs::create_dir_all(root.join("src")).expect("create src dir");
+    fs::write(root.join("src/auth.rs"), "pub fn verify_token() {}\n").expect("write auth.rs");
     // Realistic ~24 KiB source corpus so wiki-to-corpus ratio stays below 25%.
     let mut big_src = String::from("// service core\n");
     for i in 0..400 {
@@ -64,10 +64,10 @@ fn init_in_repo_fixture(root: &Path) {
             "pub fn service_handler_{i:03}(x: u64) -> u64 {{ x + {i} }}\n"
         ));
     }
-    fs::write(root.join("src/lib.rs"), big_src).unwrap();
-    fs::write(root.join("AGENTS.md"), "# Policy\nDo not auto-edit.\n").unwrap();
+    fs::write(root.join("src/lib.rs"), big_src).expect("write src/lib.rs");
+    fs::write(root.join("AGENTS.md"), "# Policy\nDo not auto-edit.\n").expect("write AGENTS.md");
     assert!(git(root, &["init", "-q"]).status.success());
-    let root_s = root.to_str().unwrap();
+    let root_s = root.to_str().expect("root utf8");
     let init_res = run_json(&["init", root_s, "--in-repo", "--name", "svc", "--json"]);
     assert_eq!(init_res["in_repo"], true);
 
@@ -75,7 +75,7 @@ fn init_in_repo_fixture(root: &Path) {
         root.join(".2brain/memory/facts/auth.md"),
         "---\ntype: fact\ndescription: Auth token verification\nstatus: accepted\nfreshness: fresh\nfamily: auth\ncode_refs:\n  - path: src/auth.rs\n    symbol: verify_token\n---\n# Auth\n\nVerifies JWT tokens.\n\n## Related\n- [[MEMORY]]\n",
     )
-    .unwrap();
+    .expect("write auth.md");
     // 9 peer facts in a clean ring -> 12 total notes, zero overloaded-hub warnings.
     for i in 0..9 {
         let next = (i + 1) % 9;
@@ -86,7 +86,7 @@ fn init_in_repo_fixture(root: &Path) {
                 "---\ntype: fact\ndescription: Peer component {i}\nstatus: accepted\nfreshness: fresh\n---\n# Peer {i}\n\n## Related\n- [[facts/peer-{next}]]{extra_link}\n"
             ),
         )
-        .unwrap();
+        .expect("write peer note");
     }
     assert!(git(root, &["add", "-A"]).status.success());
     assert!(git(root, &["commit", "-q", "-m", "init"]).status.success());
@@ -98,24 +98,24 @@ fn extract_sample_error_delta(dir: &Path) -> std::path::PathBuf {
         &err_log,
         "ERROR ECONNREFUSED 127.0.0.1:5432\nERROR ECONNREFUSED 127.0.0.1:5432\n",
     )
-    .unwrap();
+    .expect("write app.log");
     let delta_out = dir.join("err-delta.jsonl");
     let ext = run_cmd(&[
         "extract",
         "error-fixes",
         "--input",
-        err_log.to_str().unwrap(),
+        err_log.to_str().expect("err_log utf8"),
         "--format",
         "sleep-delta",
         "--output-jsonl",
-        delta_out.to_str().unwrap(),
+        delta_out.to_str().expect("delta_out utf8"),
     ]);
     assert!(
         ext.status.success(),
         "stderr={}",
         String::from_utf8_lossy(&ext.stderr)
     );
-    let delta_text = fs::read_to_string(&delta_out).unwrap();
+    let delta_text = fs::read_to_string(&delta_out).expect("read delta_out");
     assert!(delta_text.contains("2brain.sleep-delta-input/v1"));
     assert!(delta_text.contains("\"kind\":\"error_fix\""));
     delta_out
@@ -471,7 +471,7 @@ fn write_grounding_fixture(tmp: &std::path::Path) -> (std::path::PathBuf, std::p
             "\n"
         ),
     )
-    .unwrap();
+    .expect("write grounding delta");
     let ops = tmp.join("ops.json");
     fs::write(
         &ops,
@@ -491,9 +491,9 @@ fn write_grounding_fixture(tmp: &std::path::Path) -> (std::path::PathBuf, std::p
                 }
             }
         ]))
-        .unwrap(),
+        .expect("serialize grounding ops"),
     )
-    .unwrap();
+    .expect("write grounding ops");
     (delta, ops)
 }
 

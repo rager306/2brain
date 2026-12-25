@@ -10,21 +10,21 @@ fn bin() -> Command {
 }
 
 fn setup_workspace(root: &std::path::Path) -> (std::path::PathBuf, String) {
-    fs::create_dir_all(root.join(".2brain")).unwrap();
+    fs::create_dir_all(root.join(".2brain")).expect("create .2brain dir");
     let repo_yaml = "name: vault\nrole: primary\ndeps: []\n";
     let repo_yaml_path = root.join(".2brain/repo.yaml");
-    fs::write(&repo_yaml_path, repo_yaml).unwrap();
+    fs::write(&repo_yaml_path, repo_yaml).expect("write repo.yaml");
 
     fs::write(
         root.join("alpha.md"),
         "---\ndescription: Alpha caching policy\nkeywords:\n  - merkle\n  - ppr\n---\n\nAlpha notes about merkle cache invalidation.\n",
     )
-    .unwrap();
+    .expect("write alpha.md");
     fs::write(
         root.join("beta.md"),
         "---\ndescription: Beta cache overview\n---\n\nBeta notes about merkle cache overview.\n",
     )
-    .unwrap();
+    .expect("write beta.md");
     (repo_yaml_path, repo_yaml.to_owned())
 }
 

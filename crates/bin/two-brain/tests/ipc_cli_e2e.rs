@@ -41,46 +41,46 @@ fn socket_path_in_home(home: &Path, canonical_ws: &Path) -> PathBuf {
 }
 
 fn build_fixture_workspace(root: &Path) {
-    fs::create_dir_all(root.join(".2brain")).unwrap();
-    fs::write(root.join(".2brain/repo.yaml"), "name: vault\n").unwrap();
-    fs::create_dir_all(root.join("notes")).unwrap();
-    fs::create_dir_all(root.join("gov")).unwrap();
+    fs::create_dir_all(root.join(".2brain")).expect("create .2brain dir");
+    fs::write(root.join(".2brain/repo.yaml"), "name: vault\n").expect("write repo.yaml");
+    fs::create_dir_all(root.join("notes")).expect("create notes dir");
+    fs::create_dir_all(root.join("gov")).expect("create gov dir");
 
     fs::write(
         root.join("notes/hub.md"),
         "---\ntype: note\ndescription: Core hub note linking cluster alpha and beta\nstatus: current\n---\n\n# Core Hub\n\nCentral coordinator linking [[alpha]] and [[beta]] and [[claim-a]].\n",
     )
-    .unwrap();
+    .expect("write hub.md");
     fs::write(
         root.join("notes/alpha.md"),
         "---\ntype: note\ndescription: Alpha cluster architectural overview\nstatus: current\n---\n\n# Quantum Lattice Router\n\nLinks [[hub]] and [[alpha-leaf]]. Distributed consensus quorum protocol notes.\n",
     )
-    .unwrap();
+    .expect("write alpha.md");
     fs::write(
         root.join("notes/alpha-leaf.md"),
         "---\ntype: note\ndescription: Alpha leaf details\nstatus: current\n---\n\n# Alpha Leaf\n\nLinks [[alpha]].\n",
     )
-    .unwrap();
+    .expect("write alpha-leaf.md");
     fs::write(
         root.join("notes/beta.md"),
         "---\ntype: note\ndescription: Beta cluster architectural overview\nstatus: current\n---\n\n# Beta Cluster\n\nLinks [[hub]] and [[beta-leaf]].\n",
     )
-    .unwrap();
+    .expect("write beta.md");
     fs::write(
         root.join("notes/beta-leaf.md"),
         "---\ntype: note\ndescription: Beta leaf details mentioning router\nstatus: current\n---\n\n# Beta Leaf\n\nLinks [[beta]]. We benchmarked the quantum lattice router throughput carefully.\n",
     )
-    .unwrap();
+    .expect("write beta-leaf.md");
     fs::write(
         root.join("notes/claim-a.md"),
         "---\ntype: claim\ndescription: Claim A asserting lock order\nstatus: current\nobserved_at: \"2026-01-10\"\nconflicts_with: [\"[[claim-b]]\"]\n---\n\n# Claim A\n\nAlways acquire the write lock before unlinking stale sockets.\n",
     )
-    .unwrap();
+    .expect("write claim-a.md");
     fs::write(
         root.join("notes/claim-b.md"),
         "---\ntype: claim\ndescription: Claim B conflicting with Claim A\nstatus: current\nobserved_at: \"2026-02-15\"\n---\n\n# Claim B\n\nUnlink stale sockets before acquiring the write lock.\n",
     )
-    .unwrap();
+    .expect("write claim-b.md");
     let dup_body = "Acquire an exclusive flock on socket lock before unlinking any stale Unix domain socket path. Set directory permissions to 0700 and bound socket mode to 0600 so concurrent startups never clobber a live listener.\n";
     fs::write(
         root.join("notes/dup-1.md"),
@@ -88,25 +88,29 @@ fn build_fixture_workspace(root: &Path) {
             "---\ntype: note\ndescription: Socket lock startup guide\n---\n\n# Dup 1\n\n{dup_body}"
         ),
     )
-    .unwrap();
+    .expect("write dup-1.md");
     fs::write(
         root.join("notes/dup-2.md"),
         format!("---\ntype: note\ndescription: Copied socket lock startup guide\n---\n\n# Dup 2\n\n{dup_body}"),
     )
-    .unwrap();
+    .expect("write dup-2.md");
     fs::write(
         root.join("gov/corr-1.md"),
         "---\ntype: correction.open::tb-govern\ntldr: Keep IPC socket probes symlink-safe\n---\n\n# Correction\n",
     )
-    .unwrap();
+    .expect("write corr-1.md");
 }
 
 fn spawn_test_daemon(ws: &Path, home: &Path) -> (DaemonGuard, PathBuf) {
-    let canonical = fs::canonicalize(ws).unwrap();
+    let canonical = fs::canonicalize(ws).expect("canonicalize ws");
     let sock = socket_path_in_home(home, &canonical);
     let child = Command::new(bin_path())
         .env("2BRAIN_HOME", home)
-        .args(["daemon", "start", canonical.to_str().unwrap()])
+        .args([
+            "daemon",
+            "start",
+            canonical.to_str().expect("canonical utf8"),
+        ])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -181,7 +185,7 @@ where
     F: Fn(&Value) -> Value + Send + Sync + 'static,
 {
     if let Some(parent) = sock_path.parent() {
-        fs::create_dir_all(parent).unwrap();
+        fs::create_dir_all(parent).expect("create socket parent dir");
     }
     let _ = fs::remove_file(&sock_path);
     let listener = UnixListener::bind(&sock_path).expect("bind mock unix socket");
@@ -212,7 +216,7 @@ where
             }
             let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
             let reply = handler(&req);
-            let reply_bytes = serde_json::to_vec(&reply).unwrap();
+            let reply_bytes = serde_json::to_vec(&reply).expect("serialize mock reply");
             let header = (reply_bytes.len() as u32).to_be_bytes();
             let _ = stream.write_all(&header);
             let _ = stream.write_all(&reply_bytes);

@@ -45,9 +45,9 @@ fn run_json(args: &[&str]) -> Value {
 }
 
 fn init_research_workspace(root: &Path) {
-    fs::create_dir_all(root.join("vault/notes")).unwrap();
-    fs::create_dir_all(root.join("vault/private")).unwrap();
-    fs::create_dir_all(root.join("dep-repo")).unwrap();
+    fs::create_dir_all(root.join("vault/notes")).expect("create vault/notes");
+    fs::create_dir_all(root.join("vault/private")).expect("create vault/private");
+    fs::create_dir_all(root.join("dep-repo")).expect("create dep-repo");
     fs::write(
         root.join("workspace.yaml"),
         concat!(
@@ -60,12 +60,12 @@ fn init_research_workspace(root: &Path) {
             "    role: dependency\n",
         ),
     )
-    .unwrap();
+    .expect("write workspace.yaml");
     fs::write(
         root.join("vault/index.md"),
         "---\ndescription: Vault entry index.\n---\n# Index\nSee [[notes/local-graph-engine]].\n",
     )
-    .unwrap();
+    .expect("write vault/index.md");
     fs::write(
         root.join("vault/notes/local-graph-engine.md"),
         concat!(
@@ -77,7 +77,7 @@ fn init_research_workspace(root: &Path) {
             "and maintains deterministic ordering across reloads.\n",
         ),
     )
-    .unwrap();
+    .expect("write local-graph-engine.md");
     fs::write(
         root.join("vault/private/secret-codename.md"),
         concat!(
@@ -88,13 +88,13 @@ fn init_research_workspace(root: &Path) {
             "Internal project codename_obsidian_999 must never leave local vault.\n",
         ),
     )
-    .unwrap();
+    .expect("write secret-codename.md");
     fs::write(
         root.join("dep-repo/readme.md"),
         "---\ndescription: Read-only dependency note.\n---\n# Dep\nReadonly dependency.\n",
     )
-    .unwrap();
-    fs::write(root.join(".gitignore"), ".2brain/\n").unwrap();
+    .expect("write dep-repo/readme.md");
+    fs::write(root.join(".gitignore"), ".2brain/\n").expect("write .gitignore");
 
     for git_args in [
         vec!["init", "-q"],
@@ -156,7 +156,11 @@ fn write_criteria_file(path: &Path, topic: &str, terms: [(&str, Option<&str>); 3
             "straggler_cutoff_ms": 10000
         }
     });
-    fs::write(path, serde_json::to_vec_pretty(&payload).unwrap()).unwrap();
+    fs::write(
+        path,
+        serde_json::to_vec_pretty(&payload).expect("serialize criteria"),
+    )
+    .expect("write criteria file");
 }
 
 #[test]
@@ -389,7 +393,11 @@ fn write_apply_test_fixtures(crit_path: &Path, fix_path: &Path) {
             }
         }
     });
-    fs::write(fix_path, serde_json::to_vec_pretty(&fixtures).unwrap()).unwrap();
+    fs::write(
+        fix_path,
+        serde_json::to_vec_pretty(&fixtures).expect("serialize fixtures"),
+    )
+    .expect("write fixtures file");
 }
 
 fn assert_receipt_and_dirty_rejection(
@@ -398,29 +406,32 @@ fn assert_receipt_and_dirty_rejection(
     fix_path: &Path,
     (receipt_sha, episodes_path): (&str, &Path),
 ) {
-    let hist = run_json(&["procedure", "history", ws.to_str().unwrap(), "--json"]);
-    let receipts = hist["receipts"].as_array().unwrap();
+    let ws_s = ws.to_str().expect("ws utf8");
+    let crit_s = crit_path.to_str().expect("crit utf8");
+    let fix_s = fix_path.to_str().expect("fix utf8");
+    let hist = run_json(&["procedure", "history", ws_s, "--json"]);
+    let receipts = hist["receipts"].as_array().expect("receipts array");
     assert!(
         receipts
             .iter()
             .any(|r| r["receipt_sha256"].as_str() == Some(receipt_sha)),
         "expected RunReceipt {receipt_sha} in procedure history: {hist}"
     );
-    let ep_raw = fs::read_to_string(episodes_path).unwrap();
-    let ep_line: Value = serde_json::from_str(ep_raw.trim()).unwrap();
+    let ep_raw = fs::read_to_string(episodes_path).expect("read episodes file");
+    let ep_line: Value = serde_json::from_str(ep_raw.trim()).expect("parse episode json");
     assert_eq!(ep_line["task_id"], "wave46-e2e");
     assert_eq!(ep_line["critical_violation"], false);
 
-    fs::write(ws.join("vault/notes/uncommitted-dirty.md"), "# Dirty\n").unwrap();
+    fs::write(ws.join("vault/notes/uncommitted-dirty.md"), "# Dirty\n").expect("write dirty note");
     let dirty_out = run_raw(&[
         "research",
-        ws.to_str().unwrap(),
+        ws_s,
         "--repo",
         "vault",
         "--criteria",
-        crit_path.to_str().unwrap(),
+        crit_s,
         "--fixtures",
-        fix_path.to_str().unwrap(),
+        fix_s,
         "--slug",
         "second-run",
         "--apply",
@@ -430,28 +441,31 @@ fn assert_receipt_and_dirty_rejection(
 }
 
 fn assert_dry_run_and_dep_rejected(ws: &Path, crit_path: &Path, fix_path: &Path) {
+    let ws_s = ws.to_str().expect("ws utf8");
+    let crit_s = crit_path.to_str().expect("crit utf8");
+    let fix_s = fix_path.to_str().expect("fix utf8");
     let dep_out = run_raw(&[
         "research",
-        ws.to_str().unwrap(),
+        ws_s,
         "--repo",
         "ext-dep",
         "--criteria",
-        crit_path.to_str().unwrap(),
+        crit_s,
         "--fixtures",
-        fix_path.to_str().unwrap(),
+        fix_s,
         "--json",
     ]);
     assert_eq!(dep_out.status.code(), Some(2));
 
     let dry = run_json(&[
         "research",
-        ws.to_str().unwrap(),
+        ws_s,
         "--repo",
         "vault",
         "--criteria",
-        crit_path.to_str().unwrap(),
+        crit_s,
         "--fixtures",
-        fix_path.to_str().unwrap(),
+        fix_s,
         "--slug",
         "durable-snapshot-study",
         "--json",
@@ -460,11 +474,17 @@ fn assert_dry_run_and_dep_rejected(ws: &Path, crit_path: &Path, fix_path: &Path)
     assert!(
         dry["stage_dir"]
             .as_str()
-            .unwrap()
+            .expect("stage_dir string")
             .contains(".2brain/research-stage")
     );
-    let proc_path = Path::new(dry["procedure_path"].as_str().unwrap());
-    let proc_json: Value = serde_json::from_str(&fs::read_to_string(proc_path).unwrap()).unwrap();
+    let proc_path = Path::new(
+        dry["procedure_path"]
+            .as_str()
+            .expect("procedure_path string"),
+    );
+    let proc_json: Value =
+        serde_json::from_str(&fs::read_to_string(proc_path).expect("read procedure file"))
+            .expect("parse procedure json");
     assert_eq!(proc_json["required_grants"], json!(["mutations"]));
     assert!(
         !ws.join("vault/knowledge/durable-snapshot-study.md")

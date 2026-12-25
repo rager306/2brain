@@ -2,7 +2,7 @@
 //!
 //! Implements `outcome_journal`, `outcome_digest`, and `outcome_registry` with
 //! framed IEEE CRC-32 journals, write-ahead `usage.dirty`, atomic CRC-32
-//! `usage.json`, `fs4` inter-process `registry.lock`, ground-truth
+//! `usage.json`, `std::fs::File::lock` inter-process `registry.lock`, ground-truth
 //! `prune_tombstones_to`, and exact-frame replay.
 
 #![forbid(unsafe_code)]

@@ -206,7 +206,7 @@ All defaults are fail-closed; negative, zero (where disallowed), or non-finite v
 To prevent split-brain suppression between `2brain` and companion harnesses:
 
 1. **Note / actualization / gap rejections (`review-decisions.jsonl`):** `2brain sleep reject --tombstone` on any finding or op anchored to a vault `Locator` / `question_id` MUST record an R12 `ReviewDecision` (`dismiss` / `keep_separate` + `evidence_fingerprint`) in `<ws>/.2brain/engine/review-decisions.jsonl`, so `tb_list_decisions`, `actualize`, `tb_detect_gaps`, `tb_orient`, and `tb_context` stay 100% consistent.
-2. **Delta-input signature tombstones (`sleep-tombstones.jsonl`):** `<member_root>/.2brain/engine/sleep-tombstones.jsonl` (managed by `tb-journal` with CRC-32 record framing, `O_NOFOLLOW`, `fs4` lock + `(st_dev, st_ino)` check, bounded cap `2,000`, verified by `2brain doctor`) stores ONLY rejections of unpromoted external signals (`citation`, `normalized_text_sha256`, `error_signature`) that have no vault note locator.
+2. **Delta-input signature tombstones (`sleep-tombstones.jsonl`):** `<member_root>/.2brain/engine/sleep-tombstones.jsonl` (managed by `tb-journal` with CRC-32 record framing, `O_NOFOLLOW`, `std::fs::File::lock` + `(st_dev, st_ino)` check, bounded cap `2,000`, verified by `2brain doctor`) stores ONLY rejections of unpromoted external signals (`citation`, `normalized_text_sha256`, `error_signature`) that have no vault note locator.
 
 ---
 

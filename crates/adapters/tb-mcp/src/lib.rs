@@ -83,8 +83,8 @@ pub struct TwoBrainMcp {
     pub(crate) ring: Arc<Mutex<ring::ResponseRing>>,
     pub(crate) savings: Arc<Mutex<savings::SavingsLedger>>,
     pub(crate) signer: ReceiptSigner,
-    pub(crate) tools: Arc<Vec<Tool>>,
-    pub(crate) underlying_tools: Arc<Vec<Tool>>,
+    pub(crate) tools: Arc<[Tool]>,
+    pub(crate) underlying_tools: Arc<[Tool]>,
     tasks: TaskManager,
     task_slots: Arc<Semaphore>,
     pub(crate) audit: Option<Arc<dyn AuditRecorder>>,
@@ -110,9 +110,9 @@ impl TwoBrainMcp {
         policy: LaunchPolicy,
         audit: Option<Arc<dyn AuditRecorder>>,
     ) -> Result<Self, McpServerError> {
-        let underlying_tools = Arc::new(build_tool_catalog(&policy));
-        let tools = if policy.tools_mode == ToolsMode::Facade {
-            Arc::new(facade::build_facade_catalog(&policy))
+        let underlying_tools: Arc<[Tool]> = Arc::from(build_tool_catalog(&policy));
+        let tools: Arc<[Tool]> = if policy.tools_mode == ToolsMode::Facade {
+            Arc::from(facade::build_facade_catalog(&policy))
         } else {
             Arc::clone(&underlying_tools)
         };
@@ -648,7 +648,7 @@ impl ServerHandler for TwoBrainMcp {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        Ok(ListToolsResult::with_all_items((*self.tools).clone()))
+        Ok(ListToolsResult::with_all_items(self.tools.to_vec()))
     }
 
     async fn call_tool(

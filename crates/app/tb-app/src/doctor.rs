@@ -280,7 +280,7 @@ fn build_live_git_rename_map(
             .to_owned();
         let stem = file_stem(&old_loc.path).to_owned();
         by_key
-            .entry((repo.clone(), old_loc.path.clone()))
+            .entry((repo.clone(), old_loc.path))
             .or_default()
             .insert(final_loc.clone());
         by_key

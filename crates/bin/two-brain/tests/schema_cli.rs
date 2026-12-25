@@ -53,8 +53,10 @@ fn value_matches_kind(val: &Value, kind: &str) -> bool {
 }
 
 fn assert_matches_schema(schema: &Value, live: &Value) {
-    let cmd = schema["command"].as_str().unwrap();
-    let root_kind = schema["root_kind"].as_str().unwrap();
+    let cmd = schema["command"].as_str().expect("schema command string");
+    let root_kind = schema["root_kind"]
+        .as_str()
+        .expect("schema root_kind string");
     match root_kind {
         "object" => {
             let obj = live
@@ -62,15 +64,15 @@ fn assert_matches_schema(schema: &Value, live: &Value) {
                 .unwrap_or_else(|| panic!("command '{cmd}' expected JSON object, got {live}"));
             let required: BTreeSet<&str> = schema["top_level_keys"]
                 .as_array()
-                .unwrap()
+                .expect("top_level_keys array")
                 .iter()
-                .map(|v| v.as_str().unwrap())
+                .map(|v| v.as_str().expect("required key string"))
                 .collect();
             let optional: BTreeSet<&str> = schema["optional_top_level_keys"]
                 .as_array()
-                .unwrap()
+                .expect("optional_top_level_keys array")
                 .iter()
-                .map(|v| v.as_str().unwrap())
+                .map(|v| v.as_str().expect("optional key string"))
                 .collect();
 
             for &req in &required {
@@ -104,10 +106,10 @@ fn assert_matches_schema(schema: &Value, live: &Value) {
         );
     }
 
-    for field in schema["key_paths"].as_array().unwrap() {
-        let optional = field["optional"].as_bool().unwrap();
-        let path = field["path"].as_str().unwrap();
-        let kind = field["kind"].as_str().unwrap();
+    for field in schema["key_paths"].as_array().expect("key_paths array") {
+        let optional = field["optional"].as_bool().expect("field optional bool");
+        let path = field["path"].as_str().expect("field path string");
+        let kind = field["kind"].as_str().expect("field kind string");
         if let Some(rest) = path.strip_prefix("[].") {
             if let Some(arr) = live.as_array() {
                 for item in arr {
@@ -141,27 +143,27 @@ fn assert_matches_schema(schema: &Value, live: &Value) {
 }
 
 fn init_git_workspace(root: &Path) {
-    fs::create_dir_all(root.join(".2brain")).unwrap();
+    fs::create_dir_all(root.join(".2brain")).expect("create .2brain dir");
     fs::write(
         root.join(".2brain/repo.yaml"),
         "name: primary\nrole: primary\ndeps: []\n",
     )
-    .unwrap();
+    .expect("write repo.yaml");
     fs::write(
         root.join("alpha.md"),
         "---\ndescription: Alpha architecture note describing retry backoff and graph topology.\n---\n\n# Alpha\n\nAlpha links to [[beta]] and [[release-index]].\n",
     )
-    .unwrap();
+    .expect("write alpha.md");
     fs::write(
         root.join("beta.md"),
         "---\ndescription: Beta operations note covering socket confinement and exponential jitter.\n---\n\n# Beta\n\nBeta links back to [[alpha]].\n",
     )
-    .unwrap();
+    .expect("write beta.md");
     fs::write(
         root.join("release-index.md"),
         "---\ndescription: Index of verified 2brain release waves.\n---\n\n# Release Index\n\nTracks releases.\n",
     )
-    .unwrap();
+    .expect("write release-index.md");
 
     for git_args in [
         vec!["init", "-q"],

@@ -77,6 +77,9 @@ webpki-roots = "1"
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"
 
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "deny"
+
 [workspace.lints.cargo]
 unused_dependencies = "warn"
 unused_workspace_dependencies = "warn"
@@ -90,7 +93,15 @@ undocumented_unsafe_blocks = "warn"
 dbg_macro = "warn"
 todo = "warn"
 wildcard_imports = "warn"
+allow_attributes = "warn"
 allow_attributes_without_reason = "warn"
+unwrap_used = "warn"
+expect_used = "allow"
+panic_in_result_fn = "warn"
+clone_on_ref_ptr = "warn"
+rc_buffer = "warn"
+string_add = "warn"
+# Remaining Profile A ratchet backlog: redundant_clone (test-heavy), cast_possible_truncation, cast_sign_loss
 
 [profile.dev]
 opt-level = 0

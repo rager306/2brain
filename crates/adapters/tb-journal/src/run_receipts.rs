@@ -622,7 +622,7 @@ impl RunReceiptStorePort for RunReceiptStore {
         Ok(receipt)
     }
 
-    /// List up to `limit` newest receipts. Holds an optional read-only shared `fs4` lock on
+    /// List up to `limit` newest receipts. Holds an optional read-only shared `std::fs::File::lock_shared` lock on
     /// `runs.lock` (preventing reader-vs-pruner `ENOENT` races at `max_receipts`), verifies
     /// directory structure across all entries, and performs full JSON/size/SHA-256 verification
     /// on the newest `limit` returned receipts in O(`limit`).

@@ -53,6 +53,10 @@ pub struct PinnedHttpClient {
 
 impl PinnedHttpClient {
     pub fn new() -> Result<Self, ResearchPortError> {
+        #[expect(
+            deprecated,
+            reason = "ring avoids aws-lc-sys CMake and OpenSSL-licensed build deps in MIT-only workspace"
+        )]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let roots = RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),

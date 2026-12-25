@@ -839,8 +839,9 @@ fn blast_radius_and_health_grade_enforce_repo_revocation_isolation() {
     }
 
     let rec = Arc::new(RecordingDispatcher(Mutex::new(Vec::new())));
+    let rec_clone = Arc::clone(&rec);
     let mcp = TwoBrainMcp::new(
-        rec.clone(),
+        rec_clone,
         LaunchPolicy {
             allow_cognitive: true,
             egress: Some(EgressPolicy {
