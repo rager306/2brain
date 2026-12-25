@@ -883,7 +883,10 @@ impl<W: WorkspaceStore> App<W> {
     }
 
     /// `tb_search` with explicit `as_of` (`YYYY-MM-DD`) and `ignore_freshness` controls.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public cross-crate search entry point mirroring tb_search tool parameters"
+    )]
     pub fn search_with_options(
         &self,
         query: &str,
@@ -913,7 +916,10 @@ impl<W: WorkspaceStore> App<W> {
     ///
     /// `exact: true` (`SEM-09`) and `fpa.include_historical == true` bypass FPA exclusion and
     /// `family:` deduplication so literal audits and historical queries remain exact.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public cross-crate search entry point mirroring tb_search tool and FPA parameters"
+    )]
     pub fn search_with_fpa_options(
         &self,
         query: &str,

@@ -410,7 +410,10 @@ fn verify_chain_str(raw: &str) -> io::Result<(u64, String)> {
     Ok((expected_seq, expected_prev))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hash chain binds each canonical audit event field explicitly in wire order"
+)]
 fn compute_event_hash(
     seq: u64,
     ts_unix: u64,

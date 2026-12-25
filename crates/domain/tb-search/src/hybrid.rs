@@ -981,7 +981,6 @@ pub fn rerank_hits_preserving_tail(
 /// - Semantic hits that already appear in `bm25_hits[pool_len..]` (tail) are promoted once into
 ///   the fused head with BOTH `rank_lex` and `rank_sem` and are never duplicated in the tail.
 #[must_use]
-#[allow(clippy::too_many_arguments)]
 pub fn fuse_lexical_and_semantic_rrf_preserving_tail<F>(
     query: &str,
     bm25_hits: &[SearchHit],
@@ -1139,7 +1138,10 @@ where
 /// Mirrors [`rerank_hits`] by expanding the lexical fusion pool to `cfg.candidate_pool.max(limit)`
 /// so lexical hits within `pool..limit` compete in `fused_head` instead of dropping to the tail.
 #[must_use]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public domain RRF fusion entry point taking explicit query, lexical hits, model, vectors, config, scope, freshness, and limit"
+)]
 pub fn fuse_lexical_and_semantic_rrf<F>(
     query: &str,
     bm25_hits: &[SearchHit],

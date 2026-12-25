@@ -491,7 +491,10 @@ pub fn is_explicit_placeholder_token(target: &str) -> bool {
 /// Classify a single unresolved wikilink into one of the 6 root-cause classes and rank top-3
 /// candidate replacements deterministically.
 #[must_use]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure-domain link classifier receives borrowed span, link fields, and prebuilt lookup tables without allocation"
+)]
 pub fn classify_broken_link(
     source: &Locator,
     line: usize,

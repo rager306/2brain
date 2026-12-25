@@ -1046,7 +1046,6 @@ impl ServerHandler for TwoBrainMcp {
         Ok(())
     }
 
-    #[allow(deprecated)]
     async fn subscribe(
         &self,
         request: SubscribeRequestParams,
@@ -1086,7 +1085,6 @@ impl ServerHandler for TwoBrainMcp {
         Ok(())
     }
 
-    #[allow(deprecated)]
     async fn unsubscribe(
         &self,
         request: UnsubscribeRequestParams,

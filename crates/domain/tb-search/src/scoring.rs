@@ -271,7 +271,10 @@ impl<const N: usize> Bm25Index<N> {
     /// Dual-lookup BM25 search with exact (`1.0`) > stem (`0.85`) > declarative synonym
     /// (`synonym_weight`, default `0.45`) per-slot max-scoring and strict `DocMask` isolation.
     #[must_use]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "pure-domain BM25 scorer receiving explicit query, mask, stemming, synonym table, and expansion controls"
+    )]
     pub fn search_with_config(
         &self,
         query: &str,
