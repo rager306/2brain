@@ -4,6 +4,9 @@ All notable changes to `2brain` (clean-room MIT single-binary typed knowledge gr
 
 ## [Unreleased]
 
+## [v0.10.1] - 2026-12-25
+
+### Highlights
 - **Rust `1.100.1` Wave 3 — Profile A `BeautifulRust` Lints, Lockfile Refresh & CI Action Pin Sync (workspace-wide):**
   - Enabled Profile A (`app-strict`) workspace lints in root `Cargo.toml`: `[workspace.lints.rustdoc]` `broken_intra_doc_links = "deny"` and `[workspace.lints.clippy]` `allow_attributes`, `unwrap_used`, `expect_used = "allow"`, `panic_in_result_fn`, `clone_on_ref_ptr`, `rc_buffer`, and `string_add`.
   - Replaced `Arc<Vec<T>>` with `Arc<[T]>` in `tb-app::context::CochangeCache` and `tb-mcp::TwoBrainMcp::{tools, underlying_tools}` (eliminating extra heap indirection), fixed production `redundant_clone` allocations in `tb-app::doctor` and `tb-fs-git::git_ops`, switched `mcp_tests.rs` to `Arc::clone`, replaced `.unwrap()` in integration test helper functions with descriptive `.expect(...)`, wired `gitleaks protect --staged` into `Justfile` `gate-fast`, and synchronized `CODING_STANDARDS.md` / `spec/03` from `fs4` to `std::fs::File::lock`.

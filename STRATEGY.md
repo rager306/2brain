@@ -1,6 +1,6 @@
 ---
 name: 2brain
-last_updated: 2026-12-23
+last_updated: 2026-12-25
 ---
 
 # 2brain Strategy
