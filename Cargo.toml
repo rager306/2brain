@@ -78,6 +78,12 @@ webpki-roots = "1"
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"
 
+[workspace.lints.cargo]
+unused_dependencies = "warn"
+unused_workspace_dependencies = "warn"
+missing_lints_inheritance = "warn"
+blanket_hint_mostly_unused = "warn"
+
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 multiple_unsafe_ops_per_block = "warn"
@@ -95,6 +101,11 @@ incremental = false
 opt-level = 2
 debug = false
 incremental = false
+
+[profile.debugging]
+inherits = "dev"
+debug = 2
+strip = false
 
 [profile.release]
 opt-level = 3

@@ -1,0 +1,9 @@
+{
+  "//": "Isolate rust-analyzer LSP target dir from cargo test/clippy (.cargo-lock contention).",
+  "rust-analyzer.cargo.targetDir": true,
+  "files.watcherExclude": {
+    "**/.cargo-target/**": true,
+    "**/target/**": true,
+    "**/.2brain/**": true
+  }
+}

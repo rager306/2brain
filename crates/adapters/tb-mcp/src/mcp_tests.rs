@@ -1341,10 +1341,14 @@ fn wave19_schema_parity_rule18_link_isolation_and_poisoned_ledger_fail_closed() 
     drop(logged);
 
     // 3. P1 Poisoned ReadLedger fails closed on BOTH tb_write_file AND tb_run_procedure.
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _guard = mcp.ledger.lock().unwrap();
-        panic!("intentional poison");
-    }));
+    std::thread::scope(|s| {
+        let _ = s
+            .spawn(|| {
+                let _guard = mcp.ledger.lock().unwrap();
+                panic!("intentional poison");
+            })
+            .join();
+    });
     let write_denied = mcp.dispatch_tool(
         "tb_write_file",
         json!({

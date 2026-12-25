@@ -19,15 +19,12 @@ rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-sha2 = { workspace = true }
-thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 webpki-roots = { workspace = true }
 
 [dev-dependencies]
 hyper = { workspace = true, features = ["server", "http1"] }
-tempfile = { workspace = true }
 
 [lints]
 workspace = true
