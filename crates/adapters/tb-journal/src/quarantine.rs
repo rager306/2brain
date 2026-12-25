@@ -11,7 +11,6 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use fs4::fs_std::FileExt;
 use rustix::fs::{
     AtFlags, CWD, FileType, Mode, OFlags, RenameFlags, fstat, fsync, mkdirat, openat,
     renameat_with, statat,
@@ -160,7 +159,7 @@ fn same_regular_inode(fd_st: &rustix::fs::Stat, path_st: &rustix::fs::Stat) -> b
         && (fd_st.st_dev, fd_st.st_ino) == (path_st.st_dev, path_st.st_ino)
 }
 
-/// Acquire an exclusive `fs4` lock on `lock_name` inside an already-open `dir_fd`, verifying
+/// Acquire an exclusive file lock on `lock_name` inside an already-open `dir_fd`, verifying
 /// `FileType::RegularFile` and post-lock `(st_dev, st_ino)` identity without creating parent dirs.
 pub(crate) fn lock_existing_store(
     dir_fd: BorrowedFd<'_>,
@@ -179,7 +178,7 @@ pub(crate) fn lock_existing_store(
         return Err(AppError::Io(format!("{lock_name} is not a regular file")));
     }
     lock_file
-        .lock_exclusive()
+        .lock()
         .map_err(|e| AppError::Io(format!("lock {lock_name}: {e}")))?;
     let fd_st = fstat(&lock_file).map_err(|e| AppError::Io(format!("fstat {lock_name}: {e}")))?;
     let path_st = statat(dir_fd, lock_name, AtFlags::SYMLINK_NOFOLLOW)

@@ -6,14 +6,13 @@ use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::sync::Mutex;
 
-use fs4::fs_std::FileExt;
 use rustix::fs::{AtFlags, Mode, OFlags, fstat, fsync, openat, statat};
 use rustix::io::Errno;
 use tb_app::StoreError;
 
 use crate::confinement::open_confined_parent_dir;
 
-/// Guard holding both the in-process mutex and the interprocess `fs4` exclusive lock.
+/// Guard holding both the in-process mutex and the interprocess exclusive file lock.
 pub struct WorkspaceWriteLock<'a> {
     _in_proc: std::sync::MutexGuard<'a, ()>,
     _file_lock: fs::File,
@@ -78,7 +77,7 @@ fn verify_locked_inode(
     Ok(())
 }
 
-/// Acquire BOTH the in-process mutex and the interprocess `fs4` lock on `<root>/.2brain/engine/write.lock`
+/// Acquire BOTH the in-process mutex and the interprocess exclusive file lock on `<root>/.2brain/engine/write.lock`
 /// via zero-TOCTOU `openat(O_DIRECTORY | O_NOFOLLOW)` traversal and post-lock `(st_dev, st_ino)` verification.
 pub(crate) fn acquire_workspace_write_lock<'a>(
     in_proc_mutex: &'a Mutex<()>,
@@ -94,8 +93,8 @@ pub(crate) fn acquire_workspace_write_lock<'a>(
     let (engine_fd, lock_name) =
         open_confined_parent_dir(canonical_root, ".2brain/engine/write.lock", true)?;
     let file = open_lock_file_nofollow(&engine_fd, &lock_name, &lock_display)?;
-    file.lock_exclusive()
-        .map_err(|e| StoreError::Io(format!("lock_exclusive {}: {e}", lock_display.display())))?;
+    file.lock()
+        .map_err(|e| StoreError::Io(format!("lock {}: {e}", lock_display.display())))?;
     verify_locked_inode(&engine_fd, &lock_name, &file, &lock_display)?;
     Ok(WorkspaceWriteLock {
         _in_proc: in_proc,

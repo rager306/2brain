@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use fs4::fs_std::FileExt;
 use rustix::fs::{
     AtFlags, CWD, FileType, Mode, OFlags, fstat, fsync, mkdirat, openat, renameat, statat, unlinkat,
 };
@@ -104,7 +103,7 @@ impl FileSleepTombstoneStore {
         let lock_file = File::from(lock_fd);
         ensure_regular_file(&lock_file, TOMBSTONE_LOCK_NAME)?;
         lock_file
-            .lock_exclusive()
+            .lock()
             .map_err(|e| AppError::Io(format!("lock {TOMBSTONE_LOCK_NAME}: {e}")))?;
         verify_lock_inode(dir_fd.as_fd(), &lock_file)?;
         Ok((dir_fd, lock_file))

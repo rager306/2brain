@@ -13,7 +13,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use fs4::fs_std::FileExt;
 use rustix::fs::{CWD, Mode, OFlags, openat};
 use rustix::io::Errno;
 use serde_json::{Map, Value, json};
@@ -241,12 +240,12 @@ impl DaemonLock {
                 lock_path.display()
             )));
         }
-        match file.try_lock_exclusive() {
+        match file.try_lock() {
             Ok(()) => Ok(Self { _file: file }),
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(std::fs::TryLockError::WouldBlock) => {
                 Err(IpcError::AlreadyRunning(socket_path.to_path_buf()))
             }
-            Err(err) => Err(IpcError::Io(err)),
+            Err(std::fs::TryLockError::Error(err)) => Err(IpcError::Io(err)),
         }
     }
 }

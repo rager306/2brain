@@ -503,7 +503,6 @@ pub(crate) fn write_file_atomic_nofollow(path: &Path, bytes: &[u8]) -> Result<()
 
 #[cfg(any(feature = "gardener", feature = "research"))]
 pub(crate) fn append_bytes_nofollow(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    use fs4::fs_std::FileExt;
     use rustix::fs::{AtFlags, FileType, Mode, OFlags, fstat, fsync, openat, statat};
     use std::io::{Read, Seek, SeekFrom, Write};
 
@@ -525,7 +524,7 @@ pub(crate) fn append_bytes_nofollow(path: &Path, bytes: &[u8]) -> Result<(), Str
             path.display()
         ));
     }
-    file.lock_exclusive()
+    file.lock()
         .map_err(|e| format!("lock '{}': {e}", path.display()))?;
     let fd_st = fstat(&file).map_err(|e| format!("fstat '{}': {e}", path.display()))?;
     let path_st = statat(&dir_fd, file_name, AtFlags::SYMLINK_NOFOLLOW)

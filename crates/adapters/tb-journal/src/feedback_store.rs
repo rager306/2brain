@@ -7,7 +7,7 @@
 //!   `Ok(Vec::new())` strictly on `ENOENT` (zero disk writes).
 //! - Fails closed on symlinks, non-regular files, oversized (`> 16 MiB`) logs, missing trailing
 //!   newlines, or malformed JSONL lines (Rule #13).
-//! - Writes acquire an exclusive `fs4` lock on `feedback.lock` verified by `(st_dev, st_ino)`.
+//! - Writes acquire an exclusive file lock on `feedback.lock` verified by `(st_dev, st_ino)`.
 
 use std::ffi::OsString;
 use std::fs::File;
@@ -16,7 +16,6 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
-use fs4::fs_std::FileExt;
 use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, fstat, fsync, mkdirat, openat, statat};
 use tb_app::{AppError, FeedbackEventRecord, FeedbackStorePort};
 
@@ -101,7 +100,7 @@ impl FileFeedbackStore {
             return Err(AppError::Io("feedback.lock is not a regular file".into()));
         }
         lock_file
-            .lock_exclusive()
+            .lock()
             .map_err(|e| AppError::Io(format!("lock feedback.lock: {e}")))?;
         let fd_st =
             fstat(&lock_file).map_err(|e| AppError::Io(format!("fstat feedback.lock: {e}")))?;
