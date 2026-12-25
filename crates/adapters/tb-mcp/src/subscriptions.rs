@@ -108,8 +108,17 @@ impl LegacySubscriptionStore {
         self.by_uri.get(uri).cloned()
     }
 
-    pub(crate) fn any_peer(&self) -> Option<Peer<RoleServer>> {
-        self.by_uri.values().next().cloned()
+    pub(crate) fn distinct_peers(&self) -> Vec<Peer<RoleServer>> {
+        let mut seen_info_ptrs = HashSet::new();
+        self.by_uri
+            .values()
+            .filter(|peer| !peer.is_transport_closed())
+            .filter(|peer| {
+                peer.peer_info()
+                    .is_none_or(|info| seen_info_ptrs.insert(Arc::as_ptr(&info) as usize))
+            })
+            .cloned()
+            .collect()
     }
 }
 
@@ -123,8 +132,12 @@ async fn fanout_lagged_resync(
     let Some(subs) = weak_subs.upgrade() else {
         return false;
     };
-    let peer = subs.lock().ok().and_then(|s| s.any_peer());
-    if let Some(peer) = peer {
+    let peers = subs
+        .lock()
+        .ok()
+        .map(|s| s.distinct_peers())
+        .unwrap_or_default();
+    for peer in peers {
         let _ = peer.notify_resource_list_changed().await;
     }
     true
