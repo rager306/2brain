@@ -1078,7 +1078,7 @@ impl ServerHandler for TwoBrainMcp {
                 .lock()
                 .map_err(|_| McpError::internal_error("subscription registry poisoned", None))?;
             guard
-                .add(canonical_uri, context.peer.clone())
+                .add(canonical_uri, context.peer)
                 .map_err(|e| McpError::invalid_request(e, None))?;
         }
         self.ensure_legacy_fanout_running();

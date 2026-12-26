@@ -109,7 +109,7 @@ fn resolve_hygiene_repo(snap: &VaultSnapshot, explicit: Option<&str>) -> Result<
         }
         return Ok(r.to_owned());
     }
-    tb_app::ingest::resolve_default_writable_repo(snap).map_err(|e| e.to_string())
+    tb_app::ingest::resolve_default_writable_repo(snap)
 }
 
 fn validate_overlay_clean(

@@ -89,32 +89,32 @@ impl Hasher for FxHasher {
 
     #[inline]
     fn write_i8(&mut self, i: i8) {
-        self.add_word(u64::from(i as u8));
+        self.add_word(u64::from(i.cast_unsigned()));
     }
 
     #[inline]
     fn write_i16(&mut self, i: i16) {
-        self.add_word(u64::from(i as u16));
+        self.add_word(u64::from(i.cast_unsigned()));
     }
 
     #[inline]
     fn write_i32(&mut self, i: i32) {
-        self.add_word(u64::from(i as u32));
+        self.add_word(u64::from(i.cast_unsigned()));
     }
 
     #[inline]
     fn write_i64(&mut self, i: i64) {
-        self.add_word(i as u64);
+        self.add_word(i.cast_unsigned());
     }
 
     #[inline]
     fn write_i128(&mut self, i: i128) {
-        self.write_u128(i as u128);
+        self.write_u128(i.cast_unsigned());
     }
 
     #[inline]
     fn write_isize(&mut self, i: isize) {
-        self.add_word(i as u64);
+        self.write_usize(i.cast_unsigned());
     }
 }
 

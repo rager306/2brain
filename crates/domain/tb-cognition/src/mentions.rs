@@ -1301,7 +1301,7 @@ Prose mentions quantum mesh override, direct peer, moc sibling, far bridge, and 
 
         // Dismiss with matching fingerprint -> suppressed!
         let mut prior = BTreeMap::new();
-        prior.insert(qid.clone(), ("dismiss".to_owned(), Some(fp1.clone())));
+        prior.insert(qid, ("dismiss".to_owned(), Some(fp1.clone())));
         let r2 = detect_unlinked_mentions(
             &graph,
             notes_v1.iter().copied(),
@@ -1397,7 +1397,7 @@ Prose mentions quantum mesh override, direct peer, moc sibling, far bridge, and 
         let fp1 = r1.mentions[0].evidence_fingerprint.clone();
 
         let mut prior = BTreeMap::new();
-        prior.insert(qid.clone(), ("keep_separate".to_owned(), Some(fp1.clone())));
+        prior.insert(qid, ("keep_separate".to_owned(), Some(fp1.clone())));
         let r2 = detect_unlinked_mentions(
             &graph,
             notes_v1.iter().copied(),

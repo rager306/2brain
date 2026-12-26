@@ -458,7 +458,7 @@ mod tests {
             allowed_repos: vec!["public".to_owned()],
             revoked_repos: vec!["vault".to_owned()],
         };
-        let mut hijack = rev2.clone();
+        let mut hijack = rev2;
         hijack.scope_repos = vec!["public".to_owned()];
         let err_hijack = store
             .checkpoint_task("handoff-demo", 2, hijack, false, Some(&guard))

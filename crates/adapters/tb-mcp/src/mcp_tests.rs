@@ -1029,7 +1029,7 @@ fn risk_ack_gate_enforces_token_binding_for_delete_rename_batch_and_rename_type(
     del_hub.insert("repo".into(), json!("vault"));
     del_hub.insert("path".into(), json!("hub.md"));
     del_hub.insert("expected_hash".into(), json!("deadbeef"));
-    del_hub.insert("read_receipt".into(), json!(hub_receipt.clone()));
+    del_hub.insert("read_receipt".into(), json!(hub_receipt));
     let denied = mcp.dispatch_entrypoint("tb_delete_file", &del_hub);
     assert_eq!(denied.is_error, Some(true));
     let denied_msg = serde_json::to_string(&denied).unwrap();
@@ -1049,7 +1049,7 @@ fn risk_ack_gate_enforces_token_binding_for_delete_rename_batch_and_rename_type(
     // Cross-operation replay (using delete_file token on rename) MUST be rejected.
     let mut ren_hub = del_hub.clone();
     ren_hub.insert("new_path".into(), json!("hub-renamed.md"));
-    ren_hub.insert("risk_ack_token".into(), json!(del_tok.clone()));
+    ren_hub.insert("risk_ack_token".into(), json!(del_tok));
     assert_eq!(
         mcp.dispatch_entrypoint("tb_rename", &ren_hub).is_error,
         Some(true)
@@ -1086,7 +1086,7 @@ fn risk_ack_gate_enforces_token_binding_for_delete_rename_batch_and_rename_type(
             .to_owned();
     let mut ren_sub = del_hub.clone();
     ren_sub.insert("new_path".into(), json!("unrelated.md"));
-    ren_sub.insert("risk_ack_token".into(), json!(ren_tok.clone()));
+    ren_sub.insert("risk_ack_token".into(), json!(ren_tok));
     assert_eq!(
         mcp.dispatch_entrypoint("tb_rename", &ren_sub).is_error,
         Some(true),
@@ -1128,7 +1128,7 @@ fn risk_ack_gate_enforces_token_binding_for_delete_rename_batch_and_rename_type(
             .to_owned();
     let mut rt_case_swap = rt_args.clone();
     rt_case_swap.insert("new_name".into(), json!("memo"));
-    rt_case_swap.insert("risk_ack_token".into(), json!(rt_tok.clone()));
+    rt_case_swap.insert("risk_ack_token".into(), json!(rt_tok));
     assert_eq!(
         mcp.dispatch_entrypoint("tb_rename_type", &rt_case_swap)
             .is_error,

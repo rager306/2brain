@@ -842,19 +842,19 @@ mod tests {
                 (a.clone(), b.clone(), EdgeKind::Navigational),
                 (b.clone(), c.clone(), EdgeKind::Navigational),
                 (far1.clone(), far2.clone(), EdgeKind::Navigational),
-                (far2.clone(), far3.clone(), EdgeKind::Navigational),
+                (far2.clone(), far3, EdgeKind::Navigational),
             ],
         );
         let g3 = TypedLinkGraph::build(
             vec![a.clone(), b.clone(), c.clone(), far1.clone(), far2.clone()],
             &[
                 (a.clone(), b.clone(), EdgeKind::Navigational),
-                (b.clone(), c.clone(), EdgeKind::Contributing),
-                (far1.clone(), far2.clone(), EdgeKind::Navigational),
+                (b, c, EdgeKind::Contributing),
+                (far1.clone(), far2, EdgeKind::Navigational),
             ],
         );
 
-        let seeds = vec![(a.clone(), 1.0)];
+        let seeds = vec![(a, 1.0)];
         // top_k = 3 matches visited.len() = 3 -> cross-gen local component hit is 100% exact!
         let cfg = PprConfig {
             top_k: 3,
@@ -893,7 +893,7 @@ mod tests {
 
         // B2: empty graph vs non-empty graph with unresolved seed must NEVER collide.
         let empty = TypedLinkGraph::build(Vec::new(), &[]);
-        let single = TypedLinkGraph::build(vec![far1.clone()], &[]);
+        let single = TypedLinkGraph::build(vec![far1], &[]);
         assert_ne!(
             compute_ppr_merkle_key(&empty, &seeds, &[], 0.0, Some("vault"), &cfg),
             compute_ppr_merkle_key(&single, &seeds, &[], 0.0, Some("vault"), &cfg),
@@ -902,7 +902,7 @@ mod tests {
         // B6: PprWalkCache preserves cross-gen hit and never regresses last_seen_gen on older thread.
         let mut cache = PprWalkCache::new(4, 3);
         assert!(cache.get(&k1, Generation(1)).is_none());
-        cache.insert(k1, rep1.clone(), tau1, Generation(5));
+        cache.insert(k1, rep1, tau1, Generation(5));
         // Out-of-order older generation touch must NOT regress last_seen_gen back to 1.
         assert!(cache.get(&k2, Generation(1)).is_some());
         cache.lazy_cull(Generation(8)); // 8 - 5 == 3 <= max_age(3) -> survives!

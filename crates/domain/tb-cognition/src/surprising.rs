@@ -452,7 +452,7 @@ mod tests {
             EdgeKind::Field,
         ));
         // Secret cross-repo edges that must not leak under repo_filter="public"
-        edges.push((s0.clone(), s1.clone(), EdgeKind::Field));
+        edges.push((s0.clone(), s1, EdgeKind::Field));
         edges.push((s0.clone(), loc("public", "a/a0.md"), EdgeKind::Field));
         edges.push((s0, loc("public", "b/b1.md"), EdgeKind::Field));
 

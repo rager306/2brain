@@ -989,7 +989,7 @@ mod tests {
             ratio12_low_confidence_threshold: f64::NAN,
             policy: base_policy(),
             baseline_config: base.clone(),
-            candidate_config: cand.clone(),
+            candidate_config: cand,
         };
         let clean_tasks = vec![
             ReplayTaskInput {
@@ -1322,7 +1322,7 @@ mod tests {
         );
 
         // SEM-48 negation group inside candidate_config.synonyms must fail closed.
-        let mut bad_syn = base.clone();
+        let mut bad_syn = base;
         bad_syn.synonyms = vec![vec!["allow".into(), "not allow".into()]];
         let bad_cfg = RankerReplayConfig {
             candidate_config: bad_syn,

@@ -871,7 +871,7 @@ pub fn detect_structural_gaps_with_evidence_scoped<'a>(
     // 1. Document frequency + Template Detector (reject boilerplate & >25% DF terms)
     //    + compact top-16 rare-term IDF vectors per document.
     //    Fast path: reuse pre-tokenized body postings from `SearchIndex` with zero re-tokenization.
-    let max_df = ((n_docs as f64) * 0.25).ceil().max(2.0) as usize;
+    let max_df = n_docs.div_ceil(4).max(2);
     let mut template_terms_filtered = 0usize;
     let mut doc_vecs: Vec<Vec<(String, f64)>> = Vec::with_capacity(n_docs);
     let mut doc_norms: Vec<f64> = vec![0.0; n_docs];
@@ -2266,7 +2266,7 @@ mod tests {
         assert_eq!(r2.suppressed_by_negative_memory, 1);
 
         // Legacy `keep_separate` with None fingerprint also suppresses.
-        let prior_legacy = BTreeMap::from([(qid.clone(), ("keep_separate".to_owned(), None))]);
+        let prior_legacy = BTreeMap::from([(qid, ("keep_separate".to_owned(), None))]);
         let r2_legacy = detect_structural_gaps_with_evidence(
             &graph,
             &search,
@@ -2280,10 +2280,7 @@ mod tests {
         assert_eq!(r2_legacy.suppressed_by_negative_memory, 1);
 
         // Editing endpoint changes fingerprint -> reopens with prior_decision = Some("keep_separate").
-        let digests_v2 = BTreeMap::from([
-            (a.clone(), "sha-a-v2".to_owned()),
-            (b.clone(), "sha-b-v1".to_owned()),
-        ]);
+        let digests_v2 = BTreeMap::from([(a, "sha-a-v2".to_owned()), (b, "sha-b-v1".to_owned())]);
         let r3 = detect_structural_gaps_with_evidence(
             &graph,
             &search,

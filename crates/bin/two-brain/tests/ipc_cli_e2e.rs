@@ -460,7 +460,7 @@ fn w38_t8_flag_semantics_bypass_and_ipc_error_propagation() {
     // 1. `--in-process` and `TWOBRAIN_IN_PROCESS=1` bypass a healthy live socket completely (0 hits).
     {
         let ws_root_str = canonical.to_string_lossy().into_owned();
-        let mock = spawn_mock_socket(sock.clone(), move |_req| {
+        let mock = spawn_mock_socket(sock, move |_req| {
             json!({
                 "type": "response",
                 "id": 1,

@@ -35,7 +35,7 @@ fn word_forms_and_description_weighting_work() {
     let b = Locator::new("vault", "b.md").unwrap();
     let index = SearchIndex::build([
         (
-            a.clone(),
+            a,
             "Long prose mentioning capsule once among many other filler words here.",
             "",
         ),
@@ -86,7 +86,7 @@ fn incremental_upsert_and_remove_match_full_rebuild() {
 
     let rebuilt = SearchIndex::build([
         (a.clone(), "quantum lattice mechanics", "notes"),
-        (c.clone(), "quantum lattice mechanics", "notes"),
+        (c, "quantum lattice mechanics", "notes"),
     ]);
 
     assert_eq!(inc.len(), 2);
@@ -391,7 +391,7 @@ fn sparse_optional_enrichment_field_is_not_penalized_by_empty_corpus_docs() {
     let full_sparse = SearchIndex::build_rich(
         [
             SearchDocInput {
-                locator: kw_doc.clone(),
+                locator: kw_doc,
                 body: "alpha",
                 description: "note",
                 keywords: "quorum consensus",
@@ -425,7 +425,7 @@ fn adaptive_keyword_soup_splits_disjuncts_while_exact_stays_conjunctive_and_loca
         (a.clone(), "Operational checklist for releases.", "Runbook"),
         (b.clone(), "Exponential backoff with jitter.", "Retry"),
         (
-            c.clone(),
+            c,
             "runbook runbook runbook runbook runbook overview.",
             "Runbook mentions",
         ),
@@ -468,7 +468,7 @@ fn adaptive_keyword_soup_splits_disjuncts_while_exact_stays_conjunctive_and_loca
             "Checklist",
         ),
         (
-            suffix_path.clone(),
+            suffix_path,
             "runbook ops runbook archive runbook.",
             "Archived copy",
         ),
@@ -585,7 +585,7 @@ fn t4_sem09_exact_locator_symbol_and_stemming_false_bypass_expansion() {
                 freshness: FreshnessMeta::default(),
             },
             SearchDocInput {
-                locator: l_stem.clone(),
+                locator: l_stem,
                 body: "encapsulating caching behavior",
                 description: "",
                 keywords: "",
@@ -609,7 +609,7 @@ fn t4_sem09_exact_locator_symbol_and_stemming_false_bypass_expansion() {
                 freshness: FreshnessMeta::default(),
             },
             SearchDocInput {
-                locator: l_sym_stem.clone(),
+                locator: l_sym_stem,
                 body: "FieldBias weights configuration",
                 description: "",
                 keywords: "",
@@ -670,7 +670,7 @@ fn t5_multiword_synonym_requires_all_peer_tokens_and_credits_covered_slots() {
                 freshness: FreshnessMeta::default(),
             },
             SearchDocInput {
-                locator: l_partial.clone(),
+                locator: l_partial,
                 body: "A simple random walk on trees.",
                 description: "",
                 keywords: "",
@@ -752,7 +752,7 @@ fn t6_incremental_upsert_remove_compaction_parity_and_docmask_isolation() {
     let rebuilt = SearchIndex::build_rich_with_config(
         [
             SearchDocInput {
-                locator: pub_a.clone(),
+                locator: pub_a,
                 body: "изоляция в песочнице для агентов",
                 description: "",
                 keywords: "",
@@ -760,7 +760,7 @@ fn t6_incremental_upsert_remove_compaction_parity_and_docmask_isolation() {
                 freshness: FreshnessMeta::default(),
             },
             SearchDocInput {
-                locator: pub_b.clone(),
+                locator: pub_b,
                 body: "agent sandboxing isolation guide",
                 description: "",
                 keywords: "",
@@ -768,7 +768,7 @@ fn t6_incremental_upsert_remove_compaction_parity_and_docmask_isolation() {
                 freshness: FreshnessMeta::default(),
             },
             SearchDocInput {
-                locator: secret.clone(),
+                locator: secret,
                 body: "sandboxed песочницей secret note",
                 description: "",
                 keywords: "",
@@ -981,7 +981,7 @@ fn t1_default_title_weight_zero_preserves_bit_identity_and_zero_weight_gate() {
     let idx_with_slug = SearchIndex::build_rich(
         [
             SearchDocInput {
-                locator: ru_slug.clone(),
+                locator: ru_slug,
                 body: "Архитектурная заметка про управление памятью без английских терминов.",
                 description: "Заметка о памяти",
                 keywords: "",
@@ -1217,7 +1217,7 @@ fn t3_title_field_sem09_exact_docmask_incremental_parity_and_empty_doc_exclusion
             freshness: FreshnessMeta::default(),
         },
         SearchDocInput {
-            locator: pub_extra.clone(),
+            locator: pub_extra,
             body: "Планировщик задач.",
             description: "",
             keywords: "",

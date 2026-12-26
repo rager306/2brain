@@ -1886,8 +1886,7 @@ pub(crate) fn splice_yaml_top_level_section(
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if skipping {
             if flow_depth > 0 {
-                let next = (flow_depth as isize + flow_bracket_delta(line)).max(0) as usize;
-                flow_depth = next;
+                flow_depth = flow_depth.saturating_add_signed(flow_bracket_delta(line));
                 pending_trivia.clear();
                 continue;
             }
@@ -1922,7 +1921,7 @@ pub(crate) fn splice_yaml_top_level_section(
 
         if is_top_level_yaml_key(line, key) {
             skipping = true;
-            flow_depth = flow_bracket_delta(line).max(0) as usize;
+            flow_depth = usize::try_from(flow_bracket_delta(line)).unwrap_or(0);
             if !replaced_in_place && !replacement_block.is_empty() {
                 for dl in replacement_block.lines() {
                     out_lines.push(dl.to_owned());

@@ -1011,7 +1011,7 @@ mod tests {
 
         let (loc, body) = &plan.creates[0];
         let mut next_snap = (*snap).clone();
-        let mut next_store_map = app.store.0.clone();
+        let mut next_store_map = app.store.0;
         insert_test_note(
             &mut next_snap,
             &mut next_store_map,

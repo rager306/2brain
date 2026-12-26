@@ -771,9 +771,9 @@ mod tests {
                 (moc.clone(), a.clone(), EdgeKind::Navigational),
                 (moc.clone(), b.clone(), EdgeKind::Navigational),
                 (moc.clone(), c.clone(), EdgeKind::Navigational),
-                (a.clone(), auth.clone(), EdgeKind::Navigational),
-                (b.clone(), auth.clone(), EdgeKind::Navigational),
-                (c.clone(), auth.clone(), EdgeKind::Navigational),
+                (a, auth.clone(), EdgeKind::Navigational),
+                (b, auth.clone(), EdgeKind::Navigational),
+                (c, auth.clone(), EdgeKind::Navigational),
             ],
         );
 
@@ -804,9 +804,9 @@ mod tests {
                 (k0.clone(), k2.clone(), EdgeKind::Navigational),
                 (k0.clone(), k3.clone(), EdgeKind::Navigational),
                 (k1.clone(), k2.clone(), EdgeKind::Navigational),
-                (k1.clone(), k3.clone(), EdgeKind::Navigational),
-                (k2.clone(), k3.clone(), EdgeKind::Navigational),
-                (leaf.clone(), k0.clone(), EdgeKind::Navigational),
+                (k1, k3.clone(), EdgeKind::Navigational),
+                (k2, k3, EdgeKind::Navigational),
+                (leaf.clone(), k0, EdgeKind::Navigational),
             ],
         );
         let rep = compute_k_core(&graph, None, 10);
@@ -840,9 +840,9 @@ mod tests {
             ],
             &[
                 (d1.clone(), target.clone(), EdgeKind::Navigational),
-                (d2.clone(), d1.clone(), EdgeKind::Navigational),
-                (d3.clone(), d2.clone(), EdgeKind::Navigational),
-                (other.clone(), target.clone(), EdgeKind::Navigational),
+                (d2.clone(), d1, EdgeKind::Navigational),
+                (d3, d2, EdgeKind::Navigational),
+                (other, target.clone(), EdgeKind::Navigational),
             ],
         );
 
@@ -879,8 +879,8 @@ mod tests {
             vec![a.clone(), b.clone(), c.clone()],
             &[
                 (a.clone(), b.clone(), EdgeKind::Navigational),
-                (b.clone(), c.clone(), EdgeKind::Navigational),
-                (c.clone(), a.clone(), EdgeKind::Navigational),
+                (b, c.clone(), EdgeKind::Navigational),
+                (c, a, EdgeKind::Navigational),
             ],
         );
         // Regular cycle: every node has degree 2 -> Gini == 0.0; no freshness metadata -> omitted cleanly.

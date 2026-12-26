@@ -924,7 +924,7 @@ fn parse_iso_ymd_checked(bytes: &[u8]) -> Option<i64> {
     // Howard Hinnant's civil-to-days algorithm (exact over Gregorian proleptic calendar).
     let y = if month <= 2 { year - 1 } else { year };
     let era = y.div_euclid(400);
-    let yoe = (y - era * 400) as u64;
+    let yoe = (y - era * 400).cast_unsigned();
     let m = u64::from(month);
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(day) - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
