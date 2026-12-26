@@ -34,19 +34,19 @@ pub(crate) fn dispatch_search<W: WorkspaceStore>(
     let limit = args
         .get("limit")
         .and_then(Value::as_u64)
-        .map_or(20, |v| v as usize)
+        .map_or(20, |v| usize::try_from(v).unwrap_or(usize::MAX))
         .clamp(1, 200);
     let offset = args
         .get("offset")
         .and_then(Value::as_u64)
-        .map_or(0, |v| v as usize);
+        .map_or(0, |v| usize::try_from(v).unwrap_or(usize::MAX));
     app.search_with_fpa_options(
         query,
         opt_str("repo"),
         args.get("exact").and_then(Value::as_bool).unwrap_or(false),
         args.get("min_should_match")
             .and_then(Value::as_u64)
-            .map(|n| n as usize),
+            .map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
         opt_str("as_of"),
         args.get("ignore_freshness")
             .and_then(Value::as_bool)
@@ -86,15 +86,15 @@ pub(crate) fn dispatch_context<W: WorkspaceStore>(
             max_notes: args
                 .get("max_notes")
                 .and_then(Value::as_u64)
-                .map_or(5, |v| v as usize),
+                .map_or(5, |v| usize::try_from(v).unwrap_or(usize::MAX)),
             max_chars_per_note: args
                 .get("max_chars_per_note")
                 .and_then(Value::as_u64)
-                .map_or(1200, |v| v as usize),
+                .map_or(1200, |v| usize::try_from(v).unwrap_or(usize::MAX)),
             max_tokens: args
                 .get("max_tokens")
                 .and_then(Value::as_u64)
-                .map(|n| n as usize),
+                .map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
             if_none_match: opt_str("if_none_match"),
             strategy,
             criterion: parsed_criterion.as_ref(),

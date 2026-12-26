@@ -426,7 +426,7 @@ pub fn brandes_betweenness_with_pivots(
         .filter(|&u| {
             !is_masked(u)
                 && graph
-                    .undirected_neighbors(NodeId(u as u32))
+                    .undirected_neighbors(node_id(u))
                     .iter()
                     .any(|&w| !is_masked(w.0 as usize))
         })
@@ -459,7 +459,7 @@ pub fn brandes_betweenness_with_pivots(
     let mut touched: Vec<u32> = Vec::with_capacity(n);
 
     for s in pivots {
-        let s_u32 = s as u32;
+        let s_u32 = node_id(s).0;
 
         stack.clear();
         touched.clear();
@@ -548,7 +548,7 @@ pub fn fast_community_map_scoped(
     let mut out = BTreeMap::new();
     for (compact_u, &cid) in labels.iter().enumerate() {
         let orig_u = orig_nodes[compact_u];
-        if let Some(loc) = graph.locator(NodeId(orig_u as u32)) {
+        if let Some(loc) = graph.locator(node_id(orig_u)) {
             out.insert(loc.clone(), cid);
         }
     }
@@ -595,13 +595,13 @@ pub fn fast_top_communities_scoped(
                     .len()
                     .cmp(&adj.neighbors[b].len())
                     .then_with(|| {
-                        let la = graph.locator(NodeId(orig_nodes[a] as u32));
-                        let lb = graph.locator(NodeId(orig_nodes[b] as u32));
+                        let la = graph.locator(node_id(orig_nodes[a]));
+                        let lb = graph.locator(node_id(orig_nodes[b]));
                         lb.cmp(&la)
                     })
             });
             let anchor =
-                best_compact.and_then(|cu| graph.locator(NodeId(orig_nodes[cu] as u32)).cloned());
+                best_compact.and_then(|cu| graph.locator(node_id(orig_nodes[cu])).cloned());
             (cid, nodes.len(), anchor)
         })
         .collect();
@@ -627,8 +627,9 @@ pub fn analyze_topology(
 
     let mut rows: Vec<GatewayRow> = (0..n)
         .filter_map(|i| {
-            let loc = graph.locator(NodeId(i as u32))?.clone();
-            let deg = graph.undirected_neighbors(NodeId(i as u32)).len();
+            let nid = node_id(i);
+            let loc = graph.locator(nid)?.clone();
+            let deg = graph.undirected_neighbors(nid).len();
             let bc = cb[i];
             let gateway_ratio = if deg > 0 { bc / (deg as f64) } else { 0.0 };
             Some(GatewayRow {
@@ -720,9 +721,10 @@ fn build_peel_report(
     let mut residual_rows: Vec<GatewayRow> = (0..n)
         .filter(|&i| !mask[i] && peeled_cb[i] > 0.0)
         .filter_map(|i| {
-            let loc = graph.locator(NodeId(i as u32))?.clone();
+            let nid = node_id(i);
+            let loc = graph.locator(nid)?.clone();
             let deg = graph
-                .undirected_neighbors(NodeId(i as u32))
+                .undirected_neighbors(nid)
                 .iter()
                 .filter(|nid| !mask[nid.0 as usize])
                 .count();
@@ -1495,6 +1497,11 @@ pub(crate) fn build_compacted_adj(
     )
 }
 
+#[inline]
+pub(crate) fn node_id(idx: usize) -> NodeId {
+    NodeId(u32::try_from(idx).unwrap_or(u32::MAX))
+}
+
 fn build_masked_adj(graph: &TypedLinkGraph, masked: Option<&[bool]>) -> SimpleAdj {
     let n = graph.node_count();
     let is_masked = |u: usize| masked.is_some_and(|m| m.get(u).copied().unwrap_or(false));
@@ -1504,7 +1511,7 @@ fn build_masked_adj(graph: &TypedLinkGraph, masked: Option<&[bool]>) -> SimpleAd
         if is_masked(u) {
             continue;
         }
-        for &v_id in graph.undirected_neighbors(NodeId(u as u32)) {
+        for &v_id in graph.undirected_neighbors(node_id(u)) {
             let v = v_id.0 as usize;
             if !is_masked(v) && v != u {
                 slot.push(v);
@@ -1541,7 +1548,7 @@ impl XorShift64 {
 
     fn shuffle(&mut self, slice: &mut [usize]) {
         for i in (1..slice.len()).rev() {
-            let j = (self.next_u64() as usize) % (i + 1);
+            let j = usize::try_from(self.next_u64() % ((i + 1) as u64)).unwrap_or(0);
             slice.swap(i, j);
         }
     }
@@ -1730,9 +1737,10 @@ fn randomize_degree_preserving(adj: &SimpleAdj, seed: u64) -> SimpleAdj {
 
     let mut rng = XorShift64::new(seed);
     let attempts = (m * 4).min(20_000);
+    let m_u64 = m as u64;
     for _ in 0..attempts {
-        let i = (rng.next_u64() as usize) % m;
-        let j = (rng.next_u64() as usize) % m;
+        let i = usize::try_from(rng.next_u64() % m_u64).unwrap_or(0);
+        let j = usize::try_from(rng.next_u64() % m_u64).unwrap_or(0);
         if i == j {
             continue;
         }
@@ -1988,7 +1996,7 @@ fn finalize_community_summaries(
                 .nodes
                 .iter()
                 .take(3)
-                .filter_map(|&u| ctx.graph.locator(NodeId(u as u32)).cloned())
+                .filter_map(|&u| ctx.graph.locator(node_id(u)).cloned())
                 .collect();
             CommunitySummary {
                 id,

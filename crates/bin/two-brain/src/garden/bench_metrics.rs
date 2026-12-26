@@ -146,7 +146,8 @@ fn percentile(sorted: &[f64], p: ThresholdCut) -> f64 {
     let raw = ((sorted.len() - 1) as f64 * p_clamped).round();
     #[expect(
         clippy::cast_sign_loss,
-        reason = "raw is finite and clamped into 0.0..=(sorted.len() - 1)"
+        clippy::cast_possible_truncation,
+        reason = "raw is finite, rounded, and clamped into 0.0..=(sorted.len() - 1)"
     )]
     let idx = raw as usize;
     sorted[idx.min(sorted.len() - 1)]
@@ -285,7 +286,8 @@ fn compute_ece(pairs: &[(f64, f64)], bins: CalibrationBins) -> Option<f64> {
         let scaled = (p_clamped * bins.0 as f64).floor();
         #[expect(
             clippy::cast_sign_loss,
-            reason = "p_clamped is finite in [0.0, 1.0] and bins.0 > 0 so scaled >= 0.0"
+            clippy::cast_possible_truncation,
+            reason = "p_clamped is finite in [0.0, 1.0] and bins.0 > 0 so scaled is in 0..=bins.0"
         )]
         let idx = (scaled as usize).min(bins.0 - 1);
         counts[idx] += 1;

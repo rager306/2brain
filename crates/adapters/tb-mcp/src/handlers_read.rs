@@ -192,9 +192,12 @@ impl TwoBrainMcp {
         match self.dispatcher.call_read("context", args) {
             Ok(payload) => {
                 if payload["context"]["not_modified"].as_bool() == Some(true) {
-                    let saved_tokens = payload["context"]["budget"]["saved_tokens"]
-                        .as_u64()
-                        .unwrap_or(0) as usize;
+                    let saved_tokens = usize::try_from(
+                        payload["context"]["budget"]["saved_tokens"]
+                            .as_u64()
+                            .unwrap_or(0),
+                    )
+                    .unwrap_or(usize::MAX);
                     let saved_locators: Vec<(String, String)> =
                         payload["context"]["budget"]["saved_locators"]
                             .as_array()

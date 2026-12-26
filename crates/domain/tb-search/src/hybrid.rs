@@ -351,7 +351,7 @@ impl StaticEmbeddingModel {
                     let start = (existing_idx as usize) * d;
                     data[start..start + d].copy_from_slice(&packed);
                 } else {
-                    let row_idx = vocab.len() as u32;
+                    let row_idx = u32::try_from(vocab.len()).unwrap_or(u32::MAX);
                     vocab.insert(lower, row_idx);
                     data.extend_from_slice(&packed);
                 }
@@ -1191,7 +1191,16 @@ fn l2_normalize(v: &[f32]) -> Vec<f32> {
         return vec![0.0; v.len()];
     }
     let inv = 1.0 / norm_sq.sqrt();
-    v.iter().map(|&x| (f64::from(x) * inv) as f32).collect()
+    v.iter()
+        .map(|&x| {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "unit-normalized f64 component in [-1.0, 1.0] rounds cleanly to f32"
+            )]
+            let lane = (f64::from(x) * inv) as f32;
+            lane
+        })
+        .collect()
 }
 
 fn project_char_trigrams(term: &str, acc: &mut [f32]) {
@@ -1206,7 +1215,7 @@ fn project_char_trigrams(term: &str, acc: &mut [f32]) {
             h ^= u64::from(c as u32);
             h = h.wrapping_mul(0x0100_0000_01b3);
         }
-        let idx = (h as usize) % dim;
+        let idx = usize::try_from(h % (dim as u64)).unwrap_or(0);
         let sign = if (h >> 63) == 0 { 1.0f32 } else { -1.0f32 };
         acc[idx] += sign;
     }
@@ -1652,7 +1661,8 @@ mod tests {
         dup.extend_from_slice(&2u32.to_le_bytes());
         dup.extend_from_slice(&0u16.to_le_bytes());
         for tok in [b"alpha".as_slice(), b"ALPHA".as_slice()] {
-            dup.extend_from_slice(&(tok.len() as u16).to_le_bytes());
+            let tok_len = u16::try_from(tok.len()).expect("test token fits u16");
+            dup.extend_from_slice(&tok_len.to_le_bytes());
             dup.extend_from_slice(tok);
             dup.extend_from_slice(&f32_to_f16(1.0).to_le_bytes());
             dup.extend_from_slice(&f32_to_f16(0.0).to_le_bytes());

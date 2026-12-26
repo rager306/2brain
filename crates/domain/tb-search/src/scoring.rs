@@ -198,11 +198,11 @@ impl<const N: usize> Bm25Index<N> {
                 positions
                     .entry(term_id)
                     .or_insert_with(|| std::array::from_fn(|_| Vec::new()))[field]
-                    .push(at as u32);
+                    .push(u32::try_from(at).unwrap_or(u32::MAX));
             }
         }
 
-        let doc = doc_id as u32;
+        let doc = u32::try_from(doc_id).unwrap_or(u32::MAX);
         for (term_id, tf) in &counts {
             let tf = std::array::from_fn(|field| u16::try_from(tf[field]).unwrap_or(u16::MAX));
             if let Some(term_positions) = positions.get(term_id) {
@@ -235,7 +235,7 @@ impl<const N: usize> Bm25Index<N> {
         self.docs[doc_id].alive = false;
         self.docs[doc_id].lens = [0; N];
 
-        let doc = doc_id as u32;
+        let doc = u32::try_from(doc_id).unwrap_or(u32::MAX);
         let prev_terms = std::mem::replace(&mut self.doc_terms[doc_id], Arc::from([]));
         for &term_id in prev_terms.iter() {
             Arc::make_mut(&mut self.postings[term_id as usize]).remove(doc);

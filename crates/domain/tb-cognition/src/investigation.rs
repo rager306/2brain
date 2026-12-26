@@ -378,7 +378,9 @@ impl InvestigationSession {
             self.exhausted_routes.insert(fp.clone());
         }
 
-        let step = (self.attempts.len() as u32).saturating_add(1);
+        let step = u32::try_from(self.attempts.len())
+            .unwrap_or(u32::MAX)
+            .saturating_add(1);
         self.attempts.push(InvestigationAttempt {
             step,
             route_kind: kind,

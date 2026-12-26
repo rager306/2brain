@@ -90,7 +90,10 @@ impl<const N: usize> PostingBlock<N> {
         let (count, last) = self.header();
         let header_len = self.header_len();
         let mut header = Vec::with_capacity(8);
-        put_varint(&mut header, count as u32 + 1);
+        put_varint(
+            &mut header,
+            u32::try_from(count).unwrap_or(u32::MAX).saturating_add(1),
+        );
         put_varint(&mut header, doc);
         if header.len() == header_len {
             self.bytes[..header_len].copy_from_slice(&header);
@@ -108,7 +111,10 @@ impl<const N: usize> PostingBlock<N> {
     fn rebuild_insert(&mut self, doc: u32, tf: [u16; N], positions: &[Vec<u32>; N]) {
         let (count, last) = self.header();
         let mut bytes = Vec::with_capacity(self.bytes.len() + 8);
-        put_varint(&mut bytes, count as u32 + 1);
+        put_varint(
+            &mut bytes,
+            u32::try_from(count).unwrap_or(u32::MAX).saturating_add(1),
+        );
         put_varint(&mut bytes, last.max(doc));
         let mut prev = 0;
         let mut placed = false;
@@ -229,7 +235,9 @@ impl<'a, const N: usize> PostingWalk<'a, N> {
         }
         self.remaining -= 1;
         self.doc += read_varint(self.bytes, &mut self.at);
-        let tf: [u16; N] = std::array::from_fn(|_| read_varint(self.bytes, &mut self.at) as u16);
+        let tf: [u16; N] = std::array::from_fn(|_| {
+            u16::try_from(read_varint(self.bytes, &mut self.at)).unwrap_or(u16::MAX)
+        });
         let position_at = self.at;
         for _ in 0..position_count(&tf) {
             skip_varint(self.bytes, &mut self.at);
@@ -309,10 +317,10 @@ fn position_count<const N: usize>(tf: &[u16; N]) -> u32 {
 
 fn put_varint(out: &mut Vec<u8>, mut value: u32) {
     while value >= 0x80 {
-        out.push((value as u8) | 0x80);
+        out.push(value.to_le_bytes()[0] | 0x80);
         value >>= 7;
     }
-    out.push(value as u8);
+    out.push(value.to_le_bytes()[0]);
 }
 
 fn skip_varint(bytes: &[u8], at: &mut usize) {

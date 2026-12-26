@@ -1239,7 +1239,7 @@ pub(crate) fn req_str<'a>(args: &'a Map<String, Value>, key: &str) -> Result<&'a
 pub(crate) fn opt_usize(args: &Map<String, Value>, key: &str, default: usize) -> usize {
     args.get(key)
         .and_then(Value::as_u64)
-        .map_or(default, |v| v as usize)
+        .map_or(default, |v| usize::try_from(v).unwrap_or(usize::MAX))
 }
 
 fn make_tool_for_spec(spec: &ToolSpec, input_schema: Arc<Map<String, Value>>) -> Tool {

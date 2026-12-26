@@ -290,7 +290,7 @@ fn compute_projection_manifest_counts(
     let mut nc = 0usize;
     let mut ec = 0usize;
     for u in 0..snap.graph.node_count() {
-        let nid = tb_contracts::NodeId(u as u32);
+        let nid = tb_contracts::NodeId(u32::try_from(u).unwrap_or(u32::MAX));
         if snap.graph.locator(nid).is_some_and(|l| l.repo == allowed) {
             nc += 1;
             let (outs, _) = snap.graph.out_neighbors(nid);

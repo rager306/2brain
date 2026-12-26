@@ -200,7 +200,12 @@ impl OutcomeJournal {
             self.poisoned = true;
             return Err(io::Error::other("injected append failure"));
         }
-        let len = payload.len() as u32;
+        let len = u32::try_from(payload.len()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("payload of {} bytes exceeds u32::MAX", payload.len()),
+            )
+        })?;
         let len_bytes = len.to_le_bytes();
         let mut frame = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
         frame.push(kind.as_u8());
@@ -379,7 +384,9 @@ mod tests {
     }
 
     fn frame_bytes(kind: u8, payload: &[u8]) -> Vec<u8> {
-        let len_bytes = (payload.len() as u32).to_le_bytes();
+        let len_bytes = u32::try_from(payload.len())
+            .expect("test payload fits u32")
+            .to_le_bytes();
         let state = crc32_update(CRC32_INIT, &[kind]);
         let state = crc32_update(state, &len_bytes);
         let crc = crc32_update(state, payload) ^ CRC32_XOROUT;

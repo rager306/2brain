@@ -105,9 +105,10 @@ impl CountMinSketch {
 
     fn increment_doc(&mut self, unique_shingles: &BTreeSet<u64>) {
         self.total_docs += 1;
+        let col_mask = (CMS_COLS - 1) as u64;
         for &h in unique_shingles {
             for (r, &seed) in CMS_SEEDS.iter().enumerate() {
-                let col = (splitmix64(h ^ seed) as usize) & (CMS_COLS - 1);
+                let col = usize::try_from(splitmix64(h ^ seed) & col_mask).unwrap_or(0);
                 let idx = r * CMS_COLS + col;
                 self.table[idx] = self.table[idx].saturating_add(1);
             }
@@ -116,8 +117,9 @@ impl CountMinSketch {
 
     fn estimate_df(&self, shingle_hash: u64) -> u32 {
         let mut min_c = u32::MAX;
+        let col_mask = (CMS_COLS - 1) as u64;
         for (r, &seed) in CMS_SEEDS.iter().enumerate() {
-            let col = (splitmix64(shingle_hash ^ seed) as usize) & (CMS_COLS - 1);
+            let col = usize::try_from(splitmix64(shingle_hash ^ seed) & col_mask).unwrap_or(0);
             min_c = min_c.min(self.table[r * CMS_COLS + col]);
         }
         min_c
@@ -129,7 +131,7 @@ impl CountMinSketch {
         if self.total_docs < 20 {
             return false;
         }
-        let cutoff = ((self.total_docs * 2) / 5).max(8) as u32;
+        let cutoff = u32::try_from(((self.total_docs * 2) / 5).max(8)).unwrap_or(u32::MAX);
         self.estimate_df(shingle_hash) >= cutoff
     }
 }

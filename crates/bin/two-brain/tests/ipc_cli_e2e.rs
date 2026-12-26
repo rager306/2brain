@@ -217,7 +217,9 @@ where
             let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
             let reply = handler(&req);
             let reply_bytes = serde_json::to_vec(&reply).expect("serialize mock reply");
-            let header = (reply_bytes.len() as u32).to_be_bytes();
+            let header = u32::try_from(reply_bytes.len())
+                .expect("mock reply fits u32")
+                .to_be_bytes();
             let _ = stream.write_all(&header);
             let _ = stream.write_all(&reply_bytes);
             let _ = stream.flush();

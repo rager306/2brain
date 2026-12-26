@@ -527,7 +527,7 @@ fn expand_retree_neighbors(
     accs: &mut BTreeMap<Locator, CandidateAcc>,
 ) {
     let hop = depth + 1;
-    let weight = 70u32.saturating_sub((hop as u32) * 10);
+    let weight = 70u32.saturating_sub(u32::try_from(hop).unwrap_or(u32::MAX).saturating_mul(10));
     for &dep_id in ctx.req.graph.in_neighbors(cur_id).0 {
         if !bfs.visited.insert(dep_id) {
             continue;

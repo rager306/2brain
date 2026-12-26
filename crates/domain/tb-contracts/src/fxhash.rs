@@ -78,8 +78,13 @@ impl Hasher for FxHasher {
 
     #[inline]
     fn write_u128(&mut self, i: u128) {
-        self.add_word(i as u64);
-        self.add_word((i >> 64) as u64);
+        let b = i.to_le_bytes();
+        self.add_word(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]));
+        self.add_word(u64::from_le_bytes([
+            b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15],
+        ]));
     }
 
     #[inline]

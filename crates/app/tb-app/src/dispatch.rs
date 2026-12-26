@@ -115,6 +115,21 @@ fn dispatch_actualization_queue<W: WorkspaceStore + 'static>(
     }))
 }
 
+fn parse_opt_usize_arg(
+    args: &serde_json::Map<String, Value>,
+    key: &str,
+    default: usize,
+    err_msg: &str,
+) -> Result<usize, AppError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| AppError::InvalidArguments(err_msg.to_owned())),
+    }
+}
+
 fn dispatch_detect_gaps<W: WorkspaceStore + 'static>(
     app: &App<W>,
     args: &serde_json::Map<String, Value>,
@@ -128,22 +143,22 @@ fn dispatch_detect_gaps<W: WorkspaceStore + 'static>(
         .get("include_cluster_gaps")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let mention_max_df = match args.get("mention_max_df") {
-        None | Some(Value::Null) => tb_cognition::DEFAULT_MAX_DF,
-        Some(v) => v.as_u64().map(|n| n as usize).ok_or_else(|| {
-            AppError::InvalidArguments("'mention_max_df' must be an integer in 1..=1000".into())
-        })?,
-    };
-    let mention_min_distance = match args.get("mention_min_distance") {
-        None | Some(Value::Null) => tb_cognition::DEFAULT_MIN_GRAPH_DISTANCE,
-        Some(v) => v.as_u64().map(|n| n as usize).ok_or_else(|| {
-            AppError::InvalidArguments("'mention_min_distance' must be an integer in 1..=10".into())
-        })?,
-    };
+    let mention_max_df = parse_opt_usize_arg(
+        args,
+        "mention_max_df",
+        tb_cognition::DEFAULT_MAX_DF,
+        "'mention_max_df' must be an integer in 1..=1000",
+    )?;
+    let mention_min_distance = parse_opt_usize_arg(
+        args,
+        "mention_min_distance",
+        tb_cognition::DEFAULT_MIN_GRAPH_DISTANCE,
+        "'mention_min_distance' must be an integer in 1..=10",
+    )?;
     let limit = args
         .get("limit")
         .and_then(Value::as_u64)
-        .map_or(15, |n| n as usize);
+        .map_or(15, |n| usize::try_from(n).unwrap_or(usize::MAX));
     app.detect_gaps_full(&DetectGapsOptions {
         suppressed_question_ids: &suppressed,
         limit,
@@ -214,7 +229,7 @@ impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
         let opt_usize = |k: &str, default: usize| {
             args.get(k)
                 .and_then(Value::as_u64)
-                .map_or(default, |v| v as usize)
+                .map_or(default, |v| usize::try_from(v).unwrap_or(usize::MAX))
         };
 
         match verb {
@@ -252,7 +267,7 @@ impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
                     max_chars: args
                         .get("max_chars")
                         .and_then(Value::as_u64)
-                        .map(|n| n as usize),
+                        .map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
                     expected_sha256: args
                         .get("expected")
                         .and_then(Value::as_object)
@@ -384,7 +399,7 @@ impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
             "graph_health" => Ok(self.graph_health(opt_str("repo"))),
             "neighborhood" => self.neighborhood_scoped(
                 &self.parse_locator_arg(args)?,
-                opt_usize("depth", 1).clamp(1, 4) as u8,
+                u8::try_from(opt_usize("depth", 1).clamp(1, 4)).unwrap_or(1),
                 opt_usize("limit", 30).clamp(1, 200),
                 opt_str("scope_repo"),
             ),
@@ -632,24 +647,20 @@ impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
                 {
                     return Err(AppError::InvalidArguments(format!("unknown repo '{r}'")));
                 }
-                let max_df = match args.get("max_df") {
-                    None | Some(Value::Null) => tb_cognition::DEFAULT_MAX_DF,
-                    Some(v) => v.as_u64().map(|n| n as usize).ok_or_else(|| {
-                        AppError::InvalidArguments("'max_df' must be an integer >= 1".into())
-                    })?,
-                };
-                let min_distance = match args.get("min_distance") {
-                    None | Some(Value::Null) => tb_cognition::DEFAULT_MIN_GRAPH_DISTANCE,
-                    Some(v) => v.as_u64().map(|n| n as usize).ok_or_else(|| {
-                        AppError::InvalidArguments("'min_distance' must be an integer >= 1".into())
-                    })?,
-                };
-                let limit = match args.get("limit") {
-                    None | Some(Value::Null) => 20,
-                    Some(v) => v.as_u64().map(|n| n as usize).ok_or_else(|| {
-                        AppError::InvalidArguments("'limit' must be an integer >= 1".into())
-                    })?,
-                };
+                let max_df = parse_opt_usize_arg(
+                    args,
+                    "max_df",
+                    tb_cognition::DEFAULT_MAX_DF,
+                    "'max_df' must be an integer >= 1",
+                )?;
+                let min_distance = parse_opt_usize_arg(
+                    args,
+                    "min_distance",
+                    tb_cognition::DEFAULT_MIN_GRAPH_DISTANCE,
+                    "'min_distance' must be an integer >= 1",
+                )?;
+                let limit =
+                    parse_opt_usize_arg(args, "limit", 20, "'limit' must be an integer >= 1")?;
                 if limit == 0 {
                     return Err(AppError::InvalidArguments("'limit' must be >= 1".into()));
                 }
@@ -716,15 +727,11 @@ impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
                         )
                     })?,
                 };
-                let limit = match args.get("limit") {
-                    None | Some(Value::Null) => 50,
-                    Some(v) => v.as_u64().map(|n| n as usize).ok_or_else(|| {
-                        AppError::InvalidArguments(format!(
-                            "'limit' must be an integer in 1..={}",
-                            tb_cognition::MAX_DUPLICATE_PAIRS_LIMIT
-                        ))
-                    })?,
-                };
+                let limit_err = format!(
+                    "'limit' must be an integer in 1..={}",
+                    tb_cognition::MAX_DUPLICATE_PAIRS_LIMIT
+                );
+                let limit = parse_opt_usize_arg(args, "limit", 50, &limit_err)?;
                 let (report, gen_before) = self.find_duplicates(repo, min_jaccard, limit)?;
                 Ok(json!({
                     "duplicates": report,
@@ -837,7 +844,7 @@ impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
                 let expected_hash = req_str("expected_hash")?;
                 let block_id = req_str("block_id")?;
                 let target = if let Some(ln) = args.get("line").and_then(Value::as_u64) {
-                    BlockTarget::Line(ln as usize)
+                    BlockTarget::Line(usize::try_from(ln).unwrap_or(usize::MAX))
                 } else if let Some(m) = opt_str("match_text") {
                     BlockTarget::MatchText(m)
                 } else if let Some(h) = opt_str("heading") {

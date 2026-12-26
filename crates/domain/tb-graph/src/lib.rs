@@ -680,20 +680,21 @@ mod tests {
     #[test]
     fn randomized_csr_graphs_preserve_symmetry_degree_conservation_and_component_bounds() {
         let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
-        let mut next = || -> usize {
+        let mut next = || -> u64 {
             seed ^= seed << 13;
             seed ^= seed >> 7;
             seed ^= seed << 17;
-            seed as usize
+            seed
         };
+        let node_id = |idx: usize| NodeId(u32::try_from(idx).expect("small test node fits u32"));
         for _ in 0..40 {
-            let n = (next() % 14) + 2;
+            let n = usize::try_from(next() % 14).expect("mod 14 fits usize") + 2;
             let nodes: Vec<Locator> = (0..n).map(|i| loc(&format!("n{i}"))).collect();
-            let m = next() % (n * 3);
+            let m = usize::try_from(next() % ((n * 3) as u64)).expect("edge count fits usize");
             let mut edges = Vec::with_capacity(m);
             for _ in 0..m {
-                let u = next() % n;
-                let v = next() % n;
+                let u = usize::try_from(next() % (n as u64)).expect("u fits usize");
+                let v = usize::try_from(next() % (n as u64)).expect("v fits usize");
                 let k = if next().is_multiple_of(3) {
                     EdgeKind::Field
                 } else {
@@ -705,18 +706,14 @@ mod tests {
             let shape = g.shape();
             assert_eq!(shape.node_count, n);
             assert_eq!(shape.edge_count, m);
-            let out_sum: usize = (0..n)
-                .map(|i| g.out_neighbors(NodeId(i as u32)).0.len())
-                .sum();
-            let in_sum: usize = (0..n)
-                .map(|i| g.in_neighbors(NodeId(i as u32)).0.len())
-                .sum();
+            let out_sum: usize = (0..n).map(|i| g.out_neighbors(node_id(i)).0.len()).sum();
+            let in_sum: usize = (0..n).map(|i| g.in_neighbors(node_id(i)).0.len()).sum();
             assert_eq!(out_sum, m);
             assert_eq!(in_sum, m);
             for u in 0..n {
-                for &v in g.undirected_neighbors(NodeId(u as u32)) {
+                for &v in g.undirected_neighbors(node_id(u)) {
                     assert!(
-                        g.undirected_neighbors(v).contains(&NodeId(u as u32)),
+                        g.undirected_neighbors(v).contains(&node_id(u)),
                         "undirected CSR adjacency must be symmetric"
                     );
                 }

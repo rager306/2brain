@@ -157,7 +157,7 @@ pub fn compute_hits(
         return Vec::new();
     }
     let allowed: Vec<bool> = (0..n)
-        .map(|u| node_allowed(graph, NodeId(u as u32), repo_filter))
+        .map(|u| node_allowed(graph, crate::node_id(u), repo_filter))
         .collect();
     let active_count = allowed.iter().filter(|&&ok| ok).count();
     if active_count == 0 {
@@ -178,7 +178,7 @@ pub fn compute_hits(
         }
         auth[u] = init;
         hub[u] = init;
-        let id = NodeId(u as u32);
+        let id = crate::node_id(u);
         in_deg[u] = graph
             .in_neighbors(id)
             .0
@@ -206,7 +206,7 @@ pub fn compute_hits(
             if h_u == 0.0 {
                 continue;
             }
-            for &v in graph.out_neighbors(NodeId(u as u32)).0 {
+            for &v in graph.out_neighbors(crate::node_id(u)).0 {
                 let vi = v.0 as usize;
                 if allowed.get(vi).copied().unwrap_or(false) {
                     next_auth[vi] += h_u;
@@ -220,7 +220,7 @@ pub fn compute_hits(
                 continue;
             }
             let mut sum = 0.0f64;
-            for &v in graph.out_neighbors(NodeId(u as u32)).0 {
+            for &v in graph.out_neighbors(crate::node_id(u)).0 {
                 let vi = v.0 as usize;
                 if allowed.get(vi).copied().unwrap_or(false) {
                     sum += next_auth[vi];
@@ -237,7 +237,7 @@ pub fn compute_hits(
     let mut rows: Vec<HitsRow> = (0..n)
         .filter(|&u| allowed[u] && (in_deg[u] > 0 || out_deg[u] > 0))
         .filter_map(|u| {
-            let loc = graph.locator(NodeId(u as u32))?.clone();
+            let loc = graph.locator(crate::node_id(u))?.clone();
             let a = if auth[u].is_finite() { auth[u] } else { 0.0 };
             let h = if hub[u].is_finite() { hub[u] } else { 0.0 };
             let ratio = a / (1.0 + h);
@@ -292,7 +292,7 @@ pub fn compute_k_core(
     }
 
     let allowed: Vec<bool> = (0..n)
-        .map(|u| node_allowed(graph, NodeId(u as u32), repo_filter))
+        .map(|u| node_allowed(graph, crate::node_id(u), repo_filter))
         .collect();
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut deg = vec![0usize; n];
@@ -304,7 +304,7 @@ pub fn compute_k_core(
             continue;
         }
         active_nodes.push(u);
-        for &v in graph.undirected_neighbors(NodeId(u as u32)) {
+        for &v in graph.undirected_neighbors(crate::node_id(u)) {
             let vi = v.0 as usize;
             if vi != u && allowed.get(vi).copied().unwrap_or(false) {
                 adj[u].push(vi);
@@ -355,7 +355,7 @@ pub fn compute_k_core(
     let mut nodes: Vec<KCoreNode> = Vec::with_capacity(active_nodes.len());
     for &u in &active_nodes {
         *core_counts.entry(core[u]).or_insert(0) += 1;
-        if let Some(loc) = graph.locator(NodeId(u as u32)) {
+        if let Some(loc) = graph.locator(crate::node_id(u)) {
             nodes.push(KCoreNode {
                 locator: loc.clone(),
                 core_number: core[u],
@@ -582,7 +582,7 @@ pub fn compute_health_grade(
 ) -> VaultHealthReport {
     let n = graph.node_count();
     let allowed: Vec<bool> = (0..n)
-        .map(|u| node_allowed(graph, NodeId(u as u32), repo_filter))
+        .map(|u| node_allowed(graph, crate::node_id(u), repo_filter))
         .collect();
 
     let mut degrees: Vec<usize> = Vec::new();
@@ -593,7 +593,7 @@ pub fn compute_health_grade(
         if !allowed[u] {
             continue;
         }
-        let id = NodeId(u as u32);
+        let id = crate::node_id(u);
         let deg = graph
             .undirected_neighbors(id)
             .iter()

@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
-use tb_contracts::{Locator, NodeId};
+use tb_contracts::Locator;
 use tb_graph::TypedLinkGraph;
 use tb_syntax::EdgeKind;
 
@@ -191,7 +191,7 @@ pub fn run_bounded_ppr_solver(
     // Build undirected adjacency with deterministic degree normalization for CSR traversal.
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (u, adj_u) in adj.iter_mut().enumerate().take(n) {
-        let nid = NodeId(u as u32);
+        let nid = crate::node_id(u);
         let (outs, _) = graph.out_neighbors(nid);
         let (ins, _) = graph.in_neighbors(nid);
         let mut nbrs = Vec::with_capacity(outs.len() + ins.len());
@@ -281,7 +281,7 @@ pub fn run_bounded_ppr_solver(
 
     let mut scored: Vec<PprRankEntry> = (0..n)
         .filter_map(|i| {
-            let loc = graph.locator(NodeId(i as u32))?.clone();
+            let loc = graph.locator(crate::node_id(i))?.clone();
             let origin_id = origins
                 .get(&loc)
                 .map(|s| s.trim())
@@ -901,7 +901,7 @@ pub fn run_kernel_seeded_ppr_with_cochange(
         .map(|u| match repo_filter {
             None => true,
             Some(allowed_repo) => graph
-                .locator(NodeId(u as u32))
+                .locator(crate::node_id(u))
                 .is_some_and(|loc| loc.repo == allowed_repo),
         })
         .collect();
@@ -954,7 +954,7 @@ pub fn run_kernel_seeded_ppr_with_cochange(
         if !node_allowed[u] {
             continue;
         }
-        let nid = NodeId(u as u32);
+        let nid = crate::node_id(u);
         let wmap = &mut wmaps[u];
         let (outs, out_kinds) = graph.out_neighbors(nid);
         for (&v, &k) in outs.iter().zip(out_kinds.iter()) {
@@ -1116,7 +1116,7 @@ pub fn run_kernel_seeded_ppr_with_cochange(
         .enumerate()
         .filter(|(idx, _)| node_allowed[*idx])
         .filter_map(|(idx, score)| {
-            let loc = graph.locator(NodeId(idx as u32))?.clone();
+            let loc = graph.locator(crate::node_id(idx))?.clone();
             Some(PprRankEntry {
                 origin_id: format!("unverified:{}/{}", loc.repo, loc.path),
                 locator: loc,

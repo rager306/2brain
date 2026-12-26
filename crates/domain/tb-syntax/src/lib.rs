@@ -793,17 +793,17 @@ mod tests {
             "x",
         ];
         let mut seed: u64 = 0x51a7_c0de_2026_1128;
-        let mut next = || -> usize {
+        let mut next_mod = |m: usize| -> usize {
             seed ^= seed << 13;
             seed ^= seed >> 7;
             seed ^= seed << 17;
-            seed as usize
+            usize::try_from(seed % (m as u64)).expect("mod fits usize")
         };
         for _ in 0..80 {
-            let len = (next() % 40) + 1;
+            let len = next_mod(40) + 1;
             let mut doc = String::new();
             for _ in 0..len {
-                doc.push_str(alphabet[next() % alphabet.len()]);
+                doc.push_str(alphabet[next_mod(alphabet.len())]);
             }
             let parsed = parse_document(doc.as_bytes()).expect("valid UTF-8 must parse");
             for wl in &parsed.wikilinks {

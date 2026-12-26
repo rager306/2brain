@@ -103,7 +103,7 @@ rc_buffer = "warn"
 string_add = "warn"
 redundant_clone = "warn"
 cast_sign_loss = "warn"
-# Remaining Profile A ratchet backlog: cast_possible_truncation
+cast_possible_truncation = "warn"
 
 [profile.dev]
 opt-level = 0

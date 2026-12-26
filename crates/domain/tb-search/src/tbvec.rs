@@ -70,7 +70,8 @@ pub fn f32_to_f16(value: f32) -> u16 {
         } else {
             half_mant
         };
-        return sign | (rounded as u16);
+        let rounded_u16 = u16::try_from(rounded).unwrap_or(0x0400);
+        return sign | rounded_u16;
     }
 
     let half_mant = mant >> 13;
@@ -263,7 +264,12 @@ fn validate_and_decode_f16_row(
         } else {
             let inv = 1.0 / norm_sq.sqrt();
             for &val in f32_scratch.iter().take(dim) {
-                slab.push(f32_to_f16((f64::from(val) * inv) as f32));
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "unit-normalized f64 component in [-1.0, 1.0] rounds cleanly to f32 before f16 packing"
+                )]
+                let lane = (f64::from(val) * inv) as f32;
+                slab.push(f32_to_f16(lane));
             }
         }
     }
@@ -480,6 +486,22 @@ pub(crate) fn parse_tbvec_reader<R: Read>(
 }
 
 #[cfg(feature = "hybrid-rerank")]
+fn write_u16_len_and_bytes<W: Write>(
+    writer: &mut W,
+    bytes: &[u8],
+    kind: &str,
+) -> Result<(), String> {
+    let len =
+        u16::try_from(bytes.len()).map_err(|_| format!("TBVEC {kind} length overflows u16"))?;
+    writer
+        .write_all(&len.to_le_bytes())
+        .map_err(|err| format!("error writing TBVEC {kind} length: {err}"))?;
+    writer
+        .write_all(bytes)
+        .map_err(|err| format!("error writing TBVEC {kind} bytes: {err}"))
+}
+
+#[cfg(feature = "hybrid-rerank")]
 pub(crate) fn write_tbvec_impl<W: Write>(
     dim: usize,
     use_char_ngram_fallback: bool,
@@ -547,12 +569,7 @@ pub(crate) fn write_tbvec_impl<W: Write>(
                 tok_bytes.len()
             ));
         }
-        writer
-            .write_all(&(tok_bytes.len() as u16).to_le_bytes())
-            .map_err(|err| format!("error writing TBVEC token length: {err}"))?;
-        writer
-            .write_all(tok_bytes)
-            .map_err(|err| format!("error writing TBVEC token bytes: {err}"))?;
+        write_u16_len_and_bytes(&mut writer, tok_bytes, "token")?;
         let start = (row_idx as usize) * dim;
         for (j, &bits) in data[start..start + dim].iter().enumerate() {
             if (bits & 0x7c00) == 0x7c00 {
@@ -586,12 +603,7 @@ pub(crate) fn write_tbvec_impl<W: Write>(
             {
                 return Err(format!("invalid trigram '{tri}' while serializing TBVEC"));
             }
-            writer
-                .write_all(&(tri_bytes.len() as u16).to_le_bytes())
-                .map_err(|err| format!("error writing TBVEC trigram length: {err}"))?;
-            writer
-                .write_all(tri_bytes)
-                .map_err(|err| format!("error writing TBVEC trigram bytes: {err}"))?;
+            write_u16_len_and_bytes(&mut writer, tri_bytes, "trigram")?;
             let start = (row_idx as usize) * dim;
             for (j, &bits) in tri_data[start..start + dim].iter().enumerate() {
                 if (bits & 0x7c00) == 0x7c00 {
@@ -622,7 +634,8 @@ mod tests {
         out.extend_from_slice(&1u32.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         let tok = b"alpha";
-        out.extend_from_slice(&(tok.len() as u16).to_le_bytes());
+        let tok_len = u16::try_from(tok.len()).expect("test token fits u16");
+        out.extend_from_slice(&tok_len.to_le_bytes());
         out.extend_from_slice(tok);
         for i in 0..dim {
             let val = if i == 0 { 1.0f32 } else { 0.0f32 };
