@@ -755,7 +755,13 @@ async fn write_async_frame(stream: &mut UnixStream, value: &Value) -> Result<(),
             bytes.len()
         )));
     }
-    let header = (bytes.len() as u32).to_be_bytes();
+    let len_u32 = u32::try_from(bytes.len()).map_err(|_| {
+        IpcError::Protocol(format!(
+            "wire response exceeds max frame size: {}",
+            bytes.len()
+        ))
+    })?;
+    let header = len_u32.to_be_bytes();
     stream.write_all(&header).await?;
     stream.write_all(&bytes).await?;
     stream.flush().await?;
@@ -806,7 +812,7 @@ fn dispatch_wire_frame(dispatcher: &dyn AppDispatcher, req: &Value) -> Value {
             read_verb,
             &trace,
             &reply,
-            started.elapsed().as_millis() as u64,
+            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         );
         return reply;
     }
@@ -833,7 +839,7 @@ fn dispatch_wire_frame(dispatcher: &dyn AppDispatcher, req: &Value) -> Value {
             mut_verb,
             &trace,
             &reply,
-            started.elapsed().as_millis() as u64,
+            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         );
         return reply;
     }
@@ -847,7 +853,7 @@ fn dispatch_wire_frame(dispatcher: &dyn AppDispatcher, req: &Value) -> Value {
         "unknown",
         &trace,
         &reply,
-        started.elapsed().as_millis() as u64,
+        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
     );
     reply
 }
@@ -936,7 +942,9 @@ impl IpcClient {
         let _ = stream.set_read_timeout(Some(self.timeout));
         let _ = stream.set_write_timeout(Some(self.timeout));
 
-        let header = (body.len() as u32).to_be_bytes();
+        let len_u32 = u32::try_from(body.len())
+            .map_err(|_| AppError::InvalidArguments("IPC request exceeds 16 MiB".into()))?;
+        let header = len_u32.to_be_bytes();
         stream
             .write_all(&header)
             .and_then(|()| stream.write_all(&body))

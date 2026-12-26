@@ -42,7 +42,7 @@ impl XorShift64 {
         if upper == 0 {
             0
         } else {
-            (self.next() as usize) % upper
+            usize::try_from(self.next() % (upper as u64)).unwrap_or(0)
         }
     }
 }

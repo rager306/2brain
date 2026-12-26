@@ -442,7 +442,7 @@ pub(crate) fn confined_read_bytes_from_dirfd_with_symlink(
                     if !meta.is_file() {
                         return Ok(None);
                     }
-                    let mut buf = Vec::with_capacity(meta.len() as usize);
+                    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
                     file.read_to_end(&mut buf).map_err(|source| FsError::Io {
                         path: path.to_path_buf(),
                         source,

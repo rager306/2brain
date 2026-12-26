@@ -59,7 +59,8 @@ fn checked_file_size(fp: FileFingerprint) -> io::Result<u64> {
 }
 
 fn read_edge_samples(file: &mut File, size: u64) -> io::Result<(Vec<u8>, Vec<u8>)> {
-    let sample_len = size.min(CACHE_TAIL_SAMPLE_BYTES as u64) as usize;
+    let sample_len = usize::try_from(size.min(CACHE_TAIL_SAMPLE_BYTES as u64))
+        .unwrap_or(CACHE_TAIL_SAMPLE_BYTES);
     file.seek(SeekFrom::Start(0))?;
     let mut head = vec![0u8; sample_len];
     file.read_exact(&mut head)?;

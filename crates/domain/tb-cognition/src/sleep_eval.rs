@@ -542,8 +542,8 @@ fn push_backward_reasons(ctx: &ReasonEvalCtx<'_>, reasons: &mut Vec<SleepEvalRea
     {
         rejected = true;
         reasons.push(SleepEvalReason::BackwardTransferRegression {
-            regression_bps: (reg * 10_000.0).round() as i64,
-            max_bps: (ctx.policy.max_backward_regression * 10_000.0).round() as i64,
+            regression_bps: crate::experience::ratio_to_bps(reg),
+            max_bps: crate::experience::ratio_to_bps(ctx.policy.max_backward_regression),
         });
     }
     rejected
@@ -562,8 +562,8 @@ fn collect_extra_reasons(ctx: &ReasonEvalCtx<'_>) -> (Vec<SleepEvalReason>, bool
     if mccl_below_floor(ctx.mccl, ctx.policy.min_mccl_utilization_rate) {
         hard_reject = true;
         reasons.push(SleepEvalReason::McclUtilizationBelowFloor {
-            rate_bps: (ctx.mccl.utilization_rate * 10_000.0).round() as i64,
-            min_bps: (ctx.policy.min_mccl_utilization_rate * 10_000.0).round() as i64,
+            rate_bps: crate::experience::ratio_to_bps(ctx.mccl.utilization_rate),
+            min_bps: crate::experience::ratio_to_bps(ctx.policy.min_mccl_utilization_rate),
         });
     }
     if !ctx.deactivate_ops.is_empty() {

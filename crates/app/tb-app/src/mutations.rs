@@ -1240,7 +1240,7 @@ impl<W: WorkspaceStore + 'static> App<W> {
                 let expected_hash = req_str("expected_hash")?;
                 let block_id = req_str("block_id")?;
                 let target = if let Some(ln) = args.get("line").and_then(Value::as_u64) {
-                    BlockTarget::Line(ln as usize)
+                    BlockTarget::Line(usize::try_from(ln).unwrap_or(usize::MAX))
                 } else if let Some(m) = opt_str("match_text") {
                     BlockTarget::MatchText(m)
                 } else if let Some(h) = opt_str("heading") {

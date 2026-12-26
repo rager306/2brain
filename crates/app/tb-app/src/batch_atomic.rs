@@ -346,7 +346,10 @@ impl<W: WorkspaceStore + 'static> App<W> {
                 loc.repo, loc.path
             )));
         }
-        let line = args.get("line").and_then(Value::as_u64).map(|n| n as usize);
+        let line = args
+            .get("line")
+            .and_then(Value::as_u64)
+            .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
         let match_text = opt_nonempty_str(args, "match_text");
         let heading = opt_nonempty_str(args, "heading");
         let updated =

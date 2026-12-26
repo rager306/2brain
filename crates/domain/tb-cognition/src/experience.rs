@@ -412,24 +412,24 @@ pub fn evaluate_experience_promotion(
             } else {
                 if ratio > policy.max_token_overhead_ratio + 1e-12 {
                     reject_reasons.push(PromotionReason::TokenOverheadExceeded {
-                        ratio_bps: (ratio * 10_000.0).round() as i64,
-                        max_bps: (policy.max_token_overhead_ratio * 10_000.0).round() as i64,
+                        ratio_bps: ratio_to_bps(ratio),
+                        max_bps: ratio_to_bps(policy.max_token_overhead_ratio),
                     });
                 }
                 Some(ratio)
             }
         };
 
-        let req_bps = (policy.min_gain_margin * 10_000.0).round() as i64;
+        let req_bps = ratio_to_bps(policy.min_gain_margin);
         if g_nm + 1e-12 < policy.min_gain_margin {
             reject_reasons.push(PromotionReason::InsufficientGainVsNoMemory {
-                gain_bps: (g_nm * 10_000.0).round() as i64,
+                gain_bps: ratio_to_bps(g_nm),
                 required_bps: req_bps,
             });
         }
         if g_raw + 1e-12 < policy.min_gain_margin {
             reject_reasons.push(PromotionReason::InsufficientGainVsRawEpisode {
-                gain_bps: (g_raw * 10_000.0).round() as i64,
+                gain_bps: ratio_to_bps(g_raw),
                 required_bps: req_bps,
             });
         }
@@ -473,6 +473,22 @@ pub fn evaluate_experience_promotion(
         token_overhead_ratio,
         reasons,
     }
+}
+
+/// Convert a finite ratio into rounded basis points (`1.0 == 10_000 bps`), saturating safely
+/// within `i64` range for non-finite or extreme inputs.
+#[must_use]
+pub(crate) fn ratio_to_bps(value: f64) -> i64 {
+    if !value.is_finite() {
+        return 0;
+    }
+    let scaled = (value * 10_000.0).round();
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "scaled is finite and rounded; Rust saturates out-of-range f64 -> i64 casts safely"
+    )]
+    let bps = scaled as i64;
+    bps
 }
 
 #[cfg(test)]

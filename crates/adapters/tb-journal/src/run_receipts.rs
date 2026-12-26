@@ -908,7 +908,8 @@ mod tests {
                 saved.recorded_unix_ms.unwrap(),
                 &saved.receipt_sha256[..16]
             ));
-            let oversized = vec![b' '; (MAX_RUN_RECEIPT_FILE_BYTES as usize) + 64];
+            let oversized =
+                vec![b' '; usize::try_from(MAX_RUN_RECEIPT_FILE_BYTES).expect("u") + 64];
             fs::write(&file_path, oversized).unwrap();
             assert!(store.list_receipts(10).is_err());
         }

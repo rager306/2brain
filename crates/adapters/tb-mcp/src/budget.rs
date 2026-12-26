@@ -345,7 +345,8 @@ mod tests {
         assert_eq!(trimmed["_meta_stripped"], Value::Bool(true));
         assert_eq!(trimmed["_truncated_field"], json!("search.matches"));
         assert_eq!(trimmed["_original_count"], json!(50));
-        let kept = trimmed["_kept_count"].as_u64().unwrap() as usize;
+        let kept =
+            usize::try_from(trimmed["_kept_count"].as_u64().unwrap()).expect("_kept_count fits");
         assert!(kept > 0 && kept < 50);
         assert_eq!(trimmed["next_offset"], json!(10 + kept as u64));
         assert!(serde_json::to_string(&trimmed).unwrap().len() <= 1200);

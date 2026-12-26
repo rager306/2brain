@@ -466,7 +466,8 @@ pub(crate) fn read_regular_file_to_string_nofollow_optional(
         max_bytes,
         format!("{label} '{}'", path.display()),
     );
-    let mut buf = Vec::with_capacity((size_hint as usize).min(max_bytes as usize));
+    let cap = usize::try_from(size_hint.min(max_bytes)).unwrap_or(0);
+    let mut buf = Vec::with_capacity(cap);
     reader
         .read_to_end(&mut buf)
         .map_err(|err| format!("error reading {label} '{}': {err}", path.display()))?;
@@ -581,7 +582,8 @@ pub(crate) fn validate_hybrid_model_file_with_cap(
         return Err("unsupported TBVEC format version".to_owned());
     }
 
-    let mut buf = Vec::with_capacity((size_hint as usize).min(max_bytes as usize));
+    let cap = usize::try_from(size_hint.min(max_bytes)).unwrap_or(0);
+    let mut buf = Vec::with_capacity(cap);
     Cursor::new(prefix)
         .chain(reader)
         .read_to_end(&mut buf)
@@ -649,7 +651,8 @@ pub(crate) fn load_hybrid_model_file_with_cap(
         return Err("unsupported TBVEC format version".to_owned());
     }
 
-    let mut buf = Vec::with_capacity((size_hint as usize).min(max_bytes as usize));
+    let cap = usize::try_from(size_hint.min(max_bytes)).unwrap_or(0);
+    let mut buf = Vec::with_capacity(cap);
     Cursor::new(prefix)
         .chain(reader)
         .read_to_end(&mut buf)
@@ -1644,7 +1647,7 @@ fn run_watcher_reload_step(
                     "generation": fresh.generation.0,
                     "changed_count": delta.len(),
                     "force_full": force_full,
-                    "elapsed_ms": started.elapsed().as_millis() as u64,
+                    "elapsed_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 }),
             );
             if let Some(notify_cb) = worker_cb {
@@ -1658,7 +1661,7 @@ fn run_watcher_reload_step(
                 "daemon.watcher.error",
                 serde_json::json!({
                     "force_full": force_full,
-                    "elapsed_ms": started.elapsed().as_millis() as u64,
+                    "elapsed_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                     "error": err.to_string(),
                 }),
             );

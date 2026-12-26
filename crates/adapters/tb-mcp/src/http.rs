@@ -460,7 +460,7 @@ async fn route_request(
             format_http_access_event(
                 &meta,
                 resp.status(),
-                started.elapsed().as_millis() as u64,
+                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 reason
             )
         );

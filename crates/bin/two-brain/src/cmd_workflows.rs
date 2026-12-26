@@ -1029,9 +1029,12 @@ fn run_context_eval(
             }
         };
         cand_total_ms += t1.elapsed().as_secs_f64() * 1000.0;
-        bridges_total += cand_val["context"]["ppr"]["bridges_added"]
-            .as_u64()
-            .unwrap_or(0) as usize;
+        bridges_total += usize::try_from(
+            cand_val["context"]["ppr"]["bridges_added"]
+                .as_u64()
+                .unwrap_or(0),
+        )
+        .unwrap_or(usize::MAX);
 
         let (b_ok, b_crit, b_rr, b_ndcg, b_tok) = eval_ctx_payload(task, &base_val);
         let (c_ok, c_crit, c_rr, c_ndcg, c_tok) = eval_ctx_payload(task, &cand_val);
