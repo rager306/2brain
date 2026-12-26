@@ -13,10 +13,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::experience::{
-    EpisodeObservation, ExperienceArm, LessonCandidate, PromotionEvaluation, PromotionPolicy,
-    PromotionReason, PromotionVerdict, evaluate_experience_promotion,
+    EpisodeObservation, LessonCandidate, PromotionEvaluation, PromotionPolicy, PromotionVerdict,
+    evaluate_experience_promotion,
 };
 use crate::sleep_eval_holdout::{HoldoutSplit, PairedHoldoutTask, clean_success, normalized_ops};
+pub use crate::sleep_eval_holdout::{SleepEvalEpisode, SleepEvalReason};
 
 /// Canonical JSON schema version for [`SleepEvalReport`].
 pub const SLEEP_EVAL_SCHEMA_VERSION: &str = "2brain.sleep-eval/v1";
@@ -31,59 +32,6 @@ const fn default_max_backward_regression() -> f64 {
 
 const fn default_min_counterfactual_samples() -> usize {
     DEFAULT_MIN_COUNTERFACTUAL_SAMPLES
-}
-
-/// One continual-learning evaluation episode — strict superset of [`EpisodeObservation`].
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SleepEvalEpisode {
-    pub episode_id: String,
-    pub task_id: String,
-    pub family: String,
-    pub arm: ExperienceArm,
-    pub fulfilled: bool,
-    pub critical_violation: bool,
-    pub tokens_used: u64,
-    /// Monotone sequence index `t` for stateful-vs-reset lift (`ΔP_t`).
-    #[serde(default)]
-    pub step_t: u64,
-    /// Optional wall-clock latency in milliseconds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub latency_ms: Option<u64>,
-    /// Ground-truth memory locators relevant to this task (for MCCL retention cascade).
-    #[serde(default)]
-    pub expected_locators: Vec<String>,
-    /// Memory locators present in `.2brain/memory/` at step `t` (defaults to retrieved union cited).
-    #[serde(default)]
-    pub preserved_locators: Vec<String>,
-    /// Memory locators retrieved into agent context during this episode.
-    #[serde(default)]
-    pub retrieved_locators: Vec<String>,
-    /// Memory locators actually cited/utilized in the episode's reasoning or output.
-    #[serde(default)]
-    pub cited_locators: Vec<String>,
-    /// Sleep delta `op_id`s / playbook items active during this episode.
-    #[serde(default)]
-    pub applied_op_ids: Vec<String>,
-    /// Marks episodes probing retention of previously mastered tasks (backward-transfer veto).
-    #[serde(default)]
-    pub is_backward_probe: bool,
-}
-
-impl SleepEvalEpisode {
-    /// Lossless projection into the base [`EpisodeObservation`] contract (`ADR-0015` Amendment #7).
-    #[must_use]
-    pub fn to_episode_observation(&self) -> EpisodeObservation {
-        EpisodeObservation {
-            episode_id: self.episode_id.clone(),
-            task_id: self.task_id.clone(),
-            family: self.family.clone(),
-            arm: self.arm,
-            fulfilled: self.fulfilled,
-            critical_violation: self.critical_violation,
-            tokens_used: self.tokens_used,
-        }
-    }
 }
 
 /// Policy thresholds for [`evaluate_sleep_continual_learning`].
@@ -171,20 +119,6 @@ pub struct OpAttribution {
     pub recommend_deactivate: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deactivate_reason: Option<String>,
-}
-
-/// Machine-readable continual-learning evaluation reasons layered over [`PromotionReason`].
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "code", rename_all = "snake_case")]
-pub enum SleepEvalReason {
-    InvalidSleepPolicy { detail: String },
-    InconsistentTaskMetadata { detail: String },
-    BasePromotionFailed { reasons: Vec<PromotionReason> },
-    BackwardTransferRegression { regression_bps: i64, max_bps: i64 },
-    BackwardCriticalRegression { task_ids: Vec<String> },
-    BackwardUnpairedFailure { task_ids: Vec<String> },
-    McclUtilizationBelowFloor { rate_bps: i64, min_bps: i64 },
-    NegativeOpAttribution { op_ids: Vec<String> },
 }
 
 /// Complete continual-learning sleep evaluation report (`2brain.sleep-eval/v1`).
@@ -630,6 +564,7 @@ pub fn evaluate_sleep_continual_learning(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::experience::ExperienceArm;
 
     struct TripleSpec<'a> {
         idx: usize,

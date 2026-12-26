@@ -146,10 +146,8 @@ impl GeminiDecisionsClient {
         secret: Option<&RedactedSecret>,
         req: &DecisionRequest,
     ) -> Result<DecisionOutcome, LlmError> {
-        let cfg = GeminiDecisionFallbackConfig::for_request(
-            &req.model,
-            self.http.policy().request_timeout,
-        );
+        let cfg =
+            GeminiDecisionFallbackConfig::for_request(&req.model, self.http.request_timeout());
         let target = DecisionTarget { endpoint, secret };
         self.decisions_with_fallback(target, req, &cfg).await
     }
@@ -245,10 +243,12 @@ impl GeminiDecisionsClient {
         deadline: Instant,
     ) -> Result<(), PrimaryOutcome> {
         let retryable = matches!(err, LlmError::RetryableHttp { .. } | LlmError::Transport(_));
-        if !retryable || retry >= self.http.policy().max_retries {
+        let Some(delay) = retryable
+            .then(|| self.http.retry_backoff_for(retry))
+            .flatten()
+        else {
             return Err(PrimaryOutcome::Fatal(err));
-        }
-        let delay = self.http.policy().backoff_jittered(retry);
+        };
         if deadline.saturating_duration_since(Instant::now()) <= delay {
             return Err(PrimaryOutcome::Fatal(err));
         }

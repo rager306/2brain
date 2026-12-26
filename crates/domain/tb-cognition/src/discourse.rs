@@ -650,7 +650,7 @@ fn build_compacted_clusters(
     for (cu, &lbl) in labels.iter().enumerate() {
         grouped.entry(lbl).or_default().push(cu);
     }
-    let orig_node_id = |cu: usize| NodeId(u32::try_from(orig_nodes[cu]).unwrap_or(u32::MAX));
+    let orig_node_id = |cu: usize| crate::node_id(orig_nodes[cu]);
     let mut clusters: Vec<CompactedCluster> = grouped
         .into_values()
         .filter(|nodes| nodes.len() >= 2)

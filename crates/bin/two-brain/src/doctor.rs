@@ -114,8 +114,7 @@ pub fn run_doctor(args: &DoctorCliArgs) -> i32 {
         }
     };
 
-    let mut fix_plan: Option<DoctorFixPlan> = None;
-    let mut apply_result: Option<DoctorApplyResult> = None;
+    let (mut fix_plan, mut apply_result) = (None, None);
 
     if args.fix || args.dry_run {
         let plan = build_doctor_fix_plan(&snap, &output, args.repo.as_deref(), args.unsafe_fixes);
@@ -123,11 +122,13 @@ pub fn run_doctor(args: &DoctorCliArgs) -> i32 {
             match apply_doctor_fix_plan(&store, &snap, &plan, args.dry_run) {
                 Ok(res) => {
                     if res.applied {
+                        let mut dry = args.clone();
+                        (dry.fix, dry.dry_run) = (false, true);
                         crate::doctor_tombstones::refresh_after_doctor_fix(
-                            (&canonical, args),
+                            (&canonical, &args.only, args.repo.as_deref()),
                             &opts,
                             &mut output,
-                            run_host_checks,
+                            |root| run_host_checks(root, &dry, &mut Vec::new()),
                         );
                     }
                     apply_result = Some(res);
@@ -150,10 +151,8 @@ pub fn run_doctor(args: &DoctorCliArgs) -> i32 {
             fix_plan: fix_plan.as_ref(),
             apply_result: apply_result.as_ref(),
         };
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&payload).expect("json serialization")
-        );
+        let rendered = serde_json::to_string_pretty(&payload).expect("json serialization");
+        println!("{rendered}");
     } else {
         render_human_report(
             &canonical,

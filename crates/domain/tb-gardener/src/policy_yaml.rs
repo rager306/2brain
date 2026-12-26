@@ -200,7 +200,7 @@ fn convert_mapping(map: saphyr::Mapping<'_>, path: &str) -> Result<FrontmatterVa
 }
 
 struct Obj<'a> {
-    map: &'a Map,
+    fields: &'a Map,
     path: String,
 }
 
@@ -229,7 +229,7 @@ fn number(value: &FrontmatterValue, path: &str) -> Result<f64, PolicyError> {
 impl<'a> Obj<'a> {
     fn from_value(value: &'a FrontmatterValue, path: String) -> Result<Self, PolicyError> {
         match value {
-            FrontmatterValue::Map(map) => Ok(Self { map, path }),
+            FrontmatterValue::Map(fields) => Ok(Self { fields, path }),
             _ => Err(PolicyError::WrongType {
                 path,
                 expected: "a mapping",
@@ -246,7 +246,11 @@ impl<'a> Obj<'a> {
     }
 
     fn only(&self, allowed: &[&str]) -> Result<(), PolicyError> {
-        match self.map.keys().find(|key| !allowed.contains(&key.as_str())) {
+        match self
+            .fields
+            .keys()
+            .find(|key| !allowed.contains(&key.as_str()))
+        {
             Some(key) => Err(PolicyError::UnknownKey {
                 path: self.path.clone(),
                 key: key.clone(),
@@ -256,7 +260,7 @@ impl<'a> Obj<'a> {
     }
 
     fn get(&self, key: &str) -> Option<&'a FrontmatterValue> {
-        match self.map.get(key) {
+        match self.fields.get(key) {
             None | Some(FrontmatterValue::Null) => None,
             Some(value) => Some(value),
         }
@@ -334,6 +338,23 @@ impl<'a> Obj<'a> {
         self.get(key)
             .map(|value| Obj::from_value(value, self.sub(key)))
             .transpose()
+    }
+
+    fn entries(&self) -> impl Iterator<Item = (&'a String, &'a FrontmatterValue)> {
+        self.fields.iter()
+    }
+
+    fn single_entry(&self) -> Result<(&'a String, &'a FrontmatterValue), PolicyError> {
+        if self.fields.len() != 1 {
+            return Err(invalid(
+                &self.path,
+                "a predicate must have exactly one operator key",
+            ));
+        }
+        self.fields
+            .iter()
+            .next()
+            .ok_or_else(|| invalid(&self.path, "empty predicate"))
     }
 }
 
@@ -450,7 +471,7 @@ fn parse_fsm(obj: &Obj<'_>) -> Result<FsmPolicy, PolicyError> {
     let mut policy = FsmPolicy::default();
     parse_fsm_stages(obj, &mut policy)?;
     if let Some(transitions) = obj.obj("transitions")? {
-        for (from, value) in transitions.map {
+        for (from, value) in transitions.entries() {
             let t_obj = Obj::from_value(value, transitions.sub(from))?;
             policy
                 .transitions
@@ -466,7 +487,7 @@ fn parse_fsm_stages(obj: &Obj<'_>, policy: &mut FsmPolicy) -> Result<(), PolicyE
     if let Some(stages) = obj.obj("stages")? {
         policy.stages = BTreeMap::new();
         policy.transitions = BTreeMap::new();
-        for (id, value) in stages.map {
+        for (id, value) in stages.entries() {
             let stage_obj = Obj::from_value(value, stages.sub(id))?;
             policy
                 .stages
@@ -585,17 +606,7 @@ fn parse_predicate(
         return Err(invalid(path, "gate expression nests too deeply"));
     }
     let obj = Obj::from_value(value, path.to_owned())?;
-    if obj.map.len() != 1 {
-        return Err(invalid(
-            path,
-            "a predicate must have exactly one operator key",
-        ));
-    }
-    let (operator, operand) = obj
-        .map
-        .iter()
-        .next()
-        .ok_or_else(|| invalid(path, "empty predicate"))?;
+    let (operator, operand) = obj.single_entry()?;
     let opath = obj.sub(operator);
     match operator.as_str() {
         "all_predicates_gte" => Ok(PredicateExpr::AllPredicatesGte(number(operand, &opath)?)),
@@ -719,8 +730,7 @@ fn parse_hygiene(obj: &Obj<'_>) -> Result<HygienePolicy, PolicyError> {
     }
     if let Some(h) = obj.obj("half_life_days")? {
         policy.half_life_days = h
-            .map
-            .iter()
+            .entries()
             .map(|(class, value)| Ok((class.clone(), number(value, &h.sub(class))?)))
             .collect::<Result<_, PolicyError>>()?;
     }

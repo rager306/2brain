@@ -2,24 +2,11 @@
 # Fixing an entry here never fails CI; new issues not listed here fail.
 module-cycle tb_app::actualize,tb_app::analytics,tb_app::context,tb_app::doctor,tb_app::fpa
 module-cycle tb_app::batch_atomic,tb_app::dispatch,tb_app::mutations
-module-cycle tb_app::sleep,tb_app::sleep_grounding
-module-cycle tb_cognition::sleep_eval,tb_cognition::sleep_eval_holdout
 module-cycle tb_gardener::dlp,tb_gardener::fsm,tb_gardener::fsm_eval,tb_gardener::policy,tb_gardener::policy_validate
-module-cycle tb_journal::outcome_journal,tb_journal::outcome_registry
-module-cycle tb_mcp::catalog,tb_mcp::policy
-module-cycle two_brain::doctor,two_brain::doctor_tombstones
 tangle tb_app::App,tb_app::dispatch::dispatch_actualization_queue,tb_app::dispatch::dispatch_audit_bias,tb_app::dispatch::dispatch_detect_gaps,tb_app::dispatch_read::dispatch_context,tb_app::dispatch_read::dispatch_search,tb_app::dispatch_read::dispatch_wakeup
 tangle tb_fs_git::FsWorkspaceStore,tb_fs_git::code_anchors::CodeAnchorVerifier,tb_fs_git::code_anchors::verify_code_anchors_impl,tb_fs_git::git_ops::git_commit_preview_impl,tb_fs_git::git_ops::load_cochange_commits_impl,tb_fs_git::git_ops::load_git_renames_impl,tb_fs_git::git_ops::read_exact_at_git_ref_impl,tb_fs_git::scanner::load_snapshot_inner,tb_fs_git::scanner::load_snapshot_with_generation,tb_fs_git::scanner::refresh_snapshot_incremental_with_flag
 tangle tb_gardener::policy::FsmPolicy,tb_gardener::policy_validate::visit
 tangle tb_mcp::TwoBrainMcp,tb_mcp::completions::complete_note_template,tb_mcp::completions::complete_prompt,tb_mcp::completions::handle_complete,tb_mcp::completions::is_repo_visible,tb_mcp::completions::visible_paths,tb_mcp::completions::visible_paths_from_ipc,tb_mcp::completions::visible_repos,tb_mcp::http::handle_mcp_route,tb_mcp::http::route_request
-field-leak tb_cognition::extract_transcripts::StepView::lower
-field-leak tb_cognition::extract_transcripts::StepView::step
-field-leak tb_gardener::policy_yaml::Obj::map
-field-leak tb_llm::http_client::HttpClient::policy
-field-leak tb_llm::http_client::HttpRequest::url
-field-leak tb_search::scoring::Bm25Index::docs
-field-leak tb_search::scoring::Bm25Index::postings
-field-leak tb_search::scoring::Bm25Index::term_ids
 shallow-module tb_contracts
 shallow-module tb_graph
 wide-directory crates/app/tb-app/src/

@@ -44,8 +44,7 @@ pub use query_class::{
 };
 pub use scoring::{
     Bm25Index, DocMask, EXCERPT_CHARS, GrepLineMatch, Hit, RARE_IDF, STEM_WEIGHT,
-    default_min_should_match, distinct_terms, excerpt, grep_text, parse_iso_date_exact,
-    parse_iso_epoch_days,
+    default_min_should_match, distinct_terms, excerpt, grep_text,
 };
 pub use stem::{stem_key, stem_token};
 pub use synonyms::{
@@ -261,6 +260,72 @@ pub struct SearchIndex {
     freshness: Vec<FreshnessMeta>,
     locator_to_doc: HashMap<Locator, usize>,
     default_reference_days: Option<i64>,
+}
+
+/// Parse an exact ISO-8601 `YYYY-MM-DD` string into Unix epoch days (1970-01-01 = 0).
+/// Rejects trailing garbage, signs (`+`/`-` in digits), and invalid calendar dates.
+#[must_use]
+pub fn parse_iso_date_exact(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 10 {
+        return None;
+    }
+    parse_iso_ymd_checked(trimmed.as_bytes())
+}
+
+/// Parse an ISO-8601 `YYYY-MM-DD` date or `YYYY-MM-DD[T ]...` timestamp into Unix epoch days.
+/// Strictly validates ASCII digits and calendar bounds including leap years.
+#[must_use]
+pub fn parse_iso_epoch_days(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 10 {
+        return None;
+    }
+    if bytes.len() > 10 && !matches!(bytes[10], b'T' | b't' | b' ') {
+        return None;
+    }
+    parse_iso_ymd_checked(&bytes[..10])
+}
+
+fn days_in_month(year: i64, month: u32) -> Option<u32> {
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+        4 | 6 | 9 | 11 => Some(30),
+        2 if is_leap => Some(29),
+        2 => Some(28),
+        _ => None,
+    }
+}
+
+fn civil_to_epoch_days(year: i64, month: u32, day: u32) -> i64 {
+    // Howard Hinnant's civil-to-days algorithm (exact over Gregorian proleptic calendar).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400).cast_unsigned();
+    let m = u64::from(month);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+fn parse_iso_ymd_checked(bytes: &[u8]) -> Option<i64> {
+    let [y0, y1, y2, y3, b'-', m0, m1, b'-', d0, d1] = *bytes else {
+        return None;
+    };
+    let digits = [y0, y1, y2, y3, m0, m1, d0, d1];
+    if !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let s = std::str::from_utf8(bytes).ok()?;
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: u32 = s[5..7].parse().ok()?;
+    let day: u32 = s[8..10].parse().ok()?;
+    let max_day = days_in_month(year, month)?;
+    (1..=max_day)
+        .contains(&day)
+        .then(|| civil_to_epoch_days(year, month, day))
 }
 
 fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -539,7 +604,7 @@ impl SearchIndex {
     pub fn contains_locator(&self, locator: &Locator) -> bool {
         self.locator_to_doc
             .get(locator)
-            .is_some_and(|&doc_id| self.index.docs.get(doc_id).is_some_and(|slot| slot.alive))
+            .is_some_and(|&doc_id| self.index.is_doc_alive(doc_id))
     }
 
     /// Return the type-aware freshness multiplier for a live indexed `locator`, matching
@@ -558,7 +623,7 @@ impl SearchIndex {
         let Some(&doc_id) = self.locator_to_doc.get(locator) else {
             return 1.0;
         };
-        if !self.index.docs.get(doc_id).is_some_and(|slot| slot.alive) {
+        if !self.index.is_doc_alive(doc_id) {
             return 1.0;
         }
         self.freshness
@@ -574,7 +639,7 @@ impl SearchIndex {
     pub fn body_matches(&self, locator: &Locator, body: &str) -> bool {
         let hash = fnv1a64(body.as_bytes());
         match self.locator_to_doc.get(locator) {
-            Some(&doc_id) if self.index.docs.get(doc_id).is_some_and(|slot| slot.alive) => {
+            Some(&doc_id) if self.index.is_doc_alive(doc_id) => {
                 self.body_hashes.get(doc_id) == Some(&hash)
             }
             _ => body.is_empty(),
@@ -583,26 +648,9 @@ impl SearchIndex {
 
     /// Visit every indexed term with at least one live body-field (`field 0`) posting.
     /// Reuses an internal scratch buffer to avoid per-term heap allocations.
-    pub fn for_each_body_term<'a>(&'a self, mut visit: impl FnMut(&'a str, &[(&'a Locator, u16)])) {
-        let mut buf: Vec<(&'a Locator, u16)> = Vec::new();
-        for (term, &term_id) in &self.index.term_ids {
-            buf.clear();
-            let block = &self.index.postings[term_id as usize];
-            if block.posting_count() == 0 {
-                continue;
-            }
-            for posting in block.postings() {
-                if posting.tf[0] > 0 {
-                    let doc_idx = posting.doc as usize;
-                    if self.index.docs.get(doc_idx).is_some_and(|slot| slot.alive) {
-                        buf.push((&self.locators[doc_idx], posting.tf[0]));
-                    }
-                }
-            }
-            if !buf.is_empty() {
-                visit(term.as_ref(), &buf);
-            }
-        }
+    pub fn for_each_body_term<'a>(&'a self, visit: impl FnMut(&'a str, &[(&'a Locator, u16)])) {
+        self.index
+            .for_each_live_field0_term(|doc_idx, tf| (&self.locators[doc_idx], tf), visit);
     }
 
     #[must_use]
@@ -841,7 +889,7 @@ impl SearchIndex {
         // Always scan live indexed locators so a suffix match already in BM25 hits can never
         // suppress a true exact-path note whose body missed BM25 (Rule #15).
         for (doc_id, loc) in self.locators.iter().enumerate() {
-            if !self.index.docs.get(doc_id).is_some_and(|s| s.alive) {
+            if !self.index.is_doc_alive(doc_id) {
                 continue;
             }
             if repo_filter.is_some_and(|r| loc.repo != r) {

@@ -3,8 +3,76 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::experience::{ExperienceArm, LessonCandidate};
-use crate::sleep_eval::{SleepEvalEpisode, SleepEvalReason};
+use serde::{Deserialize, Serialize};
+
+use crate::experience::{EpisodeObservation, ExperienceArm, LessonCandidate, PromotionReason};
+
+/// One continual-learning evaluation episode — strict superset of [`EpisodeObservation`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SleepEvalEpisode {
+    pub episode_id: String,
+    pub task_id: String,
+    pub family: String,
+    pub arm: ExperienceArm,
+    pub fulfilled: bool,
+    pub critical_violation: bool,
+    pub tokens_used: u64,
+    /// Monotone sequence index `t` for stateful-vs-reset lift (`ΔP_t`).
+    #[serde(default)]
+    pub step_t: u64,
+    /// Optional wall-clock latency in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+    /// Ground-truth memory locators relevant to this task (for MCCL retention cascade).
+    #[serde(default)]
+    pub expected_locators: Vec<String>,
+    /// Memory locators present in `.2brain/memory/` at step `t` (defaults to retrieved union cited).
+    #[serde(default)]
+    pub preserved_locators: Vec<String>,
+    /// Memory locators retrieved into agent context during this episode.
+    #[serde(default)]
+    pub retrieved_locators: Vec<String>,
+    /// Memory locators actually cited/utilized in the episode's reasoning or output.
+    #[serde(default)]
+    pub cited_locators: Vec<String>,
+    /// Sleep delta `op_id`s / playbook items active during this episode.
+    #[serde(default)]
+    pub applied_op_ids: Vec<String>,
+    /// Marks episodes probing retention of previously mastered tasks (backward-transfer veto).
+    #[serde(default)]
+    pub is_backward_probe: bool,
+}
+
+impl SleepEvalEpisode {
+    /// Lossless projection into the base [`EpisodeObservation`] contract (`ADR-0015` Amendment #7).
+    #[must_use]
+    pub fn to_episode_observation(&self) -> EpisodeObservation {
+        EpisodeObservation {
+            episode_id: self.episode_id.clone(),
+            task_id: self.task_id.clone(),
+            family: self.family.clone(),
+            arm: self.arm,
+            fulfilled: self.fulfilled,
+            critical_violation: self.critical_violation,
+            tokens_used: self.tokens_used,
+        }
+    }
+}
+
+/// Machine-readable continual-learning evaluation reasons layered over [`PromotionReason`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum SleepEvalReason {
+    InvalidSleepPolicy { detail: String },
+    InconsistentTaskMetadata { detail: String },
+    BasePromotionFailed { reasons: Vec<PromotionReason> },
+    BackwardTransferRegression { regression_bps: i64, max_bps: i64 },
+    BackwardCriticalRegression { task_ids: Vec<String> },
+    BackwardUnpairedFailure { task_ids: Vec<String> },
+    McclUtilizationBelowFloor { rate_bps: i64, min_bps: i64 },
+    NegativeOpAttribution { op_ids: Vec<String> },
+}
 
 pub(crate) struct PairedHoldoutTask<'a> {
     pub(crate) task_id: &'a str,

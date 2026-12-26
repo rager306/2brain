@@ -198,6 +198,10 @@ impl HttpRequest {
         self.url.starts_with("http://")
     }
 
+    fn is_http_or_https(&self) -> bool {
+        self.is_plain_http() || self.url.starts_with("https://")
+    }
+
     fn scrub(&self, text: &str) -> String {
         let mut out = text.to_string();
         for secret in &self.sensitive {
@@ -328,13 +332,18 @@ impl HttpClient {
     }
 
     #[must_use]
-    pub fn policy(&self) -> &RetryPolicy {
-        &self.policy
+    pub fn request_timeout(&self) -> Duration {
+        self.policy.request_timeout
+    }
+
+    #[must_use]
+    pub fn retry_backoff_for(&self, retry: u32) -> Option<Duration> {
+        (retry < self.policy.max_retries).then(|| self.policy.backoff_jittered(retry))
     }
 
     /// Send with retries. Returns only 2xx responses.
     pub async fn send(&self, req: &HttpRequest) -> Result<HttpResponse, LlmError> {
-        if !req.is_plain_http() && !req.url.starts_with("https://") {
+        if !req.is_http_or_https() {
             return Err(LlmError::PolicyViolation(
                 "request URL must be http:// or https://".to_string(),
             ));
@@ -367,7 +376,7 @@ impl HttpClient {
         req: &HttpRequest,
         timeout: Duration,
     ) -> Result<HttpResponse, LlmError> {
-        if !req.is_plain_http() && !req.url.starts_with("https://") {
+        if !req.is_http_or_https() {
             return Err(LlmError::PolicyViolation(
                 "request URL must be http:// or https://".to_string(),
             ));

@@ -1045,11 +1045,9 @@ fn t1_default_title_weight_zero_preserves_bit_identity_and_zero_weight_gate() {
     assert_eq!(hits_slug[0].locator, other_a);
     assert_eq!(hits_neutral.len(), 1);
     // Exact DF and vocabulary isolation (integer-exact under both native and Miri).
-    assert!(!idx_with_slug.index.term_ids.contains_key("memory"));
-    let df_slug = idx_with_slug.index.postings[idx_with_slug.index.term_ids["kernel"] as usize]
-        .posting_count();
-    let df_neutral =
-        idx_neutral.index.postings[idx_neutral.index.term_ids["kernel"] as usize].posting_count();
+    assert!(idx_with_slug.index.term_posting_count("memory").is_none());
+    let df_slug = idx_with_slug.index.term_posting_count("kernel").unwrap();
+    let df_neutral = idx_neutral.index.term_posting_count("kernel").unwrap();
     assert_eq!(df_slug, df_neutral, "title=0.0 must not pollute term DF");
     assert!(
         (hits_slug[0].score - hits_neutral[0].score).abs() < 1e-12,
@@ -1430,24 +1428,9 @@ fn w38_t3_cow_posting_blocks_and_shared_arc_str_vocab() {
     );
 
     // 1. Vocabulary Arc<str> terms are shared identically between `term_ids` and `stem_to_terms`.
-    let (rep_term_arc, &rep_term_id) = idx1
-        .index
-        .term_ids
-        .get_key_value("replication")
-        .expect("replication interned");
     let rep_stem = stem::stem_key("replication").expect("replication stems");
-    let bucket = idx1
-        .index
-        .stem_to_terms
-        .get(rep_stem.as_str())
-        .expect("stem bucket exists");
-    let (bucket_arc, bucket_id) = bucket
-        .iter()
-        .find(|(t, _)| t.as_ref() == "replication")
-        .expect("term in stem bucket");
-    assert_eq!(*bucket_id, rep_term_id);
     assert!(
-        Arc::ptr_eq(rep_term_arc, bucket_arc),
+        idx1.index.stem_shares_term_arc("replication", &rep_stem),
         "term_ids and stem_to_terms must share the exact same Arc<str> allocation"
     );
 
@@ -1467,25 +1450,16 @@ fn w38_t3_cow_posting_blocks_and_shared_arc_str_vocab() {
     });
 
     // 3. Untouched posting blocks & doc_terms share exact Arc pointers across clones.
-    let quorum_id = idx1.index.term_ids["quorum"] as usize;
-    let bloom_id = idx1.index.term_ids["bloom"] as usize;
-    let iso_id = idx1.index.term_ids["isolation"] as usize;
     assert!(
-        Arc::ptr_eq(
-            &idx1.index.postings[quorum_id],
-            &idx2.index.postings[quorum_id]
-        ),
+        idx1.index.posting_block_ptr_eq(&idx2.index, "quorum"),
         "untouched term posting block must be CoW-shared"
     );
     assert!(
-        Arc::ptr_eq(
-            &idx1.index.postings[bloom_id],
-            &idx2.index.postings[bloom_id]
-        ),
+        idx1.index.posting_block_ptr_eq(&idx2.index, "bloom"),
         "untouched term posting block must be CoW-shared"
     );
     assert!(
-        !Arc::ptr_eq(&idx1.index.postings[iso_id], &idx2.index.postings[iso_id]),
+        !idx1.index.posting_block_ptr_eq(&idx2.index, "isolation"),
         "mutated term posting block must CoW-diverge"
     );
     let doc_a = idx1.locator_to_doc[&loc_a];

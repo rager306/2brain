@@ -11,17 +11,18 @@ use serde::{Deserialize, Serialize};
 use tb_cognition::{ActualizationQueueReport, ActualizationReason, is_durable_kind};
 use tb_contracts::Locator;
 use tb_gardener::{
-    DeltaMergeError, DeltaMergeOptions, DlpEngine, EvidenceCitation, EvidenceKind, GroundedClaim,
-    GroundingIndex, GroundingStatus, ScreenedDeltaInput, ScreenedDeltaItem, SleepAuthorityContext,
-    SleepBudgetCandidate, SleepBudgetInput, SleepDeltaInputLine, SleepDeltaOp, SleepDeltaOpKind,
-    SleepPolicy, SleepRiskClass, SleepTargetAuthority, UNTRUSTED_EVIDENCE_FRAMING,
-    classify_sleep_op_authority, delta_merge, evaluate_sleep_cycle_budget, verify_op_grounding,
+    DeltaMergeError, DeltaMergeOptions, DlpEngine, EvidenceCitation, EvidenceKind, GroundingIndex,
+    ScreenedDeltaInput, ScreenedDeltaItem, SleepAuthorityContext, SleepBudgetCandidate,
+    SleepBudgetInput, SleepDeltaInputLine, SleepDeltaOp, SleepDeltaOpKind, SleepPolicy,
+    SleepRiskClass, SleepTargetAuthority, UNTRUSTED_EVIDENCE_FRAMING, classify_sleep_op_authority,
+    delta_merge, evaluate_sleep_cycle_budget, verify_op_grounding,
 };
 use tb_syntax::parse_document;
 
 use crate::atomic_batch::{AtomicWriteOp, is_protected_sleep_target};
 use crate::overlay::{OverlaySpec, evaluate_overlay};
 use crate::sleep_grounding::CitationWitnessIndex;
+pub use crate::sleep_grounding::{ClaimGroundingWarning, PlannedSleepOp, RejectedApproachSummary};
 use crate::sleep_tombstones::{SleepTombstoneKey, SleepTombstoneRecord};
 use crate::{AppError, VaultSnapshot};
 
@@ -32,53 +33,6 @@ pub enum SleepExecutionMode {
     DryRun,
     Staged,
     SafeAuto,
-}
-
-/// One per-op numeric claim grounding warning emitted by deterministic `claim_grounding` (`Issue #12`).
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct ClaimGroundingWarning {
-    pub op_id: String,
-    pub target: String,
-    pub ungrounded_claims: Vec<GroundedClaim>,
-}
-
-/// Concise summary of a `rejected_approach` record surfaced in `2brain sleep` reports (`Issue #12`).
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct RejectedApproachSummary {
-    pub target: String,
-    pub title: String,
-    pub rationale: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provenance: Option<String>,
-    pub source: String,
-}
-
-/// One validated, pre-merged operation in a sleep cycle plan.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PlannedSleepOp {
-    pub op: SleepDeltaOp,
-    pub authority: SleepTargetAuthority,
-    pub grounding: GroundingStatus,
-    pub merged_content: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub replacement_content: Option<String>,
-    pub delta_bytes: isize,
-    pub shrink_ratio: f64,
-    pub removed_links: usize,
-    #[serde(default)]
-    pub requires_large_shrink_override: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tombstone_key: Option<SleepTombstoneKey>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub evidence_fingerprint: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub grounding_warnings: Vec<GroundedClaim>,
-    /// True once deterministic `claim_grounding` verified this op (`false` on pre-Wave-49 bundles).
-    #[serde(default)]
-    pub grounding_checked: bool,
-    /// Bounded source witness snippets persisted for live re-verification on `sleep accept --strict-grounding`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub grounding_witnesses: Vec<String>,
 }
 
 /// One op deferred by budget/collision or rejected by `delta_merge`.

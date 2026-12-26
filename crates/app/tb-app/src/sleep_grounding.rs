@@ -2,16 +2,64 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::{Deserialize, Serialize};
 use tb_contracts::Locator;
 use tb_gardener::{
-    ERR_UNGROUNDED_CLAIMS, EvidenceCitation, EvidenceKind, GroundedClaim, ScreenedDeltaInput,
-    ScreenedDeltaItem, SleepDeltaInputLine, SleepDeltaOp, SleepDeltaOpKind, SleepRiskClass,
-    verify_claim_grounding,
+    ERR_UNGROUNDED_CLAIMS, EvidenceCitation, EvidenceKind, GroundedClaim, GroundingStatus,
+    ScreenedDeltaInput, ScreenedDeltaItem, SleepDeltaInputLine, SleepDeltaOp, SleepDeltaOpKind,
+    SleepRiskClass, SleepTargetAuthority, verify_claim_grounding,
 };
 use tb_syntax::parse_document;
 
-use crate::sleep::{ClaimGroundingWarning, PlannedSleepOp, RejectedApproachSummary};
+use crate::sleep_tombstones::SleepTombstoneKey;
 use crate::{AppError, VaultSnapshot};
+
+/// One per-op numeric claim grounding warning emitted by deterministic `claim_grounding` (`Issue #12`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ClaimGroundingWarning {
+    pub op_id: String,
+    pub target: String,
+    pub ungrounded_claims: Vec<GroundedClaim>,
+}
+
+/// Concise summary of a `rejected_approach` record surfaced in `2brain sleep` reports (`Issue #12`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RejectedApproachSummary {
+    pub target: String,
+    pub title: String,
+    pub rationale: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<String>,
+    pub source: String,
+}
+
+/// One validated, pre-merged operation in a sleep cycle plan.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlannedSleepOp {
+    pub op: SleepDeltaOp,
+    pub authority: SleepTargetAuthority,
+    pub grounding: GroundingStatus,
+    pub merged_content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement_content: Option<String>,
+    pub delta_bytes: isize,
+    pub shrink_ratio: f64,
+    pub removed_links: usize,
+    #[serde(default)]
+    pub requires_large_shrink_override: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tombstone_key: Option<SleepTombstoneKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grounding_warnings: Vec<GroundedClaim>,
+    /// True once deterministic `claim_grounding` verified this op (`false` on pre-Wave-49 bundles).
+    #[serde(default)]
+    pub grounding_checked: bool,
+    /// Bounded source witness snippets persisted for live re-verification on `sleep accept --strict-grounding`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grounding_witnesses: Vec<String>,
+}
 
 const MAX_PERSISTED_WITNESS_BYTES: usize = 8 * 1024;
 const MAX_SLEEP_REJECTED_SUMMARIES: usize = 50;

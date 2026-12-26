@@ -119,6 +119,163 @@ impl<'a> StepView<'a> {
             evidence,
         }
     }
+
+    fn is_error(&self) -> bool {
+        const ERR_MARKERS: &[&str] = &[
+            "exited with code 1",
+            "exited with code 2",
+            "exited with code 101",
+            "error[",
+            "target not found",
+            "target string not found",
+            "keyerror:",
+            "unexpected argument",
+        ];
+        let status_err = matches!(
+            self.step.status.trim().to_ascii_lowercase().as_str(),
+            "error" | "failed" | "failure"
+        );
+        status_err || contains_any(&self.lower, ERR_MARKERS)
+    }
+
+    fn check_post_fmt_miss(&self, state: &mut ScanState) -> Option<TranscriptDetectionHit> {
+        const MISS_MARKERS: &[&str] = &[
+            "target not found",
+            "target string not found",
+            "could not find target",
+            "not found in file",
+        ];
+        let idx = self.step.step_index;
+        if contains_any(&self.lower, &["cargo fmt", "rustfmt"]) {
+            state.last_fmt_step = Some(idx);
+        }
+        let fmt_step = state.last_fmt_step?;
+        if idx < fmt_step || idx - fmt_step > 5 {
+            return None;
+        }
+        if self.has_tool("edit_file") && contains_any(&self.lower, MISS_MARKERS) {
+            state.last_fmt_step = None;
+            return Some(self.hit(
+                "post-fmt-edit-miss",
+                format!("edit_file target miss at step {idx} after fmt at step {fmt_step}"),
+            ));
+        }
+        None
+    }
+
+    fn check_clippy_burst(&self, state: &mut ScanState) -> Option<TranscriptDetectionHit> {
+        let is_clippy = contains_any(&self.lower, &["cargo clippy", "just gate"]);
+        if is_clippy && self.is_error() {
+            state.consecutive_clippy_errors += 1;
+            if state.consecutive_clippy_errors == 2 {
+                return Some(self.hit(
+                    "clippy-burst",
+                    format!(
+                        "consecutive clippy/gate error burst ending at step {}",
+                        self.step.step_index
+                    ),
+                ));
+            }
+            return None;
+        }
+        let edited = self
+            .step
+            .tool_names
+            .iter()
+            .any(|t| t == "edit_file" || t == "write_file");
+        if is_clippy || edited {
+            state.consecutive_clippy_errors = 0;
+        }
+        None
+    }
+
+    fn check_task_poll(&self, state: &mut ScanState) -> Option<TranscriptDetectionHit> {
+        const STATUS_MARKERS: &[&str] = &[
+            "\"status\"",
+            "'status'",
+            "action: status",
+            "action\":\"status",
+        ];
+        if self.has_tool("manage_task") && contains_any(&self.lower, STATUS_MARKERS) {
+            state.consecutive_task_polls += 1;
+            if state.consecutive_task_polls == 2 {
+                return Some(self.hit(
+                    "premature-task-poll",
+                    format!(
+                        "repeated manage_task(status) polling loop at step {}",
+                        self.step.step_index
+                    ),
+                ));
+            }
+            return None;
+        }
+        if !self.step.tool_names.is_empty() {
+            state.consecutive_task_polls = 0;
+        }
+        None
+    }
+
+    fn check_cli_schema_mismatch(&self) -> Option<TranscriptDetectionHit> {
+        const MISMATCH_MARKERS: &[&str] = &[
+            "keyerror:",
+            "jq: error",
+            "cannot index",
+            "null mismatch",
+            "missing expected json key",
+        ];
+        let ok = self.lower.contains("2brain")
+            && self.lower.contains("--json")
+            && contains_any(&self.lower, MISMATCH_MARKERS);
+        ok.then(|| {
+            self.hit(
+                "cli-json-schema-mismatch",
+                format!(
+                    "JSON schema mismatch parsing `2brain --json` at step {}",
+                    self.step.step_index
+                ),
+            )
+        })
+    }
+
+    fn check_cli_unknown_flag(&self) -> Option<TranscriptDetectionHit> {
+        const FLAG_MARKERS: &[&str] = &[
+            "unexpected argument",
+            "unrecognized subcommand",
+            "wasn't expected",
+        ];
+        let ok = self.lower.contains("2brain") && contains_any(&self.lower, FLAG_MARKERS);
+        ok.then(|| {
+            self.hit(
+                "cli-unknown-flag",
+                format!(
+                    "CLI unknown flag / clap exit-2 error at step {}",
+                    self.step.step_index
+                ),
+            )
+        })
+    }
+
+    fn check_worktree_lock_leak(&self) -> Option<TranscriptDetectionHit> {
+        const LOCK_MARKERS: &[&str] = &[
+            "blocking waiting for file lock on build directory",
+            "blocking waiting for file lock on package cache",
+            ".cargo-lock",
+        ];
+        const WT_MARKERS: &[&str] = &["left behind", "uncleaned", "already checked out", "stale"];
+        let wt_leak = self.lower.contains("worktree")
+            && self.lower.contains("/tmp/")
+            && contains_any(&self.lower, WT_MARKERS);
+        let ok = wt_leak || contains_any(&self.lower, LOCK_MARKERS);
+        ok.then(|| {
+            self.hit(
+                "worktree-or-cargo-lock-leak",
+                format!(
+                    "worktree leak or cargo target-dir lock contention at step {}",
+                    self.step.step_index
+                ),
+            )
+        })
+    }
 }
 
 #[derive(Default)]
@@ -132,169 +289,6 @@ fn contains_any(haystack: &str, needles: &[&str]) -> bool {
     needles.iter().any(|n| haystack.contains(n))
 }
 
-fn is_step_error(view: &StepView<'_>) -> bool {
-    const ERR_MARKERS: &[&str] = &[
-        "exited with code 1",
-        "exited with code 2",
-        "exited with code 101",
-        "error[",
-        "target not found",
-        "target string not found",
-        "keyerror:",
-        "unexpected argument",
-    ];
-    let status_err = matches!(
-        view.step.status.trim().to_ascii_lowercase().as_str(),
-        "error" | "failed" | "failure"
-    );
-    status_err || contains_any(&view.lower, ERR_MARKERS)
-}
-
-fn check_post_fmt_miss(
-    state: &mut ScanState,
-    view: &StepView<'_>,
-) -> Option<TranscriptDetectionHit> {
-    const MISS_MARKERS: &[&str] = &[
-        "target not found",
-        "target string not found",
-        "could not find target",
-        "not found in file",
-    ];
-    let idx = view.step.step_index;
-    if contains_any(&view.lower, &["cargo fmt", "rustfmt"]) {
-        state.last_fmt_step = Some(idx);
-    }
-    let fmt_step = state.last_fmt_step?;
-    if idx < fmt_step || idx - fmt_step > 5 {
-        return None;
-    }
-    if view.has_tool("edit_file") && contains_any(&view.lower, MISS_MARKERS) {
-        state.last_fmt_step = None;
-        return Some(view.hit(
-            "post-fmt-edit-miss",
-            format!("edit_file target miss at step {idx} after fmt at step {fmt_step}"),
-        ));
-    }
-    None
-}
-
-fn check_clippy_burst(
-    state: &mut ScanState,
-    view: &StepView<'_>,
-) -> Option<TranscriptDetectionHit> {
-    let is_clippy = contains_any(&view.lower, &["cargo clippy", "just gate"]);
-    if is_clippy && is_step_error(view) {
-        state.consecutive_clippy_errors += 1;
-        if state.consecutive_clippy_errors == 2 {
-            return Some(view.hit(
-                "clippy-burst",
-                format!(
-                    "consecutive clippy/gate error burst ending at step {}",
-                    view.step.step_index
-                ),
-            ));
-        }
-        return None;
-    }
-    let edited = view
-        .step
-        .tool_names
-        .iter()
-        .any(|t| t == "edit_file" || t == "write_file");
-    if is_clippy || edited {
-        state.consecutive_clippy_errors = 0;
-    }
-    None
-}
-
-fn check_task_poll(state: &mut ScanState, view: &StepView<'_>) -> Option<TranscriptDetectionHit> {
-    const STATUS_MARKERS: &[&str] = &[
-        "\"status\"",
-        "'status'",
-        "action: status",
-        "action\":\"status",
-    ];
-    if view.has_tool("manage_task") && contains_any(&view.lower, STATUS_MARKERS) {
-        state.consecutive_task_polls += 1;
-        if state.consecutive_task_polls == 2 {
-            return Some(view.hit(
-                "premature-task-poll",
-                format!(
-                    "repeated manage_task(status) polling loop at step {}",
-                    view.step.step_index
-                ),
-            ));
-        }
-        return None;
-    }
-    if !view.step.tool_names.is_empty() {
-        state.consecutive_task_polls = 0;
-    }
-    None
-}
-
-fn check_cli_schema_mismatch(view: &StepView<'_>) -> Option<TranscriptDetectionHit> {
-    const MISMATCH_MARKERS: &[&str] = &[
-        "keyerror:",
-        "jq: error",
-        "cannot index",
-        "null mismatch",
-        "missing expected json key",
-    ];
-    let ok = view.lower.contains("2brain")
-        && view.lower.contains("--json")
-        && contains_any(&view.lower, MISMATCH_MARKERS);
-    ok.then(|| {
-        view.hit(
-            "cli-json-schema-mismatch",
-            format!(
-                "JSON schema mismatch parsing `2brain --json` at step {}",
-                view.step.step_index
-            ),
-        )
-    })
-}
-
-fn check_cli_unknown_flag(view: &StepView<'_>) -> Option<TranscriptDetectionHit> {
-    const FLAG_MARKERS: &[&str] = &[
-        "unexpected argument",
-        "unrecognized subcommand",
-        "wasn't expected",
-    ];
-    let ok = view.lower.contains("2brain") && contains_any(&view.lower, FLAG_MARKERS);
-    ok.then(|| {
-        view.hit(
-            "cli-unknown-flag",
-            format!(
-                "CLI unknown flag / clap exit-2 error at step {}",
-                view.step.step_index
-            ),
-        )
-    })
-}
-
-fn check_worktree_lock_leak(view: &StepView<'_>) -> Option<TranscriptDetectionHit> {
-    const LOCK_MARKERS: &[&str] = &[
-        "blocking waiting for file lock on build directory",
-        "blocking waiting for file lock on package cache",
-        ".cargo-lock",
-    ];
-    const WT_MARKERS: &[&str] = &["left behind", "uncleaned", "already checked out", "stale"];
-    let wt_leak = view.lower.contains("worktree")
-        && view.lower.contains("/tmp/")
-        && contains_any(&view.lower, WT_MARKERS);
-    let ok = wt_leak || contains_any(&view.lower, LOCK_MARKERS);
-    ok.then(|| {
-        view.hit(
-            "worktree-or-cargo-lock-leak",
-            format!(
-                "worktree leak or cargo target-dir lock contention at step {}",
-                view.step.step_index
-            ),
-        )
-    })
-}
-
 /// Scan normalized transcript steps for all 6 recurring failure signatures.
 #[must_use]
 pub fn scan_transcript_steps(
@@ -305,12 +299,12 @@ pub fn scan_transcript_steps(
     let mut hits = Vec::new();
     for step in steps {
         let view = StepView::new(transcript_label, step);
-        hits.extend(check_post_fmt_miss(&mut state, &view));
-        hits.extend(check_clippy_burst(&mut state, &view));
-        hits.extend(check_task_poll(&mut state, &view));
-        hits.extend(check_cli_schema_mismatch(&view));
-        hits.extend(check_cli_unknown_flag(&view));
-        hits.extend(check_worktree_lock_leak(&view));
+        hits.extend(view.check_post_fmt_miss(&mut state));
+        hits.extend(view.check_clippy_burst(&mut state));
+        hits.extend(view.check_task_poll(&mut state));
+        hits.extend(view.check_cli_schema_mismatch());
+        hits.extend(view.check_cli_unknown_flag());
+        hits.extend(view.check_worktree_lock_leak());
     }
     hits
 }
