@@ -1358,7 +1358,7 @@ mod tests {
         fs::write(&outside, "version: 1\n").unwrap();
         fs::remove_file(ws.join("workspace.yaml")).unwrap();
         symlink(&outside, ws.join("workspace.yaml")).unwrap();
-        let sym_file_err = init_workspace(&test_init_args(ws.clone(), None, true, true))
+        let sym_file_err = init_workspace(&test_init_args(ws, None, true, true))
             .expect_err("symlinked workspace.yaml must fail closed even with --force");
         assert!(matches!(sym_file_err, InitError::SymlinkEscape(_)));
 

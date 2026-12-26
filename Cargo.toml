@@ -101,7 +101,9 @@ panic_in_result_fn = "warn"
 clone_on_ref_ptr = "warn"
 rc_buffer = "warn"
 string_add = "warn"
-# Remaining Profile A ratchet backlog: redundant_clone (test-heavy), cast_possible_truncation, cast_sign_loss
+redundant_clone = "warn"
+cast_sign_loss = "warn"
+# Remaining Profile A ratchet backlog: cast_possible_truncation
 
 [profile.dev]
 opt-level = 0

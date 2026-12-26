@@ -154,7 +154,7 @@ fn yaml_as_u64(key: &str, v: &Yaml<'_>) -> Result<u64, PolicyError> {
         Yaml::Value(Scalar::Integer(i)) if *i < 0 => {
             Err(invalid(key, format!("must be non-negative, got {i}")))
         }
-        Yaml::Value(Scalar::Integer(i)) => Ok(*i as u64),
+        Yaml::Value(Scalar::Integer(i)) => Ok(i.cast_unsigned()),
         _ => Err(PolicyError::WrongType {
             path: key.to_owned(),
             expected: "an integer",
@@ -330,7 +330,7 @@ pub struct SleepBudgetDecision {
 fn apply_byte_delta(base: u64, delta: i64, is_create: bool) -> u64 {
     let eff = if is_create { delta.max(0) } else { delta };
     if eff >= 0 {
-        base.saturating_add(eff as u64)
+        base.saturating_add(eff.cast_unsigned())
     } else {
         base.saturating_sub(eff.unsigned_abs())
     }

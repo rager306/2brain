@@ -237,7 +237,11 @@ impl FeedbackStorePort for FileFeedbackStore {
         let mut line = serde_json::to_string(event)
             .map_err(|e| AppError::Io(format!("serialize feedback event: {e}")))?;
         line.push('\n');
-        let next_size = (st.st_size.max(0) as u64).saturating_add(line.len() as u64);
+        let next_size = st
+            .st_size
+            .max(0)
+            .cast_unsigned()
+            .saturating_add(line.len() as u64);
         if next_size > MAX_FEEDBACK_FILE_BYTES {
             return Err(AppError::Io(format!(
                 "feedback-events.jsonl would exceed {MAX_FEEDBACK_FILE_BYTES}-byte limit"

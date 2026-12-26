@@ -171,9 +171,9 @@ mod tests {
             vec![a.clone(), a.clone(), b.clone()],
             vec![a.clone(), b.clone()],
             // Bulk commit (> max_files_per_commit=3) must be skipped entirely.
-            vec![a.clone(), b.clone(), c.clone(), d.clone()],
+            vec![a.clone(), b.clone(), c.clone(), d],
             // Single shared commit below min_cochanges=2 is excluded.
-            vec![b.clone(), c.clone()],
+            vec![b.clone(), c],
         ];
         let cfg = CochangeConfig {
             max_files_per_commit: 3,
@@ -203,9 +203,9 @@ mod tests {
             vec![hub.clone(), n1.clone()],
             vec![hub.clone(), n1.clone()],
             vec![hub.clone(), n2.clone()],
-            vec![hub.clone(), n2.clone()],
+            vec![hub.clone(), n2],
             vec![hub.clone(), n3.clone()],
-            vec![hub.clone(), n3.clone()],
+            vec![hub, n3],
         ];
         let mut cfg = CochangeConfig {
             max_neighbors_per_node: 1,

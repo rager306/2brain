@@ -4,6 +4,11 @@ All notable changes to `2brain` (clean-room MIT single-binary typed knowledge gr
 
 ## [Unreleased]
 
+- **Rust `1.100.1` Wave 4 — Profile A `cast_sign_loss` & `redundant_clone` Lints + `rmcp 3.17.0` / `uuid 1.30.0` (workspace-wide):**
+  - Enabled `clippy::cast_sign_loss = "warn"` and `clippy::redundant_clone = "warn"` in root `Cargo.toml` (`[workspace.lints.clippy]`), closing all `22` sign-loss casts across 11 files (including replacing float `((n_docs as f64) * 0.25).ceil().max(2.0) as usize` in `tb-cognition` with exact `n_docs.div_ceil(4).max(2)`, switching `tb-fs-git::scanner` bracket tracking to `usize::saturating_add_signed` / `usize::try_from`, replacing `stat.st_size as u64` in `cmd_daemon.rs` with `u64::try_from`, using `.cast_unsigned()` in `fxhash.rs`, `scoring.rs`, `tbvec.rs`, `sleep_policy.rs`, `feedback_store.rs`, `cmd_extract.rs`, `cmd_sleep.rs`, and clamping finite `f64` inputs in `bench_metrics.rs`).
+  - Eliminated all `119` `clippy::redundant_clone` warnings across `26` files (`117` redundant `.clone()` removals + `2` `.map_err(|e| e.to_string())` cleanups, including production peer/error moves in `tb-mcp::lib`, `two-brain::cmd_research`, and `two-brain::garden::hygiene_apply`).
+  - Refreshed `Cargo.lock` under the 3-day cooldown (`rmcp 3.16.0 -> 3.17.0`, `rmcp-macros 3.16.0 -> 3.17.0`, `uuid 1.29.3 -> 1.30.0`).
+
 ## [v0.10.1] - 2026-12-25
 
 ### Highlights

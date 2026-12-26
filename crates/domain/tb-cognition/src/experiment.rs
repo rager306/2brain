@@ -1370,7 +1370,7 @@ mod tests {
         );
 
         // Non-finite min_null_z_score (-inf) and duplicate task_id MUST reject.
-        let mut bad_pol = policy.clone();
+        let mut bad_pol = policy;
         bad_pol.min_null_z_score = Some(f64::NEG_INFINITY);
         let dup_outcomes = vec![outcomes[1].clone(), outcomes[1].clone()];
         let bad_eval = evaluate_paired_experiment(&bad_pol, &dup_outcomes, Some(3.5));
@@ -1558,11 +1558,8 @@ mod tests {
             ],
         );
 
-        let (report, tau) = run_kernel_seeded_ppr(
-            &graph,
-            &[(e1.clone(), 12.0), (e2.clone(), 10.0)],
-            &PprConfig::default(),
-        );
+        let (report, tau) =
+            run_kernel_seeded_ppr(&graph, &[(e1, 12.0), (e2, 10.0)], &PprConfig::default());
         assert!(tau > 0.0 && tau.is_finite());
         assert_eq!(report.stop_reason, SolverStopReason::Converged);
         let bridge_score = report
@@ -1638,11 +1635,8 @@ mod tests {
             vec![e1.clone(), e2.clone()],
             &[(e1.clone(), e2.clone(), EdgeKind::Field)],
         );
-        let (bad_report, _) = run_kernel_seeded_ppr(
-            &graph,
-            &[(e1.clone(), f64::NAN), (e2.clone(), 1.0)],
-            &PprConfig::default(),
-        );
+        let (bad_report, _) =
+            run_kernel_seeded_ppr(&graph, &[(e1, f64::NAN), (e2, 1.0)], &PprConfig::default());
         assert_eq!(bad_report.stop_reason, SolverStopReason::NonFiniteDetected);
 
         // Input-order invariance on tied relevance scores (including non-finite sanitized to 0).
@@ -1678,12 +1672,12 @@ mod tests {
             vec![allow_a.clone(), allow_b.clone(), revoked_bridge.clone()],
             &[
                 (allow_a.clone(), revoked_bridge.clone(), EdgeKind::Field),
-                (revoked_bridge.clone(), allow_b.clone(), EdgeKind::Field),
+                (revoked_bridge, allow_b.clone(), EdgeKind::Field),
             ],
         );
         let (scoped_rep, _) = run_kernel_seeded_ppr_scoped(
             &scoped_graph,
-            &[(allow_a.clone(), 5.0)],
+            &[(allow_a, 5.0)],
             Some("allowed"),
             &PprConfig::default(),
         );
@@ -1720,7 +1714,7 @@ mod tests {
             },
             crate::cochange::CochangeEdge {
                 a: a.clone(),
-                b: revoked.clone(),
+                b: revoked,
                 cochange_count: 5,
                 weight: 1.0,
             },
@@ -1754,13 +1748,13 @@ mod tests {
         let big_edges = vec![
             crate::cochange::CochangeEdge {
                 a: a.clone(),
-                b: b.clone(),
+                b,
                 cochange_count: 2,
                 weight: 1.0,
             },
             crate::cochange::CochangeEdge {
                 a: a.clone(),
-                b: c.clone(),
+                b: c,
                 cochange_count: 2,
                 weight: 1.0,
             },

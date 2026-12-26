@@ -1775,7 +1775,7 @@ mod tests {
 
         let mut init_files = BTreeMap::new();
         let target_loc = Locator::new("public", "notes/target.md").unwrap();
-        init_files.insert(target_loc.clone(), b"# Target\n\nOld.\n".to_vec());
+        init_files.insert(target_loc, b"# Target\n\nOld.\n".to_vec());
         init_files.insert(
             Locator::new("revoked", "secret.md").unwrap(),
             b"# Secret\n".to_vec(),
@@ -1991,7 +1991,7 @@ mod tests {
 
         // (c) check_ready() failure blocks step 0 (zero disk writes).
         *receipt_store.ready_err.lock().unwrap() = Some("runs/ is a symlink".into());
-        let mut live_spec = dry_spec.clone();
+        let mut live_spec = dry_spec;
         live_spec.id = "proc-blocked".to_owned();
         live_spec.dry_run = false;
         let ready_err = app.run_procedure(&live_spec, &["mutations"]).unwrap_err();
@@ -2001,7 +2001,7 @@ mod tests {
         *receipt_store.ready_err.lock().unwrap() = None;
 
         // (b1) non-dry-run committed + verified postconditions persists automatically.
-        let mut verified_spec = live_spec.clone();
+        let mut verified_spec = live_spec;
         verified_spec.id = "proc-verified".to_owned();
         verified_spec.steps = vec![ProcedureStep::CreateFile {
             repo: "vault".to_owned(),
@@ -2091,7 +2091,7 @@ mod tests {
         // (d) record_receipt failure AFTER a committed step MUST return AppError::OutcomeUnknown
         //     naming the receipt_sha256 (Rule #7 / #19).
         *receipt_store.record_err.lock().unwrap() = Some("ENOSPC disk full".into());
-        let mut persist_fail_spec = verified_spec.clone();
+        let mut persist_fail_spec = verified_spec;
         persist_fail_spec.id = "proc-persist-fail".to_owned();
         persist_fail_spec.steps = vec![ProcedureStep::CreateFile {
             repo: "vault".to_owned(),

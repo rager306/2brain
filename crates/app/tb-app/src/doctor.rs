@@ -2311,8 +2311,8 @@ mod tests {
                 ),
             ],
             &[
-                (pub_a.clone(), pub_b.clone(), EdgeKind::Navigational),
-                (sec_h.clone(), pub_a.clone(), EdgeKind::Navigational),
+                (pub_a.clone(), pub_b, EdgeKind::Navigational),
+                (sec_h, pub_a, EdgeKind::Navigational),
             ],
         );
         std::sync::Arc::make_mut(&mut snap.members)

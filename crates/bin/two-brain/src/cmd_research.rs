@@ -813,5 +813,5 @@ fn resolve_target_repo(
         }
         return Ok(r.to_owned());
     }
-    tb_app::ingest::resolve_default_writable_repo(snap).map_err(|e| e.to_string())
+    tb_app::ingest::resolve_default_writable_repo(snap)
 }

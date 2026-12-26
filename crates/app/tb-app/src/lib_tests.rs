@@ -69,16 +69,8 @@ fn app_blast_radius_health_grade_and_preview_mutation_enforce_repo_scope() {
     snap.graph = Arc::new(TypedLinkGraph::build(
         vec![own_core.clone(), own_dep.clone(), rev_dep.clone()],
         &[
-            (
-                own_dep.clone(),
-                own_core.clone(),
-                tb_syntax::EdgeKind::Navigational,
-            ),
-            (
-                rev_dep.clone(),
-                own_core.clone(),
-                tb_syntax::EdgeKind::Navigational,
-            ),
+            (own_dep, own_core.clone(), tb_syntax::EdgeKind::Navigational),
+            (rev_dep, own_core.clone(), tb_syntax::EdgeKind::Navigational),
         ],
     ));
 
@@ -286,21 +278,9 @@ fn wave13_speculative_overlay_rationale_projection_and_cochange_context() {
             loc_sec.clone(),
         ],
         &[
-            (
-                loc_dep.clone(),
-                loc_core.clone(),
-                tb_syntax::EdgeKind::Navigational,
-            ),
-            (
-                loc_fix.clone(),
-                loc_core.clone(),
-                tb_syntax::EdgeKind::Navigational,
-            ),
-            (
-                loc_sec.clone(),
-                loc_core.clone(),
-                tb_syntax::EdgeKind::Navigational,
-            ),
+            (loc_dep, loc_core.clone(), tb_syntax::EdgeKind::Navigational),
+            (loc_fix, loc_core.clone(), tb_syntax::EdgeKind::Navigational),
+            (loc_sec, loc_core.clone(), tb_syntax::EdgeKind::Navigational),
         ],
     ));
     snap.search =
@@ -323,7 +303,7 @@ fn wave13_speculative_overlay_rationale_projection_and_cochange_context() {
         commits: vec![
             vec![loc_core.clone(), loc_co.clone()],
             vec![loc_core.clone(), loc_co.clone()],
-            vec![loc_core.clone(), loc_co.clone()],
+            vec![loc_core, loc_co],
         ],
     };
     let app = App::new(store, snap);
@@ -804,7 +784,7 @@ fn wakeup_scoped_injects_top3_corrections_obeys_budget_and_repo_isolation() {
         },
     );
     let p_base = insert_note(&mut clean, "public", "index.md", "# Index\n", None);
-    clean.graph = Arc::new(TypedLinkGraph::build(vec![p_base.clone()], &[]));
+    clean.graph = Arc::new(TypedLinkGraph::build(vec![p_base], &[]));
     let clean_app = App::new(NoopStore, clean);
     let clean_res = clean_app.wakeup(500).unwrap();
     let clean_wk = &clean_res["wakeup"];
@@ -920,9 +900,9 @@ fn wakeup_scoped_injects_top3_corrections_obeys_budget_and_repo_isolation() {
             sec_leaf.clone(),
             c1.clone(),
             c2.clone(),
-            c3.clone(),
-            c4.clone(),
-            c5.clone(),
+            c3,
+            c4,
+            c5,
             f1,
             f2,
             sec_corr,
@@ -930,7 +910,7 @@ fn wakeup_scoped_injects_top3_corrections_obeys_budget_and_repo_isolation() {
         ],
         &[
             (c1, pub_hub.clone(), tb_syntax::EdgeKind::Navigational),
-            (c2, pub_hub.clone(), tb_syntax::EdgeKind::Navigational),
+            (c2, pub_hub, tb_syntax::EdgeKind::Navigational),
             (sec_leaf, sec_hub, tb_syntax::EdgeKind::Navigational),
         ],
     ));
@@ -1426,10 +1406,7 @@ fn t9_detect_gaps_include_mentions_opt_in_and_default_bit_identical() {
         "b/notes.md",
         "# Field Notes\n\nWe inspected the photon router latency and secret code comment carefully.\n",
     );
-    snap.graph = Arc::new(TypedLinkGraph::build(
-        vec![l1.clone(), l_code.clone(), l2.clone()],
-        &[],
-    ));
+    snap.graph = Arc::new(TypedLinkGraph::build(vec![l1, l_code, l2], &[]));
     let app = App::new(NoopStore, snap);
 
     // Default `detect_gaps` (include_mentions=false) has exact legacy keys only.
@@ -1642,7 +1619,7 @@ fn t6_dedup_cache_generation_fence_repo_isolation_ingest_reuse_and_find_duplicat
     };
 
     let snap1 = make_snap(Generation(1), false);
-    let app = App::new(DedupStore, snap1.clone());
+    let app = App::new(DedupStore, snap1);
 
     // 1. Arc::ptr_eq cache hit within the same Generation AND Rule #18 repo isolation.
     let s1 = app.snapshot();
@@ -1847,7 +1824,7 @@ fn w40_t5_content_historical_git_hydration_cas_and_fail_closed_args() {
             locator: loc.clone(),
             offset_chars: 0,
             max_chars: None,
-            expected_sha256: Some(v1_sha256.clone()),
+            expected_sha256: Some(v1_sha256),
             at_commit: Some("HEAD~1".to_owned()),
         })
         .expect("historical CAS match");
@@ -1873,7 +1850,7 @@ fn w40_t5_content_historical_git_hydration_cas_and_fail_closed_args() {
     // 3. Historical CAS stale STILL returns `retention.retained == true` + commit SHA.
     let stale_res = app
         .content(&ContentQuery {
-            locator: loc.clone(),
+            locator: loc,
             offset_chars: 0,
             max_chars: None,
             expected_sha256: Some("0000000000000000".to_owned()),

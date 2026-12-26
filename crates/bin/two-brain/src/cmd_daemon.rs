@@ -376,15 +376,21 @@ fn open_regular_file_nofollow_bounded_optional(
             path.display()
         ));
     }
-    if stat.st_size < 0 || (stat.st_size as u64) > max_bytes {
+    let Ok(file_size) = u64::try_from(stat.st_size) else {
         return Err(format!(
             "{label} '{}' ({} bytes) exceeds {} byte file size cap",
             path.display(),
             stat.st_size,
             max_bytes
         ));
+    };
+    if file_size > max_bytes {
+        return Err(format!(
+            "{label} '{}' ({file_size} bytes) exceeds {max_bytes} byte file size cap",
+            path.display(),
+        ));
     }
-    Ok(Some((std::fs::File::from(fd), stat.st_size as u64)))
+    Ok(Some((std::fs::File::from(fd), file_size)))
 }
 
 /// Open a regular file strictly via single-FD `openat(O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)`

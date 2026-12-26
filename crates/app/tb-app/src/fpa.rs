@@ -1151,11 +1151,7 @@ mod tests {
             (loc_a.clone(), accepted),
             (loc_u.clone(), NoteRecallMeta::default()),
         ]);
-        let hits = vec![
-            (loc_p.clone(), 10.0),
-            (loc_a.clone(), 5.0),
-            (loc_u.clone(), 3.0),
-        ];
+        let hits = vec![(loc_p, 10.0), (loc_a.clone(), 5.0), (loc_u.clone(), 3.0)];
         let (kept, collapsed) = collapse_family_hits(
             hits,
             |(l, _)| l,

@@ -61,7 +61,7 @@ pub fn f32_to_f16(value: f32) -> u16 {
         }
         // Subnormal f16
         let full_mant = mant | 0x0080_0000;
-        let shift = (14 - unbiased) as u32;
+        let shift = (14 - unbiased).cast_unsigned();
         let half_mant = full_mant >> shift;
         let remainder = full_mant & ((1u32 << shift) - 1);
         let halfway = 1u32 << (shift - 1);
@@ -75,7 +75,8 @@ pub fn f32_to_f16(value: f32) -> u16 {
 
     let half_mant = mant >> 13;
     let remainder = mant & 0x1fff;
-    let mut result = sign | ((unbiased as u16) << 10) | (half_mant as u16);
+    let unbiased_u16 = u16::try_from(unbiased).unwrap_or(0);
+    let mut result = sign | (unbiased_u16 << 10) | (half_mant as u16);
     if remainder > 0x1000 || (remainder == 0x1000 && (half_mant & 1) != 0) {
         result = result.wrapping_add(1);
     }
@@ -105,7 +106,7 @@ pub fn f16_to_f32(bits: u16) -> f32 {
                 e -= 1;
             }
             m &= 0x03ff;
-            let f_exp = ((e + 127) as u32) << 23;
+            let f_exp = (e + 127).cast_unsigned() << 23;
             sign | f_exp | (m << 13)
         }
     } else if exp == 31 {
@@ -649,7 +650,7 @@ mod tests {
         assert!(validate_tbvec_header_and_stream(oom.as_slice(), 64 * 1024 * 1024).is_err());
 
         // Unsupported version 2 rejected.
-        let mut bad_ver = good.clone();
+        let mut bad_ver = good;
         bad_ver[6] = 2;
         assert!(validate_tbvec_header_and_stream(bad_ver.as_slice(), 1024 * 1024).is_err());
     }

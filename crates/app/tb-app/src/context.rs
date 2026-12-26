@@ -2286,27 +2286,27 @@ pub(crate) mod tests {
                 "---\ntype: concept\ndescription: \"Alpha protocol specification\"\n---\n# Alpha\nAlpha consensus connects to [[bridge-synthesis:grounds]] and [[secret-bridge::revoked]].\n".to_owned(),
             ),
             (
-                loc_b.clone(),
+                loc_b,
                 "---\ntype: concept\ndescription: \"Beta consensus specification\"\n---\n# Beta\nBeta quorum connects to [[bridge-synthesis:grounds]].\n".to_owned(),
             ),
             (
-                loc_bridge.clone(),
+                loc_bridge,
                 "---\ntype: pattern\ndescription: \"Unified cross-protocol bridge\"\n---\n# Unified Bridge\n## Architecture\nReconciles two distributed subsystems with deterministic ordering.\n".to_owned(),
             ),
             (
-                loc_extra1.clone(),
+                loc_extra1,
                 "---\ntype: note\ndescription: \"Supplementary alpha consensus notes\"\n---\n# Extra 1\n## Details\nAlpha consensus protocol discussion with operational notes.\n".to_owned(),
             ),
             (
-                loc_extra2.clone(),
+                loc_extra2,
                 "---\ntype: note\ndescription: \"Supplementary beta consensus notes\"\n---\n# Extra 2\n## Details\nBeta consensus protocol discussion with operational notes.\n".to_owned(),
             ),
             (
-                loc_extra3.clone(),
+                loc_extra3,
                 "---\ntype: note\ndescription: \"Peripheral archive\"\n---\n# Extra 3\nAlpha beta consensus historical log archive.\n".to_owned(),
             ),
             (
-                loc_revoked.clone(),
+                loc_revoked,
                 "---\ntype: secret\ndescription: \"Confidential revoked bridge\"\n---\n# Secret\nAlpha beta secret bridge.\n".to_owned(),
             ),
         ];
@@ -2402,7 +2402,7 @@ pub(crate) mod tests {
 
         // 4. External disk mutation invalidates ETag via live-disk SHA-256 verification (Rule #2).
         app.store.files.lock().unwrap().insert(
-            loc_a.clone(),
+            loc_a,
             b"---\ntype: concept\ndescription: \"Alpha updated\"\n---\n# Alpha\nUpdated alpha consensus connects to [[bridge-synthesis:grounds]].\n".to_vec(),
         );
         let refreshed = app
@@ -2464,7 +2464,7 @@ pub(crate) mod tests {
                 "---\ntype: claim\nclaim_key: tls-strict\npolarity: assert\nconflicts_with: \"[[claim-neg]]\"\ndescription: \"Strict TLS required\"\n---\nStrict TLS policy links [[bridge-1:grounds]].\n".to_owned(),
             ),
             (
-                c_neg.clone(),
+                c_neg,
                 "---\ntype: claim\nclaim_key: tls-strict\npolarity: negate\ndescription: \"Exception for loopback\"\n---\nLoopback exception overrides strict TLS.\n".to_owned(),
             ),
             (
@@ -2644,15 +2644,15 @@ pub(crate) mod tests {
 
         let store = MemStore::new(vec![
             (
-                loc_v1.clone(),
+                loc_v1,
                 "---\ntype: claim\nclaim_key: auth-timeout\npolarity: assert\nobserved_at: \"2026-01-10\"\ndescription: \"Legacy authentication timeout rule\"\n---\n# Policy v1\nLegacy authentication timeout rule sets 30s default.\n".to_owned(),
             ),
             (
-                loc_v2.clone(),
+                loc_v2,
                 "---\ntype: claim\nclaim_key: auth-timeout\npolarity: negate\nobserved_at: \"2026-06-01\"\nsupersedes: \"[[policy-v1]]\"\nconflicts_with: \"[[policy-v1]]\"\ndescription: \"Future override discovered in June\"\n---\n# Policy v2\nRetrospective June override lowers timeout to 5s.\n".to_owned(),
             ),
             (
-                loc_secret.clone(),
+                loc_secret,
                 "---\ntype: claim\nclaim_key: auth-timeout\npolarity: negate\nobserved_at: \"2026-01-15\"\nconflicts_with: \"[[policy-v1::vault]]\"\ndescription: \"Revoked secret claim\"\n---\n# Secret\nConfidential override.\n".to_owned(),
             ),
         ]);
@@ -2849,7 +2849,7 @@ pub(crate) mod tests {
         let loc_adr = Locator::new("vault", "decisions/lock-adr.md").unwrap();
         let store = MemStore::new(vec![
             (
-                loc_core.clone(),
+                loc_core,
                 "---\ntype: concept\ndescription: \"Core lock ordering\"\n---\nCore lock ordering protocol links [[lock-adr]].\n".to_owned(),
             ),
             (
@@ -2979,7 +2979,7 @@ pub(crate) mod tests {
                 "---\ntype: claim\nobserved_at: \"2026-01-10\"\nsupersedes: \"[[future-target]]\"\ndescription: \"Known base note\"\n---\n# Known Base\nRare zephyr protocol links [[known-bridge]].\n".to_owned(),
             ),
             (
-                loc_bridge.clone(),
+                loc_bridge,
                 "---\ntype: note\ndescription: \"Known companion bridge\"\n---\n# Known Bridge\nCompanion graph bridge for base.\n".to_owned(),
             ),
             (
@@ -3003,7 +3003,7 @@ pub(crate) mod tests {
         *store.commits.lock().unwrap() = vec![
             vec![loc_k.clone(), loc_future_target.clone()],
             vec![loc_k.clone(), loc_future_target.clone()],
-            vec![loc_k.clone(), loc_future_target.clone()],
+            vec![loc_k, loc_future_target],
         ];
         let snap = store.build_snapshot(Generation(1));
         let app = App::new(store, snap);

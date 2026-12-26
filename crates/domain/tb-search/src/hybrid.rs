@@ -1318,7 +1318,7 @@ mod tests {
                 freshness_multiplier: 1.0,
             },
             SearchHit {
-                locator: pos_loc.clone(),
+                locator: pos_loc,
                 score: 8.0,
                 matched_terms: 2,
                 weak: false,
@@ -1736,7 +1736,7 @@ mod tests {
         let dv_with_sec = HybridDocVectors::build(
             &model,
             [
-                (pub_a.clone(), "near"),
+                (pub_a, "near"),
                 (pub_b.clone(), "target near"),
                 (sec.clone(), "target"),
             ],
@@ -1915,7 +1915,7 @@ mod tests {
             [
                 (loc_z.clone(), "exact"),
                 (loc_a.clone(), "exact"),
-                (loc_low.clone(), "low"),
+                (loc_low, "low"),
             ],
             64 * 1024,
         )

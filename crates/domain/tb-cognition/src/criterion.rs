@@ -692,7 +692,7 @@ mod tests {
         assert!(bad_nan.validate().is_err());
 
         // -0.0 and +0.0 hash identically; case-insensitive unit hashes identically.
-        let mut s1 = bad_nan.clone();
+        let mut s1 = bad_nan;
         s1.alternatives[0].atoms[0].quantity.as_mut().unwrap().value = -0.0;
         let mut s2 = s1.clone();
         s2.alternatives[0].atoms[0].quantity.as_mut().unwrap().value = 0.0;

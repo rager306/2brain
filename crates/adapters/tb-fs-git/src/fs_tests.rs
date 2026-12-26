@@ -168,7 +168,7 @@ fn independent_store_instances_serialize_cas_via_interprocess_write_lock() {
     let b1 = std::sync::Arc::clone(&barrier);
     let b2 = std::sync::Arc::clone(&barrier);
     let loc1 = loc.clone();
-    let loc2 = loc.clone();
+    let loc2 = loc;
     let g1 = guard.clone();
     let g2 = guard;
 
@@ -993,7 +993,7 @@ fn commit_ingest_batch_handles_1200_notes_with_o1_fds_and_nul_pathspecs_and_roll
     let before_bytes = fs::read(root.join("dir-00/note-0000.md")).unwrap();
     let failing_batch = vec![
         IngestWriteOp {
-            locator: rollback_target.clone(),
+            locator: rollback_target,
             content: "temporary overwrite that must roll back\n".to_owned(),
             expected_hash: Some(refresh_receipts[0].sha256.clone()),
         },
@@ -1668,7 +1668,7 @@ fn w38_b1_concurrent_incremental_refresh_serialized_no_lost_updates() {
     });
 
     let app_b = Arc::clone(&app);
-    let root_b = root.clone();
+    let root_b = root;
     let bar_b = Arc::clone(&barrier);
     let t_b = std::thread::spawn(move || {
         for iter in 1..=4usize {
@@ -2507,8 +2507,8 @@ fn w48b_atomic_batch_preflight_symlink_and_delete_cas_rollback() {
     // Symlinked Create parent in op 1 must fail during preflight BEFORE op 0 deletes keep.md!
     let ops = vec![
         tb_app::AtomicWriteOp::DeleteCas {
-            locator: keep_loc.clone(),
-            expected_hash: keep_sha.clone(),
+            locator: keep_loc,
+            expected_hash: keep_sha,
         },
         tb_app::AtomicWriteOp::Create {
             locator: Locator::new("vault", "linked_dir/escape.md").unwrap(),
