@@ -22,7 +22,11 @@ use std::time::{Duration, SystemTime};
 use serde_json::Value;
 
 use crate::outcome_digest::{RequestDigest, request_digest};
-use crate::outcome_journal::{OutcomeJournal, Record, RecordKind, RequestId};
+pub use crate::outcome_journal::mark_usage_dirty;
+use crate::outcome_journal::{
+    OutcomeJournal, Record, RecordKind, RequestId, USAGE_DIRTY_FILE, outcomes_dir,
+    reject_non_regular_service_file,
+};
 
 /// The fence file, beside the journal directory: `<root>/outcomes/registry.version`.
 const FENCE_FILE: &str = "registry.version";
@@ -44,7 +48,6 @@ const QUOTA_SCHEMA: &str = "2brain.outcome-quota/v1";
 const USAGE_INDEX_FILE: &str = "usage.json";
 const USAGE_INDEX_TMP_PREFIX: &str = "usage.";
 const USAGE_INDEX_TMP_SUFFIX: &str = ".tmp";
-const USAGE_DIRTY_FILE: &str = "usage.dirty";
 const REGISTRY_LOCK_FILE: &str = "registry.lock";
 const USAGE_INDEX_SCHEMA: &str = "2brain.outcome-usage/v1";
 
@@ -1219,28 +1222,6 @@ fn parse_tombstone(bytes: &[u8], id: &RequestId) -> Result<Tombstone, String> {
     })
 }
 
-/// `<root>/outcomes`, the directory the fence, journals and tombstones share.
-fn outcomes_dir(root: &Path) -> PathBuf {
-    root.join("outcomes")
-}
-
-/// Ensure an existing service path is a regular file (never a symlink or
-/// directory) before opening it.
-fn reject_non_regular_service_file(path: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_file() => Ok(()),
-        Ok(_) => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "refusing non-regular outcome registry service path: {}",
-                path.display()
-            ),
-        )),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
 fn acquire_registry_lock(root: &Path) -> io::Result<RegistryLock> {
     let dir = outcomes_dir(root);
     fs::create_dir_all(&dir)?;
@@ -1259,34 +1240,6 @@ fn acquire_registry_lock(root: &Path) -> io::Result<RegistryLock> {
     };
     file.lock()?;
     Ok(RegistryLock { _file: file })
-}
-
-/// Write and sync the write-ahead dirty marker before any journal or tombstone
-/// mutation so a crash at any subsequent point forces an authoritative rebuild.
-///
-/// Uses `create_new` and never truncates an existing file; if `usage.dirty`
-/// already exists, validates via `symlink_metadata` that it is a regular file
-/// (refusing symlinks/directories) and syncs it in place without requiring new
-/// disk blocks.
-pub fn mark_usage_dirty(root: &Path) -> io::Result<()> {
-    let dir = outcomes_dir(root);
-    fs::create_dir_all(&dir)?;
-    let path = dir.join(USAGE_DIRTY_FILE);
-    match OpenOptions::new().write(true).create_new(true).open(&path) {
-        Ok(mut file) => {
-            file.write_all(b"dirty\n")?;
-            file.sync_all()?;
-            sync_dir(&dir)?;
-            Ok(())
-        }
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            reject_non_regular_service_file(&path)?;
-            File::open(&path)?.sync_all()?;
-            sync_dir(&dir)?;
-            Ok(())
-        }
-        Err(error) => Err(error),
-    }
 }
 
 fn usage_dirty_exists(root: &Path) -> bool {

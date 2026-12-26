@@ -10,7 +10,7 @@ use tb_contracts::{FxHashMap, fx_hash_map, fx_hash_map_with_capacity};
 use tb_syntax::tokenize;
 
 use crate::posting::{DocSlot, PositionCursor, Posting, PostingBlock, min_gap};
-use crate::{FreshnessMeta, FreshnessPolicy, SynonymTable, negation, stem};
+use crate::{FreshnessMeta, FreshnessPolicy, SynonymTable, negation, parse_iso_epoch_days, stem};
 
 /// Weight multiplier for conservative stem-sibling matches (strictly below exact `1.0`).
 pub const STEM_WEIGHT: f64 = 0.85;
@@ -118,13 +118,13 @@ impl<'a> DocMask<'a> {
 #[derive(Debug, Clone)]
 pub struct Bm25Index<const N: usize> {
     weights: [f64; N],
-    pub(crate) term_ids: HashMap<Arc<str>, u32>,
+    term_ids: HashMap<Arc<str>, u32>,
     /// Canonical-term-sorted `(term, term_id)` buckets per stem so sibling selection is
     /// strictly independent of document/incremental arrival order (Rule #15 / Rule #40).
     /// Each `Arc<str>` term is shared with `term_ids` to avoid duplicate vocabulary allocations.
-    pub(crate) stem_to_terms: HashMap<Arc<str>, Vec<(Arc<str>, u32)>>,
-    pub(crate) postings: Vec<Arc<PostingBlock<N>>>,
-    pub(crate) docs: Vec<DocSlot<N>>,
+    stem_to_terms: HashMap<Arc<str>, Vec<(Arc<str>, u32)>>,
+    postings: Vec<Arc<PostingBlock<N>>>,
+    docs: Vec<DocSlot<N>>,
     pub(crate) doc_terms: Vec<Arc<[u32]>>,
     total_len: [u64; N],
     non_empty_docs: [usize; N],
@@ -173,6 +173,58 @@ impl<const N: usize> Bm25Index<N> {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.live_docs == 0
+    }
+
+    pub(crate) fn is_doc_alive(&self, doc_id: usize) -> bool {
+        self.docs.get(doc_id).is_some_and(|slot| slot.alive)
+    }
+
+    pub(crate) fn for_each_live_field0_term<'a, T>(
+        &'a self,
+        mut map_doc: impl FnMut(usize, u16) -> T,
+        mut visit: impl FnMut(&'a str, &[T]),
+    ) {
+        let mut buf: Vec<T> = Vec::new();
+        for (term, &term_id) in &self.term_ids {
+            buf.clear();
+            let block = &self.postings[term_id as usize];
+            buf.extend(
+                block
+                    .postings()
+                    .filter(|p| p.tf[0] > 0 && self.is_doc_alive(p.doc as usize))
+                    .map(|p| map_doc(p.doc as usize, p.tf[0])),
+            );
+            if !buf.is_empty() {
+                visit(term.as_ref(), &buf);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn term_posting_count(&self, term: &str) -> Option<usize> {
+        self.term_ids
+            .get(term)
+            .map(|&id| self.postings[id as usize].posting_count())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stem_shares_term_arc(&self, term: &str, stem: &str) -> bool {
+        self.term_ids
+            .get_key_value(term)
+            .zip(self.stem_to_terms.get(stem))
+            .is_some_and(|((ta, &tid), b)| {
+                b.iter().any(|(ba, id)| *id == tid && Arc::ptr_eq(ta, ba))
+            })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn posting_block_ptr_eq(&self, other: &Self, term: &str) -> bool {
+        self.term_ids
+            .get(term)
+            .zip(other.term_ids.get(term))
+            .is_some_and(|(&a, &b)| {
+                Arc::ptr_eq(&self.postings[a as usize], &other.postings[b as usize])
+            })
     }
 
     pub fn add(&mut self, doc_id: usize, fields: [&str; N]) {
@@ -866,69 +918,6 @@ impl FreshnessMeta {
         };
         (status_mult * time_factor).clamp(0.01, 1.0)
     }
-}
-
-/// Parse an exact ISO-8601 `YYYY-MM-DD` string into Unix epoch days (1970-01-01 = 0).
-/// Rejects trailing garbage, signs (`+`/`-` in digits), and invalid calendar dates.
-#[must_use]
-pub fn parse_iso_date_exact(raw: &str) -> Option<i64> {
-    let trimmed = raw.trim();
-    if trimmed.len() != 10 {
-        return None;
-    }
-    parse_iso_ymd_checked(trimmed.as_bytes())
-}
-
-/// Parse an ISO-8601 `YYYY-MM-DD` date or `YYYY-MM-DD[T ]...` timestamp into Unix epoch days.
-/// Strictly validates ASCII digits and calendar bounds including leap years.
-#[must_use]
-pub fn parse_iso_epoch_days(raw: &str) -> Option<i64> {
-    let trimmed = raw.trim();
-    let bytes = trimmed.as_bytes();
-    if bytes.len() < 10 {
-        return None;
-    }
-    if bytes.len() > 10 && !matches!(bytes[10], b'T' | b't' | b' ') {
-        return None;
-    }
-    parse_iso_ymd_checked(&bytes[..10])
-}
-
-fn parse_iso_ymd_checked(bytes: &[u8]) -> Option<i64> {
-    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
-        return None;
-    }
-    for &idx in &[0usize, 1, 2, 3, 5, 6, 8, 9] {
-        if !bytes[idx].is_ascii_digit() {
-            return None;
-        }
-    }
-    let s = std::str::from_utf8(bytes).ok()?;
-    let year: i64 = s.get(0..4)?.parse().ok()?;
-    let month: u32 = s.get(5..7)?.parse().ok()?;
-    let day: u32 = s.get(8..10)?.parse().ok()?;
-    if !(1..=12).contains(&month) || day == 0 {
-        return None;
-    }
-    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
-    let max_day = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if is_leap => 29,
-        2 => 28,
-        _ => return None,
-    };
-    if day > max_day {
-        return None;
-    }
-    // Howard Hinnant's civil-to-days algorithm (exact over Gregorian proleptic calendar).
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
-    let yoe = (y - era * 400).cast_unsigned();
-    let m = u64::from(month);
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some(era * 146_097 + (doe as i64) - 719_468)
 }
 
 /// Literal substring match inside a single document (SEM-09: strictly separate from BM25).

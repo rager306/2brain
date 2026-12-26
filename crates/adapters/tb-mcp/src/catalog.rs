@@ -10,8 +10,6 @@
 use rmcp::model::ToolAnnotations;
 use serde::{Deserialize, Serialize};
 
-use crate::LaunchPolicy;
-
 /// Launch-grant tier governing when a tool is advertised in `tools/list`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum ToolTier {
@@ -62,24 +60,35 @@ pub struct ToolSpec {
     pub inject_scope_repo: bool,
 }
 
+/// Pure capability-grant flags controlling which [`ToolTier`]s are enabled in the catalog.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct CapabilityGrants {
+    pub allow_mutations: bool,
+    pub allow_composition: bool,
+    pub allow_workspace_shape: bool,
+    pub allow_ingest: bool,
+    pub allow_cognitive: bool,
+    pub allow_workflows: bool,
+}
+
 impl ToolSpec {
     #[must_use]
-    pub const fn is_enabled(&self, policy: &LaunchPolicy) -> bool {
+    pub const fn is_enabled_for(&self, grants: CapabilityGrants) -> bool {
         match self.tier {
             ToolTier::ReadOnly => true,
-            ToolTier::Mutation => policy.allow_mutations,
-            ToolTier::Composition => policy.allow_mutations && policy.allow_composition,
-            ToolTier::WorkspaceShape => policy.allow_mutations && policy.allow_workspace_shape,
-            ToolTier::Ingest => policy.allow_mutations && policy.allow_ingest,
-            ToolTier::Cognitive => policy.allow_cognitive,
-            ToolTier::Workflow => policy.allow_workflows,
+            ToolTier::Mutation => grants.allow_mutations,
+            ToolTier::Composition => grants.allow_mutations && grants.allow_composition,
+            ToolTier::WorkspaceShape => grants.allow_mutations && grants.allow_workspace_shape,
+            ToolTier::Ingest => grants.allow_mutations && grants.allow_ingest,
+            ToolTier::Cognitive => grants.allow_cognitive,
+            ToolTier::Workflow => grants.allow_workflows,
             ToolTier::SessionInternal => false,
         }
     }
 
     #[must_use]
-    pub const fn is_searchable(&self, policy: &LaunchPolicy) -> bool {
-        matches!(self.tier, ToolTier::SessionInternal) || self.is_enabled(policy)
+    pub const fn is_searchable_for(&self, grants: CapabilityGrants) -> bool {
+        matches!(self.tier, ToolTier::SessionInternal) || self.is_enabled_for(grants)
     }
 
     /// Build standard MCP `ToolAnnotations` (`openWorldHint = false` across all workspace-confined tools).

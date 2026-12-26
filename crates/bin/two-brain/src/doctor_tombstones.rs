@@ -92,28 +92,22 @@ pub(crate) fn maybe_push_sleep_tombstones_check(
 
 /// Reload snapshot and recompute honest post-fix doctor report after `2brain doctor --fix`.
 pub(crate) fn refresh_after_doctor_fix<F>(
-    (canonical, args): (&std::path::Path, &crate::doctor::DoctorCliArgs),
+    (canonical, only, repo_filter): (&std::path::Path, &[String], Option<&str>),
     opts: &tb_app::DoctorOptions,
     output: &mut tb_app::DoctorRunOutput,
     run_host: F,
 ) where
-    F: Fn(&std::path::Path, &crate::doctor::DoctorCliArgs, &mut Vec<String>) -> Vec<DoctorCheck>,
+    F: Fn(&std::path::Path) -> Vec<DoctorCheck>,
 {
     let Ok((fresh_store, fresh_snap)) = tb_fs_git::load_snapshot(canonical) else {
         return;
     };
-    let mut noop = Vec::new();
-    let dry_args = crate::doctor::DoctorCliArgs {
-        fix: false,
-        dry_run: true,
-        ..args.clone()
-    };
-    let mut post_host = run_host(canonical, &dry_args, &mut noop);
+    let mut post_host = run_host(canonical);
     maybe_push_sleep_tombstones_check(
         &mut post_host,
         &fresh_store,
         &fresh_snap,
-        (&args.only, args.repo.as_deref()),
+        (only, repo_filter),
     );
     if let Ok(fresh_out) = tb_app::run_workspace_doctor(&fresh_store, &fresh_snap, opts, post_host)
     {

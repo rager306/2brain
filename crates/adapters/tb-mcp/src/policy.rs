@@ -508,6 +508,32 @@ pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+impl LaunchPolicy {
+    #[must_use]
+    pub const fn capability_grants(&self) -> catalog::CapabilityGrants {
+        catalog::CapabilityGrants {
+            allow_mutations: self.allow_mutations,
+            allow_composition: self.allow_composition,
+            allow_workspace_shape: self.allow_workspace_shape,
+            allow_ingest: self.allow_ingest,
+            allow_cognitive: self.allow_cognitive,
+            allow_workflows: self.allow_workflows,
+        }
+    }
+}
+
+impl catalog::ToolSpec {
+    #[must_use]
+    pub const fn is_enabled(&self, policy: &LaunchPolicy) -> bool {
+        self.is_enabled_for(policy.capability_grants())
+    }
+
+    #[must_use]
+    pub const fn is_searchable(&self, policy: &LaunchPolicy) -> bool {
+        self.is_searchable_for(policy.capability_grants())
+    }
+}
+
 pub(crate) fn check_launch_grant(name: &str, policy: &LaunchPolicy) -> Result<(), String> {
     let Some(spec) = catalog::find_tool_spec(name) else {
         return Ok(());

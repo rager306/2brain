@@ -25,6 +25,58 @@ const HEADER_LEN: usize = MAGIC.len() + 2;
 const FRAME_HEADER_LEN: usize = 1 + 4 + 4;
 /// Largest payload one frame may carry.
 const MAX_PAYLOAD: usize = 64 * 1024;
+/// Write-ahead dirty marker for the derived quota usage index.
+pub(crate) const USAGE_DIRTY_FILE: &str = "usage.dirty";
+
+/// `<root>/outcomes`, the directory the fence, journals and tombstones share.
+pub(crate) fn outcomes_dir(root: &Path) -> PathBuf {
+    root.join("outcomes")
+}
+
+/// Ensure an existing service path is a regular file (never a symlink or
+/// directory) before opening it.
+pub(crate) fn reject_non_regular_service_file(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => Ok(()),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "refusing non-regular outcome registry service path: {}",
+                path.display()
+            ),
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Write and sync the write-ahead dirty marker before any journal or tombstone
+/// mutation so a crash at any subsequent point forces an authoritative rebuild.
+///
+/// Uses `create_new` and never truncates an existing file; if `usage.dirty`
+/// already exists, validates via `symlink_metadata` that it is a regular file
+/// (refusing symlinks/directories) and syncs it in place without requiring new
+/// disk blocks.
+pub fn mark_usage_dirty(root: &Path) -> io::Result<()> {
+    let dir = outcomes_dir(root);
+    fs::create_dir_all(&dir)?;
+    let path = dir.join(USAGE_DIRTY_FILE);
+    match OpenOptions::new().write(true).create_new(true).open(&path) {
+        Ok(mut file) => {
+            file.write_all(b"dirty\n")?;
+            file.sync_all()?;
+            sync_dir(&dir)?;
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            reject_non_regular_service_file(&path)?;
+            File::open(&path)?.sync_all()?;
+            sync_dir(&dir)?;
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
 
 /// A caller-generated request identity: exactly 32 lowercase hex characters.
 ///
@@ -129,7 +181,7 @@ impl OutcomeJournal {
             io::Error::new(io::ErrorKind::InvalidInput, "journal path has no parent")
         })?;
         fs::create_dir_all(parent)?;
-        crate::outcome_registry::mark_usage_dirty(root)?;
+        mark_usage_dirty(root)?;
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -192,7 +244,7 @@ impl OutcomeJournal {
             ));
         }
         if !self.marked_dirty {
-            crate::outcome_registry::mark_usage_dirty(&self.root)?;
+            mark_usage_dirty(&self.root)?;
             self.marked_dirty = true;
         }
         #[cfg(test)]
