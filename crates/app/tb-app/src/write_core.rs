@@ -14,6 +14,29 @@ use crate::{
 };
 
 impl<W: WorkspaceStore> App<W> {
+    pub(crate) fn default_repo_name(&self) -> Option<String> {
+        self.snapshot().members.keys().next().cloned()
+    }
+
+    pub(crate) fn parse_locator_arg(
+        &self,
+        args: &serde_json::Map<String, Value>,
+    ) -> Result<Locator, AppError> {
+        let repo = args
+            .get("repo")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| self.default_repo_name())
+            .ok_or_else(|| AppError::InvalidArguments("'repo' is required".into()))?;
+        let path = args
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| AppError::InvalidArguments("'path' is required".into()))?;
+        Locator::new(repo, path).map_err(|e| AppError::InvalidArguments(e.to_string()))
+    }
+
     /// Refresh the snapshot synchronously after a committed mutation.
     ///
     /// Returns `Some(fresh)` only when the workspace store actually reloaded and swapped a

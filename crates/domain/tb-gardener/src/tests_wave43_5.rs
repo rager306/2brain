@@ -7,9 +7,8 @@ use crate::fsm::{
     DecisionQuestionKind, ExecutionMode, FinishKind, GardenerCheckpoint, GardenerEffect,
     GardenerEvent, GardenerFsm, GardenerState, JudgeVerdict, PredicateExpr, RunManifest, Usage,
 };
-use crate::policy::{
-    DlpPolicy, FsmPolicy, POLICY_SCHEMA, PolicyError, ProviderRef, parse_policy_yaml,
-};
+use crate::policy::{DlpPolicy, FsmPolicy, POLICY_SCHEMA, PolicyError, ProviderRef};
+use crate::policy_yaml::parse_policy_yaml;
 use crate::sanitize::check_note_substance;
 
 fn gate_policy() -> crate::policy::GardenerPolicy {

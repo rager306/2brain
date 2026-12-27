@@ -23,8 +23,9 @@ use crate::fsm::{
 };
 use crate::policy::{
     CognitiveStateThresholds, DlpPolicy, FsmPolicy, GardenerPolicy, HygienePolicy, POLICY_SCHEMA,
-    PolicyError, ProvidersPolicy, parse_policy_yaml,
+    PolicyError, ProvidersPolicy,
 };
+use crate::policy_yaml::parse_policy_yaml;
 use crate::sanitize::{
     SanitizeError, append_moc_entries_dedup, preserve_related_bullets, remap_superseded_mocs,
     sanitize_frontmatter,

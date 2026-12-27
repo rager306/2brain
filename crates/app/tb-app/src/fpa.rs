@@ -23,6 +23,17 @@ pub const MAX_DIRTY_PATHS: usize = 256;
 pub const MAX_DIRTY_PATH_BYTES: usize = 4_096;
 const MAX_GLOB_SEG_CHARS: usize = 256;
 
+/// Parameters for [`crate::App::wakeup_with_options`] (`C6`: fast path-matched recall).
+#[derive(Clone, Debug)]
+pub struct WakeupOptions<'a> {
+    pub max_tokens: usize,
+    pub repo_filter: Option<&'a str>,
+    pub dirty_paths: &'a [String],
+    pub max_recall_items: usize,
+    pub max_recall_bytes: usize,
+    pub include_historical: bool,
+}
+
 /// Standard section heading for surfaced rejected approaches (`Issue #12`).
 pub const REJECTED_APPROACHES_HEADING: &str = "Rejected Approaches (Do Not Retry)";
 
@@ -951,7 +962,7 @@ impl DirtyPathMatchKind {
 pub(crate) fn collect_wakeup_matched_notes(
     snap: &crate::VaultSnapshot,
     dirty_paths: &[String],
-    opts: &crate::WakeupOptions<'_>,
+    opts: &WakeupOptions<'_>,
 ) -> Vec<WakeupRecallMatch> {
     let fpa = FpaOptions {
         include_historical: opts.include_historical,

@@ -13,11 +13,109 @@ use serde_json::{Map, Value, json};
 use tb_contracts::Locator;
 use tb_syntax::{Anchor, parse_document};
 
-use crate::mutations::{insert_block_id_into_content, validate_block_id};
 use crate::write_core::attach_post_write_diagnostics;
 use crate::{
     App, AppError, AtomicWriteOp, MutationReceipt, StoreError, VaultSnapshot, WorkspaceStore,
 };
+
+fn is_block_id_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')
+}
+
+/// Validate a `^block-id` slug (`1..=64` ASCII alphanumeric, `-`, `_`).
+pub fn validate_block_id(raw: &str) -> Result<&str, AppError> {
+    let trimmed = raw.trim().strip_prefix('^').unwrap_or(raw.trim());
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return Err(AppError::InvalidArguments(
+            "block_id must be 1..=64 characters".into(),
+        ));
+    }
+    if !trimmed.bytes().all(is_block_id_byte) {
+        return Err(AppError::InvalidArguments(format!(
+            "invalid block_id '{trimmed}': only ASCII letters, digits, '-' and '_' are allowed"
+        )));
+    }
+    Ok(trimmed)
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct BlockLineSelector<'a> {
+    pub(crate) line: Option<usize>,
+    pub(crate) match_text: Option<&'a str>,
+    pub(crate) heading: Option<&'a str>,
+}
+
+fn find_heading_target_line(lines: &[String], heading: &str) -> Result<usize, AppError> {
+    let h_norm = heading.trim().trim_start_matches('#').trim();
+    let heading_idx = lines
+        .iter()
+        .position(|l| {
+            let t = l.trim_start();
+            t.starts_with('#') && t.trim_start_matches('#').trim() == h_norm
+        })
+        .ok_or_else(|| AppError::NotFound(format!("heading '{heading}' not found")))?;
+    Ok(((heading_idx + 1)..lines.len())
+        .find(|&i| !lines[i].trim().is_empty())
+        .unwrap_or(heading_idx))
+}
+
+fn resolve_block_target_idx(
+    lines: &[String],
+    selector: BlockLineSelector<'_>,
+) -> Result<usize, AppError> {
+    if let Some(ln) = selector.line {
+        if ln == 0 || ln > lines.len() {
+            return Err(AppError::InvalidArguments(format!(
+                "line {ln} out of range (1..={})",
+                lines.len()
+            )));
+        }
+        return Ok(ln - 1);
+    }
+    if let Some(needle) = selector.match_text {
+        return lines
+            .iter()
+            .position(|l| l.contains(needle))
+            .ok_or_else(|| AppError::NotFound(format!("match_text '{needle}' not found")));
+    }
+    if let Some(h) = selector.heading {
+        return find_heading_target_line(lines, h);
+    }
+    lines
+        .iter()
+        .rposition(|l| !l.trim().is_empty())
+        .ok_or_else(|| AppError::InvalidArguments("no non-empty line in file".into()))
+}
+
+pub(crate) fn insert_block_id_into_content(
+    raw: &str,
+    block_id: &str,
+    selector: BlockLineSelector<'_>,
+) -> Result<String, AppError> {
+    let trailing_nl = raw.ends_with('\n');
+    let mut lines: Vec<String> = raw.lines().map(str::to_owned).collect();
+    if lines.is_empty() {
+        return Err(AppError::InvalidArguments(
+            "cannot assign block_id to empty file".into(),
+        ));
+    }
+
+    let target_idx = resolve_block_target_idx(&lines, selector)?;
+    let target = &mut lines[target_idx];
+    let suffix = format!(" ^{block_id}");
+    if target.ends_with(&suffix) {
+        return Err(AppError::AlreadyExists(format!(
+            "line already carries ^{block_id}"
+        )));
+    }
+    target.push_str(&suffix);
+
+    let mut out = lines.join("\n");
+    if trailing_nl {
+        out.push('\n');
+    }
+    Ok(out)
+}
 
 /// Compare a caller-supplied CAS guard (8-hex short guard or `sha256:`/64-hex digest) against
 /// live disk hashes.
@@ -352,8 +450,15 @@ impl<W: WorkspaceStore + 'static> App<W> {
             .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
         let match_text = opt_nonempty_str(args, "match_text");
         let heading = opt_nonempty_str(args, "heading");
-        let updated =
-            insert_block_id_into_content(&live_text, &block_id, line, match_text, heading)?;
+        let updated = insert_block_id_into_content(
+            &live_text,
+            &block_id,
+            BlockLineSelector {
+                line,
+                match_text,
+                heading,
+            },
+        )?;
         Ok(AtomicStepPlan::Planned {
             step: PlannedStepKind::AssignBlockId {
                 locator: loc.clone(),

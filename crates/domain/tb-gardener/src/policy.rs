@@ -11,12 +11,9 @@ use regex_automata::meta::Regex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub use crate::policy_yaml::parse_policy_yaml;
-
-use crate::dlp::DlpRoute;
-use crate::fsm::{
-    DecisionQuestion, DecisionQuestionKind, FsmError, PredicateExpr, StageRole, StageSpec,
-    StageTransition, Target,
+use crate::types::{
+    DecisionQuestion, DecisionQuestionKind, DlpRoute, FsmError, PredicateExpr, StageRole,
+    StageSpec, StageTransition, Target,
 };
 
 /// Policy schema identifier.

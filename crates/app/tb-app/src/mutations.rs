@@ -9,6 +9,8 @@ use serde_json::{Map, Value, json};
 use tb_contracts::{Locator, WriteGuardHash};
 use tb_syntax::{Anchor, parse_document};
 
+pub use crate::batch_atomic::validate_block_id;
+use crate::batch_atomic::{BlockLineSelector, insert_block_id_into_content};
 use crate::{App, AppError, IdempotentOutcome, LinkResolution, WorkspaceStore};
 
 /// Target block selection for `tb_assign_block_id`.
@@ -42,25 +44,6 @@ pub enum WorkspaceMemberAction {
         name: String,
         role: String,
     },
-}
-
-/// Validate a `^block-id` slug (`1..=64` ASCII alphanumeric, `-`, `_`).
-pub fn validate_block_id(raw: &str) -> Result<&str, AppError> {
-    let trimmed = raw.trim().strip_prefix('^').unwrap_or(raw.trim());
-    if trimmed.is_empty() || trimmed.len() > 64 {
-        return Err(AppError::InvalidArguments(
-            "block_id must be 1..=64 characters".into(),
-        ));
-    }
-    if !trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        return Err(AppError::InvalidArguments(format!(
-            "invalid block_id '{trimmed}': only ASCII letters, digits, '-' and '_' are allowed"
-        )));
-    }
-    Ok(trimmed)
 }
 
 /// Validate a type or repository/member identifier slug.
@@ -606,8 +589,15 @@ impl<W: WorkspaceStore + 'static> App<W> {
             BlockTarget::Heading(h) => (None, None, Some(h)),
             BlockTarget::LastLine => (None, None, None),
         };
-        let updated =
-            insert_block_id_into_content(&file.raw_text, &block_id, line, match_text, heading)?;
+        let updated = insert_block_id_into_content(
+            &file.raw_text,
+            &block_id,
+            BlockLineSelector {
+                line,
+                match_text,
+                heading,
+            },
+        )?;
         let commit_msg = format!("2brain: assign ^{block_id} in {}", locator.path);
         let run = || {
             let receipt =
@@ -1773,71 +1763,6 @@ fn partition_rename_block_ops<'a>(ctx: &'a RenameBlockCommitCtx<'a>) -> Partitio
 
 // === Pure Markdown / Frontmatter Mutation Helpers ===
 
-pub(crate) fn insert_block_id_into_content(
-    raw: &str,
-    block_id: &str,
-    line: Option<usize>,
-    match_text: Option<&str>,
-    heading: Option<&str>,
-) -> Result<String, AppError> {
-    let trailing_nl = raw.ends_with('\n');
-    let mut lines: Vec<String> = raw.lines().map(str::to_owned).collect();
-    if lines.is_empty() {
-        return Err(AppError::InvalidArguments(
-            "cannot assign block_id to empty file".into(),
-        ));
-    }
-
-    let target_idx = if let Some(ln) = line {
-        if ln == 0 || ln > lines.len() {
-            return Err(AppError::InvalidArguments(format!(
-                "line {ln} out of range (1..={})",
-                lines.len()
-            )));
-        }
-        ln - 1
-    } else if let Some(needle) = match_text {
-        lines
-            .iter()
-            .position(|l| l.contains(needle))
-            .ok_or_else(|| AppError::NotFound(format!("match_text '{needle}' not found")))?
-    } else if let Some(h) = heading {
-        let h_norm = h.trim().trim_start_matches('#').trim();
-        let heading_idx = lines
-            .iter()
-            .position(|l| {
-                let t = l.trim_start();
-                t.starts_with('#') && t.trim_start_matches('#').trim() == h_norm
-            })
-            .ok_or_else(|| AppError::NotFound(format!("heading '{h}' not found")))?;
-        // Pick first non-empty body line after the heading (or the heading line itself).
-        ((heading_idx + 1)..lines.len())
-            .find(|&i| !lines[i].trim().is_empty())
-            .unwrap_or(heading_idx)
-    } else {
-        // Default: last non-empty line in the note.
-        lines
-            .iter()
-            .rposition(|l| !l.trim().is_empty())
-            .ok_or_else(|| AppError::InvalidArguments("no non-empty line in file".into()))?
-    };
-
-    let target = &mut lines[target_idx];
-    let suffix = format!(" ^{block_id}");
-    if target.ends_with(&suffix) {
-        return Err(AppError::AlreadyExists(format!(
-            "line already carries ^{block_id}"
-        )));
-    }
-    target.push_str(&suffix);
-
-    let mut out = lines.join("\n");
-    if trailing_nl {
-        out.push('\n');
-    }
-    Ok(out)
-}
-
 fn replace_block_id_definition(
     raw: &str,
     old_marker: &str,
@@ -1992,8 +1917,15 @@ mod tests {
     #[test]
     fn block_id_insert_rename_and_link_rewrite_work_precisely() {
         let src = "# Title\n\nFirst paragraph.\nSecond paragraph.\n";
-        let assigned =
-            insert_block_id_into_content(src, "key-fact", None, Some("First"), None).unwrap();
+        let assigned = insert_block_id_into_content(
+            src,
+            "key-fact",
+            BlockLineSelector {
+                match_text: Some("First"),
+                ..BlockLineSelector::default()
+            },
+        )
+        .unwrap();
         assert!(assigned.contains("First paragraph. ^key-fact\n"));
 
         let renamed = replace_block_id_definition(&assigned, "^key-fact", "^core-fact").unwrap();
