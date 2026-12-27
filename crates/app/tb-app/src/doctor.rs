@@ -10,11 +10,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde::{Deserialize, Serialize};
 use tb_cognition::{
     AnchorDriftFinding, BrokenLinkCause, BrokenLinkFinding, CheckCategory, CheckStatus,
-    DoctorCheck, DoctorFinding, DoctorReport, FixSafety, GovernanceNoteItem, GovernanceTaskItem,
-    LiveTargetInfo, analyze_fragility_scoped as run_fragility_scoped,
-    audit_contradictions as run_contradictions, check_anchor_drift, classify_broken_link,
-    evaluate_doctor_dag, evaluate_governance_check, is_confident_fuzzy_autofix,
-    placeholder_ignore_dir, suggest_schema_types,
+    DoctorCheck, DoctorFinding, DoctorReport, FixSafety, GovernanceTaskItem, LiveTargetInfo,
+    analyze_fragility_scoped as run_fragility_scoped, audit_contradictions as run_contradictions,
+    check_anchor_drift, classify_broken_link, evaluate_doctor_dag, evaluate_governance_check,
+    is_confident_fuzzy_autofix, placeholder_ignore_dir, suggest_schema_types,
 };
 use tb_contracts::{Locator, TaskPacket, TaskStatus};
 use tb_schema::Severity;
@@ -1395,150 +1394,6 @@ fn build_graph_check(snap: &VaultSnapshot, repo_filter: Option<&str>, cap: usize
     }
 }
 
-fn extract_frontmatter_recurs_links(
-    fm: Option<&BTreeMap<String, FrontmatterValue>>,
-) -> Vec<String> {
-    let Some(map) = fm else {
-        return Vec::new();
-    };
-    let Some(val) = map.get("recurs") else {
-        return Vec::new();
-    };
-    let mut raw = Vec::new();
-    match val {
-        FrontmatterValue::String(s) => {
-            if !s.trim().is_empty() {
-                raw.push(s.trim().to_owned());
-            }
-        }
-        FrontmatterValue::Seq(items) => {
-            for item in items {
-                if let FrontmatterValue::String(s) = item
-                    && !s.trim().is_empty()
-                {
-                    raw.push(s.trim().to_owned());
-                }
-            }
-        }
-        _ => {}
-    }
-    raw
-}
-
-fn strip_wikilink_brackets(raw: &str) -> (&str, Option<&str>) {
-    let trimmed = raw
-        .trim()
-        .strip_prefix("[[")
-        .and_then(|s| s.strip_suffix("]]"))
-        .unwrap_or(raw.trim());
-    let no_alias = trimmed.split('|').next().unwrap_or(trimmed);
-    let no_anchor = no_alias.split('#').next().unwrap_or(no_alias);
-    match no_anchor.split_once("::") {
-        Some((t, r)) => (t.trim(), Some(r.trim())),
-        None => (no_anchor.trim(), None),
-    }
-}
-
-/// Count direct + chained `recurs` references on a `correction.open` note without crossing
-/// `repo_filter` boundaries (Rule #18) and without looping on cyclic links.
-fn count_recurs_chain(snap: &VaultSnapshot, start: &Locator, repo_filter: Option<&str>) -> usize {
-    let mut visited: BTreeSet<Locator> = BTreeSet::new();
-    visited.insert(start.clone());
-    let mut queue: std::collections::VecDeque<Locator> = std::collections::VecDeque::new();
-    queue.push_back(start.clone());
-    let mut count = 0usize;
-
-    while let Some(cur) = queue.pop_front() {
-        let Some(file) = snap.files.get(&cur) else {
-            continue;
-        };
-        let links = extract_frontmatter_recurs_links(file.doc.frontmatter.as_ref());
-        for raw_link in links {
-            count = count.saturating_add(1);
-            if count >= 64 {
-                return count;
-            }
-            let (target, explicit_repo) = strip_wikilink_brackets(&raw_link);
-            if let (Some(allowed), Some(r)) = (repo_filter, explicit_repo)
-                && r != allowed
-            {
-                continue;
-            }
-            if let LinkResolution::Resolved(next_loc) =
-                snap.resolve_link(&cur.repo, target, explicit_repo)
-                && repo_filter.is_none_or(|allowed| next_loc.repo == allowed)
-                && visited.insert(next_loc.clone())
-            {
-                queue.push_back(next_loc);
-            }
-        }
-    }
-    count
-}
-
-/// Collect open `tb-govern` notes (`finding.open`, `correction.open`) scoped to `repo_filter`.
-///
-/// Enforces Rule #36 whitespace-trimmed `::repo` qualifier parsing and Rule #18 repo isolation
-/// (both note filtering and cycle-safe `recurs` chain counting). Returns `(open_findings,
-/// open_corrections)` sorted deterministically (`open_findings` by `locator ASC`;
-/// `open_corrections` by `recurs_count DESC, locator ASC`).
-pub(crate) fn collect_open_governance_notes(
-    snap: &VaultSnapshot,
-    repo_filter: Option<&str>,
-) -> (Vec<GovernanceNoteItem>, Vec<GovernanceNoteItem>) {
-    let mut open_findings: Vec<GovernanceNoteItem> = Vec::new();
-    let mut open_corrections: Vec<GovernanceNoteItem> = Vec::new();
-
-    for (loc, file) in &snap.files {
-        if let Some(allowed) = repo_filter
-            && loc.repo != allowed
-        {
-            continue;
-        }
-        let Some(raw_type) = file.declared_type.as_deref() else {
-            continue;
-        };
-        let base_type = raw_type
-            .split_once("::")
-            .map_or(raw_type.trim(), |(n, _)| n.trim());
-        let tldr = file
-            .doc
-            .frontmatter
-            .as_ref()
-            .and_then(|fm| fm.get("tldr"))
-            .and_then(|v| match v {
-                FrontmatterValue::String(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
-                _ => None,
-            })
-            .or_else(|| file.description.clone());
-
-        if base_type == "finding.open" {
-            open_findings.push(GovernanceNoteItem {
-                locator: loc.clone(),
-                kind: "finding.open".to_owned(),
-                summary: tldr,
-                recurs_count: 0,
-            });
-        } else if base_type == "correction.open" {
-            let recurs_count = count_recurs_chain(snap, loc, repo_filter);
-            open_corrections.push(GovernanceNoteItem {
-                locator: loc.clone(),
-                kind: "correction.open".to_owned(),
-                summary: tldr,
-                recurs_count,
-            });
-        }
-    }
-
-    open_findings.sort_by(|a, b| a.locator.cmp(&b.locator));
-    open_corrections.sort_by(|a, b| {
-        b.recurs_count
-            .cmp(&a.recurs_count)
-            .then_with(|| a.locator.cmp(&b.locator))
-    });
-    (open_findings, open_corrections)
-}
-
 fn build_governance_check(
     snap: &VaultSnapshot,
     repo_filter: Option<&str>,
@@ -1547,7 +1402,8 @@ fn build_governance_check(
     governance_tasks_unavailable: bool,
     cap: usize,
 ) -> DoctorCheck {
-    let (open_findings, open_corrections) = collect_open_governance_notes(snap, repo_filter);
+    let (open_findings, open_corrections) =
+        crate::analytics::collect_open_governance_notes(snap, repo_filter);
 
     let mut check =
         evaluate_governance_check(&open_findings, &open_corrections, governance_tasks, cap);

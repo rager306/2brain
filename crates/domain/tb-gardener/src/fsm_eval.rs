@@ -3,14 +3,11 @@
 
 use std::collections::BTreeMap;
 
-use crate::dlp::DlpRoute;
-use crate::fsm::{SCORE_EPSILON, StepResult};
 use crate::policy::{FsmPolicy, FsmThresholds};
-
-use super::{
-    DecisionQuestion, DecisionQuestionKind, FinishKind, FsmError, GardenerEffect, GardenerState,
-    JudgeVerdict, PredicateExpr, Progress, StageRole, StageSpec, Target, Usage,
-    normalize_expected_score,
+use crate::types::{
+    DecisionQuestion, DecisionQuestionKind, DlpRoute, FinishKind, FsmError, GardenerEffect,
+    GardenerState, JudgeVerdict, PredicateExpr, Progress, SCORE_EPSILON, StageRole, StageSpec,
+    StepResult, Target, Usage, normalize_expected_score,
 };
 
 #[derive(Copy, Clone)]
@@ -431,7 +428,7 @@ fn resolve_go_decision(
 #[cfg(test)]
 mod spread_tests {
     use super::*;
-    use crate::policy::parse_policy_yaml;
+    use crate::policy_yaml::parse_policy_yaml;
 
     fn check_spread(probs: [f64; 3], floors: [f64; 2]) -> SpreadEscalation {
         evaluate_spread_escalation(SpreadCheckInput {

@@ -9,28 +9,17 @@ use std::fmt;
 
 use aho_corasick::AhoCorasick;
 use regex_automata::meta::Regex;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tb_contracts::RevisionDigest;
 
 use crate::policy::{DlpPolicy, EntropyPolicy, PolicyError, compile_regex};
+pub use crate::types::DlpRoute;
 
 /// Replacement text for redacted spans in cloud payloads.
 pub const REDACTION_MARKER: &str = "[REDACTED]";
 
 /// Upper bound on recorded matches per rule, keeping reports bounded.
 const MAX_MATCHES_PER_RULE: usize = 32;
-
-/// Egress route of a classified note.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DlpRoute {
-    /// Tier-1: never leaves the vault, not even to a local model.
-    HardBlocked,
-    /// Tier-2: may only be processed by a local provider.
-    LocalOnly,
-    /// No tier hits; may go to a cloud provider after redaction.
-    CloudEligible,
-}
 
 /// Sensitivity tier.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize)]

@@ -1,8 +1,5 @@
 # Existing architectural debt suppressed by `deslop-please --allow`.
 # Fixing an entry here never fails CI; new issues not listed here fail.
-module-cycle tb_app::actualize,tb_app::analytics,tb_app::context,tb_app::doctor,tb_app::fpa
-module-cycle tb_app::batch_atomic,tb_app::dispatch,tb_app::mutations
-module-cycle tb_gardener::dlp,tb_gardener::fsm,tb_gardener::fsm_eval,tb_gardener::policy,tb_gardener::policy_validate
 tangle tb_app::App,tb_app::dispatch::dispatch_actualization_queue,tb_app::dispatch::dispatch_audit_bias,tb_app::dispatch::dispatch_detect_gaps,tb_app::dispatch_read::dispatch_context,tb_app::dispatch_read::dispatch_search,tb_app::dispatch_read::dispatch_wakeup
 tangle tb_fs_git::FsWorkspaceStore,tb_fs_git::code_anchors::CodeAnchorVerifier,tb_fs_git::code_anchors::verify_code_anchors_impl,tb_fs_git::git_ops::git_commit_preview_impl,tb_fs_git::git_ops::load_cochange_commits_impl,tb_fs_git::git_ops::load_git_renames_impl,tb_fs_git::git_ops::read_exact_at_git_ref_impl,tb_fs_git::scanner::load_snapshot_inner,tb_fs_git::scanner::load_snapshot_with_generation,tb_fs_git::scanner::refresh_snapshot_incremental_with_flag
 tangle tb_gardener::policy::FsmPolicy,tb_gardener::policy_validate::visit
@@ -21,7 +18,6 @@ long-file crates/app/tb-app/src/doctor.rs
 long-file crates/app/tb-app/src/enrich.rs
 long-file crates/app/tb-app/src/ingest.rs
 long-file crates/app/tb-app/src/lib_tests.rs
-long-file crates/app/tb-app/src/mutations.rs
 long-file crates/app/tb-app/src/procedures.rs
 long-file crates/bin/two-brain/src/cmd_workflows.rs
 long-file crates/domain/tb-cognition/src/lib.rs

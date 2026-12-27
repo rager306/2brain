@@ -42,8 +42,7 @@ pub use actualize::{
     extract_code_anchor_refs, extract_source_hash_drifts, verify_snapshot_code_anchors,
 };
 pub use analytics::{
-    DetectGapsOptions, WakeupOptions, compute_snapshot_health,
-    detect_unlinked_mentions_in_snapshot, extract_claims, extract_claims_scoped,
+    DetectGapsOptions, compute_snapshot_health, detect_unlinked_mentions_in_snapshot,
     snapshot_link_health_counts, snapshot_node_meta,
 };
 pub use atomic_batch::{
@@ -60,9 +59,10 @@ pub use doctor::{
 pub use fpa::{
     DEFAULT_AUDIT_ONLY_PATHS, DEFAULT_WAKEUP_RECALL_BYTES, DEFAULT_WAKEUP_RECALL_ITEMS, FpaOptions,
     MAX_WAKEUP_RECALL_BYTES, MAX_WAKEUP_RECALL_ITEMS, MemberPaths, NoteRecallMeta,
-    REJECTED_APPROACHES_HEADING, RejectedApproachMatch, WakeupRecallMatch, collapse_family_hits,
-    extract_note_recall_meta, fpa_authority_rank, is_fpa_excluded, is_rejected_approach_note,
-    match_module_prefix, match_path_glob, normalize_member_subpath, validate_dirty_path,
+    REJECTED_APPROACHES_HEADING, RejectedApproachMatch, WakeupOptions, WakeupRecallMatch,
+    collapse_family_hits, extract_note_recall_meta, fpa_authority_rank, is_fpa_excluded,
+    is_rejected_approach_note, match_module_prefix, match_path_glob, normalize_member_subpath,
+    validate_dirty_path,
 };
 pub use mutations::{
     BlockTarget, PromoteSource, WorkspaceMemberAction, validate_block_id, validate_member_role,
@@ -85,6 +85,7 @@ pub use research_port::{
     FetchPortRequest, FetchPortResponse, ResearchFetchPort, ResearchPortError, ResearchSearchPort,
     SearchHit, SearchPortRequest, SearchPortResponse,
 };
+pub use search_doc::{extract_claims, extract_claims_scoped};
 pub use sleep::{
     ClaimGroundingWarning, PlannedSleepOp, RejectedApproachSummary, SkippedSleepOp, SleepCyclePlan,
     SleepExecutionMode, SleepPlanInput, evaluate_sleep_ops_overlay, plan_sleep_cycle,

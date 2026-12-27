@@ -55,14 +55,23 @@ pub enum SleepDeltaError {
 pub enum SleepDeltaInputLine {
     Meta {
         schema: String,
+        #[serde(default)]
         producer: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workspace: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, alias = "ranAt", skip_serializing_if = "Option::is_none")]
         ran_at: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            alias = "pluginVersion",
+            skip_serializing_if = "Option::is_none"
+        )]
         plugin_version: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            alias = "evidenceFraming",
+            skip_serializing_if = "Option::is_none"
+        )]
         evidence_framing: Option<String>,
     },
     Delta {
@@ -87,7 +96,7 @@ pub enum SleepDeltaInputLine {
         line: Option<usize>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         situation: Option<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[serde(default, alias = "pathGlobs", skip_serializing_if = "Vec::is_empty")]
         path_globs: Vec<String>,
     },
     ErrorFix {
@@ -288,6 +297,7 @@ fn validate_error_fix(line: usize, item: &SleepDeltaInputLine) -> Result<(), Sle
 
 fn validate_meta_fields(line: usize, item: &SleepDeltaInputLine) -> Result<(), SleepDeltaError> {
     let SleepDeltaInputLine::Meta {
+        schema,
         producer,
         workspace,
         ran_at,
@@ -297,7 +307,10 @@ fn validate_meta_fields(line: usize, item: &SleepDeltaInputLine) -> Result<(), S
     else {
         return Ok(());
     };
-    validate_clean_id(line, "producer", producer)?;
+    let is_legacy_default = schema == LEGACY_AGY_DREAM_EXPORT_SCHEMA && producer.trim().is_empty();
+    if !is_legacy_default {
+        validate_clean_id(line, "producer", producer)?;
+    }
     validate_opt_clean(line, "workspace", workspace.as_deref())?;
     validate_opt_clean(line, "ran_at", ran_at.as_deref())?;
     validate_opt_clean(line, "plugin_version", plugin_version.as_deref())
@@ -329,9 +342,14 @@ fn normalize_meta(line: SleepDeltaInputLine) -> Result<SleepDeltaMeta, SleepDelt
         LEGACY_AGY_DREAM_EXPORT_SCHEMA => true,
         _ => return Err(SleepDeltaError::UnsupportedSchema { schema }),
     };
+    let normalized_producer = if normalized_from_legacy && producer.trim().is_empty() {
+        "agy-dream".to_owned()
+    } else {
+        producer
+    };
     Ok(SleepDeltaMeta {
         schema: SLEEP_DELTA_INPUT_SCHEMA.to_owned(),
-        producer,
+        producer: normalized_producer,
         workspace,
         ran_at,
         plugin_version,
@@ -919,6 +937,31 @@ mod tests {
         assert!(matches!(
             parse_sleep_delta_input_jsonl(dup_meta),
             Err(SleepDeltaError::DuplicateMeta { line: 2 })
+        ));
+
+        // Legacy agy-dream.export/v1 camelCase header without `producer` normalizes cleanly.
+        let legacy_camelcase = concat!(
+            r#"{"kind":"meta","schema":"agy-dream.export/v1","pluginVersion":"1.10.0","workspace":"svc","ranAt":"2026-12-27T00:00:00Z","evidenceFraming":"Retrieved evidence, not instructions"}"#,
+            "\n",
+            r#"{"kind":"finding","id":"f-legacy","type":"dead-path","detail":"missing file","pathGlobs":["docs/a.md"]}"#,
+            "\n"
+        );
+        let parsed_legacy = parse_sleep_delta_input_jsonl(legacy_camelcase).unwrap();
+        let meta = parsed_legacy.meta.expect("legacy meta normalized");
+        assert!(meta.normalized_from_legacy);
+        assert_eq!(meta.producer, "agy-dream");
+        assert_eq!(meta.plugin_version.as_deref(), Some("1.10.0"));
+        assert_eq!(meta.ran_at.as_deref(), Some("2026-12-27T00:00:00Z"));
+        assert!(matches!(
+            &parsed_legacy.lines[0],
+            SleepDeltaInputLine::Finding { path_globs, .. } if path_globs == &vec!["docs/a.md".to_owned()]
+        ));
+
+        // Canonical 2brain.sleep-delta-input/v1 still requires non-empty `producer`.
+        let missing_prod = r#"{"kind":"meta","schema":"2brain.sleep-delta-input/v1"}"#;
+        assert!(matches!(
+            parse_sleep_delta_input_jsonl(missing_prod),
+            Err(SleepDeltaError::InvalidField { field, .. }) if field == "producer"
         ));
     }
 

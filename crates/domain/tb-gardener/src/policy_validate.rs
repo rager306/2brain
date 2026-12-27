@@ -2,13 +2,13 @@
 
 use std::collections::BTreeSet;
 
-use crate::fsm::{
-    DecisionQuestion, DecisionQuestionKind, PredicateExpr, StageRole, StageSpec, Target,
-    template_placeholders,
-};
 use crate::policy::{
     DlpPolicy, FsmPolicy, GardenerPolicy, HARD_MAX_MEDIA_BYTES, HygienePolicy, MAX_PREDICATE_DEPTH,
     PolicyError, ProviderRef, ProvidersPolicy, compile_regex, invalid,
+};
+use crate::types::{
+    DecisionQuestion, DecisionQuestionKind, PredicateExpr, StageRole, StageSpec, Target,
+    template_placeholders,
 };
 
 const MAX_LEVELS: u32 = 1000;

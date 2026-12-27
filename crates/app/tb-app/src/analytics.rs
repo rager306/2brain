@@ -1,15 +1,15 @@
 //! Derived cognitive analytics, graph audits, unlinked mentions, and review decisions.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 use tb_cognition::{
-    AmbiguousClaimRef, ClaimRecord, Modality, Polarity, SnapshotNodeMeta, VaultHealthInput,
-    analyze_fragility as run_fragility, analyze_topology as run_topology,
-    audit_contradictions as run_contradictions, audit_response_bias as run_bias_audit,
-    compute_blast_radius, compute_health_grade, detect_cluster_gaps, diff_snapshots as run_diff,
-    fast_top_communities_scoped, is_claim_relevant, optimize_reasoning,
+    GovernanceNoteItem, SnapshotNodeMeta, VaultHealthInput, analyze_fragility as run_fragility,
+    analyze_topology as run_topology, audit_contradictions as run_contradictions,
+    audit_response_bias as run_bias_audit, compute_blast_radius, compute_health_grade,
+    detect_cluster_gaps, diff_snapshots as run_diff, fast_top_communities_scoped,
+    optimize_reasoning,
 };
 use tb_contracts::{Generation, Locator, NodeId};
 use tb_graph::TypedLinkGraph;
@@ -17,20 +17,9 @@ use tb_schema::Diagnostic;
 use tb_syntax::FrontmatterValue;
 
 use crate::{
-    App, AppError, IndexedFile, LinkResolution, ReviewDecision, VaultSnapshot, WorkspaceStore,
-    doctor, search_doc,
+    App, AppError, IndexedFile, LinkResolution, ReviewDecision, VaultSnapshot, WakeupOptions,
+    WorkspaceStore, extract_claims, search_doc,
 };
-
-/// Parameters for [`App::wakeup_with_options`] (`C6`: fast path-matched recall).
-#[derive(Clone, Debug)]
-pub struct WakeupOptions<'a> {
-    pub max_tokens: usize,
-    pub repo_filter: Option<&'a str>,
-    pub dirty_paths: &'a [String],
-    pub max_recall_items: usize,
-    pub max_recall_bytes: usize,
-    pub include_historical: bool,
-}
 
 /// Options for [`App::detect_gaps_full`] combining pair gaps, unlinked mentions, and cluster gaps.
 #[derive(Clone, Debug)]
@@ -218,8 +207,7 @@ impl<W: WorkspaceStore> App<W> {
         };
 
         let communities = fast_top_communities_scoped(&snap.graph, repo_filter, 4);
-        let (open_findings, open_corrections) =
-            doctor::collect_open_governance_notes(&snap, repo_filter);
+        let (open_findings, open_corrections) = collect_open_governance_notes(&snap, repo_filter);
 
         let scoped_diags: Vec<&Diagnostic> = snap
             .diagnostics
@@ -1156,151 +1144,6 @@ pub fn snapshot_node_meta(snap: &VaultSnapshot) -> Vec<SnapshotNodeMeta> {
         .collect()
 }
 
-/// Extract normalized `D03`/`R14` [`ClaimRecord`]s from a [`VaultSnapshot`].
-#[must_use]
-pub fn extract_claims(snap: &VaultSnapshot) -> Vec<ClaimRecord> {
-    extract_claims_scoped(snap, None)
-}
-
-/// Extract normalized claims from `snap`, strictly confined to `repo_filter` BEFORE
-/// resolving `supersedes`/`conflicts_with` and evaluating `is_claim_relevant` (Rule #18).
-pub fn extract_claims_scoped(snap: &VaultSnapshot, repo_filter: Option<&str>) -> Vec<ClaimRecord> {
-    let mut claims = Vec::new();
-    for f in snap.files.values() {
-        if let Some(allowed) = repo_filter
-            && f.locator.repo != allowed
-        {
-            continue;
-        }
-        let fm = f.doc.frontmatter.as_ref();
-        let kind = f.declared_type.clone().or_else(|| {
-            fm.and_then(|m| m.get("kind"))
-                .and_then(fm_as_str)
-                .map(str::to_owned)
-        });
-        let status = fm
-            .and_then(|m| m.get("status"))
-            .and_then(fm_as_str)
-            .map(str::to_owned);
-        let raw_polarity = fm.and_then(|m| m.get("polarity")).and_then(fm_as_str);
-        let raw_modality = fm
-            .and_then(|m| m.get("modality"))
-            .and_then(fm_as_str)
-            .or(kind.as_deref());
-        let claim_key = fm
-            .and_then(|m| m.get("claim_key").or_else(|| m.get("subject")))
-            .and_then(fm_as_str)
-            .map(str::to_owned);
-        let valid_from = fm
-            .and_then(|m| {
-                m.get("valid_from").and_then(fm_as_str).or_else(|| {
-                    if let Some(FrontmatterValue::Map(vt)) = m.get("valid_time") {
-                        vt.get("from").and_then(fm_as_str)
-                    } else {
-                        None
-                    }
-                })
-            })
-            .map(str::to_owned);
-        let valid_to = fm
-            .and_then(|m| {
-                m.get("valid_to").and_then(fm_as_str).or_else(|| {
-                    if let Some(FrontmatterValue::Map(vt)) = m.get("valid_time") {
-                        vt.get("to").and_then(fm_as_str)
-                    } else {
-                        None
-                    }
-                })
-            })
-            .map(str::to_owned);
-        let observed_at = fm
-            .and_then(|m| {
-                m.get("observed_at")
-                    .or_else(|| m.get("observed_time"))
-                    .or_else(|| m.get("known_time"))
-            })
-            .and_then(fm_as_str)
-            .map(str::to_owned);
-        let origin = fm
-            .and_then(|m| {
-                m.get("origin")
-                    .or_else(|| m.get("source_origin"))
-                    .or_else(|| m.get("source_family"))
-                    .or_else(|| m.get("source"))
-            })
-            .and_then(fm_as_str)
-            .map(str::to_owned);
-
-        let mut ambiguous_references = Vec::new();
-        let mut supersedes = fm
-            .and_then(|m| m.get("supersedes"))
-            .map(|v| {
-                resolve_fm_targets(
-                    snap,
-                    &f.locator.repo,
-                    "supersedes",
-                    v,
-                    &mut ambiguous_references,
-                )
-            })
-            .unwrap_or_default();
-        let mut conflicts_with = fm
-            .and_then(|m| m.get("conflicts_with"))
-            .map(|v| {
-                resolve_fm_targets(
-                    snap,
-                    &f.locator.repo,
-                    "conflicts_with",
-                    v,
-                    &mut ambiguous_references,
-                )
-            })
-            .unwrap_or_default();
-        if let Some(allowed) = repo_filter {
-            supersedes.retain(|l| l.repo == allowed);
-            conflicts_with.retain(|l| l.repo == allowed);
-            for amb in &mut ambiguous_references {
-                amb.candidates.retain(|l| l.repo == allowed);
-            }
-            ambiguous_references.retain(|amb| !amb.candidates.is_empty());
-        }
-
-        let relevant = is_claim_relevant(
-            kind.as_deref(),
-            raw_polarity.is_some(),
-            valid_from.is_some() || valid_to.is_some() || observed_at.is_some(),
-            !supersedes.is_empty()
-                || !conflicts_with.is_empty()
-                || !ambiguous_references.is_empty(),
-        );
-        if !relevant {
-            continue;
-        }
-
-        let polarity = Polarity::parse(raw_polarity);
-        let modality = Modality::parse(raw_modality);
-
-        claims.push(ClaimRecord {
-            locator: f.locator.clone(),
-            sha256: f.sha256.to_hex(),
-            kind,
-            status,
-            claim_key,
-            polarity,
-            modality,
-            valid_from,
-            valid_to,
-            observed_at,
-            origin,
-            supersedes,
-            conflicts_with,
-            ambiguous_references,
-            summary: f.description.clone(),
-        });
-    }
-    claims
-}
-
 fn fm_as_str(v: &FrontmatterValue) -> Option<&str> {
     match v {
         FrontmatterValue::String(s) => Some(s.as_str()),
@@ -1308,71 +1151,148 @@ fn fm_as_str(v: &FrontmatterValue) -> Option<&str> {
     }
 }
 
-fn resolve_fm_targets(
-    snap: &VaultSnapshot,
-    default_repo: &str,
-    field: &str,
-    val: &FrontmatterValue,
-    ambiguous_out: &mut Vec<AmbiguousClaimRef>,
-) -> Vec<Locator> {
-    let mut raw_strings = Vec::new();
+fn extract_frontmatter_recurs_links(
+    fm: Option<&BTreeMap<String, FrontmatterValue>>,
+) -> Vec<String> {
+    let Some(map) = fm else {
+        return Vec::new();
+    };
+    let Some(val) = map.get("recurs") else {
+        return Vec::new();
+    };
+    let mut raw = Vec::new();
     match val {
-        FrontmatterValue::String(s) => raw_strings.push(s.as_str()),
+        FrontmatterValue::String(s) => {
+            if !s.trim().is_empty() {
+                raw.push(s.trim().to_owned());
+            }
+        }
         FrontmatterValue::Seq(items) => {
             for item in items {
-                if let FrontmatterValue::String(s) = item {
-                    raw_strings.push(s.as_str());
+                if let FrontmatterValue::String(s) = item
+                    && !s.trim().is_empty()
+                {
+                    raw.push(s.trim().to_owned());
                 }
             }
         }
         _ => {}
     }
-    let mut out = Vec::new();
-    for raw in raw_strings {
-        let cleaned = raw
-            .trim()
-            .trim_start_matches("[[")
-            .trim_end_matches("]]")
-            .split('|')
-            .next()
-            .unwrap_or("")
-            .split('#')
-            .next()
-            .unwrap_or("")
-            .trim();
-        if cleaned.is_empty() {
+    raw
+}
+
+fn strip_wikilink_brackets(raw: &str) -> (&str, Option<&str>) {
+    let trimmed = raw
+        .trim()
+        .strip_prefix("[[")
+        .and_then(|s| s.strip_suffix("]]"))
+        .unwrap_or(raw.trim());
+    let no_alias = trimmed.split('|').next().unwrap_or(trimmed);
+    let no_anchor = no_alias.split('#').next().unwrap_or(no_alias);
+    match no_anchor.split_once("::") {
+        Some((t, r)) => (t.trim(), Some(r.trim())),
+        None => (no_anchor.trim(), None),
+    }
+}
+
+/// Count direct + chained `recurs` references on a `correction.open` note without crossing
+/// `repo_filter` boundaries (Rule #18) and without looping on cyclic links.
+fn count_recurs_chain(snap: &VaultSnapshot, start: &Locator, repo_filter: Option<&str>) -> usize {
+    let mut visited: BTreeSet<Locator> = BTreeSet::new();
+    visited.insert(start.clone());
+    let mut queue: std::collections::VecDeque<Locator> = std::collections::VecDeque::new();
+    queue.push_back(start.clone());
+    let mut count = 0usize;
+
+    while let Some(cur) = queue.pop_front() {
+        let Some(file) = snap.files.get(&cur) else {
             continue;
-        }
-        let (target_repo, target_path) = if let Some((t, r)) = cleaned.split_once("::") {
-            (r.trim(), t.trim())
-        } else {
-            (default_repo, cleaned)
         };
-        if let Some(loc) = snap
-            .path_index
-            .get(&(target_repo.to_owned(), target_path.to_owned()))
-        {
-            out.push(loc.clone());
-        } else if let Some(matches) = snap
-            .stem_index
-            .get(&(target_repo.to_owned(), target_path.to_owned()))
-        {
-            if matches.len() == 1 {
-                out.push(matches[0].clone());
-            } else if matches.len() > 1 {
-                ambiguous_out.push(AmbiguousClaimRef {
-                    field: field.to_owned(),
-                    raw_target: cleaned.to_owned(),
-                    candidates: matches.clone(),
-                });
+        let links = extract_frontmatter_recurs_links(file.doc.frontmatter.as_ref());
+        for raw_link in links {
+            count = count.saturating_add(1);
+            if count >= 64 {
+                return count;
             }
-        } else if let Ok(loc) = Locator::new(target_repo, target_path) {
-            out.push(loc);
+            let (target, explicit_repo) = strip_wikilink_brackets(&raw_link);
+            if let (Some(allowed), Some(r)) = (repo_filter, explicit_repo)
+                && r != allowed
+            {
+                continue;
+            }
+            if let LinkResolution::Resolved(next_loc) =
+                snap.resolve_link(&cur.repo, target, explicit_repo)
+                && repo_filter.is_none_or(|allowed| next_loc.repo == allowed)
+                && visited.insert(next_loc.clone())
+            {
+                queue.push_back(next_loc);
+            }
         }
     }
-    out.sort();
-    out.dedup();
-    out
+    count
+}
+
+/// Collect open `tb-govern` notes (`finding.open`, `correction.open`) scoped to `repo_filter`.
+///
+/// Enforces Rule #36 whitespace-trimmed `::repo` qualifier parsing and Rule #18 repo isolation
+/// (both note filtering and cycle-safe `recurs` chain counting). Returns `(open_findings,
+/// open_corrections)` sorted deterministically (`open_findings` by `locator ASC`;
+/// `open_corrections` by `recurs_count DESC, locator ASC`).
+pub(crate) fn collect_open_governance_notes(
+    snap: &VaultSnapshot,
+    repo_filter: Option<&str>,
+) -> (Vec<GovernanceNoteItem>, Vec<GovernanceNoteItem>) {
+    let mut open_findings: Vec<GovernanceNoteItem> = Vec::new();
+    let mut open_corrections: Vec<GovernanceNoteItem> = Vec::new();
+
+    for (loc, file) in &snap.files {
+        if let Some(allowed) = repo_filter
+            && loc.repo != allowed
+        {
+            continue;
+        }
+        let Some(raw_type) = file.declared_type.as_deref() else {
+            continue;
+        };
+        let base_type = raw_type
+            .split_once("::")
+            .map_or(raw_type.trim(), |(n, _)| n.trim());
+        let tldr = file
+            .doc
+            .frontmatter
+            .as_ref()
+            .and_then(|fm| fm.get("tldr"))
+            .and_then(|v| match v {
+                FrontmatterValue::String(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+                _ => None,
+            })
+            .or_else(|| file.description.clone());
+
+        if base_type == "finding.open" {
+            open_findings.push(GovernanceNoteItem {
+                locator: loc.clone(),
+                kind: "finding.open".to_owned(),
+                summary: tldr,
+                recurs_count: 0,
+            });
+        } else if base_type == "correction.open" {
+            let recurs_count = count_recurs_chain(snap, loc, repo_filter);
+            open_corrections.push(GovernanceNoteItem {
+                locator: loc.clone(),
+                kind: "correction.open".to_owned(),
+                summary: tldr,
+                recurs_count,
+            });
+        }
+    }
+
+    open_findings.sort_by(|a, b| a.locator.cmp(&b.locator));
+    open_corrections.sort_by(|a, b| {
+        b.recurs_count
+            .cmp(&a.recurs_count)
+            .then_with(|| a.locator.cmp(&b.locator))
+    });
+    (open_findings, open_corrections)
 }
 
 /// Count `(broken_links, ambiguous_links, total_resolved_links)` strictly within `repo_filter`.
