@@ -22,6 +22,53 @@ use crate::cmd_daemon::{
 use crate::cmd_daemon::{MAX_HYBRID_MODEL_FILE_BYTES, validate_hybrid_model_file_with_cap};
 use crate::{ExperimentCommand, OutcomesCommand, ProcedureCommand, TaskCommand, ipc_cli};
 
+fn run_outcomes_status(workspace: &std::path::Path, json: bool) {
+    let root = tb_journal::outcome_registry_root(workspace);
+    let reg = tb_journal::open_registry(&root);
+    let enabled = reg.is_enabled();
+    let (records, bytes, quota) = if enabled {
+        let usage = reg.usage().unwrap_or_else(|err| {
+            eprintln!("error reading outcome usage: {err}");
+            std::process::exit(1);
+        });
+        let q = reg.effective_quota().unwrap_or_else(|err| {
+            eprintln!("error reading outcome quota: {err}");
+            std::process::exit(1);
+        });
+        (usage.0, usage.1, q)
+    } else {
+        (0, 0, tb_journal::Quota::default())
+    };
+    let record_quota_pct = tb_journal::quota_pct(
+        u64::try_from(records).unwrap_or(u64::MAX),
+        u64::try_from(quota.max_records).unwrap_or(u64::MAX),
+    );
+    let byte_quota_pct = tb_journal::quota_pct(bytes, quota.max_bytes);
+    if json {
+        let payload = serde_json::json!({
+            "root": root.display().to_string(),
+            "enabled": enabled,
+            "live_records": records,
+            "total_bytes": bytes,
+            "max_records": quota.max_records,
+            "max_bytes": quota.max_bytes,
+            "record_quota_pct": record_quota_pct,
+            "byte_quota_pct": byte_quota_pct,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).expect("json serialization")
+        );
+    } else {
+        println!(
+            "outcomes status ({}): enabled={enabled} live_records={records}/{} ({record_quota_pct:.2}%) total_bytes={bytes}/{} ({byte_quota_pct:.2}%)",
+            root.display(),
+            quota.max_records,
+            quota.max_bytes,
+        );
+    }
+}
+
 pub(crate) fn run_outcomes_command(command: OutcomesCommand) {
     match command {
         OutcomesCommand::Enable { workspace } => {
@@ -47,39 +94,7 @@ pub(crate) fn run_outcomes_command(command: OutcomesCommand) {
                 root.display()
             );
         }
-        OutcomesCommand::Status { workspace, json } => {
-            let root = tb_journal::outcome_registry_root(&workspace);
-            let reg = tb_journal::open_registry(&root);
-            let enabled = reg.is_enabled();
-            let (records, bytes) = if enabled {
-                match reg.usage() {
-                    Ok(u) => u,
-                    Err(err) => {
-                        eprintln!("error reading outcome usage: {err}");
-                        std::process::exit(1);
-                    }
-                }
-            } else {
-                (0, 0)
-            };
-            if json {
-                let payload = serde_json::json!({
-                    "root": root.display().to_string(),
-                    "enabled": enabled,
-                    "live_records": records,
-                    "total_bytes": bytes,
-                });
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&payload).expect("json serialization")
-                );
-            } else {
-                println!(
-                    "outcomes status ({}): enabled={enabled} live_records={records} total_bytes={bytes}",
-                    root.display()
-                );
-            }
-        }
+        OutcomesCommand::Status { workspace, json } => run_outcomes_status(&workspace, json),
         OutcomesCommand::Recover { workspace } => {
             match tb_journal::recover_outcome_registry(&workspace) {
                 Ok(rec) => println!(

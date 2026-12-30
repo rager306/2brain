@@ -49,6 +49,10 @@ pub struct KCoreReport {
     /// Map of `core_number -> node_count`.
     pub core_counts: BTreeMap<usize, usize>,
     pub core_nodes: Vec<KCoreNode>,
+    #[serde(default)]
+    pub core_nodes_total: usize,
+    #[serde(default)]
+    pub core_nodes_truncated: bool,
 }
 
 /// One impacted dependent node in a reverse-reachability blast radius.
@@ -135,6 +139,10 @@ pub struct VaultHealthReport {
     pub axes: Vec<HealthAxis>,
     pub omitted_axes: Vec<String>,
     pub top_authorities: Vec<HitsRow>,
+    #[serde(default)]
+    pub top_authorities_total: usize,
+    #[serde(default)]
+    pub top_authorities_truncated: bool,
 }
 
 fn node_allowed(graph: &TypedLinkGraph, id: NodeId, repo_filter: Option<&str>) -> bool {
@@ -152,16 +160,25 @@ pub fn compute_hits(
     iterations: usize,
     limit: usize,
 ) -> Vec<HitsRow> {
+    compute_hits_with_total(graph, repo_filter, iterations, limit).0
+}
+
+fn compute_hits_with_total(
+    graph: &TypedLinkGraph,
+    repo_filter: Option<&str>,
+    iterations: usize,
+    limit: usize,
+) -> (Vec<HitsRow>, usize) {
     let n = graph.node_count();
-    if n == 0 || limit == 0 {
-        return Vec::new();
+    if n == 0 {
+        return (Vec::new(), 0);
     }
     let allowed: Vec<bool> = (0..n)
         .map(|u| node_allowed(graph, crate::node_id(u), repo_filter))
         .collect();
     let active_count = allowed.iter().filter(|&&ok| ok).count();
     if active_count == 0 {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
 
     let init = 1.0 / (active_count as f64).sqrt();
@@ -259,8 +276,9 @@ pub fn compute_hits(
             .then_with(|| b.in_degree.cmp(&a.in_degree))
             .then_with(|| a.locator.cmp(&b.locator))
     });
+    let total = rows.len();
     rows.truncate(limit);
-    rows
+    (rows, total)
 }
 
 fn normalize_l2(v: &mut [f64]) {
@@ -288,6 +306,8 @@ pub fn compute_k_core(
             max_core: 0,
             core_counts: BTreeMap::new(),
             core_nodes: Vec::new(),
+            core_nodes_total: 0,
+            core_nodes_truncated: false,
         };
     }
 
@@ -319,6 +339,8 @@ pub fn compute_k_core(
             max_core: 0,
             core_counts: BTreeMap::new(),
             core_nodes: Vec::new(),
+            core_nodes_total: 0,
+            core_nodes_truncated: false,
         };
     }
 
@@ -351,9 +373,20 @@ pub fn compute_k_core(
         d += 1;
     }
 
+    finish_k_core_report(graph, &active_nodes, &core, &deg, max_core, limit)
+}
+
+fn finish_k_core_report(
+    graph: &TypedLinkGraph,
+    active_nodes: &[usize],
+    core: &[usize],
+    deg: &[usize],
+    max_core: usize,
+    limit: usize,
+) -> KCoreReport {
     let mut core_counts: BTreeMap<usize, usize> = BTreeMap::new();
     let mut nodes: Vec<KCoreNode> = Vec::with_capacity(active_nodes.len());
-    for &u in &active_nodes {
+    for &u in active_nodes {
         *core_counts.entry(core[u]).or_insert(0) += 1;
         if let Some(loc) = graph.locator(crate::node_id(u)) {
             nodes.push(KCoreNode {
@@ -363,19 +396,21 @@ pub fn compute_k_core(
             });
         }
     }
-
     nodes.sort_by(|a, b| {
         b.core_number
             .cmp(&a.core_number)
             .then_with(|| b.degree.cmp(&a.degree))
             .then_with(|| a.locator.cmp(&b.locator))
     });
+    let core_nodes_total = nodes.len();
     nodes.truncate(limit);
-
+    let core_nodes_truncated = core_nodes_total > nodes.len();
     KCoreReport {
         max_core,
         core_counts,
         core_nodes: nodes,
+        core_nodes_total,
+        core_nodes_truncated,
     }
 }
 
@@ -614,7 +649,9 @@ pub fn compute_health_grade(
     let node_count = degrees.len();
     let gini_degree = gini_coefficient(&degrees);
     let k_core = compute_k_core(graph, repo_filter, 0);
-    let top_authorities = compute_hits(graph, repo_filter, 20, 5);
+    let (top_authorities, top_authorities_total) =
+        compute_hits_with_total(graph, repo_filter, 20, 5);
+    let top_authorities_truncated = top_authorities_total > top_authorities.len();
 
     let mut raw_axes: Vec<(String, f64, f64, String)> = Vec::new();
     let mut omitted_axes: Vec<String> = Vec::new();
@@ -720,17 +757,7 @@ pub fn compute_health_grade(
         ((weighted_total * 100.0).clamp(0.0, 100.0), out_axes)
     };
 
-    let grade = if score >= 90.0 {
-        HealthGrade::A
-    } else if score >= 80.0 {
-        HealthGrade::B
-    } else if score >= 70.0 {
-        HealthGrade::C
-    } else if score >= 55.0 {
-        HealthGrade::D
-    } else {
-        HealthGrade::F
-    };
+    let grade = grade_from_score(score);
 
     VaultHealthReport {
         grade,
@@ -746,6 +773,22 @@ pub fn compute_health_grade(
         axes,
         omitted_axes,
         top_authorities,
+        top_authorities_total,
+        top_authorities_truncated,
+    }
+}
+
+fn grade_from_score(score: f64) -> HealthGrade {
+    if score >= 90.0 {
+        HealthGrade::A
+    } else if score >= 80.0 {
+        HealthGrade::B
+    } else if score >= 70.0 {
+        HealthGrade::C
+    } else if score >= 55.0 {
+        HealthGrade::D
+    } else {
+        HealthGrade::F
     }
 }
 
@@ -939,6 +982,81 @@ mod tests {
         assert!(
             amb.score < 90.0,
             "ambiguous links must degrade health score"
+        );
+    }
+
+    #[test]
+    fn wave53_residual_report_truncation_totals_across_cognition_reports() {
+        let nodes: Vec<Locator> = (0..8).map(|i| loc("v", &format!("n{i}.md"))).collect();
+        let edges = vec![
+            (nodes[0].clone(), nodes[1].clone(), EdgeKind::Navigational),
+            (nodes[1].clone(), nodes[2].clone(), EdgeKind::Navigational),
+            (nodes[2].clone(), nodes[3].clone(), EdgeKind::Navigational),
+            (nodes[3].clone(), nodes[4].clone(), EdgeKind::Navigational),
+            (nodes[4].clone(), nodes[5].clone(), EdgeKind::Navigational),
+            (nodes[5].clone(), nodes[6].clone(), EdgeKind::Navigational),
+            (nodes[6].clone(), nodes[7].clone(), EdgeKind::Navigational),
+            (nodes[0].clone(), nodes[2].clone(), EdgeKind::Navigational),
+            (nodes[5].clone(), nodes[7].clone(), EdgeKind::Navigational),
+        ];
+        let g = TypedLinkGraph::build(nodes.clone(), &edges);
+
+        let topo = crate::analyze_topology(&g, 1, 2);
+        assert_eq!(topo.top_betweenness.len(), 2);
+        assert_eq!(topo.top_betweenness_total, 8);
+        assert!(topo.top_betweenness_truncated);
+
+        let kcore = compute_k_core(&g, None, 2);
+        assert_eq!(kcore.core_nodes.len(), 2);
+        assert_eq!(kcore.core_nodes_total, 8);
+        assert!(kcore.core_nodes_truncated);
+
+        let health = compute_health_grade(&g, &VaultHealthInput::default(), None);
+        assert_eq!(health.top_authorities.len(), 5);
+        assert_eq!(health.top_authorities_total, 8);
+        assert!(health.top_authorities_truncated);
+
+        let mut comms = BTreeMap::new();
+        for (i, n) in nodes.iter().enumerate() {
+            comms.insert(n.clone(), i / 2);
+        }
+        let surp = crate::find_surprising_connections_scoped(&g, &comms, None, 1);
+        assert_eq!(surp.connections.len(), 1);
+        assert!(surp.connections_total >= 2);
+        assert!(surp.connections_truncated);
+
+        let cgap = crate::detect_cluster_gaps(&g, None, 1);
+        assert!(cgap.gaps_total >= cgap.gaps.len());
+        assert_eq!(cgap.gaps_truncated, cgap.gaps_total > cgap.gaps.len());
+
+        let before_meta: Vec<crate::SnapshotNodeMeta> = nodes
+            .iter()
+            .map(|l| crate::SnapshotNodeMeta {
+                locator: l.clone(),
+                sha256: "aaa".to_owned(),
+                kind: None,
+                status: None,
+            })
+            .collect();
+        let after_meta: Vec<crate::SnapshotNodeMeta> = nodes
+            .iter()
+            .enumerate()
+            .map(|(i, l)| crate::SnapshotNodeMeta {
+                locator: l.clone(),
+                sha256: if i == 1 || i == 5 { "bbb" } else { "aaa" }.to_owned(),
+                kind: None,
+                status: None,
+            })
+            .collect();
+        let empty_g = TypedLinkGraph::build(nodes, &[]);
+        let diff = crate::diff_snapshots(&empty_g, &before_meta, &g, &after_meta, 1);
+        assert_eq!(diff.top_movers.len(), 1);
+        assert!(diff.top_movers_total >= 2);
+        assert!(diff.top_movers_truncated);
+        assert!(diff.decay_candidates_total >= diff.decay_candidates.len());
+        assert_eq!(
+            diff.decay_candidates_truncated,
+            diff.decay_candidates_total > diff.decay_candidates.len()
         );
     }
 }

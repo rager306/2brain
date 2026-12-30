@@ -246,6 +246,8 @@ pub struct TopologyReport {
     pub edge_count: usize,
     pub top_betweenness: Vec<GatewayRow>,
     #[serde(default)]
+    pub top_betweenness_total: usize,
+    #[serde(default)]
     pub top_betweenness_truncated: bool,
     pub top_gateways: Vec<GatewayRow>,
     #[serde(default)]
@@ -336,6 +338,10 @@ pub struct GapReport {
     pub filtered_by_anti_tautology: usize,
     pub template_terms_filtered: usize,
     pub gaps: Vec<StructuralGap>,
+    #[serde(default)]
+    pub gaps_total: usize,
+    #[serde(default)]
+    pub gaps_truncated: bool,
 }
 
 /// Deterministic LLM Bias Audit comparing source context fragments against a draft answer.
@@ -646,23 +652,12 @@ pub fn analyze_topology(
             .total_cmp(&a.betweenness)
             .then_with(|| a.locator.cmp(&b.locator))
     });
+    let top_betweenness_total = rows.len();
     let top_betweenness: Vec<GatewayRow> = rows.iter().take(top_limit).cloned().collect();
-    let top_betweenness_truncated = rows.len() > top_betweenness.len();
+    let top_betweenness_truncated = top_betweenness_total > top_betweenness.len();
 
-    let mut by_gateway = rows.clone();
-    by_gateway.sort_by(|a, b| {
-        b.gateway_ratio
-            .total_cmp(&a.gateway_ratio)
-            .then_with(|| b.betweenness.total_cmp(&a.betweenness))
-            .then_with(|| a.locator.cmp(&b.locator))
-    });
-    let positive_gateways: Vec<GatewayRow> = by_gateway
-        .into_iter()
-        .filter(|r| r.betweenness > 0.0)
-        .collect();
-    let top_gateways_total = positive_gateways.len();
-    let top_gateways: Vec<GatewayRow> = positive_gateways.into_iter().take(top_limit).collect();
-    let top_gateways_truncated = top_gateways_total > top_gateways.len();
+    let (top_gateways, top_gateways_total, top_gateways_truncated) =
+        select_top_gateways(&rows, top_limit);
 
     let peel = build_peel_report(graph, &rows, peel_top_k, top_limit);
 
@@ -686,6 +681,7 @@ pub fn analyze_topology(
         node_count: graph.node_count(),
         edge_count: graph.edge_count(),
         top_betweenness,
+        top_betweenness_total,
         top_betweenness_truncated,
         top_gateways,
         top_gateways_total,
@@ -697,6 +693,24 @@ pub fn analyze_topology(
         fragile_hubs_truncated,
         discourse,
     }
+}
+
+fn select_top_gateways(rows: &[GatewayRow], top_limit: usize) -> (Vec<GatewayRow>, usize, bool) {
+    let mut by_gateway: Vec<GatewayRow> = rows
+        .iter()
+        .filter(|r| r.betweenness > 0.0)
+        .cloned()
+        .collect();
+    by_gateway.sort_by(|a, b| {
+        b.gateway_ratio
+            .total_cmp(&a.gateway_ratio)
+            .then_with(|| b.betweenness.total_cmp(&a.betweenness))
+            .then_with(|| a.locator.cmp(&b.locator))
+    });
+    let total = by_gateway.len();
+    by_gateway.truncate(top_limit);
+    let truncated = total > by_gateway.len();
+    (by_gateway, total, truncated)
 }
 
 fn build_peel_report(
@@ -860,14 +874,7 @@ pub fn detect_structural_gaps_with_evidence_scoped<'a>(
     doc_list.sort_by(|a, b| a.0.cmp(b.0));
     let n_docs = doc_list.len();
     if n_docs < 2 || limit == 0 {
-        return GapReport {
-            candidate_pairs_evaluated: 0,
-            suppressed_by_negative_memory: 0,
-            reopened_questions: 0,
-            filtered_by_anti_tautology: 0,
-            template_terms_filtered: 0,
-            gaps: Vec::new(),
-        };
+        return empty_gap_report();
     }
 
     // 1. Document frequency + Template Detector (reject boilerplate & >25% DF terms)
@@ -1043,12 +1050,10 @@ pub fn detect_structural_gaps_with_evidence_scoped<'a>(
     let mut suppressed_by_negative_memory = 0usize;
     let mut reopened_questions = 0usize;
     let mut filtered_by_anti_tautology = 0usize;
+    let mut gaps_total = 0usize;
     let mut gaps = Vec::new();
 
     for (i, j, sim, shared_terms) in scored {
-        if gaps.len() >= limit {
-            break;
-        }
         let loc_a = doc_list[i].0;
         let loc_b = doc_list[j].0;
 
@@ -1126,19 +1131,22 @@ pub fn detect_structural_gaps_with_evidence_scoped<'a>(
         if reopened {
             reopened_questions += 1;
         }
-        gaps.push(build_anchored_gap(GapBuildArgs {
-            qid,
-            from: loc_a.clone(),
-            to: loc_b.clone(),
-            dist,
-            sim,
-            shared_terms,
-            fp,
-            reopened,
-            prior_decision,
-            from_body: doc_list[i].1,
-            to_body: doc_list[j].1,
-        }));
+        gaps_total += 1;
+        if gaps.len() < limit {
+            gaps.push(build_anchored_gap(GapBuildArgs {
+                qid,
+                from: loc_a.clone(),
+                to: loc_b.clone(),
+                dist,
+                sim,
+                shared_terms,
+                fp,
+                reopened,
+                prior_decision,
+                from_body: doc_list[i].1,
+                to_body: doc_list[j].1,
+            }));
+        }
     }
 
     GapReport {
@@ -1147,7 +1155,22 @@ pub fn detect_structural_gaps_with_evidence_scoped<'a>(
         reopened_questions,
         filtered_by_anti_tautology,
         template_terms_filtered,
+        gaps_truncated: gaps_total > gaps.len(),
         gaps,
+        gaps_total,
+    }
+}
+
+fn empty_gap_report() -> GapReport {
+    GapReport {
+        candidate_pairs_evaluated: 0,
+        suppressed_by_negative_memory: 0,
+        reopened_questions: 0,
+        filtered_by_anti_tautology: 0,
+        template_terms_filtered: 0,
+        gaps: Vec::new(),
+        gaps_total: 0,
+        gaps_truncated: false,
     }
 }
 

@@ -853,6 +853,28 @@ fn init_app_with_stores_or_exit(
 
 const OUTCOME_AUTO_COMPACT_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
+fn outcome_quota_fields(workspace: &std::path::Path) -> serde_json::Value {
+    let root = tb_journal::outcome_registry_root(workspace);
+    let reg = tb_journal::open_registry(&root);
+    if !reg.is_enabled() {
+        return serde_json::json!({ "enabled": false });
+    }
+    let (records, bytes) = reg.usage().unwrap_or((0, 0));
+    let quota = reg.effective_quota().unwrap_or_default();
+    let rec_pct = tb_journal::quota_pct(
+        u64::try_from(records).unwrap_or(u64::MAX),
+        u64::try_from(quota.max_records).unwrap_or(u64::MAX),
+    );
+    let byte_pct = tb_journal::quota_pct(bytes, quota.max_bytes);
+    serde_json::json!({
+        "enabled": true,
+        "live_records": records,
+        "total_bytes": bytes,
+        "record_quota_pct": rec_pct,
+        "byte_quota_pct": byte_pct,
+    })
+}
+
 fn spawn_outcome_auto_compactor(workspace: PathBuf) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(OUTCOME_AUTO_COMPACT_INTERVAL);
@@ -862,14 +884,20 @@ fn spawn_outcome_auto_compactor(workspace: PathBuf) -> tokio::task::JoinHandle<(
             ticker.tick().await;
             let root = workspace.clone();
             match tokio::task::spawn_blocking(move || {
-                tb_journal::auto_compact_outcome_registry(&root)
+                let pruned = tb_journal::auto_compact_outcome_registry(&root)?;
+                Ok::<_, String>((pruned, outcome_quota_fields(&root)))
             })
             .await
             {
-                Ok(Ok(pruned)) => {
+                Ok(Ok((pruned, quota))) => {
                     crate::daemon_log::emit_daemon_event(
                         "daemon.outcome_compaction",
-                        serde_json::json!({ "trigger": "periodic", "outcome": "ok", "pruned": pruned }),
+                        serde_json::json!({
+                            "trigger": "periodic",
+                            "outcome": "ok",
+                            "pruned": pruned,
+                            "quota": quota,
+                        }),
                     );
                 }
                 Ok(Err(err)) => {
@@ -992,20 +1020,7 @@ pub(crate) fn run_daemon_start(workspace: &std::path::Path, hybrid: &HybridCliAr
             std::process::exit(1);
         }
     }
-    match tb_journal::auto_compact_outcome_registry(&canonical) {
-        Ok(pruned) => {
-            crate::daemon_log::emit_daemon_event(
-                "daemon.outcome_compaction",
-                serde_json::json!({ "trigger": "startup", "outcome": "ok", "pruned": pruned }),
-            );
-        }
-        Err(err) => {
-            crate::daemon_log::emit_daemon_event(
-                "daemon.outcome_compaction",
-                serde_json::json!({ "trigger": "startup", "outcome": "error", "error": err }),
-            );
-        }
-    }
+    log_startup_outcome_compaction(&canonical);
 
     let (app, _) = init_app_with_stores_or_exit(&canonical);
     let hybrid_sweep_ttl = match apply_prepared_hybrid(&app, prepared_hybrid) {
@@ -1337,7 +1352,7 @@ fn run_mcp_over_socket(
     if let Some(ts) = task_store {
         server = server.with_task_store(ts);
     }
-    let runtime = build_runtime();
+    let runtime = build_mcp_runtime(http_cfg.is_some());
     let sock_for_bridge = socket.to_path_buf();
     let result = runtime.block_on(async move {
         let bridge_cancel = tokio_util::sync::CancellationToken::new();
@@ -1461,7 +1476,7 @@ fn run_mcp_in_process(
     } else {
         None
     };
-    let runtime = build_runtime();
+    let runtime = build_mcp_runtime(http_cfg.is_some());
     if let Err(err) = runtime.block_on(serve_in_process_mcp(InProcessMcpRun {
         canonical,
         app,
@@ -1475,36 +1490,61 @@ fn run_mcp_in_process(
     }
 }
 
-fn build_runtime() -> tokio::runtime::Runtime {
-    match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(err) => {
-            eprintln!("error starting runtime: {err}");
-            std::process::exit(1);
-        }
+fn log_startup_outcome_compaction(canonical: &std::path::Path) {
+    match tb_journal::auto_compact_outcome_registry(canonical) {
+        Ok(pruned) => crate::daemon_log::emit_daemon_event(
+            "daemon.outcome_compaction",
+            serde_json::json!({
+                "trigger": "startup",
+                "outcome": "ok",
+                "pruned": pruned,
+                "quota": outcome_quota_fields(canonical),
+            }),
+        ),
+        Err(err) => crate::daemon_log::emit_daemon_event(
+            "daemon.outcome_compaction",
+            serde_json::json!({ "trigger": "startup", "outcome": "error", "error": err }),
+        ),
     }
 }
 
-/// Bounded Tokio runtime for `2brain daemon start` (`worker_threads = 2`,
-/// `max_blocking_threads = 32`, `thread_keep_alive = 10s`) limiting idle glibc per-thread
-/// arenas while preventing long-polling `tb_watch` clients from starving IPC requests (Rule #45).
-pub(crate) fn build_daemon_runtime() -> tokio::runtime::Runtime {
-    match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .max_blocking_threads(32)
+fn finish_runtime_build(
+    builder: &mut tokio::runtime::Builder,
+    max_blocking: usize,
+    label: &str,
+) -> tokio::runtime::Runtime {
+    builder
+        .max_blocking_threads(max_blocking)
         .thread_keep_alive(Duration::from_secs(10))
         .enable_all()
         .build()
-    {
-        Ok(rt) => rt,
-        Err(err) => {
-            eprintln!("error starting daemon runtime: {err}");
+        .unwrap_or_else(|err| {
+            eprintln!("error starting {label} runtime: {err}");
             std::process::exit(1);
-        }
+        })
+}
+
+fn build_mcp_runtime(is_http: bool) -> tokio::runtime::Runtime {
+    if is_http {
+        build_daemon_runtime()
+    } else {
+        build_stdio_runtime()
     }
+}
+
+/// Minimal single-threaded Tokio runtime for sequential `2brain mcp` stdio adapters
+/// (`current_thread` + bounded `max_blocking_threads = 4`).
+pub(crate) fn build_stdio_runtime() -> tokio::runtime::Runtime {
+    let mut b = tokio::runtime::Builder::new_current_thread();
+    finish_runtime_build(&mut b, 4, "stdio")
+}
+
+/// Bounded Tokio runtime for `2brain daemon start` (`worker_threads = 2`,
+/// `max_blocking_threads = 32`, `thread_keep_alive = 10s`).
+pub(crate) fn build_daemon_runtime() -> tokio::runtime::Runtime {
+    let mut b = tokio::runtime::Builder::new_multi_thread();
+    b.worker_threads(2);
+    finish_runtime_build(&mut b, 32, "daemon")
 }
 
 pub(crate) fn is_mutating_fs_event(kind: &notify::EventKind) -> bool {
@@ -1633,13 +1673,14 @@ fn run_watcher_reload_step(
     force_full: bool,
 ) {
     let started = std::time::Instant::now();
-    let res = worker_app.refresh_snapshot_serialized(|prev, next_gen| {
+    let res = worker_app.refresh_snapshot_if_changed(force_full, |prev, next_gen| {
         worker_app
             .store()
             .refresh_for_watcher(prev, changed, force_full, next_gen)
     });
     match res {
-        Ok((prev, fresh)) => {
+        Ok((_, _, false)) => {}
+        Ok((prev, fresh, true)) => {
             let delta = diff_changed_locators(&prev, &fresh);
             crate::daemon_log::emit_daemon_event(
                 "daemon.watcher.reload",

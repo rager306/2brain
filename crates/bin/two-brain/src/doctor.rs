@@ -999,6 +999,72 @@ fn check_outcome_registry(
     }
 }
 
+fn check_audit_outcome_drift(canonical: &Path, target: &Path, events: u64) -> Option<DoctorCheck> {
+    if events > 0 {
+        return None;
+    }
+    let reg = tb_journal::open_registry(&tb_journal::outcome_registry_root(canonical));
+    if !reg.is_enabled() {
+        return None;
+    }
+    let live_records = reg.usage().ok()?.0;
+    if live_records == 0 {
+        return None;
+    }
+    Some(DoctorCheck {
+        id: "journals/audit-log".to_owned(),
+        category: CheckCategory::Journals,
+        depends_on: Vec::new(),
+        status: CheckStatus::Warn,
+        summary: format!(
+            "Audit log {} has 0 verified events while outcome registry records {live_records} live journal(s)",
+            target.display()
+        ),
+        fix_safety: FixSafety::Manual,
+        issue_count: 1,
+        safe_fix_count: 0,
+        unsafe_fix_count: 0,
+        manual_issue_count: 1,
+        skip_reason: None,
+        findings: vec![DoctorFinding {
+            check_id: "journals/audit-log".to_owned(),
+            category: CheckCategory::Journals,
+            severity: CheckStatus::Warn,
+            locator: None,
+            line: None,
+            cause: "audit-outcome-drift".to_owned(),
+            message: format!(
+                "audit.jsonl has 0 events while outcome registry holds {live_records} live record(s); verify --audit-log wiring"
+            ),
+            fix_safety: FixSafety::Manual,
+            suggestions: vec![
+                "pass --audit-log consistently to every mutating 2brain mcp instance".to_owned(),
+            ],
+            fix_command: None,
+        }],
+    })
+}
+
+fn audit_chain_pass_check(target: &Path, events: u64) -> DoctorCheck {
+    DoctorCheck {
+        id: "journals/audit-log".to_owned(),
+        category: CheckCategory::Journals,
+        depends_on: Vec::new(),
+        status: CheckStatus::Pass,
+        summary: format!(
+            "Audit hash chain valid ({events} verified event(s) in {})",
+            target.display()
+        ),
+        fix_safety: FixSafety::Manual,
+        issue_count: 0,
+        safe_fix_count: 0,
+        unsafe_fix_count: 0,
+        manual_issue_count: 0,
+        skip_reason: None,
+        findings: Vec::new(),
+    }
+}
+
 fn check_audit_log(canonical: &Path, explicit_path: Option<&Path>) -> DoctorCheck {
     let default_path = canonical.join(".2brain").join("engine").join("audit.jsonl");
     let target = match explicit_path {
@@ -1023,23 +1089,8 @@ fn check_audit_log(canonical: &Path, explicit_path: Option<&Path>) -> DoctorChec
     };
 
     match tb_journal::verify_audit_chain(&target) {
-        Ok(events) => DoctorCheck {
-            id: "journals/audit-log".to_owned(),
-            category: CheckCategory::Journals,
-            depends_on: Vec::new(),
-            status: CheckStatus::Pass,
-            summary: format!(
-                "Audit hash chain valid ({events} verified event(s) in {})",
-                target.display()
-            ),
-            fix_safety: FixSafety::Manual,
-            issue_count: 0,
-            safe_fix_count: 0,
-            unsafe_fix_count: 0,
-            manual_issue_count: 0,
-            skip_reason: None,
-            findings: Vec::new(),
-        },
+        Ok(events) => check_audit_outcome_drift(canonical, &target, events)
+            .unwrap_or_else(|| audit_chain_pass_check(&target, events)),
         Err(err) => make_error_check(
             "journals/audit-log",
             CheckCategory::Journals,

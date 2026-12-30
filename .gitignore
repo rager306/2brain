@@ -7,3 +7,5 @@
 .DS_Store
 __pycache__/
 *.pyc
+/.compound-engineering/*
+!/.compound-engineering/config.yaml

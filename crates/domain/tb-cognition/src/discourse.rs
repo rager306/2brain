@@ -162,6 +162,10 @@ pub struct ClusterGapReport {
     pub community_count: usize,
     pub evaluated_pairs: usize,
     pub gaps: Vec<ClusterGap>,
+    #[serde(default)]
+    pub gaps_total: usize,
+    #[serde(default)]
+    pub gaps_truncated: bool,
 }
 
 #[expect(
@@ -596,6 +600,8 @@ pub fn detect_cluster_gaps(
             community_count: 0,
             evaluated_pairs: 0,
             gaps: Vec::new(),
+            gaps_total: 0,
+            gaps_truncated: false,
         };
     }
     let (labels, _) = crate::detect_connected_communities(&adj, 0x51a7_c0de);
@@ -630,13 +636,17 @@ pub fn detect_cluster_gaps(
             .then_with(|| (b.from_size + b.to_size).cmp(&(a.from_size + a.to_size)))
             .then_with(|| a.question_id.cmp(&b.question_id))
     });
+    let gaps_total = gaps.len();
     gaps.truncate(clamped_limit);
+    let gaps_truncated = gaps_total > gaps.len();
 
     ClusterGapReport {
         schema_version: CLUSTER_GAPS_SCHEMA_VERSION.to_owned(),
         community_count,
         evaluated_pairs,
         gaps,
+        gaps_total,
+        gaps_truncated,
     }
 }
 

@@ -969,3 +969,12 @@ fn wave52a_batch_overlap_falls_back_sequentially_and_rename_block_id_scopes_repo
         (0, true)
     );
 }
+
+#[test]
+fn wave53_stdio_runtime_uses_current_thread() {
+    let rt = crate::cmd_daemon::build_stdio_runtime();
+    assert_eq!(
+        rt.handle().runtime_flavor(),
+        tokio::runtime::RuntimeFlavor::CurrentThread
+    );
+}

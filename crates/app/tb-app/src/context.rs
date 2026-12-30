@@ -606,12 +606,24 @@ impl<W: WorkspaceStore> App<W> {
             .collect();
         let cfg = CochangeConfig::default();
         let computed: Arc<[CochangeEdge]> = Arc::from(compute_cochange_edges(&live_commits, &cfg));
-        if self.snapshot.load().generation == gen_before
-            && let Ok(mut guard) = self.cochange_cache.lock()
-        {
-            *guard = Some((gen_before, repo_key, Arc::clone(&computed)));
-        }
+        self.store_cochange_cache_if_fresh(gen_before, repo_key, &computed);
         computed
+    }
+
+    fn store_cochange_cache_if_fresh(
+        &self,
+        gen_before: Generation,
+        repo_key: Option<String>,
+        computed: &Arc<[CochangeEdge]>,
+    ) {
+        let Ok(mut guard) = self.cochange_cache.lock() else {
+            return;
+        };
+        let is_current = self.snapshot.load().generation == gen_before;
+        let not_regressed = guard.as_ref().is_none_or(|(g, _, _)| *g <= gen_before);
+        if is_current && not_regressed {
+            *guard = Some((gen_before, repo_key, Arc::clone(computed)));
+        }
     }
 
     fn assemble_context_once(

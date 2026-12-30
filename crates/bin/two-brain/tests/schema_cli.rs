@@ -1915,4 +1915,33 @@ fn w48a_schema_in_repo_init_and_wakeup_dirty_paths() {
     ]);
     assert_matches_schema(&wakeup_schema, &wakeup_out);
     assert!(wakeup_out["wakeup"]["matched_notes"].is_array());
+    assert!(wakeup_out["wakeup"]["matched_notes_total"].is_u64());
+    assert!(wakeup_out["wakeup"]["matched_notes_truncated"].is_boolean());
+}
+
+#[test]
+fn wave53_cli_broken_pipe_exits_zero_without_panic() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_2brain"))
+        .args(["schema", "--json"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn 2brain schema --json");
+    {
+        let mut stdout = child.stdout.take().expect("piped stdout");
+        let mut buf = [0u8; 32];
+        let _ = std::io::Read::read(&mut stdout, &mut buf);
+    }
+    let output = child.wait_with_output().expect("wait child");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "broken pipe must exit 0 without panic; stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "broken pipe must not emit panic stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

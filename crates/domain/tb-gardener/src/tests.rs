@@ -1723,6 +1723,7 @@ mod cognitive_tests {
             node_count: sizes.iter().sum(),
             edge_count: 10,
             top_betweenness: Vec::new(),
+            top_betweenness_total: 0,
             top_betweenness_truncated: false,
             top_gateways: vec![gateway("gw1"), gateway("gw2"), gateway("gw3")],
             top_gateways_total: 3,

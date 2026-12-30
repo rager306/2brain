@@ -377,31 +377,11 @@ impl<W: WorkspaceStore> App<W> {
             }),
         );
         wakeup_obj.insert("digest".into(), json!(digest));
-        if let Some(matches) = matched_notes {
-            wakeup_obj.insert("matched_notes".into(), json!(matches));
-        }
-        if has_governance {
-            let top_corrections: Vec<Value> = open_corrections
-                .iter()
-                .take(3)
-                .map(|c| {
-                    json!({
-                        "repo": c.locator.repo,
-                        "path": c.locator.path,
-                        "recurs_count": c.recurs_count,
-                        "summary": c.summary,
-                    })
-                })
-                .collect();
-            wakeup_obj.insert(
-                "governance".into(),
-                json!({
-                    "open_findings_count": open_findings.len(),
-                    "open_corrections_count": open_corrections.len(),
-                    "top_corrections": top_corrections,
-                }),
-            );
-        }
+        insert_wakeup_matched_and_governance(
+            &mut wakeup_obj,
+            matched_notes,
+            (has_governance, &open_findings, &open_corrections),
+        );
         Ok(json!({ "wakeup": Value::Object(wakeup_obj) }))
     }
 
@@ -1481,4 +1461,67 @@ fn append_wakeup_review_decisions<W: WorkspaceStore>(
         );
     }
     (shown, total)
+}
+
+fn insert_wakeup_matched_and_governance(
+    wakeup_obj: &mut serde_json::Map<String, Value>,
+    matched_notes: Option<crate::fpa::WakeupMatchedNotes>,
+    (has_governance, open_findings, open_corrections): (
+        bool,
+        &[GovernanceNoteItem],
+        &[GovernanceNoteItem],
+    ),
+) {
+    if let Some(matched) = matched_notes {
+        wakeup_obj.insert("matched_notes".into(), json!(matched.items));
+        wakeup_obj.insert("matched_notes_total".into(), json!(matched.total));
+        wakeup_obj.insert("matched_notes_truncated".into(), json!(matched.truncated));
+    }
+    if has_governance {
+        let top_corrections: Vec<Value> = open_corrections
+            .iter()
+            .take(3)
+            .map(|c| {
+                json!({
+                    "repo": c.locator.repo,
+                    "path": c.locator.path,
+                    "recurs_count": c.recurs_count,
+                    "summary": c.summary,
+                })
+            })
+            .collect();
+        wakeup_obj.insert(
+            "governance".into(),
+            json!({
+                "open_findings_count": open_findings.len(),
+                "open_corrections_count": open_corrections.len(),
+                "top_corrections": top_corrections,
+            }),
+        );
+    }
+}
+
+fn arc_eq_or_val<T: PartialEq>(a: &Arc<T>, b: &Arc<T>) -> bool {
+    Arc::ptr_eq(a, b) || **a == **b
+}
+
+fn snapshot_files_equal(prev: &VaultSnapshot, fresh: &VaultSnapshot) -> bool {
+    prev.files.len() == fresh.files.len()
+        && prev.files.iter().all(|(loc, a)| {
+            fresh
+                .files
+                .get(loc)
+                .is_some_and(|b| Arc::ptr_eq(a, b) || a.sha256 == b.sha256)
+        })
+}
+
+/// Compare two [`VaultSnapshot`]s by observable content (schemas, symlinks, diagnostics,
+/// workspace members, and per-file SHA-256 digests) ignoring `Generation`.
+pub(crate) fn snapshot_content_unchanged(prev: &VaultSnapshot, fresh: &VaultSnapshot) -> bool {
+    Arc::ptr_eq(&prev.registry, &fresh.registry)
+        && prev.indexed_symlinks == fresh.indexed_symlinks
+        && arc_eq_or_val(&prev.diagnostics, &fresh.diagnostics)
+        && arc_eq_or_val(&prev.member_paths, &fresh.member_paths)
+        && arc_eq_or_val(&prev.members, &fresh.members)
+        && snapshot_files_equal(prev, fresh)
 }

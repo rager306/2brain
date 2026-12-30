@@ -328,3 +328,22 @@ pub(crate) fn verify_strict_grounding_live(
         claims.join(", ")
     ))
 }
+
+/// Persist an atomic `"in_progress"` or `"failed"` sleep cycle status marker on disk.
+pub(crate) fn write_sleep_status_marker(
+    member_root: &Path,
+    report: &crate::cmd_sleep_store::PersistedSleepCycleReport,
+    staged_ops: Vec<PlannedSleepOp>,
+) -> Result<(), String> {
+    if report.status == "in_progress" {
+        let bundle = crate::cmd_sleep_store::StagedSleepBundle::new(
+            report.cycle_id.clone(),
+            report.repo.clone(),
+            report.created_unix_ms,
+            staged_ops,
+        );
+        crate::cmd_sleep_store::write_cycle_artifacts(member_root, report, &bundle)
+    } else {
+        crate::cmd_sleep_store::save_cycle_report(member_root, report)
+    }
+}

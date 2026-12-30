@@ -339,7 +339,7 @@ impl Registry {
     /// The quota in force: an explicit test value, the operator file, or D5's
     /// defaults. A malformed file fails closed instead of silently using a
     /// different limit.
-    fn effective_quota(&self) -> Result<Quota, String> {
+    pub fn effective_quota(&self) -> Result<Quota, String> {
         if let Some(quota) = self.quota {
             return Ok(quota);
         }

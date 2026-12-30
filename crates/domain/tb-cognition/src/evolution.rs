@@ -85,7 +85,15 @@ pub struct SnapshotDiffReport {
     pub sample_removed_edges: Vec<EdgeDiffEntry>,
     pub topology_delta: TopologyDelta,
     pub top_movers: Vec<BetweennessMover>,
+    #[serde(default)]
+    pub top_movers_total: usize,
+    #[serde(default)]
+    pub top_movers_truncated: bool,
     pub decay_candidates: Vec<DecayCandidate>,
+    #[serde(default)]
+    pub decay_candidates_total: usize,
+    #[serde(default)]
+    pub decay_candidates_truncated: bool,
     pub durable_protected_count: usize,
 }
 
@@ -234,7 +242,7 @@ pub fn diff_snapshots(
             .total_cmp(&a.delta_bc.abs())
             .then_with(|| a.locator.cmp(&b.locator))
     });
-    movers.truncate(limit);
+    let (top_movers_total, top_movers_truncated) = truncate_with_total(&mut movers, limit);
 
     // Change-Driven Decay: inspect unchanged notes in `after` whose outbound sources
     // (links present in `before` or `after`) were modified or removed.
@@ -301,14 +309,12 @@ pub fn diff_snapshots(
             .cmp(&score_a)
             .then_with(|| a.locator.cmp(&b.locator))
     });
-    decay_candidates.truncate(limit);
+    let (decay_candidates_total, decay_candidates_truncated) =
+        truncate_with_total(&mut decay_candidates, limit);
 
-    let added_nodes_count = added_nodes.len();
-    let removed_nodes_count = removed_nodes.len();
-    let modified_nodes_count = modified_nodes.len();
-    added_nodes.truncate(limit);
-    removed_nodes.truncate(limit);
-    modified_nodes.truncate(limit);
+    let (added_nodes_count, _) = truncate_with_total(&mut added_nodes, limit);
+    let (removed_nodes_count, _) = truncate_with_total(&mut removed_nodes, limit);
+    let (modified_nodes_count, _) = truncate_with_total(&mut modified_nodes, limit);
 
     SnapshotDiffReport {
         added_nodes_count,
@@ -323,9 +329,19 @@ pub fn diff_snapshots(
         sample_removed_edges: removed_edges,
         topology_delta,
         top_movers: movers,
+        top_movers_total,
+        top_movers_truncated,
         decay_candidates,
+        decay_candidates_total,
+        decay_candidates_truncated,
         durable_protected_count,
     }
+}
+
+fn truncate_with_total<T>(items: &mut Vec<T>, limit: usize) -> (usize, bool) {
+    let total = items.len();
+    items.truncate(limit);
+    (total, total > items.len())
 }
 
 fn collect_edges(graph: &TypedLinkGraph) -> BTreeSet<(Locator, Locator)> {

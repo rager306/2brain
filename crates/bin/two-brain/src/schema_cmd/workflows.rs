@@ -7,7 +7,16 @@ pub(super) const SCHEMAS: &[CliCommandSchema] = &[
         command: "outcomes status",
         payload_schema_version: None,
         root_kind: "object",
-        top_level_keys: &["root", "enabled", "live_records", "total_bytes"],
+        top_level_keys: &[
+            "root",
+            "enabled",
+            "live_records",
+            "total_bytes",
+            "max_records",
+            "max_bytes",
+            "record_quota_pct",
+            "byte_quota_pct",
+        ],
         optional_top_level_keys: &[],
         key_paths: &[
             CliFieldSpec {
@@ -27,6 +36,30 @@ pub(super) const SCHEMAS: &[CliCommandSchema] = &[
                 kind: "integer",
                 optional: false,
                 description: "Total registry byte size",
+            },
+            CliFieldSpec {
+                path: "max_records",
+                kind: "integer",
+                optional: false,
+                description: "Effective maximum live outcome record quota",
+            },
+            CliFieldSpec {
+                path: "max_bytes",
+                kind: "integer",
+                optional: false,
+                description: "Effective maximum outcome registry byte quota",
+            },
+            CliFieldSpec {
+                path: "record_quota_pct",
+                kind: "number",
+                optional: false,
+                description: "Percent of record quota consumed (0.0..=100.0+)",
+            },
+            CliFieldSpec {
+                path: "byte_quota_pct",
+                kind: "number",
+                optional: false,
+                description: "Percent of byte quota consumed (0.0..=100.0+)",
             },
         ],
         example_jq: "2brain outcomes status /path/to/vault --json | jq '{enabled, live_records}'",
