@@ -59,6 +59,19 @@ pub fn fence_path(state_root: &Path) -> PathBuf {
     outcome_registry::fence_path(state_root)
 }
 
+/// Compute rounded 2-decimal quota utilization percentage (`0.0..=100.0+`).
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "quota counters fit well within exact f64 precision"
+)]
+pub fn quota_pct(used: u64, limit: u64) -> f64 {
+    if limit == 0 {
+        return 0.0;
+    }
+    ((used as f64 / limit as f64) * 10_000.0).round() / 100.0
+}
+
 /// Open a workspace-scoped outcome registry handle at `<state_root>` (containing `outcomes/`).
 #[must_use]
 pub fn open_registry(state_root: &Path) -> Registry {

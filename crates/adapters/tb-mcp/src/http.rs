@@ -11,6 +11,7 @@
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -36,6 +37,23 @@ const DEFAULT_MAX_CONCURRENT_CONNECTIONS: usize = 128;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_POST_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(5);
+static HTTP_TRACE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn sanitize_inbound_request_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+        .then(|| trimmed.to_owned())
+}
+
+fn next_http_trace_id() -> String {
+    let seq = HTTP_TRACE_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("http-{}-{seq}", std::process::id())
+}
 
 /// Configuration for the Streamable HTTP MCP 2.0 listener.
 #[derive(Clone, Debug)]
@@ -281,6 +299,7 @@ impl TwoBrainMcp {
 }
 
 struct HttpRequestMeta {
+    trace_id: String,
     method: String,
     path: String,
     has_session_id: bool,
@@ -298,7 +317,11 @@ impl HttpRequestMeta {
                 .and_then(|v| v.to_str().ok())
                 .map(ToOwned::to_owned)
         };
+        let trace_id = hdr("x-request-id")
+            .and_then(|v| sanitize_inbound_request_id(&v))
+            .unwrap_or_else(next_http_trace_id);
         Self {
+            trace_id,
             method: req.method().as_str().to_owned(),
             path: req.uri().path().to_owned(),
             has_session_id: headers.contains_key("mcp-session-id"),
@@ -328,6 +351,7 @@ fn format_http_access_event(
     obj.insert("ts_unix".into(), json!(ts_unix));
     obj.insert("component".into(), json!("http"));
     obj.insert("event".into(), json!("http.request"));
+    obj.insert("trace_id".into(), json!(meta.trace_id));
     obj.insert("method".into(), json!(meta.method));
     obj.insert("path".into(), json!(meta.path));
     obj.insert("status".into(), json!(status.as_u16()));
@@ -366,13 +390,18 @@ fn emit_http_lifecycle_event(event: &str, details: serde_json::Value) {
     eprintln!("{}", serde_json::Value::Object(obj));
 }
 
-async fn handle_mcp_route(
-    req: Request<Incoming>,
-    mcp_service: &StreamableHttpService<TwoBrainMcp, LocalSessionManager>,
-    bearer_token: Option<&str>,
+struct McpRoutePolicy<'a> {
+    bearer_token: Option<&'a str>,
     post_timeout: Duration,
+    trace_id: &'a str,
+}
+
+async fn handle_mcp_route(
+    mut req: Request<Incoming>,
+    mcp_service: &StreamableHttpService<TwoBrainMcp, LocalSessionManager>,
+    policy: McpRoutePolicy<'_>,
 ) -> (Response<BoxBody<Bytes, Infallible>>, Option<&'static str>) {
-    if let Some(expected) = bearer_token
+    if let Some(expected) = policy.bearer_token
         && !verify_bearer_header(req.headers(), expected)
     {
         return (
@@ -384,8 +413,11 @@ async fn handle_mcp_route(
             Some("unauthorized"),
         );
     }
+    if let Ok(hdr_val) = http::HeaderValue::from_str(policy.trace_id) {
+        req.headers_mut().insert("x-request-id", hdr_val);
+    }
     if req.method() == Method::POST {
-        match tokio::time::timeout(post_timeout, mcp_service.handle(req)).await {
+        match tokio::time::timeout(policy.post_timeout, mcp_service.handle(req)).await {
             Ok(resp) => {
                 let reason = (resp.status() == StatusCode::FORBIDDEN).then_some("forbidden");
                 (resp, reason)
@@ -406,6 +438,40 @@ async fn handle_mcp_route(
     }
 }
 
+fn handle_healthz_route(
+    method: &Method,
+) -> (
+    Response<BoxBody<Bytes, Infallible>>,
+    Option<&'static str>,
+    bool,
+) {
+    if *method != Method::GET {
+        return (
+            json_response(
+                StatusCode::METHOD_NOT_ALLOWED,
+                json!({ "error": "method_not_allowed" }),
+                Some(("Allow", "GET")),
+            ),
+            Some("method_not_allowed"),
+            true,
+        );
+    }
+    (
+        json_response(
+            StatusCode::OK,
+            json!({
+                "status": "ok",
+                "version": env!("CARGO_PKG_VERSION"),
+                "transport": "streamable-http",
+                "protocol": "2026-07-28",
+            }),
+            None,
+        ),
+        None,
+        false,
+    )
+}
+
 async fn route_request(
     req: Request<Incoming>,
     mcp_service: &StreamableHttpService<TwoBrainMcp, LocalSessionManager>,
@@ -415,37 +481,18 @@ async fn route_request(
     let started = Instant::now();
     let meta = HttpRequestMeta::from_request(&req);
     let (resp, reason, should_log) = match req.uri().path() {
-        "/healthz" => {
-            if req.method() != Method::GET {
-                (
-                    json_response(
-                        StatusCode::METHOD_NOT_ALLOWED,
-                        json!({ "error": "method_not_allowed" }),
-                        Some(("Allow", "GET")),
-                    ),
-                    Some("method_not_allowed"),
-                    true,
-                )
-            } else {
-                (
-                    json_response(
-                        StatusCode::OK,
-                        json!({
-                            "status": "ok",
-                            "version": env!("CARGO_PKG_VERSION"),
-                            "transport": "streamable-http",
-                            "protocol": "2026-07-28",
-                        }),
-                        None,
-                    ),
-                    None,
-                    false,
-                )
-            }
-        }
+        "/healthz" => handle_healthz_route(req.method()),
         "/mcp" | "/" => {
-            let (resp, reason) =
-                handle_mcp_route(req, mcp_service, bearer_token, post_timeout).await;
+            let (resp, reason) = handle_mcp_route(
+                req,
+                mcp_service,
+                McpRoutePolicy {
+                    bearer_token,
+                    post_timeout,
+                    trace_id: &meta.trace_id,
+                },
+            )
+            .await;
             (resp, reason, true)
         }
         _ => (
@@ -454,6 +501,10 @@ async fn route_request(
             true,
         ),
     };
+    let mut resp = resp;
+    if let Ok(hdr_val) = http::HeaderValue::from_str(&meta.trace_id) {
+        resp.headers_mut().insert("x-request-id", hdr_val);
+    }
     if should_log {
         eprintln!(
             "{}",
@@ -778,6 +829,7 @@ mod tests {
     #[test]
     fn wave51b_http_access_log_formats_jsonl_and_redacts_secrets() {
         let meta = HttpRequestMeta {
+            trace_id: "http-test-1".to_owned(),
             method: "POST".to_owned(),
             path: "/mcp".to_owned(),
             has_session_id: true,
@@ -916,6 +968,75 @@ mod tests {
         assert!(
             write_a.contains("write_file_cas unsupported"),
             "Session A must pass SEM-02 and reach WorkspaceStore::write_file_cas, got: {write_a}"
+        );
+
+        bound.shutdown.cancel();
+        let _ = bound.handle.await;
+    }
+
+    #[tokio::test]
+    async fn wave53_http_echoes_request_id_and_propagates_trace_id_to_dispatcher() {
+        struct TraceRecordingDispatcher {
+            seen: Arc<std::sync::Mutex<Option<String>>>,
+        }
+        impl tb_app::AppDispatcher for TraceRecordingDispatcher {
+            fn call_read(
+                &self,
+                _verb: &str,
+                _args: &serde_json::Map<String, serde_json::Value>,
+            ) -> Result<serde_json::Value, tb_app::AppError> {
+                *self.seen.lock().unwrap() = tb_app::trace_ctx::current_trace_id();
+                Ok(json!({ "overview": { "notes": 0 } }))
+            }
+            fn call_mutation(
+                &self,
+                verb: &str,
+                _args: &serde_json::Map<String, serde_json::Value>,
+            ) -> Result<tb_app::IdempotentOutcome, tb_app::AppError> {
+                Err(tb_app::AppError::Unsupported(verb.to_owned()))
+            }
+        }
+
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let disp: Arc<dyn tb_app::AppDispatcher> = Arc::new(TraceRecordingDispatcher {
+            seen: Arc::clone(&seen),
+        });
+        let server = TwoBrainMcp::new(disp, LaunchPolicy::default());
+        let cfg = HttpServerConfig::loopback(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+        let bound = server.bind_http(cfg).await.expect("bind http");
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "tb_overview",
+                "arguments": {},
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }
+        })
+        .to_string();
+        let resp = raw_http_request(
+            bound.local_addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Request-Id: req-trace-42\r\nMcp-Method: tools/call\r\nMcp-Name: tb_overview\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2026-07-28\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                bound.local_addr.port(),
+                body.len(),
+                body
+            ),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={resp}");
+        assert_eq!(
+            extract_header_ci(&resp, "x-request-id").as_deref(),
+            Some("req-trace-42")
+        );
+        assert_eq!(
+            seen.lock().unwrap().as_deref(),
+            Some("req-trace-42"),
+            "POST /mcp must propagate trace_id across rmcp spawn into AppDispatcher"
         );
 
         bound.shutdown.cancel();

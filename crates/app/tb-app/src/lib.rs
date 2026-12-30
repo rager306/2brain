@@ -95,6 +95,7 @@ pub use sleep_tombstones::{
     MAX_SLEEP_TOMBSTONES, SLEEP_TOMBSTONE_SCHEMA_VERSION, SleepR12DecisionInput, SleepTombstoneKey,
     SleepTombstoneRecord, SleepTombstoneStorePort, build_sleep_r12_review_decision,
 };
+pub use tb_contracts::trace_ctx;
 pub(crate) use write_core::MAX_DURABLE_RESPONSE_BYTES;
 pub use write_core::{MAX_POST_WRITE_DIAGNOSTICS, collect_post_write_diagnostics};
 
@@ -529,7 +530,7 @@ impl OutcomePort for DisabledOutcomePort {
 }
 
 /// Metadata for a workspace member repository.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct MemberMeta {
     pub repo: String,
     pub root: String,
@@ -890,6 +891,23 @@ impl<W: WorkspaceStore> App<W> {
     where
         F: FnOnce(&VaultSnapshot, Generation) -> Result<VaultSnapshot, E>,
     {
+        self.refresh_snapshot_if_changed(true, build)
+            .map(|(prev, fresh, _)| (prev, fresh))
+    }
+
+    /// Execute a snapshot rebuild under `self.refresh_lock` and swap ONLY when observable
+    /// workspace state changed (file digests, members, diagnostics, or schemas).
+    ///
+    /// Prevents self-originated `inotify` watcher echoes after daemon mutations from causing
+    /// spurious `gen += 2` bumps and redundant cache invalidations.
+    pub fn refresh_snapshot_if_changed<F, E>(
+        &self,
+        force_swap: bool,
+        build: F,
+    ) -> Result<(Arc<VaultSnapshot>, Arc<VaultSnapshot>, bool), E>
+    where
+        F: FnOnce(&VaultSnapshot, Generation) -> Result<VaultSnapshot, E>,
+    {
         let _guard = self
             .refresh_lock
             .lock()
@@ -897,9 +915,12 @@ impl<W: WorkspaceStore> App<W> {
         let prev = self.snapshot();
         let next_gen = prev.generation.next();
         let fresh = build(&prev, next_gen)?;
+        if !force_swap && analytics::snapshot_content_unchanged(&prev, &fresh) {
+            return Ok((Arc::clone(&prev), prev, false));
+        }
         let fresh_arc = Arc::new(fresh);
         self.swap_snapshot_arc(Arc::clone(&fresh_arc));
-        Ok((prev, fresh_arc))
+        Ok((prev, fresh_arc, true))
     }
 
     /// Run a full `WorkspaceStore::reload_snapshot` under `self.refresh_lock`.

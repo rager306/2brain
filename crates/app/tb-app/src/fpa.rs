@@ -957,13 +957,21 @@ impl DirtyPathMatchKind {
     }
 }
 
+/// Bounded `wakeup --dirty-paths` recall result with explicit truncation accounting.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct WakeupMatchedNotes {
+    pub(crate) items: Vec<WakeupRecallMatch>,
+    pub(crate) total: usize,
+    pub(crate) truncated: bool,
+}
+
 /// Collect bounded, FPA-filtered path-matched notes for `wakeup --dirty-paths` (`C6`).
 #[must_use]
 pub(crate) fn collect_wakeup_matched_notes(
     snap: &crate::VaultSnapshot,
     dirty_paths: &[String],
     opts: &WakeupOptions<'_>,
-) -> Vec<WakeupRecallMatch> {
+) -> WakeupMatchedNotes {
     let fpa = FpaOptions {
         include_historical: opts.include_historical,
         exclude_proposed: false,
@@ -1008,7 +1016,8 @@ fn pack_recall_matches(
     candidates: Vec<(Locator, f64, (u8, u8), DirtyPathMatchKind)>,
     max_recall_items: usize,
     max_recall_bytes: usize,
-) -> Vec<WakeupRecallMatch> {
+) -> WakeupMatchedNotes {
+    let total = candidates.len();
     let max_items = max_recall_items.clamp(1, MAX_WAKEUP_RECALL_ITEMS);
     let max_bytes = max_recall_bytes.clamp(128, MAX_WAKEUP_RECALL_BYTES);
     let mut out = Vec::new();
@@ -1025,7 +1034,12 @@ fn pack_recall_matches(
         used_bytes += item_bytes;
         out.push(item);
     }
-    out
+    let truncated = total > out.len();
+    WakeupMatchedNotes {
+        items: out,
+        total,
+        truncated,
+    }
 }
 
 fn best_dirty_path_match(

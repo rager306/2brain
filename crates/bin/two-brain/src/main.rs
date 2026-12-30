@@ -987,8 +987,37 @@ fn dispatch_daemon(command: DaemonCommand) {
     }
 }
 
+fn is_broken_pipe_stdout_panic(msg: &str) -> bool {
+    if !msg.contains("failed printing to stdout") {
+        return false;
+    }
+    msg.contains("Broken pipe") || msg.contains("os error 32")
+}
+
+/// Exit silently with code 0 when a downstream pipe closes stdout (`EPIPE` / `BrokenPipe`),
+/// preventing `println!` / `print!` across CLI commands from panicking with exit code `101`.
+fn install_broken_pipe_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("");
+        if is_broken_pipe_stdout_panic(msg) {
+            std::process::exit(0);
+        }
+        default_hook(info);
+    }));
+}
+
 fn main() {
-    let cli = Cli::parse();
+    install_broken_pipe_hook();
+    dispatch_cli(Cli::parse());
+}
+
+fn dispatch_cli(cli: Cli) {
     match cli.command {
         Command::Info { json } => run_info_command(json),
         Command::Guide { topic, list } => run_guide_command(topic, list),

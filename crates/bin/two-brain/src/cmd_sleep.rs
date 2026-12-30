@@ -718,6 +718,44 @@ fn persist_sleep_run_artifacts(
     })
 }
 
+fn execute_sleep_with_marker(
+    args: &SleepRunArgs,
+    prep: &PreparedSleepRun,
+    (cycle_id, created_unix_ms, mode): (&str, u64, SleepExecutionMode),
+) -> Result<SleepRunOutcome, String> {
+    let write_marker = mode == SleepExecutionMode::SafeAuto && !prep.plan.safe_auto_ops.is_empty();
+    let mark = |status: &str| {
+        let out = unapplied_sleep_outcome(status, prep.plan.staged_review_ops.clone());
+        let rep = build_sleep_run_report(
+            args,
+            prep,
+            &out,
+            (cycle_id.to_owned(), created_unix_ms, mode),
+        );
+        crate::cmd_sleep_activity::write_sleep_status_marker(
+            &prep.member_root,
+            &rep,
+            out.staged_ops,
+        )
+    };
+    if write_marker {
+        mark("in_progress").map_err(|e| format!("persisting pre-commit sleep marker: {e}"))?;
+    }
+    let ctx = SleepRunCtx {
+        member_root: &prep.member_root,
+        mp: &prep.mp,
+        args,
+        cycle_id,
+        mode,
+        apply_target: prep.apply_target,
+    };
+    execute_sleep_run_mode(&prep.ws, &ctx, &prep.plan).inspect_err(|e| {
+        if write_marker && !e.contains("outcome_unknown") {
+            let _ = mark("failed");
+        }
+    })
+}
+
 fn finish_prepared_sleep_run(
     args: &SleepRunArgs,
     prep: &PreparedSleepRun,
@@ -738,15 +776,7 @@ fn finish_prepared_sleep_run(
     if let Err(e) = preflight_sleep_artifacts(args, prep, (&cycle_id, created_unix_ms, mode)) {
         return fail(2, e);
     }
-    let ctx = SleepRunCtx {
-        member_root: &prep.member_root,
-        mp: &prep.mp,
-        args,
-        cycle_id: &cycle_id,
-        mode,
-        apply_target: prep.apply_target,
-    };
-    let out = match execute_sleep_run_mode(&prep.ws, &ctx, &prep.plan) {
+    let out = match execute_sleep_with_marker(args, prep, (&cycle_id, created_unix_ms, mode)) {
         Ok(v) => v,
         Err(e) => return fail(1, e),
     };

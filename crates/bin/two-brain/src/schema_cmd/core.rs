@@ -249,6 +249,18 @@ pub(super) const SCHEMAS: &[CliCommandSchema] = &[
                 optional: true,
                 description: "FPA-filtered path-matched recall entries for `--dirty-paths` (omitted when `--dirty-paths` is absent)",
             },
+            CliFieldSpec {
+                path: "wakeup.matched_notes_total",
+                kind: "integer",
+                optional: true,
+                description: "Total FPA-filtered path-matched notes before item/byte budget truncation (omitted when `--dirty-paths` is absent)",
+            },
+            CliFieldSpec {
+                path: "wakeup.matched_notes_truncated",
+                kind: "boolean",
+                optional: true,
+                description: "Whether `wakeup.matched_notes` was truncated by item or byte caps (omitted when `--dirty-paths` is absent)",
+            },
         ],
         example_jq: "2brain wakeup /path/to/vault --json | jq -r '.wakeup.digest'",
     },

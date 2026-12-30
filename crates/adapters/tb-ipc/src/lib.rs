@@ -768,12 +768,28 @@ async fn write_async_frame(stream: &mut UnixStream, value: &Value) -> Result<(),
     Ok(())
 }
 
-fn maybe_log_ipc_dispatch(verb: &str, trace: &IpcTraceMeta, reply: &Value, elapsed_ms: u64) {
-    let is_err = reply.get("type").and_then(Value::as_str) == Some("error");
-    if !is_err && elapsed_ms < SLOW_IPC_LOG_MS {
-        return;
+fn classify_ipc_outcome(is_err: bool, is_mutation: bool, elapsed_ms: u64) -> Option<&'static str> {
+    if is_err {
+        Some("error")
+    } else if elapsed_ms >= SLOW_IPC_LOG_MS {
+        Some("slow")
+    } else if is_mutation {
+        Some("ok")
+    } else {
+        None
     }
-    let outcome = if is_err { "error" } else { "slow" };
+}
+
+fn maybe_log_ipc_dispatch(
+    verb: &str,
+    trace: &IpcTraceMeta,
+    reply: &Value,
+    (elapsed_ms, is_mutation): (u64, bool),
+) {
+    let is_err = reply.get("type").and_then(Value::as_str) == Some("error");
+    let Some(outcome) = classify_ipc_outcome(is_err, is_mutation, elapsed_ms) else {
+        return;
+    };
     let detail = is_err
         .then(|| reply.get("error").and_then(Value::as_str))
         .flatten();
@@ -787,6 +803,10 @@ fn maybe_log_ipc_dispatch(verb: &str, trace: &IpcTraceMeta, reply: &Value, elaps
             detail,
         })
     );
+}
+
+fn elapsed_ms_since(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 fn dispatch_wire_frame(dispatcher: &dyn AppDispatcher, req: &Value) -> Value {
@@ -812,7 +832,7 @@ fn dispatch_wire_frame(dispatcher: &dyn AppDispatcher, req: &Value) -> Value {
             read_verb,
             &trace,
             &reply,
-            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            (elapsed_ms_since(started), false),
         );
         return reply;
     }
@@ -835,12 +855,7 @@ fn dispatch_wire_frame(dispatcher: &dyn AppDispatcher, req: &Value) -> Value {
             }
             Err(err) => error_frame(&id, &err),
         };
-        maybe_log_ipc_dispatch(
-            mut_verb,
-            &trace,
-            &reply,
-            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        );
+        maybe_log_ipc_dispatch(mut_verb, &trace, &reply, (elapsed_ms_since(started), true));
         return reply;
     }
 
@@ -853,7 +868,7 @@ fn dispatch_wire_frame(dispatcher: &dyn AppDispatcher, req: &Value) -> Value {
         "unknown",
         &trace,
         &reply,
-        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        (elapsed_ms_since(started), false),
     );
     reply
 }
@@ -912,12 +927,12 @@ impl IpcClient {
         let mut req = args.clone();
         req.insert(kind.into(), json!(verb));
         req.insert("id".into(), json!(1));
-        let seq = self.trace_seq.fetch_add(1, Ordering::Relaxed);
+        let trace_id = tb_app::trace_ctx::current_trace_id().unwrap_or_else(|| {
+            let seq = self.trace_seq.fetch_add(1, Ordering::Relaxed);
+            format!("ipc-{}-{seq}", std::process::id())
+        });
         let mut trace = Map::new();
-        trace.insert(
-            "trace_id".into(),
-            json!(format!("ipc-{}-{seq}", std::process::id())),
-        );
+        trace.insert("trace_id".into(), json!(trace_id));
         if let Some(ref p) = self.principal {
             trace.insert("principal".into(), json!(p));
         }
@@ -1963,5 +1978,13 @@ mod tests {
         assert_eq!(parsed["verb"], "content");
         assert_eq!(parsed["outcome"], "error");
         assert!(jittered_backoff(Duration::from_millis(200)) >= Duration::from_millis(200));
+
+        // Active HTTP trace_ctx propagates directly into IPC `_trace.trace_id`.
+        let propagated = tb_app::trace_ctx::with_trace_id(Some("http-99-7".to_owned()), || {
+            client.build_request_frame("mutation", "write_file", &args)
+        });
+        let prop_meta = extract_trace_meta(propagated.as_object().unwrap());
+        assert_eq!(prop_meta.trace_id.as_deref(), Some("http-99-7"));
+        assert_eq!(prop_meta.principal.as_deref(), Some("hermes"));
     }
 }

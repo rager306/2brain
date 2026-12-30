@@ -579,9 +579,9 @@ impl TwoBrainMcp {
     }
     async fn dispatch_cancellable_blocking(
         &self,
-        name: String,
-        args: Map<String, Value>,
+        (name, args): (String, Map<String, Value>),
         rpc_cancel: CancellationToken,
+        trace_id: Option<String>,
     ) -> CallToolResult {
         let req_cancel = CancellationToken::new();
         let _req_cancel_guard = req_cancel.clone().drop_guard();
@@ -597,11 +597,107 @@ impl TwoBrainMcp {
                     "cancelled: request was cancelled or timed out before tool execution",
                 );
             }
-            this.dispatch_tool(&name, &args)
+            tb_app::trace_ctx::with_trace_id(trace_id, || this.dispatch_tool(&name, &args))
         })
         .await
         .unwrap_or_else(|e| err_text(format!("tool worker panicked: {e}")))
     }
+    fn spawn_cognitive_async_task(
+        &self,
+        name: String,
+        args: Map<String, Value>,
+        trace_id: Option<String>,
+    ) -> CallToolResponse {
+        if !self.policy.allow_cognitive {
+            return CallToolResponse::Complete(err_text(
+                "policy/launch_grant: cognitive analytics tools require --allow-cognitive",
+            ));
+        }
+        let Ok(permit) = Arc::clone(&self.task_slots).try_acquire_owned() else {
+            return CallToolResponse::Complete(err_text(format!(
+                "policy/task_quota: at most {MAX_CONCURRENT_TASKS} concurrent async tasks permitted"
+            )));
+        };
+        let this = self.clone();
+        let task_name = name.clone();
+        let needs_decision_elicitation =
+            name == "tb_record_decision" && opt_str(&args, "decision").is_none();
+        let task = self.tasks.spawn(
+            TaskOptions::new().with_status_message(format!("running {task_name}")),
+            move |ctx| {
+                Box::pin(async move {
+                    if ctx.is_cancel_requested() {
+                        drop(permit);
+                        return Err(TaskExit::Cancelled);
+                    }
+                    let mut effective_args = args;
+                    if needs_decision_elicitation {
+                        let id_label = effective_args
+                            .get("target_id")
+                            .or_else(|| effective_args.get("id"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("target");
+                        let elicit_req = build_review_decision_elicitation(id_label)
+                            .map_err(|e| TaskExit::Error(McpError::internal_error(e, None)))?;
+                        ctx.set_status_message(format!("awaiting review decision for {id_label}"));
+                        let response = ctx.request_input("review_decision", elicit_req).await?;
+                        let payload = response.get("content").unwrap_or(&response);
+                        if response.get("action").and_then(Value::as_str) == Some("cancel")
+                            || response.get("action").and_then(Value::as_str) == Some("decline")
+                        {
+                            drop(permit);
+                            return Err(TaskExit::Cancelled);
+                        }
+                        let Some(dec) = payload.get("decision").and_then(Value::as_str) else {
+                            drop(permit);
+                            return Ok(err_text(
+                                "policy/arguments: elicitation response missing 'decision'",
+                            ));
+                        };
+                        effective_args.insert("decision".into(), json!(dec));
+                        if let Some(rat) = payload.get("rationale").and_then(Value::as_str) {
+                            effective_args.insert("rationale".into(), json!(rat));
+                        }
+                    }
+                    if ctx.is_cancel_requested() {
+                        drop(permit);
+                        return Err(TaskExit::Cancelled);
+                    }
+                    let is_mutating_task = name == "tb_record_decision";
+                    let task_trace_id = trace_id.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        let _slot = permit;
+                        tb_app::trace_ctx::with_trace_id(task_trace_id, || {
+                            this.dispatch_tool(&name, &effective_args)
+                        })
+                    })
+                    .await
+                    .map_err(|e| {
+                        TaskExit::Error(McpError::internal_error(
+                            format!("tool worker panicked: {e}"),
+                            None,
+                        ))
+                    })?;
+                    if !is_mutating_task && ctx.is_cancel_requested() {
+                        return Err(TaskExit::Cancelled);
+                    }
+                    Ok(res)
+                })
+            },
+        );
+        CallToolResponse::Task(CreateTaskResult::new(task))
+    }
+}
+
+fn extract_http_trace_id(context: &RequestContext<RoleServer>) -> Option<String> {
+    context
+        .extensions
+        .get::<::http::request::Parts>()
+        .and_then(|parts| parts.headers.get("x-request-id"))
+        .and_then(|val| val.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 64)
+        .map(ToOwned::to_owned)
 }
 
 impl ServerHandler for TwoBrainMcp {
@@ -667,6 +763,7 @@ impl ServerHandler for TwoBrainMcp {
             Err(early) => return Ok(CallToolResponse::Complete(early)),
         };
 
+        let trace_id = extract_http_trace_id(&context);
         let wants_async_task = args
             .get("async_task")
             .and_then(Value::as_bool)
@@ -676,89 +773,11 @@ impl ServerHandler for TwoBrainMcp {
             .is_some_and(|caps| caps.supports_tasks());
 
         if wants_async_task && client_supports_tasks && is_cognitive_tool(&name) {
-            if !self.policy.allow_cognitive {
-                return Ok(CallToolResponse::Complete(err_text(
-                    "policy/launch_grant: cognitive analytics tools require --allow-cognitive",
-                )));
-            }
-            let Ok(permit) = Arc::clone(&self.task_slots).try_acquire_owned() else {
-                return Ok(CallToolResponse::Complete(err_text(format!(
-                    "policy/task_quota: at most {MAX_CONCURRENT_TASKS} concurrent async tasks permitted"
-                ))));
-            };
-            let this = self.clone();
-            let task_name = name.clone();
-            let needs_decision_elicitation =
-                name == "tb_record_decision" && opt_str(&args, "decision").is_none();
-            let task = self.tasks.spawn(
-                TaskOptions::new().with_status_message(format!("running {task_name}")),
-                move |ctx| {
-                    Box::pin(async move {
-                        if ctx.is_cancel_requested() {
-                            drop(permit);
-                            return Err(TaskExit::Cancelled);
-                        }
-                        let mut effective_args = args;
-                        if needs_decision_elicitation {
-                            let id_label = effective_args
-                                .get("target_id")
-                                .or_else(|| effective_args.get("id"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("target");
-                            let elicit_req = build_review_decision_elicitation(id_label)
-                                .map_err(|e| TaskExit::Error(McpError::internal_error(e, None)))?;
-                            ctx.set_status_message(format!(
-                                "awaiting review decision for {id_label}"
-                            ));
-                            let response = ctx.request_input("review_decision", elicit_req).await?;
-                            let payload = response.get("content").unwrap_or(&response);
-                            if response.get("action").and_then(Value::as_str) == Some("cancel")
-                                || response.get("action").and_then(Value::as_str) == Some("decline")
-                            {
-                                drop(permit);
-                                return Err(TaskExit::Cancelled);
-                            }
-                            let Some(dec) = payload.get("decision").and_then(Value::as_str) else {
-                                drop(permit);
-                                return Ok(err_text(
-                                    "policy/arguments: elicitation response missing 'decision'",
-                                ));
-                            };
-                            effective_args.insert("decision".into(), json!(dec));
-                            if let Some(rat) = payload.get("rationale").and_then(Value::as_str) {
-                                effective_args.insert("rationale".into(), json!(rat));
-                            }
-                        }
-                        if ctx.is_cancel_requested() {
-                            drop(permit);
-                            return Err(TaskExit::Cancelled);
-                        }
-                        let is_mutating_task = name == "tb_record_decision";
-                        let res = tokio::task::spawn_blocking(move || {
-                            let _slot = permit;
-                            this.dispatch_tool(&name, &effective_args)
-                        })
-                        .await
-                        .map_err(|e| {
-                            TaskExit::Error(McpError::internal_error(
-                                format!("tool worker panicked: {e}"),
-                                None,
-                            ))
-                        })?;
-                        // Commit boundary: once a mutating task (tb_record_decision) has
-                        // durably persisted its decision, never misreport it as Cancelled.
-                        if !is_mutating_task && ctx.is_cancel_requested() {
-                            return Err(TaskExit::Cancelled);
-                        }
-                        Ok(res)
-                    })
-                },
-            );
-            return Ok(CallToolResponse::Task(CreateTaskResult::new(task)));
+            return Ok(self.spawn_cognitive_async_task(name, args, trace_id));
         }
 
         let result = self
-            .dispatch_cancellable_blocking(name, args, context.ct.clone())
+            .dispatch_cancellable_blocking((name, args), context.ct.clone(), trace_id)
             .await;
         Ok(CallToolResponse::Complete(result))
     }

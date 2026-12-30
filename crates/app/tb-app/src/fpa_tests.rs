@@ -290,3 +290,56 @@ fn w48a_orthogonal_historical_and_exclude_proposed_work_together() {
         .collect();
     assert!(!c_paths.contains(&"decisions/auth-v2-proposed.md"));
 }
+
+#[test]
+fn wave53_wakeup_matched_notes_reports_total_and_truncated_and_trace_ctx_and_coalesce() {
+    let app = build_fpa_fixture_app();
+    let w = app
+        .wakeup_with_options(WakeupOptions {
+            max_tokens: 500,
+            repo_filter: Some("svc"),
+            dirty_paths: &["src/auth.rs".to_owned()],
+            include_historical: true,
+            max_recall_items: 1,
+            max_recall_bytes: 2048,
+        })
+        .expect("wakeup with dirty_paths");
+    let total = w["wakeup"]["matched_notes_total"].as_u64().unwrap();
+    let shown = w["wakeup"]["matched_notes"].as_array().unwrap().len() as u64;
+    let truncated = w["wakeup"]["matched_notes_truncated"].as_bool().unwrap();
+    assert!(total >= shown);
+    assert_eq!(truncated, total > shown);
+
+    // trace_ctx restores previous value cleanly across nested scopes.
+    assert_eq!(crate::trace_ctx::current_trace_id(), None);
+    crate::trace_ctx::with_trace_id(Some("http-1-1".to_owned()), || {
+        assert_eq!(
+            crate::trace_ctx::current_trace_id().as_deref(),
+            Some("http-1-1")
+        );
+        crate::trace_ctx::with_trace_id(Some("http-1-2".to_owned()), || {
+            assert_eq!(
+                crate::trace_ctx::current_trace_id().as_deref(),
+                Some("http-1-2")
+            );
+        });
+        assert_eq!(
+            crate::trace_ctx::current_trace_id().as_deref(),
+            Some("http-1-1")
+        );
+    });
+    assert_eq!(crate::trace_ctx::current_trace_id(), None);
+
+    // refresh_snapshot_if_changed coalesces unchanged self-echoes without bumping generation.
+    let gen_before = app.generation();
+    let (_, after, swapped) = app
+        .refresh_snapshot_if_changed(false, |prev, next_gen| -> Result<_, crate::StoreError> {
+            let mut cloned = prev.clone();
+            cloned.generation = next_gen;
+            Ok(cloned)
+        })
+        .expect("coalesce unchanged echo");
+    assert!(!swapped, "unchanged snapshot echo must not swap");
+    assert_eq!(after.generation, gen_before);
+    assert_eq!(app.generation(), gen_before);
+}

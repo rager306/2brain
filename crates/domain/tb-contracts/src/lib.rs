@@ -16,6 +16,7 @@ use thiserror::Error;
 
 pub mod fxhash;
 pub mod task;
+pub mod trace_ctx;
 pub use fxhash::{
     FxBuildHasher, FxHashMap, FxHashSet, FxHasher, fx_hash_map, fx_hash_map_with_capacity,
     fx_hash_set, fx_hash_set_with_capacity,

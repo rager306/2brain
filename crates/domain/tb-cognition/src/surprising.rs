@@ -58,6 +58,10 @@ pub struct SurprisingConnectionsReport {
     pub community_count: usize,
     pub cross_community_edge_count: usize,
     pub connections: Vec<SurprisingConnection>,
+    #[serde(default)]
+    pub connections_total: usize,
+    #[serde(default)]
+    pub connections_truncated: bool,
 }
 
 fn edge_kind_strength(kind: EdgeKind) -> f64 {
@@ -110,14 +114,7 @@ pub fn find_surprising_connections_scoped(
     }
 
     if active_nodes < 2 || comm_sizes.len() < 2 {
-        return SurprisingConnectionsReport {
-            schema_version: SURPRISING_SCHEMA_VERSION.to_owned(),
-            scope_repo: repo_filter.map(str::to_owned),
-            node_count: active_nodes,
-            community_count: comm_sizes.len(),
-            cross_community_edge_count: 0,
-            connections: Vec::new(),
-        };
+        return empty_surprising_report(repo_filter, active_nodes, comm_sizes.len());
     }
 
     // Build sorted unmasked undirected neighbor sets and strongest directed EdgeKind per undirected pair.
@@ -366,7 +363,9 @@ pub fn find_surprising_connections_scoped(
             .then_with(|| a.to.cmp(&b.to))
             .then_with(|| a.bridge.cmp(&b.bridge))
     });
+    let connections_total = results.len();
     results.truncate(cap);
+    let connections_truncated = connections_total > results.len();
 
     SurprisingConnectionsReport {
         schema_version: SURPRISING_SCHEMA_VERSION.to_owned(),
@@ -375,6 +374,25 @@ pub fn find_surprising_connections_scoped(
         community_count: comm_sizes.len(),
         cross_community_edge_count,
         connections: results,
+        connections_total,
+        connections_truncated,
+    }
+}
+
+fn empty_surprising_report(
+    repo_filter: Option<&str>,
+    node_count: usize,
+    community_count: usize,
+) -> SurprisingConnectionsReport {
+    SurprisingConnectionsReport {
+        schema_version: SURPRISING_SCHEMA_VERSION.to_owned(),
+        scope_repo: repo_filter.map(str::to_owned),
+        node_count,
+        community_count,
+        cross_community_edge_count: 0,
+        connections: Vec::new(),
+        connections_total: 0,
+        connections_truncated: false,
     }
 }
 
