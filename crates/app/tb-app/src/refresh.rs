@@ -6,9 +6,9 @@
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use tb_contracts::Generation;
+use tb_contracts::{Generation, Locator};
 
-use crate::{App, VaultSnapshot, WorkspaceStore};
+use crate::{App, MutationReceipt, StoreError, VaultSnapshot, WorkspaceStore, ingest};
 
 /// RAII guard tracking an in-flight daemon/app mutation so the filesystem watcher defers
 /// self-originated `inotify` wakeups until `git commit` and synchronous incremental refresh finish.
@@ -34,6 +34,14 @@ impl Drop for InFlightMutationGuard<'_> {
 pub struct SnapshotRefreshTiming {
     pub lock_wait_ms: u64,
     pub reload_ms: u64,
+}
+
+/// Parameters for a single-file CAS write executed under [`InFlightMutationGuard`].
+pub(crate) struct CasWriteRequest<'a> {
+    pub(crate) locator: &'a Locator,
+    pub(crate) expected_hash: &'a str,
+    pub(crate) content: &'a str,
+    pub(crate) commit_msg: &'a str,
 }
 
 impl<W: WorkspaceStore> App<W> {
@@ -124,5 +132,74 @@ impl<W: WorkspaceStore> App<W> {
         let fresh_arc = Arc::new(fresh);
         self.swap_snapshot_arc(Arc::clone(&fresh_arc));
         Ok((prev, fresh_arc, true, timing))
+    }
+
+    /// Refresh the snapshot synchronously after a committed mutation.
+    ///
+    /// Returns `Some(fresh)` only when the workspace store actually reloaded and swapped a
+    /// new snapshot; returns `None` when reload is unsupported or fails (`KTD9` honesty).
+    pub(crate) fn refresh_after_mutation(&self) -> Option<Arc<VaultSnapshot>> {
+        self.reload_full_serialized().ok().flatten()
+    }
+
+    /// Incrementally refresh the snapshot synchronously after a bounded single-/two-file mutation.
+    ///
+    /// Delegates to [`WorkspaceStore::reload_snapshot_incremental`] under `self.refresh_lock` so
+    /// untouched notes, schema registries, and posting blocks are shared via `Arc` without racing
+    /// concurrent mutations or watcher reloads (Rule #2/#14/#22/#45). Coalesces unchanged
+    /// snapshots (e.g. if a watcher reload already indexed the exact disk bytes) without bumping
+    /// `Generation` or invalidating derived caches a second time.
+    pub(crate) fn refresh_after_mutation_for(
+        &self,
+        changed: &[Locator],
+    ) -> Option<Arc<VaultSnapshot>> {
+        let _guard = self
+            .refresh_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev = self.snapshot();
+        let next_gen = prev.generation.next();
+        if let Ok(Some(fresh)) = self
+            .store
+            .reload_snapshot_incremental(&prev, changed, next_gen)
+        {
+            if crate::analytics::snapshot_content_unchanged(&prev, &fresh) {
+                return Some(prev);
+            }
+            let arc = Arc::new(fresh);
+            self.swap_snapshot_arc(Arc::clone(&arc));
+            return Some(arc);
+        }
+        None
+    }
+
+    /// Execute a single-file CAS write + incremental snapshot refresh under `InFlightMutationGuard`.
+    pub(crate) fn write_cas_guarded_and_refresh(
+        &self,
+        req: CasWriteRequest<'_>,
+    ) -> Result<MutationReceipt, StoreError> {
+        let _in_flight = self.begin_in_flight_mutation();
+        let receipt = self.store.write_file_cas(
+            req.locator,
+            req.expected_hash,
+            req.content,
+            req.commit_msg,
+        )?;
+        self.refresh_after_mutation_for(std::slice::from_ref(req.locator));
+        Ok(receipt)
+    }
+
+    /// Execute an atomic ingest batch commit + incremental snapshot refresh under `InFlightMutationGuard`.
+    pub(crate) fn commit_ingest_and_refresh(
+        &self,
+        repo: &str,
+        ops: &[ingest::IngestWriteOp],
+        commit_msg: &str,
+    ) -> Result<Vec<MutationReceipt>, StoreError> {
+        let changed_locs: Vec<Locator> = ops.iter().map(|o| o.locator.clone()).collect();
+        let _in_flight = self.begin_in_flight_mutation();
+        let receipts = self.store.commit_ingest_batch(repo, ops, commit_msg)?;
+        self.refresh_after_mutation_for(&changed_locs);
+        Ok(receipts)
     }
 }

@@ -37,45 +37,6 @@ impl<W: WorkspaceStore> App<W> {
         Locator::new(repo, path).map_err(|e| AppError::InvalidArguments(e.to_string()))
     }
 
-    /// Refresh the snapshot synchronously after a committed mutation.
-    ///
-    /// Returns `Some(fresh)` only when the workspace store actually reloaded and swapped a
-    /// new snapshot; returns `None` when reload is unsupported or fails (`KTD9` honesty).
-    pub(crate) fn refresh_after_mutation(&self) -> Option<Arc<VaultSnapshot>> {
-        self.reload_full_serialized().ok().flatten()
-    }
-
-    /// Incrementally refresh the snapshot synchronously after a bounded single-/two-file mutation.
-    ///
-    /// Delegates to [`WorkspaceStore::reload_snapshot_incremental`] under `self.refresh_lock` so
-    /// untouched notes, schema registries, and posting blocks are shared via `Arc` without racing
-    /// concurrent mutations or watcher reloads (Rule #2/#14/#22/#45). Coalesces unchanged
-    /// snapshots (e.g. if a watcher reload already indexed the exact disk bytes) without bumping
-    /// `Generation` or invalidating derived caches a second time.
-    pub(crate) fn refresh_after_mutation_for(
-        &self,
-        changed: &[Locator],
-    ) -> Option<Arc<VaultSnapshot>> {
-        let _guard = self
-            .refresh_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let prev = self.snapshot();
-        let next_gen = prev.generation.next();
-        if let Ok(Some(fresh)) = self
-            .store
-            .reload_snapshot_incremental(&prev, changed, next_gen)
-        {
-            if crate::analytics::snapshot_content_unchanged(&prev, &fresh) {
-                return Some(prev);
-            }
-            let arc = Arc::new(fresh);
-            self.swap_snapshot_arc(Arc::clone(&arc));
-            return Some(arc);
-        }
-        None
-    }
-
     /// `tb_create_file`
     pub fn create_file(
         &self,
@@ -564,6 +525,53 @@ pub(crate) fn attach_post_write_diagnostics(
     }
 }
 
+fn parse_opt_f64_arg(
+    args: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<f64>, AppError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_f64()
+            .map(Some)
+            .ok_or_else(|| AppError::InvalidArguments(format!("'{key}' must be a finite number"))),
+    }
+}
+
+fn parse_ingest_gate_options(
+    args: &serde_json::Map<String, Value>,
+) -> Result<ingest::IngestGateOptions, AppError> {
+    Ok(ingest::IngestGateOptions {
+        allow_unresolved_links: args
+            .get("allow_unresolved_links")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        allow_ambiguous_links: args
+            .get("allow_ambiguous_links")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        refresh_existing: args
+            .get("refresh")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        dedup_score_threshold: parse_opt_f64_arg(args, "dedup_threshold")?,
+        minhash_threshold: parse_opt_f64_arg(args, "minhash_threshold")?,
+    })
+}
+
+fn collect_batch_collisions(
+    drafts: &[ingest::IngestDraft],
+) -> (BTreeSet<Locator>, BTreeSet<Locator>) {
+    let mut batch_locators = BTreeSet::new();
+    let mut duplicate_targets = BTreeSet::new();
+    for d in drafts {
+        if !batch_locators.insert(d.locator.clone()) {
+            duplicate_targets.insert(d.locator.clone());
+        }
+    }
+    (batch_locators, duplicate_targets)
+}
+
 impl<W: WorkspaceStore> App<W> {
     /// Fail-closed inline ingest (`tb_ingest`) converting text/md/html/csv/json/jsonl payloads,
     /// enforcing schema/link/duplicate/description gates, requiring explicit CAS `expected_hash`
@@ -634,28 +642,7 @@ impl<W: WorkspaceStore> App<W> {
             .get("dry_run")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let refresh = args
-            .get("refresh")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let allow_unresolved_links = args
-            .get("allow_unresolved_links")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let allow_ambiguous_links = args
-            .get("allow_ambiguous_links")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let parse_opt_f64 = |key: &str| -> Result<Option<f64>, AppError> {
-            match args.get(key) {
-                None | Some(Value::Null) => Ok(None),
-                Some(v) => v.as_f64().map(Some).ok_or_else(|| {
-                    AppError::InvalidArguments(format!("'{key}' must be a finite number"))
-                }),
-            }
-        };
-        let dedup_score_threshold = parse_opt_f64("dedup_threshold")?;
-        let minhash_threshold = parse_opt_f64("minhash_threshold")?;
+        let gate_opts = parse_ingest_gate_options(args)?;
 
         let conv_opts = ingest::ConvertOptions {
             repo: target_repo.clone(),
@@ -667,21 +654,7 @@ impl<W: WorkspaceStore> App<W> {
         let drafts = ingest::convert_source(stem, format, content.as_bytes(), &conv_opts)
             .map_err(|e| AppError::InvalidArguments(e.to_string()))?;
 
-        let mut batch_locators = BTreeSet::new();
-        let mut duplicate_targets = BTreeSet::new();
-        for d in &drafts {
-            if !batch_locators.insert(d.locator.clone()) {
-                duplicate_targets.insert(d.locator.clone());
-            }
-        }
-
-        let gate_opts = ingest::IngestGateOptions {
-            allow_unresolved_links,
-            allow_ambiguous_links,
-            refresh_existing: refresh,
-            dedup_score_threshold,
-            minhash_threshold,
-        };
+        let (batch_locators, duplicate_targets) = collect_batch_collisions(&drafts);
 
         if dry_run {
             let dedup_idx = self.dedup_index_cached(&initial_snap, Some(&target_repo));
@@ -805,11 +778,7 @@ impl<W: WorkspaceStore> App<W> {
             }
 
             let commit_msg = format!("2brain: ingest {} note(s)", ops.len());
-            let changed_locs: Vec<Locator> = ops.iter().map(|o| o.locator.clone()).collect();
-            let receipts = self
-                .store
-                .commit_ingest_batch(&repo_for_commit, &ops, &commit_msg)?;
-            self.refresh_after_mutation_for(&changed_locs);
+            let receipts = self.commit_ingest_and_refresh(&repo_for_commit, &ops, &commit_msg)?;
 
             let commit_sha = receipts.first().and_then(|r| r.commit.clone());
             let full_payload = json!({

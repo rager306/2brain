@@ -23,6 +23,7 @@ use tb_contracts::Locator;
 use tb_syntax::tokenize;
 
 pub mod feedback;
+mod grep;
 #[cfg(feature = "hybrid-rerank")]
 pub mod hybrid;
 pub mod negation;
@@ -39,13 +40,14 @@ mod tests;
 pub use feedback::{
     FeedbackLedger, FeedbackStats, MAX_COMBO_BOOST, MAX_FORCE_INJECT, MAX_KEYWORD_BOOST,
 };
+pub use grep::{GrepLineMatch, grep_text};
 pub use negation::{NEGATION_TOKENS, contains_negation_cue, is_negation_token};
 pub use query_class::{
     QueryChannelProfile, QueryClass, classify_query, query_channel_profile, split_keyword_soup,
 };
 pub use scoring::{
-    Bm25Index, DocMask, EXCERPT_CHARS, GrepLineMatch, Hit, RARE_IDF, STEM_WEIGHT,
-    default_min_should_match, distinct_terms, excerpt, grep_text,
+    Bm25Index, DocMask, EXCERPT_CHARS, Hit, RARE_IDF, STEM_WEIGHT, default_min_should_match,
+    distinct_terms, excerpt,
 };
 pub use stem::{stem_key, stem_token};
 pub use synonyms::{

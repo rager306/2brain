@@ -1,11 +1,10 @@
 //! 5-field BM25F scoring, sparse-field normalization, body proximity,
-//! type-aware freshness decay, literal `grep_text`, and slice-safe excerpt windows
+//! type-aware freshness decay, and slice-safe excerpt windows
 //! (0 I/O, 0 `unsafe`, Miri-clean).
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
 use tb_contracts::{FxHashMap, fx_hash_map, fx_hash_map_with_capacity};
 use tb_syntax::tokenize;
 
@@ -935,62 +934,6 @@ impl FreshnessMeta {
         };
         (status_mult * time_factor).clamp(0.01, 1.0)
     }
-}
-
-/// Literal substring match inside a single document (SEM-09: strictly separate from BM25).
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct GrepLineMatch {
-    pub line: usize,
-    pub column: usize,
-    pub snippet: String,
-}
-
-fn find_ascii_case_insensitive(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
-    if needle_lower.is_empty() {
-        return None;
-    }
-    haystack
-        .windows(needle_lower.len())
-        .position(|w| w.eq_ignore_ascii_case(needle_lower))
-}
-
-fn find_line_match_column(
-    line: &str,
-    needle: &str,
-    needle_lower: &str,
-    case_sensitive: bool,
-) -> Option<usize> {
-    if case_sensitive {
-        return line.find(needle);
-    }
-    if needle_lower.is_ascii() && line.is_ascii() {
-        return find_ascii_case_insensitive(line.as_bytes(), needle_lower.as_bytes());
-    }
-    line.to_lowercase().find(needle_lower)
-}
-
-/// Literal substring search over a document's text (case-insensitive by default unless `case_sensitive`).
-#[must_use]
-pub fn grep_text(text: &str, needle: &str, case_sensitive: bool) -> Vec<GrepLineMatch> {
-    if needle.is_empty() {
-        return Vec::new();
-    }
-    let needle_lower = if case_sensitive {
-        String::new()
-    } else {
-        needle.to_lowercase()
-    };
-    let mut out = Vec::new();
-    for (idx, line) in text.lines().enumerate() {
-        if let Some(column) = find_line_match_column(line, needle, &needle_lower, case_sensitive) {
-            out.push(GrepLineMatch {
-                line: idx + 1,
-                column: column + 1,
-                snippet: line.chars().take(EXCERPT_CHARS).collect(),
-            });
-        }
-    }
-    out
 }
 
 /// Distinct lowercase query terms in first-appearance order.

@@ -850,4 +850,59 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn wave55_rebuild_with_updated_outgoing_handles_self_loops_parallel_and_removed_edges() {
+        let nodes = vec![loc("a"), loc("b"), loc("c"), loc("d")];
+        let base_edges = vec![
+            (loc("a"), loc("b"), EdgeKind::Navigational),
+            (loc("b"), loc("c"), EdgeKind::Field),
+            (loc("b"), loc("d"), EdgeKind::Navigational),
+            (loc("c"), loc("d"), EdgeKind::Navigational),
+        ];
+        let g1 = TypedLinkGraph::build(nodes.clone(), &base_edges);
+        let a_id = g1.node_id(&loc("a")).unwrap();
+        let b_id = g1.node_id(&loc("b")).unwrap();
+        let c_id = g1.node_id(&loc("c")).unwrap();
+
+        let g2 = g1.rebuild_with_updated_outgoing(&[
+            (
+                a_id,
+                vec![
+                    (a_id, EdgeKind::Navigational),
+                    (b_id, EdgeKind::Navigational),
+                    (b_id, EdgeKind::Field),
+                    (b_id, EdgeKind::Navigational),
+                ],
+            ),
+            (b_id, Vec::new()),
+            (
+                c_id,
+                vec![(c_id, EdgeKind::Field), (a_id, EdgeKind::Navigational)],
+            ),
+        ]);
+        let expected_edges = vec![
+            (loc("a"), loc("a"), EdgeKind::Navigational),
+            (loc("a"), loc("b"), EdgeKind::Navigational),
+            (loc("a"), loc("b"), EdgeKind::Field),
+            (loc("a"), loc("b"), EdgeKind::Navigational),
+            (loc("c"), loc("c"), EdgeKind::Field),
+            (loc("c"), loc("a"), EdgeKind::Navigational),
+        ];
+        let expected = TypedLinkGraph::build(nodes, &expected_edges);
+
+        assert!(Arc::ptr_eq(&g1.nodes, &g2.nodes));
+        assert!(Arc::ptr_eq(&g1.index, &g2.index));
+        assert_eq!(g2.shape(), expected.shape());
+        assert_eq!(g2.health(), expected.health());
+        for i in 0..expected.node_count() {
+            let id = NodeId(u32::try_from(i).unwrap());
+            assert_eq!(g2.out_neighbors(id), expected.out_neighbors(id));
+            assert_eq!(g2.in_neighbors(id), expected.in_neighbors(id));
+            assert_eq!(
+                g2.undirected_neighbors(id),
+                expected.undirected_neighbors(id)
+            );
+        }
+    }
 }

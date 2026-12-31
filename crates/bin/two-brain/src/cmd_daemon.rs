@@ -1677,6 +1677,38 @@ struct WatcherLogContext {
     mutation_wait_ms: u64,
 }
 
+fn watcher_reload_event_details(
+    generation: u64,
+    changed_count: usize,
+    timing: tb_app::SnapshotRefreshTiming,
+    ctx: &WatcherLogContext,
+) -> serde_json::Value {
+    serde_json::json!({
+        "generation": generation,
+        "changed_count": changed_count,
+        "force_full": ctx.force_full,
+        "did_full": ctx.did_full,
+        "search_compacted": ctx.search_compacted,
+        "elapsed_ms": ctx.elapsed_ms,
+        "mutation_wait_ms": ctx.mutation_wait_ms,
+        "lock_wait_ms": timing.lock_wait_ms,
+        "reload_ms": timing.reload_ms,
+    })
+}
+
+fn watcher_coalesced_event_details(
+    timing: tb_app::SnapshotRefreshTiming,
+    ctx: &WatcherLogContext,
+) -> serde_json::Value {
+    serde_json::json!({
+        "force_full": ctx.force_full,
+        "elapsed_ms": ctx.elapsed_ms,
+        "mutation_wait_ms": ctx.mutation_wait_ms,
+        "lock_wait_ms": timing.lock_wait_ms,
+        "reload_ms": timing.reload_ms,
+    })
+}
+
 fn log_watcher_reload_success(
     prev: &tb_app::VaultSnapshot,
     fresh: &tb_app::VaultSnapshot,
@@ -1687,17 +1719,7 @@ fn log_watcher_reload_success(
     let delta = diff_changed_locators(prev, fresh);
     crate::daemon_log::emit_daemon_event(
         "daemon.watcher.reload",
-        serde_json::json!({
-            "generation": fresh.generation.0,
-            "changed_count": delta.len(),
-            "force_full": ctx.force_full,
-            "did_full": ctx.did_full,
-            "search_compacted": ctx.search_compacted,
-            "elapsed_ms": ctx.elapsed_ms,
-            "mutation_wait_ms": ctx.mutation_wait_ms,
-            "lock_wait_ms": timing.lock_wait_ms,
-            "reload_ms": timing.reload_ms,
-        }),
+        watcher_reload_event_details(fresh.generation.0, delta.len(), timing, ctx),
     );
     if let Some(notify_cb) = worker_cb {
         for loc in &delta {
@@ -1740,13 +1762,7 @@ fn run_watcher_reload_step(
         Ok((_, _, false, timing)) if ctx.elapsed_ms >= SLOW_COALESCED_WATCHER_MS => {
             crate::daemon_log::emit_daemon_event(
                 "daemon.watcher.coalesced",
-                serde_json::json!({
-                    "force_full": ctx.force_full,
-                    "elapsed_ms": ctx.elapsed_ms,
-                    "mutation_wait_ms": ctx.mutation_wait_ms,
-                    "lock_wait_ms": timing.lock_wait_ms,
-                    "reload_ms": timing.reload_ms,
-                }),
+                watcher_coalesced_event_details(timing, &ctx),
             );
         }
         Ok((_, _, false, _)) => {}
@@ -1868,4 +1884,56 @@ pub(crate) fn spawn_watcher(
         }
     });
     Ok((watcher, task))
+}
+
+#[cfg(test)]
+mod watcher_log_tests {
+    use super::*;
+
+    #[test]
+    fn wave55_watcher_reload_and_coalesced_events_carry_stage_timings() {
+        let timing = tb_app::SnapshotRefreshTiming {
+            lock_wait_ms: 4,
+            reload_ms: 21,
+        };
+        let ctx = WatcherLogContext {
+            force_full: false,
+            did_full: false,
+            search_compacted: true,
+            elapsed_ms: 27,
+            mutation_wait_ms: 2,
+        };
+
+        let reload_line = crate::daemon_log::format_daemon_event(
+            "daemon.watcher.reload",
+            watcher_reload_event_details(9, 1, timing, &ctx),
+        );
+        let reload: serde_json::Value =
+            serde_json::from_str(&reload_line).expect("valid reload JSONL");
+        assert_eq!(reload["schema"], "2brain.log/v1");
+        assert_eq!(reload["component"], "daemon");
+        assert_eq!(reload["event"], "daemon.watcher.reload");
+        assert_eq!(reload["generation"], 9);
+        assert_eq!(reload["changed_count"], 1);
+        assert_eq!(reload["did_full"], false);
+        assert_eq!(reload["search_compacted"], true);
+        assert_eq!(reload["mutation_wait_ms"], 2);
+        assert_eq!(reload["lock_wait_ms"], 4);
+        assert_eq!(reload["reload_ms"], 21);
+        assert_eq!(reload["elapsed_ms"], 27);
+
+        let coalesced_line = crate::daemon_log::format_daemon_event(
+            "daemon.watcher.coalesced",
+            watcher_coalesced_event_details(timing, &ctx),
+        );
+        let coalesced: serde_json::Value =
+            serde_json::from_str(&coalesced_line).expect("valid coalesced JSONL");
+        assert_eq!(coalesced["schema"], "2brain.log/v1");
+        assert_eq!(coalesced["event"], "daemon.watcher.coalesced");
+        assert_eq!(coalesced["force_full"], false);
+        assert_eq!(coalesced["mutation_wait_ms"], 2);
+        assert_eq!(coalesced["lock_wait_ms"], 4);
+        assert_eq!(coalesced["reload_ms"], 21);
+        assert_eq!(coalesced["elapsed_ms"], 27);
+    }
 }
