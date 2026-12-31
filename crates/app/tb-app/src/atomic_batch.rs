@@ -724,6 +724,7 @@ impl<W: WorkspaceStore + 'static> App<W> {
         }
 
         let touched: Vec<Locator> = spec.ops.iter().map(|o| o.locator().clone()).collect();
+        let _in_flight = self.begin_in_flight_mutation();
         let receipt = match self
             .store
             .commit_atomic_batch(spec.repo, spec.ops, spec.commit_message)

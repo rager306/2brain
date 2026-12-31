@@ -44,6 +44,24 @@ pub fn load_snapshot_with_generation(
     load_snapshot_inner(root, generation).map(|(_, snap)| snap)
 }
 
+/// Detailed outcome of a filesystem-watcher refresh (`refresh_for_watcher_detailed`).
+#[derive(Debug)]
+pub struct WatcherRefreshResult {
+    /// Newly built snapshot when observable disk state changed, or `None` when disk already
+    /// matched `prev` (allowing the caller to skip `VaultSnapshot::clone()` and swap completely).
+    pub snapshot: Option<VaultSnapshot>,
+    /// True when the refresh fell back to (or was forced into) a full workspace reload.
+    pub did_full: bool,
+    /// True when incremental search tombstone compaction triggered a full `SearchIndex` rebuild.
+    pub search_compacted: bool,
+}
+
+pub(crate) struct IncrementalRefreshOutcome {
+    pub(crate) snapshot: Option<VaultSnapshot>,
+    pub(crate) did_full: bool,
+    pub(crate) search_compacted: bool,
+}
+
 /// Incrementally refresh a [`VaultSnapshot`] when a bounded set of `.md` files changed on disk,
 /// avoiding re-reading untouched notes. Automatically falls back to a full reload if any
 /// schema (`*.type.yaml`), manifest (`workspace.yaml`, `.2brain/repo.yaml`, `.2brain/ignore`),
@@ -54,8 +72,12 @@ pub fn refresh_snapshot_incremental(
     changed_paths: &[PathBuf],
     generation: Generation,
 ) -> Result<VaultSnapshot, FsError> {
-    refresh_snapshot_incremental_with_flag(root, prev, changed_paths, generation)
-        .map(|(snap, _)| snap)
+    let outcome = refresh_snapshot_incremental_with_flag(root, prev, changed_paths, generation)?;
+    Ok(outcome.snapshot.unwrap_or_else(|| {
+        let mut unchanged = prev.clone();
+        unchanged.generation = generation;
+        unchanged
+    }))
 }
 
 fn is_structural_manifest_or_schema_path(path: &Path) -> bool {
@@ -104,14 +126,170 @@ fn open_member_note_root_nofollow(
     open_confined_subdir_nofollow(member_fd.as_fd(), note_rel, member_root)
 }
 
+struct IncrementalLookup<'a> {
+    prev: &'a VaultSnapshot,
+    files: &'a BTreeMap<Locator, Arc<IndexedFile>>,
+    path_index: &'a BTreeMap<(String, String), Locator>,
+    stem_index: &'a BTreeMap<(String, String), Vec<Locator>>,
+}
+
+fn collect_single_note_target_edges(
+    ctx: &IncrementalLookup<'_>,
+    loc: &Locator,
+    file: &IndexedFile,
+) -> Vec<(tb_contracts::NodeId, EdgeKind)> {
+    let mut raw_edges: Vec<(Locator, Locator, EdgeKind)> = Vec::new();
+    collect_note_edges(
+        loc,
+        &file.doc,
+        |repo| ctx.prev.members.contains_key(repo),
+        |repo, target| ctx.path_index.get(&(repo.to_owned(), target.to_owned())),
+        |repo, target| {
+            ctx.stem_index
+                .get(&(repo.to_owned(), target.to_owned()))
+                .map(Vec::as_slice)
+        },
+        &mut raw_edges,
+        None,
+    );
+    let mut resolved: Vec<(tb_contracts::NodeId, EdgeKind)> = raw_edges
+        .into_iter()
+        .filter_map(|(_, dst, kind)| ctx.prev.graph.node_id(&dst).map(|vid| (vid, kind)))
+        .collect();
+    resolved.sort_unstable_by_key(|&(v, k)| (v.0, k));
+    resolved
+}
+
+fn try_rebuild_graph_in_place(
+    ctx: &IncrementalLookup<'_>,
+    touched_in_place: &[Locator],
+) -> Option<Arc<TypedLinkGraph>> {
+    let mut updates: Vec<(tb_contracts::NodeId, Vec<(tb_contracts::NodeId, EdgeKind)>)> =
+        Vec::new();
+    for loc in touched_in_place {
+        let uid = ctx.prev.graph.node_id(loc)?;
+        let file = ctx.files.get(loc)?;
+        let resolved = collect_single_note_target_edges(ctx, loc, file);
+        let (old_targets, old_kinds) = ctx.prev.graph.out_neighbors(uid);
+        let same_edges = resolved.len() == old_targets.len()
+            && resolved
+                .iter()
+                .zip(old_targets.iter().zip(old_kinds.iter()))
+                .all(|(&(nv, nk), (&ov, &ok))| nv == ov && nk == ok);
+        if !same_edges {
+            updates.push((uid, resolved));
+        }
+    }
+    if updates.is_empty() {
+        Some(Arc::clone(&ctx.prev.graph))
+    } else {
+        Some(Arc::new(
+            ctx.prev.graph.rebuild_with_updated_outgoing(&updates),
+        ))
+    }
+}
+
+fn rebuild_graph_borrowed(ctx: &IncrementalLookup<'_>) -> Arc<TypedLinkGraph> {
+    let mut path_lookup: tb_contracts::FxHashMap<(&str, &str), &Locator> =
+        tb_contracts::fx_hash_map_with_capacity(ctx.path_index.len());
+    for ((repo, path), loc) in ctx.path_index {
+        path_lookup.insert((repo.as_str(), path.as_str()), loc);
+    }
+    let mut stem_lookup: tb_contracts::FxHashMap<(&str, &str), &[Locator]> =
+        tb_contracts::fx_hash_map_with_capacity(ctx.stem_index.len());
+    for ((repo, stem), locs) in ctx.stem_index {
+        stem_lookup.insert((repo.as_str(), stem.as_str()), locs.as_slice());
+    }
+    let mut locators = Vec::with_capacity(ctx.files.len());
+    let mut edges: Vec<(Locator, Locator, EdgeKind)> = Vec::new();
+    for (loc, file) in ctx.files {
+        locators.push(loc.clone());
+        collect_note_edges(
+            loc,
+            &file.doc,
+            |repo| ctx.prev.members.contains_key(repo),
+            |repo, target| path_lookup.get(&(repo, target)).copied(),
+            |repo, target| stem_lookup.get(&(repo, target)).copied(),
+            &mut edges,
+            None,
+        );
+    }
+    Arc::new(TypedLinkGraph::build(locators, &edges))
+}
+
+fn rebuild_incremental_graph(
+    ctx: &IncrementalLookup<'_>,
+    touched_in_place: &[Locator],
+    topology_keys_changed: bool,
+) -> Arc<TypedLinkGraph> {
+    if topology_keys_changed || touched_in_place.is_empty() {
+        return rebuild_graph_borrowed(ctx);
+    }
+    try_rebuild_graph_in_place(ctx, touched_in_place).unwrap_or_else(|| rebuild_graph_borrowed(ctx))
+}
+
+struct MutableLinkIndexes<'a> {
+    path_index: &'a mut BTreeMap<(String, String), Locator>,
+    stem_index: &'a mut BTreeMap<(String, String), Vec<Locator>>,
+}
+
+impl MutableLinkIndexes<'_> {
+    fn remove_locator(&mut self, loc: &Locator) {
+        self.path_index
+            .remove(&(loc.repo.clone(), loc.path.clone()));
+        if let Some(no_ext) = loc.path.strip_suffix(".md") {
+            self.path_index
+                .remove(&(loc.repo.clone(), no_ext.to_owned()));
+        }
+        let file_name = loc.path.rsplit('/').next().unwrap_or(&loc.path);
+        if let Some(stem) = file_name.strip_suffix(".md")
+            && let Some(vec) = self
+                .stem_index
+                .get_mut(&(loc.repo.clone(), stem.to_owned()))
+        {
+            vec.retain(|l| l != loc);
+            if vec.is_empty() {
+                self.stem_index.remove(&(loc.repo.clone(), stem.to_owned()));
+            }
+        }
+    }
+
+    fn insert_locator(&mut self, loc: &Locator) {
+        let file_name = loc.path.rsplit('/').next().unwrap_or(&loc.path);
+        if let Some(stem) = file_name.strip_suffix(".md") {
+            let entry = self
+                .stem_index
+                .entry((loc.repo.clone(), stem.to_owned()))
+                .or_default();
+            entry.push(loc.clone());
+            entry.sort();
+            entry.dedup();
+        }
+        self.path_index
+            .insert((loc.repo.clone(), loc.path.clone()), loc.clone());
+        if let Some(no_ext) = loc.path.strip_suffix(".md") {
+            self.path_index
+                .insert((loc.repo.clone(), no_ext.to_owned()), loc.clone());
+        }
+    }
+}
+
+fn requires_full_reload(changed_paths: &[PathBuf], prev: &VaultSnapshot) -> bool {
+    changed_paths.is_empty() || changed_paths.len() > 16 || prev.members.is_empty()
+}
+
 pub(crate) fn refresh_snapshot_incremental_with_flag(
     root: &Path,
     prev: &VaultSnapshot,
     changed_paths: &[PathBuf],
     generation: Generation,
-) -> Result<(VaultSnapshot, bool), FsError> {
-    if changed_paths.is_empty() || changed_paths.len() > 16 || prev.members.is_empty() {
-        return Ok((load_snapshot_with_generation(root, generation)?, true));
+) -> Result<IncrementalRefreshOutcome, FsError> {
+    if requires_full_reload(changed_paths, prev) {
+        return Ok(IncrementalRefreshOutcome {
+            snapshot: Some(load_snapshot_with_generation(root, generation)?),
+            did_full: true,
+            search_compacted: false,
+        });
     }
 
     // Deduplicate and classify every changed path; any non-markdown or structural path
@@ -137,7 +315,11 @@ pub(crate) fn refresh_snapshot_incremental_with_flag(
     for raw_path in changed_paths {
         let fname = raw_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if is_structural_manifest_or_schema_path(raw_path) {
-            return Ok((load_snapshot_with_generation(root, generation)?, true));
+            return Ok(IncrementalRefreshOutcome {
+                snapshot: Some(load_snapshot_with_generation(root, generation)?),
+                did_full: true,
+                search_compacted: false,
+            });
         }
         if !fname.ends_with(".md") {
             continue;
@@ -155,12 +337,20 @@ pub(crate) fn refresh_snapshot_incremental_with_flag(
             {
                 continue;
             }
-            return Ok((load_snapshot_with_generation(root, generation)?, true));
+            return Ok(IncrementalRefreshOutcome {
+                snapshot: Some(load_snapshot_with_generation(root, generation)?),
+                did_full: true,
+                search_compacted: false,
+            });
         }
         // Refresh EVERY containing member when member roots overlap (nested members).
         for (repo, member_root, note_root) in matching_members {
             let Ok(rel) = raw_path.strip_prefix(note_root) else {
-                return Ok((load_snapshot_with_generation(root, generation)?, true));
+                return Ok(IncrementalRefreshOutcome {
+                    snapshot: Some(load_snapshot_with_generation(root, generation)?),
+                    did_full: true,
+                    search_compacted: false,
+                });
             };
             let rel_posix = rel.to_string_lossy().replace('\\', "/");
             if rel_posix.starts_with(".git/") || rel_posix.starts_with(".2brain/engine/") {
@@ -195,9 +385,11 @@ pub(crate) fn refresh_snapshot_incremental_with_flag(
     }
 
     if targets.is_empty() {
-        let mut unchanged = prev.clone();
-        unchanged.generation = generation;
-        return Ok((unchanged, false));
+        return Ok(IncrementalRefreshOutcome {
+            snapshot: None,
+            did_full: false,
+            search_compacted: false,
+        });
     }
 
     enum TargetDiskState {
@@ -287,41 +479,39 @@ pub(crate) fn refresh_snapshot_incremental_with_flag(
     }
 
     if changed_entries.is_empty() {
-        let mut unchanged = prev.clone();
-        unchanged.generation = generation;
-        return Ok((unchanged, false));
+        return Ok(IncrementalRefreshOutcome {
+            snapshot: None,
+            did_full: false,
+            search_compacted: false,
+        });
     }
 
     let mut files = prev.files.clone();
     let mut path_index = prev.path_index.clone();
     let mut stem_index = prev.stem_index.clone();
-    let mut all_diags = (*prev.diagnostics).clone();
+    let mut diags_arc = Arc::clone(&prev.diagnostics);
     let mut indexed_symlinks = prev.indexed_symlinks.clone();
     let mut recall_arc = Arc::clone(&prev.recall_index);
-    let recall_index = Arc::make_mut(&mut recall_arc);
     let mut search_arc = Arc::clone(&prev.search);
     let search = Arc::make_mut(&mut search_arc);
+    let mut topology_keys_changed = false;
+    let mut touched_in_place: Vec<Locator> = Vec::with_capacity(changed_entries.len());
+
+    let mut link_indexes = MutableLinkIndexes {
+        path_index: &mut path_index,
+        stem_index: &mut stem_index,
+    };
 
     for (repo, rel_posix, loc, disk_state) in changed_entries {
-        // Remove stale entries for this locator before applying the updated disk state.
-        files.remove(&loc);
-        recall_index.remove(&loc);
+        let had_file = prev.files.contains_key(&loc);
         indexed_symlinks.remove(&loc);
-        search.remove_document(&loc);
-        path_index.remove(&(repo.clone(), rel_posix.clone()));
-        if let Some(no_ext) = rel_posix.strip_suffix(".md") {
-            path_index.remove(&(repo.clone(), no_ext.to_owned()));
-        }
-        let file_name = rel_posix.rsplit('/').next().unwrap_or(&rel_posix);
-        if let Some(stem) = file_name.strip_suffix(".md")
-            && let Some(vec) = stem_index.get_mut(&(repo.clone(), stem.to_owned()))
+
+        if diags_arc
+            .iter()
+            .any(|d| d.repo == repo && d.path == rel_posix)
         {
-            vec.retain(|l| l != &loc);
-            if vec.is_empty() {
-                stem_index.remove(&(repo.clone(), stem.to_owned()));
-            }
+            Arc::make_mut(&mut diags_arc).retain(|d| !(d.repo == repo && d.path == rel_posix));
         }
-        all_diags.retain(|d| !(d.repo == repo && d.path == rel_posix));
 
         let TargetDiskState::Present {
             bytes,
@@ -329,6 +519,15 @@ pub(crate) fn refresh_snapshot_incremental_with_flag(
             is_symlink,
         } = disk_state
         else {
+            if had_file {
+                topology_keys_changed = true;
+                files.remove(&loc);
+                link_indexes.remove_locator(&loc);
+            }
+            if recall_arc.contains_key(&loc) {
+                Arc::make_mut(&mut recall_arc).remove(&loc);
+            }
+            search.remove_document(&loc);
             continue;
         };
         if is_symlink {
@@ -339,7 +538,9 @@ pub(crate) fn refresh_snapshot_incremental_with_flag(
         match parse_document(&bytes) {
             Ok(doc) => {
                 let diags = prev.registry.validate_document(&repo, &rel_posix, &doc);
-                all_diags.extend(diags);
+                if !diags.is_empty() {
+                    Arc::make_mut(&mut diags_arc).extend(diags);
+                }
                 let raw_text = String::from_utf8(bytes)
                     .unwrap_or_default()
                     .into_boxed_str();
@@ -357,17 +558,11 @@ pub(crate) fn refresh_snapshot_incremental_with_flag(
                         Some(FrontmatterValue::String(s)) => Some(s.clone()),
                         _ => None,
                     });
-                if let Some(stem) = file_name.strip_suffix(".md") {
-                    let entry = stem_index
-                        .entry((repo.clone(), stem.to_owned()))
-                        .or_default();
-                    entry.push(loc.clone());
-                    entry.sort();
-                    entry.dedup();
-                }
-                path_index.insert((repo.clone(), rel_posix.clone()), loc.clone());
-                if let Some(no_ext) = rel_posix.strip_suffix(".md") {
-                    path_index.insert((repo.clone(), no_ext.to_owned()), loc.clone());
+                if !had_file {
+                    topology_keys_changed = true;
+                    link_indexes.insert_locator(&loc);
+                } else {
+                    touched_in_place.push(loc.clone());
                 }
                 let indexed = Arc::new(IndexedFile {
                     locator: loc.clone(),
@@ -390,11 +585,22 @@ pub(crate) fn refresh_snapshot_incremental_with_flag(
                     freshness: fresh,
                 });
                 let recall_meta = extract_note_recall_meta(&indexed.doc);
-                recall_index.insert(loc.clone(), recall_meta);
+                if recall_arc.get(&loc) != Some(&recall_meta) {
+                    Arc::make_mut(&mut recall_arc).insert(loc.clone(), recall_meta);
+                }
                 files.insert(loc, indexed);
             }
             Err(_) => {
-                all_diags.push(Diagnostic {
+                if had_file {
+                    topology_keys_changed = true;
+                    files.remove(&loc);
+                    link_indexes.remove_locator(&loc);
+                }
+                if recall_arc.contains_key(&loc) {
+                    Arc::make_mut(&mut recall_arc).remove(&loc);
+                }
+                search.remove_document(&loc);
+                Arc::make_mut(&mut diags_arc).push(Diagnostic {
                     repo,
                     path: rel_posix,
                     byte_start: 0,
@@ -406,27 +612,17 @@ pub(crate) fn refresh_snapshot_incremental_with_flag(
         }
     }
 
-    let mut locators = Vec::with_capacity(files.len());
-    let mut edges: Vec<(Locator, Locator, EdgeKind)> = Vec::new();
-    for (loc, file) in &files {
-        locators.push(loc.clone());
-        collect_note_edges(
-            loc,
-            &file.doc,
-            |repo| prev.members.contains_key(repo),
-            |repo, target| path_index.get(&(repo.to_owned(), target.to_owned())),
-            |repo, target| {
-                stem_index
-                    .get(&(repo.to_owned(), target.to_owned()))
-                    .map(Vec::as_slice)
-            },
-            &mut edges,
-            None,
-        );
-    }
+    let lookup = IncrementalLookup {
+        prev,
+        files: &files,
+        path_index: &path_index,
+        stem_index: &stem_index,
+    };
+    let graph = rebuild_incremental_graph(&lookup, &touched_in_place, topology_keys_changed);
 
     let today_days = current_utc_epoch_days();
-    if search.needs_compaction() {
+    let search_compacted = search.needs_compaction();
+    if search_compacted {
         search_arc = Arc::new(build_rich_search_index(
             &files,
             today_days,
@@ -436,25 +632,24 @@ pub(crate) fn refresh_snapshot_incremental_with_flag(
         search.set_default_reference_days(today_days);
     }
 
-    let graph = Arc::new(TypedLinkGraph::build(locators, &edges));
-
-    Ok((
-        VaultSnapshot {
+    Ok(IncrementalRefreshOutcome {
+        snapshot: Some(VaultSnapshot {
             generation,
             members: Arc::clone(&prev.members),
             files,
             registry: Arc::clone(&prev.registry),
             graph,
             search: search_arc,
-            diagnostics: Arc::new(all_diags),
+            diagnostics: diags_arc,
             path_index,
             stem_index,
             indexed_symlinks,
             member_paths: Arc::clone(&prev.member_paths),
             recall_index: recall_arc,
-        },
-        false,
-    ))
+        }),
+        did_full: false,
+        search_compacted,
+    })
 }
 
 #[derive(Clone, Debug)]

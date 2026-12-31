@@ -215,6 +215,7 @@ impl<W: WorkspaceStore + 'static> App<W> {
         atomic_ops: &[AtomicWriteOp],
         commit_msg: &str,
     ) -> Result<Option<CommittedBatch>, AppError> {
+        let _in_flight = self.begin_in_flight_mutation();
         let changed_locs: Vec<Locator> = atomic_ops.iter().map(|o| o.locator().clone()).collect();
         match self.store.commit_atomic_batch(repo, atomic_ops, commit_msg) {
             Ok(r) => {

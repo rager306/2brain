@@ -1505,3 +1505,168 @@ fn w38_t3_cow_posting_blocks_and_shared_arc_str_vocab() {
     assert_eq!(new_hits.len(), 1);
     assert_eq!(new_hits[0].locator, loc_b);
 }
+
+#[test]
+fn wave54_cow_vocabulary_and_ascii_unicode_grep_parity() {
+    let loc_a = Locator::new("vault", "a.md").unwrap();
+    let loc_b = Locator::new("vault", "b.md").unwrap();
+    let idx1 = SearchIndex::build([
+        (loc_a, "quorum consensus raft", "distributed"),
+        (loc_b.clone(), "snapshot isolation lock", "storage"),
+    ]);
+
+    // In-place edit reusing existing vocabulary shares term_ids, stem_to_terms, locators, and locator_to_doc.
+    let mut idx2 = idx1.clone();
+    idx2.upsert_document(loc_b.clone(), "quorum lock storage", "distributed");
+    assert!(
+        idx1.index.vocab_arcs_shared(&idx2.index),
+        "editing an existing doc without new vocabulary must share term_ids and stem_to_terms Arcs"
+    );
+    assert!(Arc::ptr_eq(&idx1.locators, &idx2.locators));
+    assert!(Arc::ptr_eq(&idx1.locator_to_doc, &idx2.locator_to_doc));
+
+    // Adding a brand-new term diverges CoW cleanly without mutating idx1.
+    let mut idx3 = idx2.clone();
+    idx3.upsert_document(loc_b, "brandnewtoken quorum", "distributed");
+    assert!(!idx2.index.vocab_arcs_shared(&idx3.index));
+    assert!(idx2.query("brandnewtoken", false, None, None, 5).is_empty());
+    assert_eq!(idx3.query("brandnewtoken", false, None, None, 5).len(), 1);
+
+    // Zero-alloc ASCII case-insensitive grep matches exact column/line and Unicode/Cyrillic fallback.
+    let sample = "first ArcSwap line\nвторая Привет строка\nKelvin \u{212A}elvin\nno match\n";
+    let ci_ascii = grep_text(sample, "arcswap", false);
+    assert_eq!(ci_ascii.len(), 1);
+    assert_eq!((ci_ascii[0].line, ci_ascii[0].column), (1, 7));
+
+    assert!(grep_text(sample, "arcswap", true).is_empty());
+    let cs_ascii = grep_text(sample, "ArcSwap", true);
+    assert_eq!(cs_ascii.len(), 1);
+    assert_eq!((cs_ascii[0].line, cs_ascii[0].column), (1, 7));
+
+    let ci_cyr = grep_text(sample, "привет", false);
+    assert_eq!(ci_cyr.len(), 1);
+    assert_eq!(ci_cyr[0].line, 2);
+
+    let ci_kelvin = grep_text(sample, "kelvin", false);
+    assert_eq!(ci_kelvin.len(), 1);
+    assert_eq!(ci_kelvin[0].line, 3);
+}
+
+fn assert_cyrillic_case_fold_invariant(cp: u32, ch: char, lowered: &[char]) {
+    for &lc in lowered {
+        if !matches!(lc, 'а'..='я' | 'ё') {
+            continue;
+        }
+        assert_eq!(
+            lowered.len(),
+            1,
+            "Cyrillic lowercase char {lc:?} came from multi-char fold of U+{cp:04X}"
+        );
+        let expected_upper = if lc == 'ё' {
+            Some('Ё')
+        } else {
+            char::from_u32(u32::from(lc) - 0x20)
+        };
+        assert!(
+            ch == lc || Some(ch) == expected_upper,
+            "unexpected char U+{cp:04X} ({ch:?}) lowercasing to Cyrillic {lc:?}"
+        );
+    }
+}
+
+fn assert_context_lowercase_invariant(cp: u32, ch: char, lowered: &[char]) {
+    if ch == '\u{03A3}' {
+        return;
+    }
+    let mut buf = [0u8; 4];
+    let s = ch.encode_utf8(&mut buf);
+    let ctx_end = format!("a{s}").to_lowercase();
+    let expected: String = std::iter::once('a')
+        .chain(lowered.iter().copied())
+        .collect();
+    assert_eq!(
+        ctx_end, expected,
+        "unexpected context-sensitive str::to_lowercase on U+{cp:04X} ({ch:?})"
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn wave55_unicode_case_fold_invariants_hold_exhaustively() {
+    for cp in 0u32..=u32::from(char::MAX) {
+        let Some(ch) = char::from_u32(cp) else {
+            continue;
+        };
+        let lowered: Vec<char> = ch.to_lowercase().collect();
+        if ch.is_ascii() {
+            assert!(
+                lowered.iter().all(char::is_ascii),
+                "ASCII char {ch:?} lowercased to non-ASCII {lowered:?}"
+            );
+        } else if lowered.iter().any(char::is_ascii) {
+            assert!(
+                ch == '\u{0130}' || ch == '\u{212A}',
+                "unexpected non-ASCII char {ch:?} (U+{cp:04X}) lowercasing to ASCII {lowered:?}"
+            );
+        }
+        assert_cyrillic_case_fold_invariant(cp, ch, &lowered);
+        assert_context_lowercase_invariant(cp, ch, &lowered);
+    }
+}
+
+#[test]
+fn wave55_bilingual_and_special_unicode_grep_matches_reference_exactly() {
+    let lines = [
+        "Pure ASCII line with ArcSwap and Tokio",
+        "Русская строка с ArcSwap внутри текста",
+        "Заголовок про Память и Ёжика в графе",
+        "Mixed \u{023A}length-changing prefix then MatchMe",
+        "Turkish \u{0130}stanbul and \u{212A}elvin scale",
+        "German Straße und Übung",
+        "Greek ΟΣ and ΣΟΣ final sigma",
+        "No match anywhere here / без совпадений",
+    ];
+    let doc = lines.join("\n");
+    let needles = [
+        "arcswap",
+        "TOKIO",
+        "память",
+        "ЁЖИК",
+        "matchme",
+        "istanbul",
+        "i\u{0307}stanbul",
+        "kelvin",
+        "\u{0307}st",
+        "straße",
+        "übung",
+        "ς",
+        "ος",
+        "σ",
+        "οσ",
+        "σος",
+        "σοσ",
+        "missing",
+        "отсутствует",
+    ];
+
+    for needle in needles {
+        let needle_lower = needle.to_lowercase();
+        let expected: Vec<(usize, usize)> = doc
+            .lines()
+            .enumerate()
+            .filter_map(|(idx, line)| {
+                line.to_lowercase()
+                    .find(&needle_lower)
+                    .map(|col| (idx + 1, col + 1))
+            })
+            .collect();
+        let actual: Vec<(usize, usize)> = grep_text(&doc, needle, false)
+            .into_iter()
+            .map(|m| (m.line, m.column))
+            .collect();
+        assert_eq!(
+            actual, expected,
+            "grep_text parity failed for needle '{needle}'"
+        );
+    }
+}

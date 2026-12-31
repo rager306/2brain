@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tb_contracts::{Locator, NodeId};
@@ -72,8 +73,8 @@ impl CsrAdjacency {
 /// Immutable, lock-free-shareable typed link graph (`KTD6`: structural vs navigational).
 #[derive(Clone, Debug)]
 pub struct TypedLinkGraph {
-    nodes: Vec<Locator>,
-    index: HashMap<Locator, NodeId>,
+    nodes: Arc<[Locator]>,
+    index: Arc<HashMap<Locator, NodeId>>,
     forward: CsrAdjacency,
     reverse: CsrAdjacency,
     /// Deduplicated, sorted undirected adjacency for fast triangle / Tarjan / Leiden passes.
@@ -128,6 +129,61 @@ pub struct NeighborhoodResult {
     pub truncated: bool,
 }
 
+fn build_undirected_csr(
+    n: usize,
+    mut undir_pairs: Vec<(NodeId, NodeId)>,
+) -> (Vec<u32>, Vec<NodeId>) {
+    undir_pairs.sort_unstable_by_key(|&(u, v)| (u.0, v.0));
+    undir_pairs.dedup();
+    let mut undirected_offsets = vec![0u32; n + 1];
+    for &(u, _) in &undir_pairs {
+        undirected_offsets[u.0 as usize + 1] += 1;
+    }
+    for i in 1..=n {
+        undirected_offsets[i] += undirected_offsets[i - 1];
+    }
+    let undirected_targets = undir_pairs.into_iter().map(|(_, v)| v).collect();
+    (undirected_offsets, undirected_targets)
+}
+
+struct EdgeAccumulator {
+    node_count: usize,
+    fwd: Vec<(NodeId, NodeId, EdgeKind)>,
+    rev: Vec<(NodeId, NodeId, EdgeKind)>,
+    undir: Vec<(NodeId, NodeId)>,
+    structural: usize,
+    navigational: usize,
+}
+
+impl EdgeAccumulator {
+    fn with_capacity(node_count: usize, edge_cap: usize) -> Self {
+        Self {
+            node_count,
+            fwd: Vec::with_capacity(edge_cap),
+            rev: Vec::with_capacity(edge_cap),
+            undir: Vec::with_capacity(edge_cap * 2),
+            structural: 0,
+            navigational: 0,
+        }
+    }
+
+    fn push_outgoing(&mut self, u: NodeId, edges: impl IntoIterator<Item = (NodeId, EdgeKind)>) {
+        for (v, kind) in edges {
+            if (v.0 as usize) >= self.node_count {
+                continue;
+            }
+            self.fwd.push((u, v, kind));
+            self.rev.push((v, u, kind));
+            self.structural += usize::from(kind.is_structural());
+            self.navigational += usize::from(!kind.is_structural());
+            if u != v {
+                self.undir.push((u, v));
+                self.undir.push((v, u));
+            }
+        }
+    }
+}
+
 impl TypedLinkGraph {
     /// Build a canonical CSR graph from a list of node locators and directed typed edges.
     #[must_use]
@@ -168,27 +224,58 @@ impl TypedLinkGraph {
         let n = locators.len();
         let forward = CsrAdjacency::build(n, fwd_edges);
         let reverse = CsrAdjacency::build(n, rev_edges);
-
-        undir_pairs.sort_unstable_by_key(|&(u, v)| (u.0, v.0));
-        undir_pairs.dedup();
-        let mut undirected_offsets = vec![0u32; n + 1];
-        for &(u, _) in &undir_pairs {
-            undirected_offsets[u.0 as usize + 1] += 1;
-        }
-        for i in 1..=n {
-            undirected_offsets[i] += undirected_offsets[i - 1];
-        }
-        let undirected_targets = undir_pairs.into_iter().map(|(_, v)| v).collect();
+        let (undirected_offsets, undirected_targets) = build_undirected_csr(n, undir_pairs);
 
         Self {
-            nodes: locators,
-            index,
+            nodes: Arc::from(locators),
+            index: Arc::new(index),
             forward,
             reverse,
             undirected_offsets,
             undirected_targets,
             edges_structural,
             edges_navigational,
+        }
+    }
+
+    /// Rebuild a CSR graph sharing the exact same node set while replacing outgoing edges for a
+    /// bounded subset of nodes (in-place note edits without re-collecting edges across untouched
+    /// notes). Output CSR arrays are bit-for-bit identical to [`TypedLinkGraph::build`].
+    #[must_use]
+    pub fn rebuild_with_updated_outgoing(
+        &self,
+        updates: &[(NodeId, Vec<(NodeId, EdgeKind)>)],
+    ) -> Self {
+        let n = self.nodes.len();
+        let mut acc = EdgeAccumulator::with_capacity(n, self.forward.edge_count());
+
+        for idx in 0..n {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "vault node count fits in u32"
+            )]
+            let u = NodeId(idx as u32);
+            if let Some((_, replacement)) = updates.iter().find(|(id, _)| *id == u) {
+                acc.push_outgoing(u, replacement.iter().copied());
+            } else {
+                let (targets, kinds) = self.forward.neighbors(u);
+                acc.push_outgoing(u, targets.iter().copied().zip(kinds.iter().copied()));
+            }
+        }
+
+        let forward = CsrAdjacency::build(n, acc.fwd);
+        let reverse = CsrAdjacency::build(n, acc.rev);
+        let (undirected_offsets, undirected_targets) = build_undirected_csr(n, acc.undir);
+
+        Self {
+            nodes: Arc::clone(&self.nodes),
+            index: Arc::clone(&self.index),
+            forward,
+            reverse,
+            undirected_offsets,
+            undirected_targets,
+            edges_structural: acc.structural,
+            edges_navigational: acc.navigational,
         }
     }
 
@@ -721,6 +808,101 @@ mod tests {
             assert!(shape.components >= 1 && shape.components <= n);
             let health = g.health();
             assert!(health.transitivity >= 0.0 && health.transitivity <= 1.0001);
+        }
+    }
+
+    #[test]
+    fn rebuild_with_updated_outgoing_matches_full_build_and_shares_node_arcs() {
+        let nodes = vec![loc("a"), loc("b"), loc("c"), loc("d")];
+        let base_edges = vec![
+            (loc("a"), loc("b"), EdgeKind::Navigational),
+            (loc("b"), loc("c"), EdgeKind::Field),
+            (loc("c"), loc("d"), EdgeKind::Navigational),
+        ];
+        let g1 = TypedLinkGraph::build(nodes.clone(), &base_edges);
+        let a_id = g1.node_id(&loc("a")).unwrap();
+        let c_id = g1.node_id(&loc("c")).unwrap();
+        let d_id = g1.node_id(&loc("d")).unwrap();
+
+        let g2 = g1.rebuild_with_updated_outgoing(&[(
+            a_id,
+            vec![(c_id, EdgeKind::Field), (d_id, EdgeKind::Navigational)],
+        )]);
+        let expected_edges = vec![
+            (loc("a"), loc("c"), EdgeKind::Field),
+            (loc("a"), loc("d"), EdgeKind::Navigational),
+            (loc("b"), loc("c"), EdgeKind::Field),
+            (loc("c"), loc("d"), EdgeKind::Navigational),
+        ];
+        let expected = TypedLinkGraph::build(nodes, &expected_edges);
+
+        assert!(Arc::ptr_eq(&g1.nodes, &g2.nodes));
+        assert!(Arc::ptr_eq(&g1.index, &g2.index));
+        assert_eq!(g2.shape(), expected.shape());
+        assert_eq!(g2.health(), expected.health());
+        for i in 0..expected.node_count() {
+            let id = NodeId(u32::try_from(i).unwrap());
+            assert_eq!(g2.out_neighbors(id), expected.out_neighbors(id));
+            assert_eq!(g2.in_neighbors(id), expected.in_neighbors(id));
+            assert_eq!(
+                g2.undirected_neighbors(id),
+                expected.undirected_neighbors(id)
+            );
+        }
+    }
+
+    #[test]
+    fn wave55_rebuild_with_updated_outgoing_handles_self_loops_parallel_and_removed_edges() {
+        let nodes = vec![loc("a"), loc("b"), loc("c"), loc("d")];
+        let base_edges = vec![
+            (loc("a"), loc("b"), EdgeKind::Navigational),
+            (loc("b"), loc("c"), EdgeKind::Field),
+            (loc("b"), loc("d"), EdgeKind::Navigational),
+            (loc("c"), loc("d"), EdgeKind::Navigational),
+        ];
+        let g1 = TypedLinkGraph::build(nodes.clone(), &base_edges);
+        let a_id = g1.node_id(&loc("a")).unwrap();
+        let b_id = g1.node_id(&loc("b")).unwrap();
+        let c_id = g1.node_id(&loc("c")).unwrap();
+
+        let g2 = g1.rebuild_with_updated_outgoing(&[
+            (
+                a_id,
+                vec![
+                    (a_id, EdgeKind::Navigational),
+                    (b_id, EdgeKind::Navigational),
+                    (b_id, EdgeKind::Field),
+                    (b_id, EdgeKind::Navigational),
+                ],
+            ),
+            (b_id, Vec::new()),
+            (
+                c_id,
+                vec![(c_id, EdgeKind::Field), (a_id, EdgeKind::Navigational)],
+            ),
+        ]);
+        let expected_edges = vec![
+            (loc("a"), loc("a"), EdgeKind::Navigational),
+            (loc("a"), loc("b"), EdgeKind::Navigational),
+            (loc("a"), loc("b"), EdgeKind::Field),
+            (loc("a"), loc("b"), EdgeKind::Navigational),
+            (loc("c"), loc("c"), EdgeKind::Field),
+            (loc("c"), loc("a"), EdgeKind::Navigational),
+        ];
+        let expected = TypedLinkGraph::build(nodes, &expected_edges);
+
+        assert!(Arc::ptr_eq(&g1.nodes, &g2.nodes));
+        assert!(Arc::ptr_eq(&g1.index, &g2.index));
+        assert_eq!(g2.shape(), expected.shape());
+        assert_eq!(g2.health(), expected.health());
+        for i in 0..expected.node_count() {
+            let id = NodeId(u32::try_from(i).unwrap());
+            assert_eq!(g2.out_neighbors(id), expected.out_neighbors(id));
+            assert_eq!(g2.in_neighbors(id), expected.in_neighbors(id));
+            assert_eq!(
+                g2.undirected_neighbors(id),
+                expected.undirected_neighbors(id)
+            );
         }
     }
 }

@@ -342,4 +342,138 @@ fn wave53_wakeup_matched_notes_reports_total_and_truncated_and_trace_ctx_and_coa
     assert!(!swapped, "unchanged snapshot echo must not swap");
     assert_eq!(after.generation, gen_before);
     assert_eq!(app.generation(), gen_before);
+
+    // Optional timed refresh short-circuits Ok(None) without cloning or bumping generation.
+    let (_, after_opt, swapped_opt, _timing) = app
+        .refresh_snapshot_if_changed_optional_timed(false, |_, _| -> Result<_, crate::StoreError> {
+            Ok(None)
+        })
+        .expect("optional unchanged short-circuit");
+    assert!(!swapped_opt);
+    assert_eq!(after_opt.generation, gen_before);
+    assert_eq!(app.generation(), gen_before);
+}
+
+#[test]
+fn wave54_in_flight_mutation_guard_coordinates_watcher_deterministically() {
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+
+    let app = Arc::new(build_fpa_fixture_app());
+    assert!(app.wait_for_in_flight_mutations(Duration::from_millis(50)));
+
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let app_t = Arc::clone(&app);
+    let entered_t = Arc::clone(&entered);
+    let release_t = Arc::clone(&release);
+
+    let handle = std::thread::spawn(move || {
+        let _outer = app_t.begin_in_flight_mutation();
+        let _nested = app_t.begin_in_flight_mutation();
+        entered_t.wait();
+        release_t.wait();
+        drop(_nested);
+        // Outer guard still active until thread exits.
+    });
+
+    entered.wait();
+    // Zero-duration wait times out cleanly while the guard is held.
+    assert!(!app.wait_for_in_flight_mutations(Duration::ZERO));
+    release.wait();
+    // Bounded wait drains cleanly once both nested guards drop.
+    assert!(app.wait_for_in_flight_mutations(Duration::from_secs(2)));
+    handle.join().expect("mutation guard thread");
+}
+
+struct BarrierWriteStore {
+    inner: MemStore,
+    entered: std::sync::Arc<std::sync::Barrier>,
+    release: std::sync::Arc<std::sync::Barrier>,
+}
+
+impl crate::WorkspaceStore for BarrierWriteStore {
+    fn read_exact(
+        &self,
+        locator: &Locator,
+    ) -> Result<(Vec<u8>, tb_contracts::EvidenceReceipt), crate::StoreError> {
+        self.inner.read_exact(locator)
+    }
+
+    fn commit_verified(
+        &self,
+        intent: tb_contracts::WriteIntent<tb_contracts::CasVerified>,
+    ) -> Result<String, crate::StoreError> {
+        self.inner.commit_verified(intent)
+    }
+
+    fn write_file_cas(
+        &self,
+        locator: &Locator,
+        _expected_hash: &str,
+        content: &str,
+        _commit_message: &str,
+    ) -> Result<crate::MutationReceipt, crate::StoreError> {
+        self.entered.wait();
+        self.release.wait();
+        let bytes = content.as_bytes();
+        Ok(crate::MutationReceipt {
+            repo: locator.repo.clone(),
+            path: locator.path.clone(),
+            sha256: tb_contracts::RevisionDigest::of_bytes(bytes).to_hex(),
+            hash: tb_contracts::WriteGuardHash::of_bytes(bytes).to_hex(),
+            commit: None,
+        })
+    }
+
+    fn reload_snapshot(
+        &self,
+        _next_generation: Generation,
+    ) -> Result<Option<crate::VaultSnapshot>, crate::StoreError> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn wave55_direct_mutator_holds_in_flight_guard_across_store_write() {
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+
+    let entries = FIXTURE_NOTES
+        .iter()
+        .map(|(path, body)| (Locator::new("svc", *path).unwrap(), (*body).to_owned()))
+        .collect();
+    let inner = MemStore::new(entries);
+    let snap = inner.build_snapshot(Generation(1));
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let app = Arc::new(App::new(
+        BarrierWriteStore {
+            inner,
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        },
+        snap,
+    ));
+    let target_loc = Locator::new("svc", "facts/module-fact.md").unwrap();
+    let expected_hash = app.snapshot().files[&target_loc].short_hash.clone();
+
+    let app_t = Arc::clone(&app);
+    let handle = std::thread::spawn(move || {
+        app_t
+            .assign_block_id(
+                &target_loc,
+                &expected_hash,
+                "w55-blk",
+                crate::BlockTarget::LastLine,
+                None,
+            )
+            .expect("direct assign_block_id succeeds");
+    });
+
+    entered.wait();
+    assert!(!app.wait_for_in_flight_mutations(Duration::ZERO));
+    release.wait();
+    assert!(app.wait_for_in_flight_mutations(Duration::from_secs(2)));
+    handle.join().expect("direct mutator thread");
 }

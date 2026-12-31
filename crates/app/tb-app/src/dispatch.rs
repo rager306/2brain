@@ -747,6 +747,7 @@ impl<W: WorkspaceStore + 'static> AppDispatcher for App<W> {
         verb: &str,
         args: &serde_json::Map<String, Value>,
     ) -> Result<IdempotentOutcome, AppError> {
+        let _in_flight = self.begin_in_flight_mutation();
         let opt_str = |k: &str| {
             args.get(k)
                 .and_then(Value::as_str)

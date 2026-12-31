@@ -2580,3 +2580,169 @@ fn wave51a_write_lock_rejects_symlink_leaf_and_symlink_engine_dir() {
     let _guard = crate::confinement::acquire_workspace_write_lock(&mutex, &root)
         .expect("clean write.lock acquisition should succeed");
 }
+
+#[test]
+fn wave54_incremental_refresh_shares_graph_recall_diags_and_short_circuits_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    fs::write(root.join("a.md"), "# Note A\nSee [[b]]\n").unwrap();
+    fs::write(root.join("b.md"), "# Note B\nPlain text\n").unwrap();
+
+    let (store, snap1) = load_snapshot(&root).expect("initial load");
+    let a_path = root.join("a.md");
+    let b_path = root.join("b.md");
+
+    // 1. Unchanged disk file -> `snapshot: None` (zero clone) and `did_full: false`.
+    let unchanged = store
+        .refresh_for_watcher_detailed(&snap1, std::slice::from_ref(&a_path), false, Generation(2))
+        .expect("unchanged refresh");
+    assert!(unchanged.snapshot.is_none());
+    assert!(!unchanged.did_full);
+    assert!(!unchanged.search_compacted);
+
+    // 2. In-place body edit without link or recall-meta changes -> shares graph, diags, recall_index Arcs.
+    fs::write(&b_path, "# Note B\nUpdated plain text without new links\n").unwrap();
+    let body_only = store
+        .refresh_for_watcher_detailed(&snap1, std::slice::from_ref(&b_path), false, Generation(2))
+        .expect("body-only edit refresh");
+    let snap2 = body_only.snapshot.expect("edited note produces snapshot");
+    assert!(!body_only.did_full);
+    assert!(Arc::ptr_eq(&snap1.graph, &snap2.graph));
+    assert!(Arc::ptr_eq(&snap1.diagnostics, &snap2.diagnostics));
+    assert!(Arc::ptr_eq(&snap1.recall_index, &snap2.recall_index));
+
+    // 3. In-place edit adding a wikilink -> updates graph incrementally matching full cold load.
+    fs::write(&b_path, "# Note B\nNow links back to [[a]]\n").unwrap();
+    let link_edit = store
+        .refresh_for_watcher_detailed(&snap2, std::slice::from_ref(&b_path), false, Generation(3))
+        .expect("link edit refresh");
+    let snap3 = link_edit.snapshot.expect("link edit produces snapshot");
+    assert!(!link_edit.did_full);
+    assert!(!Arc::ptr_eq(&snap2.graph, &snap3.graph));
+    let (_, cold3) = load_snapshot(&root).expect("cold load 3");
+    assert_eq!(snap3.graph.shape(), cold3.graph.shape());
+    assert_eq!(snap3.graph.health(), cold3.graph.health());
+
+    // 4. Creating a new note -> full graph rebuild with zero-alloc borrowed lookups matches cold load.
+    let c_path = root.join("c.md");
+    fs::write(&c_path, "# Note C\nLinks to [[a]] and [[b]]\n").unwrap();
+    let created = store
+        .refresh_for_watcher_detailed(&snap3, std::slice::from_ref(&c_path), false, Generation(4))
+        .expect("create refresh");
+    let snap4 = created.snapshot.expect("create produces snapshot");
+    assert!(!created.did_full);
+    let (_, cold4) = load_snapshot(&root).expect("cold load 4");
+    assert_eq!(snap4.graph.shape(), cold4.graph.shape());
+    assert_eq!(snap4.graph.health(), cold4.graph.health());
+}
+
+#[test]
+fn wave55_incremental_refresh_invalid_utf8_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let a_path = root.join("a.md");
+    let b_path = root.join("b.md");
+    fs::write(&a_path, "# Note A\nLinks to [[b]]\n").unwrap();
+    fs::write(
+        &b_path,
+        "---\nstatus: active\n---\n# Note B\nBody with uniquetokenbeta\n",
+    )
+    .unwrap();
+
+    let (store, snap1) = load_snapshot(&root).expect("initial load");
+    let repo = snap1.members.keys().next().unwrap().clone();
+    let b_loc = Locator::new(&repo, "b.md").unwrap();
+
+    // Corrupt b.md with invalid UTF-8 -> removed from files/search/recall and emits invalid-utf8 diag.
+    fs::write(&b_path, [0xFFu8, 0xFE, 0x80]).unwrap();
+    let corrupt = store
+        .refresh_for_watcher_detailed(&snap1, std::slice::from_ref(&b_path), false, Generation(2))
+        .expect("corrupt refresh");
+    let snap2 = corrupt.snapshot.expect("corrupt produces snapshot");
+    assert!(!corrupt.did_full);
+    assert!(!snap2.files.contains_key(&b_loc));
+    assert!(!snap2.recall_index.contains_key(&b_loc));
+    assert!(
+        snap2
+            .search
+            .query("uniquetokenbeta", false, None, None, 5)
+            .is_empty()
+    );
+    assert!(
+        snap2
+            .diagnostics
+            .iter()
+            .any(|d| d.path == "b.md" && d.code == "invalid-utf8")
+    );
+
+    // Restore valid UTF-8 on b.md -> clears invalid-utf8 diag and restores search/graph/recall.
+    fs::write(
+        &b_path,
+        "---\nstatus: active\n---\n# Note B Restored\nBody with uniquetokengamma and [[a]]\n",
+    )
+    .unwrap();
+    let restored = store
+        .refresh_for_watcher_detailed(&snap2, std::slice::from_ref(&b_path), false, Generation(3))
+        .expect("restore refresh");
+    let snap3 = restored.snapshot.expect("restore produces snapshot");
+    assert!(!restored.did_full);
+    assert!(snap3.files.contains_key(&b_loc));
+    assert!(snap3.recall_index.contains_key(&b_loc));
+    assert!(
+        !snap3
+            .diagnostics
+            .iter()
+            .any(|d| d.path == "b.md" && d.code == "invalid-utf8")
+    );
+    assert_eq!(
+        snap3
+            .search
+            .query("uniquetokengamma", false, None, None, 5)
+            .len(),
+        1
+    );
+    let (_, cold3) = load_snapshot(&root).expect("cold load 3");
+    assert_eq!(snap3.graph.shape(), cold3.graph.shape());
+}
+
+#[test]
+fn wave55_incremental_refresh_delete_matches_cold_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let a_path = root.join("a.md");
+    let b_path = root.join("b.md");
+    fs::write(&a_path, "# Note A\nLinks to [[b]]\n").unwrap();
+    fs::write(
+        &b_path,
+        "---\nstatus: active\n---\n# Note B\nBody with uniquetokendel and [[a]]\n",
+    )
+    .unwrap();
+
+    let (store, snap1) = load_snapshot(&root).expect("initial load");
+    let repo = snap1.members.keys().next().unwrap().clone();
+    let b_loc = Locator::new(&repo, "b.md").unwrap();
+    assert_eq!(
+        snap1
+            .search
+            .query("uniquetokendel", false, None, None, 5)
+            .len(),
+        1
+    );
+
+    fs::remove_file(&b_path).unwrap();
+    let deleted = store
+        .refresh_for_watcher_detailed(&snap1, std::slice::from_ref(&b_path), false, Generation(2))
+        .expect("delete refresh");
+    let snap2 = deleted.snapshot.expect("delete produces snapshot");
+    assert!(!deleted.did_full);
+    assert!(!snap2.files.contains_key(&b_loc));
+    assert!(!snap2.recall_index.contains_key(&b_loc));
+    assert!(
+        snap2
+            .search
+            .query("uniquetokendel", false, None, None, 5)
+            .is_empty()
+    );
+    let (_, cold) = load_snapshot(&root).expect("cold load after delete");
+    assert_eq!(snap2.graph.shape(), cold.graph.shape());
+}

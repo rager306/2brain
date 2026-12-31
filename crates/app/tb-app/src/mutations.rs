@@ -22,6 +22,14 @@ pub enum BlockTarget<'a> {
     LastLine,
 }
 
+struct CasOutcomeMeta<'a> {
+    request_id: Option<&'a str>,
+    verb: &'a str,
+    repo: &'a str,
+    args: &'a Value,
+    expected_hash: &'a str,
+}
+
 /// Source selection for `tb_promote`.
 #[derive(Clone, Copy, Debug)]
 pub enum PromoteSource<'a> {
@@ -599,11 +607,14 @@ impl<W: WorkspaceStore + 'static> App<W> {
             },
         )?;
         let commit_msg = format!("2brain: assign ^{block_id} in {}", locator.path);
+        let req = crate::refresh::CasWriteRequest {
+            locator,
+            expected_hash,
+            content: &updated,
+            commit_msg: &commit_msg,
+        };
         let run = || {
-            let receipt =
-                self.store
-                    .write_file_cas(locator, expected_hash, &updated, &commit_msg)?;
-            self.refresh_after_mutation_for(std::slice::from_ref(locator));
+            let receipt = self.write_cas_guarded_and_refresh(req)?;
             Ok(json!({
                 "assign_block_id": {
                     "repo": locator.repo,
@@ -613,24 +624,31 @@ impl<W: WorkspaceStore + 'static> App<W> {
                 }
             }))
         };
-        if let Some(req_id) = request_id {
-            let args = json!({
-                "repo": locator.repo,
-                "path": locator.path,
-                "block_id": block_id,
-                "line": line,
-                "match_text": match_text,
-                "heading": heading,
-            });
-            let pre = json!({ "expected_hash": expected_hash });
-            return self.execute_with_outcomes(
-                req_id,
-                "assign_block_id",
-                &locator.repo,
-                &args,
-                &pre,
-                run,
-            );
+        let args = json!({
+            "repo": locator.repo, "path": locator.path, "block_id": block_id,
+            "line": line, "match_text": match_text, "heading": heading,
+        });
+        let meta = CasOutcomeMeta {
+            request_id,
+            verb: "assign_block_id",
+            repo: &locator.repo,
+            args: &args,
+            expected_hash,
+        };
+        self.finish_cas_mutation(meta, run)
+    }
+
+    fn finish_cas_mutation<F>(
+        &self,
+        meta: CasOutcomeMeta<'_>,
+        run: F,
+    ) -> Result<IdempotentOutcome, AppError>
+    where
+        F: FnOnce() -> Result<Value, AppError>,
+    {
+        if let Some(req_id) = meta.request_id {
+            let pre = json!({ "expected_hash": meta.expected_hash });
+            return self.execute_with_outcomes(req_id, meta.verb, meta.repo, meta.args, &pre, run);
         }
         Ok(IdempotentOutcome {
             payload: run()?,
@@ -919,11 +937,14 @@ impl<W: WorkspaceStore + 'static> App<W> {
         updated.push_str(&caller.raw_text[wl.byte_end..]);
 
         let commit_msg = format!("2brain: inline {} into {}", target_loc.path, locator.path);
+        let req = crate::refresh::CasWriteRequest {
+            locator,
+            expected_hash,
+            content: &updated,
+            commit_msg: &commit_msg,
+        };
         let run = || {
-            let receipt =
-                self.store
-                    .write_file_cas(locator, expected_hash, &updated, &commit_msg)?;
-            self.refresh_after_mutation_for(std::slice::from_ref(locator));
+            let receipt = self.write_cas_guarded_and_refresh(req)?;
             Ok(json!({
                 "inline": {
                     "repo": locator.repo,
@@ -933,16 +954,15 @@ impl<W: WorkspaceStore + 'static> App<W> {
                 }
             }))
         };
-        if let Some(req_id) = request_id {
-            let args = json!({ "repo": locator.repo, "path": locator.path, "target": target });
-            let pre = json!({ "expected_hash": expected_hash });
-            return self.execute_with_outcomes(req_id, "inline", &locator.repo, &args, &pre, run);
-        }
-        Ok(IdempotentOutcome {
-            payload: run()?,
-            outcome_state: None,
-            replayed: false,
-        })
+        let args = json!({ "repo": locator.repo, "path": locator.path, "target": target });
+        let meta = CasOutcomeMeta {
+            request_id,
+            verb: "inline",
+            repo: &locator.repo,
+            args: &args,
+            expected_hash,
+        };
+        self.finish_cas_mutation(meta, run)
     }
 
     /// `tb_promote`: extract a `^block-id` line or heading section from `locator` into a
@@ -1257,6 +1277,7 @@ impl<W: WorkspaceStore + 'static> App<W> {
         let dep_name = validate_slug("dep", dep_name_raw)?;
         let verb = if add { "add_dep" } else { "remove_dep" };
         let run = || {
+            let _in_flight = self.begin_in_flight_mutation();
             let res = self.store.update_repo_deps(repo, &dep_name, add)?;
             self.refresh_after_mutation();
             Ok(json!({ verb: res }))
@@ -1293,6 +1314,7 @@ impl<W: WorkspaceStore + 'static> App<W> {
             .unwrap_or_else(|| "workspace".to_owned());
         let action_clone = action.clone();
         let run = || {
+            let _in_flight = self.begin_in_flight_mutation();
             let res = self.store.update_workspace_member(action_clone.clone())?;
             self.refresh_after_mutation();
             Ok(json!({ verb: res }))
@@ -1313,6 +1335,7 @@ impl<W: WorkspaceStore + 'static> App<W> {
         &self,
         ctx: &RenameBlockCommitCtx<'_>,
     ) -> Result<Value, AppError> {
+        let _in_flight = self.begin_in_flight_mutation();
         let mut changed_locs = Vec::with_capacity(1 + ctx.inbound_updates.len());
         changed_locs.push(ctx.locator.clone());
         changed_locs.extend(ctx.inbound_updates.iter().map(|(loc, _, _)| loc.clone()));
@@ -1455,6 +1478,7 @@ impl<W: WorkspaceStore + 'static> App<W> {
     }
 
     fn execute_rename_type_commit(&self, ctx: &RenameTypeCommitCtx<'_>) -> Result<Value, AppError> {
+        let _in_flight = self.begin_in_flight_mutation();
         let mut changed_locs = Vec::with_capacity(2 + ctx.instance_updates.len());
         changed_locs.push(ctx.from_type.clone());
         changed_locs.push(ctx.to_type.clone());
@@ -1571,6 +1595,7 @@ impl<W: WorkspaceStore + 'static> App<W> {
     }
 
     fn execute_promote_commit(&self, ctx: &PromoteCommitCtx<'_>) -> Result<Value, AppError> {
+        let _in_flight = self.begin_in_flight_mutation();
         let changed_locs = [ctx.locator.clone(), ctx.new_loc.clone()];
         match self.try_commit_promote_atomic(ctx) {
             Ok(Some((created, updated))) => {
