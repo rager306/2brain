@@ -33,7 +33,7 @@ Enforced automatically by `python3 scripts/check_layer_deps.py`:
 
 ## AGY & Compound Engineering Workflow
 
-- Use `codebase-memory-mcp` (`project: root-2brain-v2`, `get_file_outline`, `get_code_snippet`, `search_graph`) for Rust symbol/caller exploration before falling back to shell `rg`/`grep`.
+- Use `codebase-memory-mcp` (`project: root-2brain`, `get_file_outline`, `get_code_snippet`, `search_graph`) for Rust symbol/caller exploration before falling back to shell `rg`/`grep`.
 - Batch independent reads/searches/edits in one turn; read whole files (<=800 lines) or coarse spans, and re-read after `cargo fmt` before `edit_file`.
 - Never poll running background commands or subagents with `manage_task(status)` before `NotificationTimeoutSeconds`; wait for AGY reactive wakeup.
 - Keep CLI output compact: run `codex exec` with `-o /tmp/codex-<tag>.md >/dev/null 2>&1 && cat /tmp/codex-<tag>.md`, and use `gh run watch --compact --interval 15` or `gh run view --json status,conclusion` (never bare `gh run watch`).

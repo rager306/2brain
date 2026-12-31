@@ -628,10 +628,11 @@ impl VaultSnapshot {
         if !self.members.contains_key(repo) {
             return LinkResolution::Unresolved;
         }
-        if let Some(loc) = self.path_index.get(&(repo.to_owned(), target.to_owned())) {
+        let key = (repo.to_owned(), target.to_owned());
+        if let Some(loc) = self.path_index.get(&key) {
             return LinkResolution::Resolved(loc.clone());
         }
-        if let Some(matches) = self.stem_index.get(&(repo.to_owned(), target.to_owned())) {
+        if let Some(matches) = self.stem_index.get(&key) {
             return match matches.len() {
                 1 => LinkResolution::Resolved(matches[0].clone()),
                 n if n > 1 => LinkResolution::Ambiguous(matches.clone()),
@@ -723,6 +724,7 @@ pub struct App<W: WorkspaceStore> {
     pub(crate) ppr_cache: Mutex<tb_cognition::PprWalkCache>,
     pub(crate) cochange_cache: CochangeCache,
     pub(crate) dedup_cache: DedupCache,
+    pub(crate) read_caches: search_doc::ReadCaches,
     pub(crate) feedback: Mutex<FeedbackLedger>,
     #[cfg(feature = "hybrid-rerank")]
     pub(crate) hybrid_runtime: Mutex<Option<hybrid::HybridRerankRuntime>>,
@@ -758,6 +760,7 @@ impl<W: WorkspaceStore> App<W> {
             ppr_cache: Mutex::new(tb_cognition::PprWalkCache::default()),
             cochange_cache: Mutex::new(None),
             dedup_cache: Mutex::new(None),
+            read_caches: search_doc::ReadCaches::new(),
             feedback: Mutex::new(FeedbackLedger::new()),
             #[cfg(feature = "hybrid-rerank")]
             hybrid_runtime: Mutex::new(None),
@@ -943,6 +946,7 @@ impl<W: WorkspaceStore> App<W> {
         if let Ok(mut guard) = self.dedup_cache.lock() {
             *guard = None;
         }
+        self.read_caches.clear();
         #[cfg(feature = "hybrid-rerank")]
         if let Ok(mut guard) = self.hybrid_runtime.lock()
             && let Some(rt) = guard.as_mut()

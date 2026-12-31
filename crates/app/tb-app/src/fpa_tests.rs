@@ -477,3 +477,151 @@ fn wave55_direct_mutator_holds_in_flight_guard_across_store_write() {
     assert!(app.wait_for_in_flight_mutations(Duration::from_secs(2)));
     handle.join().expect("direct mutator thread");
 }
+
+fn wave56_multi_repo_entries(with_extra_note: bool) -> Vec<(Locator, String)> {
+    let mut entries = vec![
+        (
+            Locator::new("alpha", "a.md").unwrap(),
+            if with_extra_note {
+                "---\ntype: note\n---\n\nSee [[b]].\n".to_owned()
+            } else {
+                "---\ntype: note\n---\n\nSee [[b]] and [[missing-link]].\n".to_owned()
+            },
+        ),
+        (
+            Locator::new("alpha", "b.md").unwrap(),
+            "---\ntype: note\n---\n\nTarget B.\n".to_owned(),
+        ),
+        (
+            Locator::new("beta", "c.md").unwrap(),
+            "---\ntype: note\n---\n\nStandalone beta note.\n".to_owned(),
+        ),
+    ];
+    if with_extra_note {
+        entries.push((
+            Locator::new("alpha", "d.md").unwrap(),
+            "---\ntype: note\n---\n\nNew note D linking [[b]].\n".to_owned(),
+        ));
+    }
+    entries
+}
+
+#[test]
+fn wave56_health_grade_cache_preserves_repo_scope_and_invalidates_on_swap() {
+    let store = MemStore::new(wave56_multi_repo_entries(false));
+    let snap1 = store.build_snapshot(Generation(1));
+    let app = App::new(store, snap1);
+
+    let all_1 = app.health_grade(None).expect("health_grade all #1");
+    assert_eq!(all_1, app.health_grade(None).expect("health_grade all #2"));
+    assert_eq!(all_1["health_grade"]["node_count"], 3);
+
+    let alpha_1 = app
+        .health_grade(Some("alpha"))
+        .expect("health_grade alpha #1");
+    assert_eq!(
+        alpha_1,
+        app.health_grade(Some("alpha"))
+            .expect("health_grade alpha #2")
+    );
+    assert_eq!(alpha_1["health_grade"]["node_count"], 2);
+    assert_eq!(alpha_1["health_grade"]["broken_links"], 1);
+
+    let beta_1 = app
+        .health_grade(Some("beta"))
+        .expect("health_grade beta #1");
+    assert_eq!(beta_1["health_grade"]["node_count"], 1);
+    assert_eq!(beta_1["health_grade"]["broken_links"], 0);
+
+    let stale_snap = app.snapshot();
+    let stale_report =
+        std::sync::Arc::new(crate::compute_snapshot_health(&stale_snap, Some("alpha")));
+    app.swap_snapshot(MemStore::new(wave56_multi_repo_entries(true)).build_snapshot(Generation(2)));
+    // Rule #31: late store from superseded generation must not poison gen 2 cache.
+    app.read_caches.store_health_grade(
+        (Generation(1), Some("alpha")),
+        || app.generation(),
+        &stale_report,
+    );
+
+    let alpha_after = app
+        .health_grade(Some("alpha"))
+        .expect("health_grade alpha after swap");
+    assert_eq!(alpha_after["generation"], 2);
+    assert_eq!(alpha_after["health_grade"]["node_count"], 3);
+    assert_eq!(alpha_after["health_grade"]["broken_links"], 0);
+}
+
+#[test]
+fn wave56_overview_graph_shape_cache_invalidates_and_rejects_stale_poisoning() {
+    let store = MemStore::new(wave56_multi_repo_entries(false));
+    let snap1 = store.build_snapshot(Generation(1));
+    let app = App::new(store, snap1);
+
+    let ov_1 = app.overview(None);
+    assert_eq!(ov_1, app.overview(None));
+    assert_eq!(ov_1["overview"]["graph_shape"]["node_count"], 3);
+
+    let stale_snap = app.snapshot();
+    app.swap_snapshot(MemStore::new(wave56_multi_repo_entries(true)).build_snapshot(Generation(2)));
+
+    assert_eq!(app.graph_shape_cached(&stale_snap).node_count, 3);
+    let ov_after = app.overview(None);
+    assert_eq!(ov_after["overview"]["generation"], 2);
+    assert_eq!(ov_after["overview"]["graph_shape"]["node_count"], 4);
+    assert_eq!(ov_after["overview"]["graph_shape"]["edge_count"], 2);
+}
+
+#[test]
+fn wave56_classify_link_matches_resolve_link_across_all_variants() {
+    let entries = vec![
+        (
+            Locator::new("svc", "dir1/dup.md").unwrap(),
+            "---\ntype: note\n---\n\nDup 1.\n".to_owned(),
+        ),
+        (
+            Locator::new("svc", "dir2/dup.md").unwrap(),
+            "---\ntype: note\n---\n\nDup 2.\n".to_owned(),
+        ),
+        (
+            Locator::new("svc", "unique.md").unwrap(),
+            "---\ntype: note\n---\n\nUnique.\n".to_owned(),
+        ),
+        (
+            Locator::new("other", "remote.md").unwrap(),
+            "---\ntype: note\n---\n\nRemote note.\n".to_owned(),
+        ),
+    ];
+    let snap = MemStore::new(entries).build_snapshot(Generation(1));
+
+    use crate::search_doc::LinkResolutionStatus;
+
+    let cases = [
+        ("svc", "dir1/dup.md", None, LinkResolutionStatus::Resolved),
+        ("svc", "unique", None, LinkResolutionStatus::Resolved),
+        (
+            "svc",
+            "remote",
+            Some("other"),
+            LinkResolutionStatus::Resolved,
+        ),
+        ("svc", "dup", None, LinkResolutionStatus::Ambiguous),
+        ("svc", "missing", None, LinkResolutionStatus::Unresolved),
+        (
+            "svc",
+            "unique",
+            Some("unknown-repo"),
+            LinkResolutionStatus::Unresolved,
+        ),
+    ];
+    for (from_repo, target, explicit, expected) in cases {
+        let status = crate::search_doc::classify_link(&snap, from_repo, target, explicit);
+        assert_eq!(status, expected, "target={target:?} explicit={explicit:?}");
+        let mapped = match snap.resolve_link(from_repo, target, explicit) {
+            crate::LinkResolution::Resolved(_) => LinkResolutionStatus::Resolved,
+            crate::LinkResolution::Ambiguous(_) => LinkResolutionStatus::Ambiguous,
+            crate::LinkResolution::Unresolved => LinkResolutionStatus::Unresolved,
+        };
+        assert_eq!(status, mapped);
+    }
+}
