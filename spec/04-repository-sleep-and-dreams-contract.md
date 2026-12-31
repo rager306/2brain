@@ -246,9 +246,9 @@ To prevent split-brain suppression between `2brain` and companion harnesses:
 
 `crates/domain/tb-cognition/src/sleep_eval.rs` (`2brain.sleep-eval/v1`, `0` I/O, Miri-clean) exposed via `2brain experiment eval-sleep`:
 
-- `SleepEvalEpisode` is a strict superset of `EpisodeObservation` (`fn to_episode_observation(&self) -> EpisodeObservation`), adding `step_t`, `latency_ms?`, `retrieved_locators[]`, `cited_locators[]`, and `applied_op_ids[]`.
+- `SleepEvalEpisode` is a strict superset of `EpisodeObservation` (`fn to_episode_observation(&self) -> EpisodeObservation`), adding `step_t`, `latency_ms?`, `retrieved_locators[]`, `cited_locators[]`, `applied_op_ids[]`, plus 4th-axis discipline fields (`shadow_locators[]`, `shadow_leaked_locators[]`, `irrelevant_cited_locators[]`).
 - Core G5 holdout isolation, critical-violation veto, and token-overhead checks delegate directly to `evaluate_experience_promotion` (Rules #20 & #37 — zero duplicated G5 math).
-- Adds sequential stateful-vs-reset lift (`ΔP_t`), 4-gate MCCL retention cascade (`Preservation -> Access -> Utilization -> BehavioralEffect`), backward-transfer forgetting veto (`max_backward_regression = 0.02`, critical `= 0`), and counterfactual `applied_op_id` attribution flagging net-negative playbook items for `DeactivateItem`.
+- Adds sequential stateful-vs-reset lift (`ΔP_t`), 4-gate MCCL retention cascade (`Preservation -> Access -> Utilization -> BehavioralEffect`), 4th-axis `utilization_discipline` audit (over-personalization rate with opt-in cap `max_over_personalization_rate` + fail-closed zero-tolerance verbatim shadow-guardrail leakage veto `max_shadow_leak_rate = 0.0` covering both paired and unpaired holdout candidates), backward-transfer forgetting veto (`max_backward_regression = 0.02`, critical `= 0`), and counterfactual `applied_op_id` attribution flagging net-negative or shadow-leaking playbook items for `DeactivateItem`.
 - Unified `EpisodeObservation` trails from Waves 45A, 46 (`2brain research --emit-episodes`), and 48C (`2brain sleep`) feed directly into Wave 47's pure-Rust Miri-clean $\text{Beta}(\alpha, \beta)$ Thompson Sampling Bandit.
 
 ---

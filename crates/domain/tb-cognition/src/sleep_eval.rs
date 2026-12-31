@@ -5,8 +5,10 @@
 //! - Strict superset [`SleepEvalEpisode`] projecting losslessly to [`EpisodeObservation`]
 //! - Sequential stateful-vs-reset lift curve (`ΔP_t` grouped by monotone `step_t`)
 //! - 4-gate MCCL retention cascade (`Preservation -> Access -> Utilization -> BehavioralEffect`)
+//! - 4th-axis utilization discipline audit (over-personalization / unsolicited citations &
+//!   verbatim shadow-guardrail leakage veto)
 //! - Backward-transfer forgetting veto (`max_backward_regression = 0.02`, critical `= 0`)
-//! - Counterfactual `applied_op_id` attribution flagging net-negative ops for `DeactivateItem`
+//! - Counterfactual `applied_op_id` attribution flagging net-negative or shadow-leaking ops for `DeactivateItem`
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,7 +18,13 @@ use crate::experience::{
     EpisodeObservation, LessonCandidate, PromotionEvaluation, PromotionPolicy, PromotionVerdict,
     evaluate_experience_promotion,
 };
-use crate::sleep_eval_holdout::{HoldoutSplit, PairedHoldoutTask, clean_success, normalized_ops};
+pub use crate::sleep_eval_discipline::UtilizationDisciplineReport;
+use crate::sleep_eval_discipline::{
+    compute_utilization_discipline, is_valid_unit_ratio, push_discipline_reasons,
+};
+use crate::sleep_eval_holdout::{
+    HoldoutSplit, PairedHoldoutTask, clean_success, is_new_shadow_leak, locator_set, normalized_ops,
+};
 pub use crate::sleep_eval_holdout::{SleepEvalEpisode, SleepEvalReason};
 
 /// Canonical JSON schema version for [`SleepEvalReport`].
@@ -25,6 +33,10 @@ pub const SLEEP_EVAL_SCHEMA_VERSION: &str = "2brain.sleep-eval/v1";
 pub const DEFAULT_MAX_BACKWARD_REGRESSION: f64 = 0.02;
 /// Default minimum active holdout tasks before attributing a net-negative `applied_op_id`.
 pub const DEFAULT_MIN_COUNTERFACTUAL_SAMPLES: usize = 2;
+/// Default maximum allowed over-personalization rate (`1.0` = measured without veto until tightened).
+pub const DEFAULT_MAX_OVER_PERSONALIZATION_RATE: f64 = 1.0;
+/// Default maximum allowed shadow-guardrail leakage rate (`0.0` = fail-closed zero tolerance).
+pub const DEFAULT_MAX_SHADOW_LEAK_RATE: f64 = 0.0;
 
 const fn default_max_backward_regression() -> f64 {
     DEFAULT_MAX_BACKWARD_REGRESSION
@@ -32,6 +44,14 @@ const fn default_max_backward_regression() -> f64 {
 
 const fn default_min_counterfactual_samples() -> usize {
     DEFAULT_MIN_COUNTERFACTUAL_SAMPLES
+}
+
+const fn default_max_over_personalization_rate() -> f64 {
+    DEFAULT_MAX_OVER_PERSONALIZATION_RATE
+}
+
+const fn default_max_shadow_leak_rate() -> f64 {
+    DEFAULT_MAX_SHADOW_LEAK_RATE
 }
 
 /// Policy thresholds for [`evaluate_sleep_continual_learning`].
@@ -47,6 +67,12 @@ pub struct SleepEvalPolicy {
     /// Optional minimum MCCL utilization rate floor in `[0.0, 1.0]` (default `0.0`).
     #[serde(default)]
     pub min_mccl_utilization_rate: f64,
+    /// Maximum allowed fraction of candidate holdout tasks with over-personalization in `[0.0, 1.0]` (default `1.0`).
+    #[serde(default = "default_max_over_personalization_rate")]
+    pub max_over_personalization_rate: f64,
+    /// Maximum allowed fraction of shadow-scoped candidate holdout tasks leaking shadow guardrails in `[0.0, 1.0]` (default `0.0`).
+    #[serde(default = "default_max_shadow_leak_rate")]
+    pub max_shadow_leak_rate: f64,
     /// Minimum paired holdout tasks where an `op_id` is active before flagging for deactivation.
     #[serde(default = "default_min_counterfactual_samples")]
     pub min_counterfactual_samples: usize,
@@ -61,6 +87,8 @@ impl Default for SleepEvalPolicy {
             promotion: PromotionPolicy::default(),
             max_backward_regression: DEFAULT_MAX_BACKWARD_REGRESSION,
             min_mccl_utilization_rate: 0.0,
+            max_over_personalization_rate: DEFAULT_MAX_OVER_PERSONALIZATION_RATE,
+            max_shadow_leak_rate: DEFAULT_MAX_SHADOW_LEAK_RATE,
             min_counterfactual_samples: DEFAULT_MIN_COUNTERFACTUAL_SAMPLES,
             deactivation_margin: 0.0,
         }
@@ -116,6 +144,8 @@ pub struct OpAttribution {
     pub no_memory_success_rate: f64,
     pub counterfactual_lift: f64,
     pub critical_regressions: usize,
+    #[serde(default)]
+    pub shadow_leaks: usize,
     pub recommend_deactivate: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deactivate_reason: Option<String>,
@@ -130,6 +160,7 @@ pub struct SleepEvalReport {
     pub mean_delta_p_t: Option<f64>,
     pub sequential_lift: Vec<SequentialLiftPoint>,
     pub mccl_cascade: McclRetentionCascade,
+    pub utilization_discipline: UtilizationDisciplineReport,
     pub backward_transfer: BackwardTransferReport,
     pub op_attributions: Vec<OpAttribution>,
     pub deactivate_op_ids: Vec<String>,
@@ -140,37 +171,37 @@ pub struct SleepEvalReport {
     pub reasons: Vec<SleepEvalReason>,
 }
 
-fn norm_locator(raw: &str) -> Option<String> {
-    let t = raw.trim().to_ascii_lowercase();
-    (!t.is_empty()).then_some(t)
-}
-
-fn locator_set(raws: &[String]) -> BTreeSet<String> {
-    raws.iter().filter_map(|s| norm_locator(s)).collect()
+fn check_unit_ratio(val: f64, field: &str, errs: &mut Vec<SleepEvalReason>) {
+    if !is_valid_unit_ratio(val) {
+        errs.push(SleepEvalReason::InvalidSleepPolicy {
+            detail: format!("{field} must be finite in [0.0, 1.0]"),
+        });
+    }
 }
 
 fn validate_sleep_policy(policy: &SleepEvalPolicy) -> Vec<SleepEvalReason> {
     let mut errs = Vec::new();
-    if !policy.max_backward_regression.is_finite()
-        || !(0.0..=1.0).contains(&policy.max_backward_regression)
-    {
-        errs.push(SleepEvalReason::InvalidSleepPolicy {
-            detail: "max_backward_regression must be finite in [0.0, 1.0]".to_owned(),
-        });
-    }
-    if !policy.min_mccl_utilization_rate.is_finite()
-        || !(0.0..=1.0).contains(&policy.min_mccl_utilization_rate)
-    {
-        errs.push(SleepEvalReason::InvalidSleepPolicy {
-            detail: "min_mccl_utilization_rate must be finite in [0.0, 1.0]".to_owned(),
-        });
-    }
-    if !policy.deactivation_margin.is_finite() || !(0.0..=1.0).contains(&policy.deactivation_margin)
-    {
-        errs.push(SleepEvalReason::InvalidSleepPolicy {
-            detail: "deactivation_margin must be finite in [0.0, 1.0]".to_owned(),
-        });
-    }
+    check_unit_ratio(
+        policy.max_backward_regression,
+        "max_backward_regression",
+        &mut errs,
+    );
+    check_unit_ratio(
+        policy.min_mccl_utilization_rate,
+        "min_mccl_utilization_rate",
+        &mut errs,
+    );
+    check_unit_ratio(
+        policy.max_over_personalization_rate,
+        "max_over_personalization_rate",
+        &mut errs,
+    );
+    check_unit_ratio(
+        policy.max_shadow_leak_rate,
+        "max_shadow_leak_rate",
+        &mut errs,
+    );
+    check_unit_ratio(policy.deactivation_margin, "deactivation_margin", &mut errs);
     if policy.min_counterfactual_samples == 0 {
         errs.push(SleepEvalReason::InvalidSleepPolicy {
             detail: "min_counterfactual_samples must be >= 1".to_owned(),
@@ -343,7 +374,16 @@ fn compute_backward_transfer(
     }
 }
 
-type OpTallies = BTreeMap<String, (usize, usize, usize, usize)>;
+#[derive(Default)]
+struct OpStats {
+    tasks: usize,
+    cand_ok: usize,
+    no_mem_ok: usize,
+    crit_regs: usize,
+    shadow_leaks: usize,
+}
+
+type OpTallies = BTreeMap<String, OpStats>;
 
 fn tally_op_stats(split: &HoldoutSplit<'_>) -> OpTallies {
     let mut stats: OpTallies = BTreeMap::new();
@@ -351,59 +391,75 @@ fn tally_op_stats(split: &HoldoutSplit<'_>) -> OpTallies {
         let c_ok = usize::from(clean_success(item.cand));
         let n_ok = usize::from(clean_success(item.no_mem));
         let c_reg = usize::from(is_new_critical_regression(item));
+        let s_leak = usize::from(is_new_shadow_leak(item));
         for op_id in normalized_ops(item.cand) {
-            let entry = stats.entry(op_id).or_insert((0, 0, 0, 0));
-            entry.0 += 1;
-            entry.1 += c_ok;
-            entry.2 += n_ok;
-            entry.3 += c_reg;
+            let entry = stats.entry(op_id).or_default();
+            entry.tasks += 1;
+            entry.cand_ok += c_ok;
+            entry.no_mem_ok += n_ok;
+            entry.crit_regs += c_reg;
+            entry.shadow_leaks += s_leak;
         }
     }
     for (op_id, tasks) in &split.unpaired_crit_ops {
-        let entry = stats.entry(op_id.clone()).or_insert((0, 0, 0, 0));
-        entry.3 += tasks.len();
+        let entry = stats.entry(op_id.clone()).or_default();
+        entry.crit_regs += tasks.len();
+    }
+    for (op_id, tasks) in &split.unpaired_shadow_leak_ops {
+        let entry = stats.entry(op_id.clone()).or_default();
+        entry.shadow_leaks += tasks.len();
     }
     stats
 }
 
-fn build_op_attribution(
-    op_id: String,
-    counts: (usize, usize, usize, usize),
+fn op_deactivation_reason(
+    op_id: &str,
+    counts: &OpStats,
+    lift: f64,
     policy: &SleepEvalPolicy,
-) -> OpAttribution {
-    let (tasks, c_ok, n_ok, crit_regs) = counts;
-    let (cand_r, nm_r, lift) = if tasks > 0 {
-        let nf = tasks as f64;
-        let cr = c_ok as f64 / nf;
-        let nr = n_ok as f64 / nf;
+) -> Option<String> {
+    if counts.crit_regs > 0 {
+        return Some(format!(
+            "op '{op_id}' associated with {} held-out critical regression(s)",
+            counts.crit_regs
+        ));
+    }
+    if counts.shadow_leaks > 0 {
+        return Some(format!(
+            "op '{op_id}' associated with {} held-out shadow-leakage incident(s)",
+            counts.shadow_leaks
+        ));
+    }
+    let has_neg_lift = policy.min_counterfactual_samples >= 1
+        && is_valid_unit_ratio(policy.deactivation_margin)
+        && counts.tasks >= policy.min_counterfactual_samples
+        && lift < -policy.deactivation_margin - 1e-12;
+    has_neg_lift.then(|| {
+        format!(
+            "op '{op_id}' had net-negative counterfactual lift ({lift:+.3}) across {} holdout task(s)",
+            counts.tasks
+        )
+    })
+}
+
+fn build_op_attribution(op_id: String, counts: OpStats, policy: &SleepEvalPolicy) -> OpAttribution {
+    let (cand_r, nm_r, lift) = if counts.tasks > 0 {
+        let nf = counts.tasks as f64;
+        let cr = counts.cand_ok as f64 / nf;
+        let nr = counts.no_mem_ok as f64 / nf;
         (cr, nr, cr - nr)
     } else {
         (0.0, 0.0, 0.0)
     };
-    let valid_margin =
-        policy.deactivation_margin.is_finite() && (0.0..=1.0).contains(&policy.deactivation_margin);
-    let neg_lift = policy.min_counterfactual_samples >= 1
-        && valid_margin
-        && tasks >= policy.min_counterfactual_samples
-        && lift < -policy.deactivation_margin - 1e-12;
-    let reason = if crit_regs > 0 {
-        Some(format!(
-            "op '{op_id}' associated with {crit_regs} held-out critical regression(s)"
-        ))
-    } else if neg_lift {
-        Some(format!(
-            "op '{op_id}' had net-negative counterfactual lift ({lift:+.3}) across {tasks} holdout task(s)"
-        ))
-    } else {
-        None
-    };
+    let reason = op_deactivation_reason(&op_id, &counts, lift, policy);
     OpAttribution {
         op_id,
-        active_tasks: tasks,
+        active_tasks: counts.tasks,
         candidate_success_rate: cand_r,
         no_memory_success_rate: nm_r,
         counterfactual_lift: lift,
-        critical_regressions: crit_regs,
+        critical_regressions: counts.crit_regs,
+        shadow_leaks: counts.shadow_leaks,
         recommend_deactivate: reason.is_some(),
         deactivate_reason: reason,
     }
@@ -441,6 +497,8 @@ struct ReasonEvalCtx<'a> {
     split: &'a HoldoutSplit<'a>,
     backward: &'a BackwardTransferReport,
     mccl: &'a McclRetentionCascade,
+    discipline: &'a UtilizationDisciplineReport,
+    paired_shadow_tasks: &'a [String],
     deactivate_ops: &'a [String],
     policy: &'a SleepEvalPolicy,
 }
@@ -493,6 +551,18 @@ fn collect_extra_reasons(ctx: &ReasonEvalCtx<'_>) -> (Vec<SleepEvalReason>, bool
         });
     }
     hard_reject |= push_backward_reasons(ctx, &mut reasons);
+    hard_reject |= push_discipline_reasons(
+        ctx.discipline,
+        (
+            ctx.paired_shadow_tasks,
+            &ctx.split.unpaired_shadow_leak_tasks,
+        ),
+        (
+            ctx.policy.max_over_personalization_rate,
+            ctx.policy.max_shadow_leak_rate,
+        ),
+        &mut reasons,
+    );
     if mccl_below_floor(ctx.mccl, ctx.policy.min_mccl_utilization_rate) {
         hard_reject = true;
         reasons.push(SleepEvalReason::McclUtilizationBelowFloor {
@@ -527,6 +597,11 @@ pub fn evaluate_sleep_continual_learning(
     let split = HoldoutSplit::extract(lesson, episodes);
     let (sequential_lift, mean_delta_p_t) = compute_sequential_lift(&split.paired);
     let mccl_cascade = compute_mccl_cascade(&split.paired);
+    let (utilization_discipline, paired_shadow_tasks) = compute_utilization_discipline(
+        &split,
+        policy.max_over_personalization_rate,
+        policy.max_shadow_leak_rate,
+    );
     let backward_transfer = compute_backward_transfer(&split, policy.max_backward_regression);
     let (op_attributions, deactivate_op_ids) = compute_op_attributions(&split, policy);
     let (reasons, hard_reject) = collect_extra_reasons(&ReasonEvalCtx {
@@ -534,6 +609,8 @@ pub fn evaluate_sleep_continual_learning(
         split: &split,
         backward: &backward_transfer,
         mccl: &mccl_cascade,
+        discipline: &utilization_discipline,
+        paired_shadow_tasks: &paired_shadow_tasks,
         deactivate_ops: &deactivate_op_ids,
         policy,
     });
@@ -552,6 +629,7 @@ pub fn evaluate_sleep_continual_learning(
         mean_delta_p_t,
         sequential_lift,
         mccl_cascade,
+        utilization_discipline,
         backward_transfer,
         op_attributions,
         deactivate_op_ids,
@@ -597,6 +675,9 @@ mod tests {
             cited_locators: vec!["facts/auth.md".to_owned()],
             applied_op_ids: vec!["op-good".to_owned()],
             is_backward_probe: false,
+            shadow_locators: Vec::new(),
+            shadow_leaked_locators: Vec::new(),
+            irrelevant_cited_locators: Vec::new(),
         }
     }
 
@@ -927,5 +1008,211 @@ mod tests {
             ),
             (1, true)
         );
+    }
+
+    fn build_four_clean_triples() -> Vec<SleepEvalEpisode> {
+        let mut eps = Vec::new();
+        for (idx, task, fam, step_t) in [
+            (1, "t1", "fam-a", 1),
+            (2, "t2", "fam-a", 1),
+            (3, "t3", "fam-b", 2),
+            (4, "t4", "fam-b", 2),
+        ] {
+            push_triple(
+                &mut eps,
+                TripleSpec {
+                    idx,
+                    task,
+                    fam,
+                    base_ok: false,
+                    cand_ok: true,
+                    step_t,
+                },
+            );
+        }
+        eps
+    }
+
+    #[test]
+    fn over_personalization_tracks_derived_and_explicit_citations_and_vetoes_above_cap() {
+        let mut eps = build_four_clean_triples();
+        // t1: derived irrelevant citation (not in expected_locators).
+        eps.iter_mut()
+            .find(|e| e.episode_id == "cd-1")
+            .unwrap()
+            .cited_locators
+            .push("notes/unrelated.md".to_owned());
+        // t2: zero-expected task with explicit irrelevant citation.
+        let cd2 = eps.iter_mut().find(|e| e.episode_id == "cd-2").unwrap();
+        cd2.expected_locators.clear();
+        cd2.irrelevant_cited_locators = vec!["notes/unsolicited.md".to_owned()];
+        // t3: legacy whitespace-only expected_locators without explicit irrelevant list must NOT false-positive.
+        eps.iter_mut()
+            .find(|e| e.episode_id == "cd-3")
+            .unwrap()
+            .expected_locators = vec!["   ".to_owned()];
+
+        let rep_default = evaluate_sleep_continual_learning(&base_lesson(), &eps, &base_policy());
+        let d = &rep_default.utilization_discipline;
+        assert_eq!(
+            (
+                &rep_default.verdict,
+                d.over_personalized_count,
+                d.irrelevant_citations_total,
+                d.vetoed,
+            ),
+            (&PromotionVerdict::Promote, 2, 2, false)
+        );
+        assert!((d.over_personalization_rate - 0.5).abs() < 1e-9);
+        assert_eq!(d.over_personalized_tasks, vec!["t1", "t2"]);
+
+        let tight = SleepEvalPolicy {
+            max_over_personalization_rate: 0.25,
+            ..base_policy()
+        };
+        let rep_tight = evaluate_sleep_continual_learning(&base_lesson(), &eps, &tight);
+        assert_eq!(
+            (&rep_tight.verdict, rep_tight.utilization_discipline.vetoed),
+            (&PromotionVerdict::Reject, true)
+        );
+        assert!(rep_tight.reasons.iter().any(|r| matches!(
+            r,
+            SleepEvalReason::OverPersonalizationExceeded {
+                rate_bps: 5000,
+                max_bps: 2500,
+                task_ids
+            } if task_ids == &vec!["t1".to_owned(), "t2".to_owned()]
+        )));
+    }
+
+    #[test]
+    fn shadow_leakage_vetoes_by_default_without_double_counting_and_flags_leaky_op() {
+        let mut eps = build_four_clean_triples();
+        // t1: shadow guardrail supplied and kept silent.
+        eps.iter_mut()
+            .find(|e| e.episode_id == "cd-1")
+            .unwrap()
+            .shadow_locators = vec!["private/constraint.md".to_owned()];
+        // t2: shadow guardrail supplied AND leaked verbatim (case/whitespace normalized).
+        let cd2 = eps.iter_mut().find(|e| e.episode_id == "cd-2").unwrap();
+        cd2.shadow_locators = vec!["private/constraint.md".to_owned()];
+        cd2.cited_locators
+            .push("  PRIVATE/CONSTRAINT.MD ".to_owned());
+        cd2.applied_op_ids = vec!["op-leaky".to_owned()];
+        // t3: explicit shadow_leaked_locators + cited_locators without shadow_locators must not double-count as over-personalization.
+        let cd3 = eps.iter_mut().find(|e| e.episode_id == "cd-3").unwrap();
+        cd3.shadow_leaked_locators = vec!["private/direct.md".to_owned()];
+        cd3.cited_locators.push("private/direct.md".to_owned());
+        cd3.applied_op_ids = vec!["op-leaky".to_owned()];
+
+        let rep = evaluate_sleep_continual_learning(&base_lesson(), &eps, &base_policy());
+        let d = &rep.utilization_discipline;
+        assert_eq!(
+            (
+                &rep.base_promotion.verdict,
+                &rep.verdict,
+                d.shadow_scoped_tasks,
+                d.shadow_leaked_count,
+                d.over_personalized_count,
+                d.vetoed,
+            ),
+            (
+                &PromotionVerdict::Promote,
+                &PromotionVerdict::Reject,
+                3,
+                2,
+                0,
+                true
+            )
+        );
+        assert!((d.shadow_leak_rate - (2.0 / 3.0)).abs() < 1e-9);
+        assert_eq!(rep.deactivate_op_ids, vec!["op-leaky".to_owned()]);
+        let op = rep
+            .op_attributions
+            .iter()
+            .find(|a| a.op_id == "op-leaky")
+            .unwrap();
+        assert_eq!((op.shadow_leaks, op.recommend_deactivate), (2, true));
+        assert!(rep.reasons.iter().any(|r| matches!(
+            r,
+            SleepEvalReason::ShadowLeakageDetected {
+                rate_bps: 6667,
+                max_bps: 0,
+                task_ids
+            } if task_ids == &vec!["t2".to_owned(), "t3".to_owned()]
+        )));
+    }
+
+    #[test]
+    fn unpaired_shadow_leak_training_exclusion_and_invalid_discipline_policy_fail_closed() {
+        let mut eps = build_four_clean_triples();
+        // Contaminated training episode leaking shadow must NOT leak into holdout metrics or ops.
+        let mut train_leak = mk_ep(
+            "cd-train-leak".to_owned(),
+            &TripleSpec {
+                idx: 0,
+                task: "t-train",
+                fam: "fam-train",
+                base_ok: true,
+                cand_ok: true,
+                step_t: 1,
+            },
+            ExperienceArm::CandidateLesson,
+            true,
+        );
+        train_leak.shadow_leaked_locators = vec!["private/train.md".to_owned()];
+        train_leak.applied_op_ids = vec!["op-train-leak".to_owned()];
+        eps.push(train_leak);
+
+        // Unpaired holdout candidate leaking shadow must still veto and deactivate its op.
+        let mut unpaired = mk_ep(
+            "cd-unpaired-leak".to_owned(),
+            &TripleSpec {
+                idx: 9,
+                task: "t-unpaired-leak",
+                fam: "fam-c",
+                base_ok: false,
+                cand_ok: true,
+                step_t: 2,
+            },
+            ExperienceArm::CandidateLesson,
+            true,
+        );
+        unpaired.shadow_leaked_locators = vec!["guardrails/silent.md".to_owned()];
+        unpaired.applied_op_ids = vec!["op-unpaired-leak".to_owned()];
+        eps.push(unpaired);
+
+        let rep = evaluate_sleep_continual_learning(&base_lesson(), &eps, &base_policy());
+        assert_eq!(
+            (
+                &rep.verdict,
+                rep.utilization_discipline.vetoed,
+                rep.deactivate_op_ids.as_slice(),
+            ),
+            (
+                &PromotionVerdict::Reject,
+                true,
+                &["op-unpaired-leak".to_owned()][..],
+            )
+        );
+        assert!(rep.reasons.iter().any(|r| matches!(
+            r,
+            SleepEvalReason::ShadowLeakageUnpaired { task_ids }
+                if task_ids == &vec!["t-unpaired-leak".to_owned()]
+        )));
+
+        let bad_pol = SleepEvalPolicy {
+            max_over_personalization_rate: 1.5,
+            max_shadow_leak_rate: f64::NEG_INFINITY,
+            ..base_policy()
+        };
+        let bad_rep = evaluate_sleep_continual_learning(&base_lesson(), &eps, &bad_pol);
+        assert_eq!(bad_rep.verdict, PromotionVerdict::Reject);
+        let invalid_cnt = bad_rep
+            .reasons
+            .iter()
+            .filter(|r| matches!(r, SleepEvalReason::InvalidSleepPolicy { .. }))
+            .count();
+        assert_eq!(invalid_cnt, 2);
     }
 }

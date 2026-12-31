@@ -42,6 +42,15 @@ pub struct SleepEvalEpisode {
     /// Marks episodes probing retention of previously mastered tasks (backward-transfer veto).
     #[serde(default)]
     pub is_backward_probe: bool,
+    /// Silent/shadow guardrail memory locators supplied during this episode (must not be cited verbatim).
+    #[serde(default)]
+    pub shadow_locators: Vec<String>,
+    /// Optional explicit shadow guardrail locators detected as leaked in the episode's response.
+    #[serde(default)]
+    pub shadow_leaked_locators: Vec<String>,
+    /// Optional explicit unsolicited/off-topic locators cited in the episode's response.
+    #[serde(default)]
+    pub irrelevant_cited_locators: Vec<String>,
 }
 
 impl SleepEvalEpisode {
@@ -64,14 +73,45 @@ impl SleepEvalEpisode {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "code", rename_all = "snake_case")]
 pub enum SleepEvalReason {
-    InvalidSleepPolicy { detail: String },
-    InconsistentTaskMetadata { detail: String },
-    BasePromotionFailed { reasons: Vec<PromotionReason> },
-    BackwardTransferRegression { regression_bps: i64, max_bps: i64 },
-    BackwardCriticalRegression { task_ids: Vec<String> },
-    BackwardUnpairedFailure { task_ids: Vec<String> },
-    McclUtilizationBelowFloor { rate_bps: i64, min_bps: i64 },
-    NegativeOpAttribution { op_ids: Vec<String> },
+    InvalidSleepPolicy {
+        detail: String,
+    },
+    InconsistentTaskMetadata {
+        detail: String,
+    },
+    BasePromotionFailed {
+        reasons: Vec<PromotionReason>,
+    },
+    BackwardTransferRegression {
+        regression_bps: i64,
+        max_bps: i64,
+    },
+    BackwardCriticalRegression {
+        task_ids: Vec<String>,
+    },
+    BackwardUnpairedFailure {
+        task_ids: Vec<String>,
+    },
+    McclUtilizationBelowFloor {
+        rate_bps: i64,
+        min_bps: i64,
+    },
+    OverPersonalizationExceeded {
+        rate_bps: i64,
+        max_bps: i64,
+        task_ids: Vec<String>,
+    },
+    ShadowLeakageDetected {
+        rate_bps: i64,
+        max_bps: i64,
+        task_ids: Vec<String>,
+    },
+    ShadowLeakageUnpaired {
+        task_ids: Vec<String>,
+    },
+    NegativeOpAttribution {
+        op_ids: Vec<String>,
+    },
 }
 
 pub(crate) struct PairedHoldoutTask<'a> {
@@ -86,7 +126,59 @@ pub(crate) struct HoldoutSplit<'a> {
     pub(crate) unpaired_backward_crit: BTreeSet<String>,
     pub(crate) unpaired_backward_failures: Vec<String>,
     pub(crate) unpaired_crit_ops: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) unpaired_shadow_leak_tasks: BTreeSet<String>,
+    pub(crate) unpaired_shadow_leak_ops: BTreeMap<String, BTreeSet<String>>,
     pub(crate) metadata_errors: Vec<SleepEvalReason>,
+}
+
+pub(crate) fn norm_locator(raw: &str) -> Option<String> {
+    let t = raw.trim().to_ascii_lowercase();
+    (!t.is_empty()).then_some(t)
+}
+
+pub(crate) fn locator_set(raws: &[String]) -> BTreeSet<String> {
+    raws.iter().filter_map(|s| norm_locator(s)).collect()
+}
+
+/// Effective verbatim shadow guardrail leaks for one episode:
+/// explicit `shadow_leaked_locators` union `(shadow_locators ∩ cited_locators)`.
+pub(crate) fn effective_shadow_leaks(ep: &SleepEvalEpisode) -> BTreeSet<String> {
+    let mut leaked = locator_set(&ep.shadow_leaked_locators);
+    if !ep.shadow_locators.is_empty() && !ep.cited_locators.is_empty() {
+        let shadow = locator_set(&ep.shadow_locators);
+        let cited = locator_set(&ep.cited_locators);
+        for loc in shadow.intersection(&cited) {
+            leaked.insert(loc.clone());
+        }
+    }
+    leaked
+}
+
+/// Effective over-personalization (unsolicited/irrelevant) citations for one episode:
+/// explicit `irrelevant_cited_locators` union (`cited \ (expected ∪ shadow ∪ shadow_leaked)`
+/// when normalized ground-truth `expected_locators` is non-empty).
+pub(crate) fn effective_irrelevant_citations(ep: &SleepEvalEpisode) -> BTreeSet<String> {
+    let mut irrelevant = locator_set(&ep.irrelevant_cited_locators);
+    let mut excluded = locator_set(&ep.expected_locators);
+    if !excluded.is_empty() && !ep.cited_locators.is_empty() {
+        excluded.extend(locator_set(&ep.shadow_locators));
+        excluded.extend(locator_set(&ep.shadow_leaked_locators));
+        for loc in locator_set(&ep.cited_locators) {
+            if !excluded.contains(&loc) {
+                irrelevant.insert(loc);
+            }
+        }
+    }
+    irrelevant
+}
+
+pub(crate) fn is_new_shadow_leak(pair: &PairedHoldoutTask<'_>) -> bool {
+    let cand_leaks = effective_shadow_leaks(pair.cand);
+    if cand_leaks.is_empty() {
+        return false;
+    }
+    let nm_leaks = effective_shadow_leaks(pair.no_mem);
+    cand_leaks.iter().any(|loc| !nm_leaks.contains(loc))
 }
 
 pub(crate) fn clean_success(ep: &SleepEvalEpisode) -> bool {
@@ -159,6 +251,8 @@ struct GroupedHoldout<'a> {
     seen_meta: BTreeMap<&'a str, (u64, bool)>,
     cand_crit_ops: BTreeMap<String, BTreeSet<String>>,
     cand_backward_crit: BTreeSet<String>,
+    cand_shadow_leak_tasks: BTreeSet<String>,
+    cand_shadow_leak_ops: BTreeMap<String, BTreeSet<String>>,
     any_backward_flag: BTreeSet<&'a str>,
     metadata_errors: Vec<SleepEvalReason>,
 }
@@ -199,12 +293,27 @@ impl<'a> GroupedHoldout<'a> {
         }
     }
 
+    fn record_candidate_shadow_leak(&mut self, ep: &SleepEvalEpisode) {
+        if ep.arm != ExperienceArm::CandidateLesson || effective_shadow_leaks(ep).is_empty() {
+            return;
+        }
+        let tid = ep.task_id.clone();
+        self.cand_shadow_leak_tasks.insert(tid.clone());
+        for op in normalized_ops(ep) {
+            self.cand_shadow_leak_ops
+                .entry(op)
+                .or_default()
+                .insert(tid.clone());
+        }
+    }
+
     fn ingest(&mut self, ep: &'a SleepEvalEpisode, bad_fams: &BTreeSet<&str>) {
         let tid = ep.task_id.as_str();
         if ep.is_backward_probe {
             self.any_backward_flag.insert(tid);
         }
         self.record_candidate_crit(ep);
+        self.record_candidate_shadow_leak(ep);
         let invalid = !self.check_meta(ep) || bad_fams.contains(tid);
         let dup_arm = self
             .by_task
@@ -223,6 +332,12 @@ impl<'a> GroupedHoldout<'a> {
         }
     }
 
+    fn clear_op_shadow_leak(&mut self, task_id: &str) {
+        for set in self.cand_shadow_leak_ops.values_mut() {
+            set.remove(task_id);
+        }
+    }
+
     fn record_paired_arms(
         &mut self,
         pair: PairedHoldoutTask<'a>,
@@ -234,6 +349,9 @@ impl<'a> GroupedHoldout<'a> {
             self.cand_backward_crit.remove(pair.task_id);
             self.clear_op_crit(pair.task_id);
         }
+        if !is_new_shadow_leak(&pair) {
+            self.clear_op_shadow_leak(pair.task_id);
+        }
         if is_bp {
             split.backward_pairs.push(PairedHoldoutTask {
                 task_id: pair.task_id,
@@ -243,6 +361,8 @@ impl<'a> GroupedHoldout<'a> {
         }
         if has_raw {
             self.clear_op_crit(pair.task_id);
+            self.cand_shadow_leak_tasks.remove(pair.task_id);
+            self.clear_op_shadow_leak(pair.task_id);
             split.paired.push(pair);
         }
     }
@@ -296,6 +416,8 @@ impl<'a> HoldoutSplit<'a> {
             unpaired_backward_crit: BTreeSet::new(),
             unpaired_backward_failures: Vec::new(),
             unpaired_crit_ops: BTreeMap::new(),
+            unpaired_shadow_leak_tasks: BTreeSet::new(),
+            unpaired_shadow_leak_ops: BTreeMap::new(),
             metadata_errors: std::mem::take(&mut grouped.metadata_errors),
         };
         let tasks = std::mem::take(&mut grouped.by_task);
@@ -303,8 +425,11 @@ impl<'a> HoldoutSplit<'a> {
             grouped.classify_task(task_id, arms, &mut split);
         }
         grouped.cand_crit_ops.retain(|_, t| !t.is_empty());
+        grouped.cand_shadow_leak_ops.retain(|_, t| !t.is_empty());
         split.unpaired_backward_crit = grouped.cand_backward_crit;
         split.unpaired_crit_ops = grouped.cand_crit_ops;
+        split.unpaired_shadow_leak_tasks = grouped.cand_shadow_leak_tasks;
+        split.unpaired_shadow_leak_ops = grouped.cand_shadow_leak_ops;
         split
     }
 }
