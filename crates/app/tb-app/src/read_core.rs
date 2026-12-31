@@ -20,7 +20,7 @@ impl<W: WorkspaceStore> App<W> {
     /// `tb_overview`
     pub fn overview(&self, repo: Option<&str>) -> Value {
         let snap = self.snapshot();
-        let shape = snap.graph.shape();
+        let shape = self.graph_shape_cached(&snap);
         let diag_count = snap
             .diagnostics
             .iter()

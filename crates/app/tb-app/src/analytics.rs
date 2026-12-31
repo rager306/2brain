@@ -16,6 +16,7 @@ use tb_graph::TypedLinkGraph;
 use tb_schema::Diagnostic;
 use tb_syntax::FrontmatterValue;
 
+use crate::search_doc::LinkResolutionStatus;
 use crate::{
     App, AppError, IndexedFile, LinkResolution, ReviewDecision, VaultSnapshot, WakeupOptions,
     WorkspaceStore, extract_claims, search_doc,
@@ -203,7 +204,7 @@ impl<W: WorkspaceStore> App<W> {
             (scoped_graph.shape(), hubs, hubs_total)
         } else {
             let (hubs, hubs_total) = snap.graph.hubs_with_total(5);
-            (snap.graph.shape(), hubs, hubs_total)
+            (self.graph_shape_cached(&snap), hubs, hubs_total)
         };
 
         let communities = fast_top_communities_scoped(&snap.graph, repo_filter, 4);
@@ -744,16 +745,31 @@ impl<W: WorkspaceStore> App<W> {
 
     /// `tb_health_grade`: Multi-axis Vault Health Grade (`A`–`F`, Gini degree inequality,
     /// K-Core depth, HITS canonical authorities, and missing-axis re-normalization),
-    /// strictly scoped to `repo_filter` when provided (Rule #18).
+    /// strictly scoped to `repo_filter` when provided (Rule #18) and cached per
+    /// `(Generation, repo_filter)` under a monotonic lock-inside fence (Rule #31).
     pub fn health_grade(&self, repo_filter: Option<&str>) -> Result<Value, AppError> {
         let snap = self.snapshot();
         let gen_before = snap.generation;
-        let report = compute_snapshot_health(&snap, repo_filter);
+        let report = match self
+            .read_caches
+            .lookup_health_grade(gen_before, repo_filter)
+        {
+            Some(cached) => cached,
+            None => {
+                let computed = Arc::new(compute_snapshot_health(&snap, repo_filter));
+                self.read_caches.store_health_grade(
+                    (gen_before, repo_filter),
+                    || self.snapshot.load().generation,
+                    &computed,
+                );
+                computed
+            }
+        };
         if self.snapshot.load().generation != gen_before {
             return Err(AppError::SnapshotStale);
         }
         Ok(json!({
-            "health_grade": report,
+            "health_grade": report.as_ref(),
             "generation": gen_before.0,
         }))
     }
@@ -1302,10 +1318,10 @@ pub fn snapshot_link_health_counts(
                 // Rule #18: never probe out-of-scope or revoked repositories.
                 continue;
             }
-            match snap.resolve_link(&loc.repo, &link.target, link.repo.as_deref()) {
-                LinkResolution::Resolved(_) => resolved = resolved.saturating_add(1),
-                LinkResolution::Ambiguous(_) => ambiguous = ambiguous.saturating_add(1),
-                LinkResolution::Unresolved => broken = broken.saturating_add(1),
+            match search_doc::classify_link(snap, &loc.repo, &link.target, link.repo.as_deref()) {
+                LinkResolutionStatus::Resolved => resolved = resolved.saturating_add(1),
+                LinkResolutionStatus::Ambiguous => ambiguous = ambiguous.saturating_add(1),
+                LinkResolutionStatus::Unresolved => broken = broken.saturating_add(1),
             }
         }
     }

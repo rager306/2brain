@@ -1,6 +1,6 @@
 ---
 name: 2brain
-last_updated: 2026-12-27
+last_updated: 2026-12-31
 ---
 
 # 2brain Strategy
@@ -79,4 +79,5 @@ _Why it serves the approach:_ Replaces static routing thresholds with auditable,
 - **2026-12-26** — Rust `1.100.1` Wave 5 (Full Profile A `BeautifulRust` Completion): Enabled `clippy::cast_possible_truncation = "warn"` across all 17 crates (`118` sites across `35` files converted to checked/saturating `try_from`, `to_le_bytes()`, shared `node_id`/`ratio_to_bps` helpers, and 5 documented finite float-narrowing `#[expect]`s), completing 100% of the Profile A `BeautifulRust` workspace lint set.
 - **2026-12-26** — Rust `1.100.1` Wave 6 (`deslop-please 0.3.0` Debt Reduction & `thiserror 2.0.23`): Eliminated all `8/8` `field-leak` entries and broke `5` 2-module cycles (`-13` entries removed from `.deslop-please.allow`, preserving serving/CLI contracts) across `tb-search`, `tb-cognition`, `tb-gardener`, `tb-app`, `tb-journal`, `tb-mcp`, `tb-llm`, and `two-brain`, and refreshed `thiserror 2.0.23`.
 - **2026-12-27** — Wave 7 (Zero `module-cycle`s Workspace-Wide, `agy-dream` Delegation & Frozen Sleep Baseline): Eliminated all `3` remaining multi-module cycles (`tb_app` 3-way, `tb_app` 5-way, `tb_gardener` 5-way) and dropped `mutations.rs` below `2,000` LOC (`.deslop-please.allow`: `44 -> 40` suppressions, `0` `field-leak`, `0` `module-cycle`), added legacy `agy-dream.export/v1` camelCase/default-producer compat in `tb-gardener::sleep_delta`, shipped `agy-dream v1.11.0` authoritative `2brain` wakeup/sleep delegation, resolved the 5 ambiguous `[[memcredit-decision-utility-memory]]` links in `/root/vault` (`doctor` `exit 0`, `14/15` pass), and captured the first frozen-vault `2brain sleep` / `eval-sleep` / `bandit` baseline (`4.6s` staged, `9.0s` safe-auto branch, `3.6s` rollback on `2,270` notes).
-- **Next** — Cut `v0.10.2` release & controlled live swap (shipping Waves 4–7), handle `EPIPE` cleanly on piped CLI JSON, and wire live `EpisodeObservation` trails into periodic `eval-sleep` / `bandit` calibration.
+- **2026-12-31** — Waves 53–56 & Single-Repo Consolidation (`0211443`, `47999dc`, Wave 56): Shipped CLI `BrokenPipe` safety, residual cap totals, durability reconciliation, `current_thread` stdio MCP, watcher/mutation coordination (`InFlightMutationGuard`), CoW incremental search/graph reloads (`41–47 ms` vs `2.8–3.8 s` cold), zero-alloc bilingual `grep_text` (`~40–65 ms`), generation-fenced `health_grade` and `graph_shape` caches, zero-clone `resolve_link_status`, upgraded `saphyr 0.5.0`, `tokio 1.55.1`, `thiserror 2.0.27`, and `taiki-e/install-action v2.91.11`, and consolidated `/root/2brain` as the sole canonical repository (`rager306/2brain-rd` archived read-only).
+- **Next** — Cut `v0.10.2` release & controlled live swap (shipping Waves 4–7 and 53–56 with golden wire parity), and wire live `EpisodeObservation` trails into periodic `eval-sleep` / `bandit` calibration.

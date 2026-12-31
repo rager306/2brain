@@ -3,13 +3,159 @@
 //! `tb-fs-git`, `tb-app::enrich`, and `two-brain`).
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
-use tb_cognition::{AmbiguousClaimRef, ClaimRecord, Modality, Polarity, is_claim_relevant};
-use tb_contracts::Locator;
+use tb_cognition::{
+    AmbiguousClaimRef, ClaimRecord, Modality, Polarity, VaultHealthReport, is_claim_relevant,
+};
+use tb_contracts::{Generation, Locator};
 use tb_search::FreshnessMeta;
 use tb_syntax::FrontmatterValue;
 
-use crate::{IndexedFile, VaultSnapshot};
+use crate::{App, IndexedFile, VaultSnapshot, WorkspaceStore};
+
+type HealthGradeCache =
+    Mutex<Option<(Generation, BTreeMap<Option<String>, Arc<VaultHealthReport>>)>>;
+type GraphShapeCache = Mutex<Option<(Generation, tb_graph::GraphShape)>>;
+
+/// Generation-fenced derived read caches owned by [`App`] (Rule #18 / Rule #31).
+pub(crate) struct ReadCaches {
+    health_grade: HealthGradeCache,
+    graph_shape: GraphShapeCache,
+}
+
+impl ReadCaches {
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self {
+            health_grade: Mutex::new(None),
+            graph_shape: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        if let Ok(mut guard) = self.health_grade.lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.graph_shape.lock() {
+            *guard = None;
+        }
+    }
+
+    pub(crate) fn lookup_graph_shape(
+        &self,
+        gen_before: Generation,
+    ) -> Option<tb_graph::GraphShape> {
+        let guard = self.graph_shape.lock().ok()?;
+        let (cached_gen, shape) = guard.as_ref()?;
+        (*cached_gen == gen_before).then(|| shape.clone())
+    }
+
+    pub(crate) fn store_graph_shape(
+        &self,
+        gen_before: Generation,
+        current_gen: impl FnOnce() -> Generation,
+        shape: &tb_graph::GraphShape,
+    ) {
+        let Ok(mut guard) = self.graph_shape.lock() else {
+            return;
+        };
+        if current_gen() != gen_before {
+            return;
+        }
+        if guard.as_ref().is_some_and(|(g, _)| *g > gen_before) {
+            return;
+        }
+        *guard = Some((gen_before, shape.clone()));
+    }
+
+    pub(crate) fn lookup_health_grade(
+        &self,
+        gen_before: Generation,
+        repo_filter: Option<&str>,
+    ) -> Option<Arc<VaultHealthReport>> {
+        let guard = self.health_grade.lock().ok()?;
+        let (cached_gen, map) = guard.as_ref()?;
+        if *cached_gen != gen_before {
+            return None;
+        }
+        map.get(&repo_filter.map(str::to_owned)).map(Arc::clone)
+    }
+
+    pub(crate) fn store_health_grade(
+        &self,
+        (gen_before, repo_filter): (Generation, Option<&str>),
+        current_gen: impl FnOnce() -> Generation,
+        report: &Arc<VaultHealthReport>,
+    ) {
+        let Ok(mut guard) = self.health_grade.lock() else {
+            return;
+        };
+        if current_gen() != gen_before {
+            return;
+        }
+        let repo_key = repo_filter.map(str::to_owned);
+        match guard.as_mut() {
+            Some((cached_gen, map)) if *cached_gen == gen_before => {
+                map.insert(repo_key, Arc::clone(report));
+            }
+            Some((cached_gen, _)) if *cached_gen > gen_before => {}
+            _ => {
+                let mut map = BTreeMap::new();
+                map.insert(repo_key, Arc::clone(report));
+                *guard = Some((gen_before, map));
+            }
+        }
+    }
+}
+
+/// Link classification without cloning the resolved [`Locator`] or candidate list.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LinkResolutionStatus {
+    Resolved,
+    Ambiguous,
+    Unresolved,
+}
+
+/// Classify a wikilink target without cloning the resolved [`Locator`] or candidate list.
+#[must_use]
+pub(crate) fn classify_link(
+    snap: &VaultSnapshot,
+    from_repo: &str,
+    target: &str,
+    explicit_repo: Option<&str>,
+) -> LinkResolutionStatus {
+    let repo = explicit_repo.unwrap_or(from_repo);
+    if !snap.members.contains_key(repo) {
+        return LinkResolutionStatus::Unresolved;
+    }
+    let key = (repo.to_owned(), target.to_owned());
+    if snap.path_index.contains_key(&key) {
+        return LinkResolutionStatus::Resolved;
+    }
+    match snap.stem_index.get(&key).map(Vec::len) {
+        Some(1) => LinkResolutionStatus::Resolved,
+        Some(n) if n > 1 => LinkResolutionStatus::Ambiguous,
+        _ => LinkResolutionStatus::Unresolved,
+    }
+}
+
+impl<W: WorkspaceStore> App<W> {
+    /// Return a `Generation`-fenced [`tb_graph::GraphShape`] for `snap`, reusing the cached
+    /// value for identical generations and enforcing a monotonic lock-inside fence (Rule #31).
+    pub(crate) fn graph_shape_cached(&self, snap: &VaultSnapshot) -> tb_graph::GraphShape {
+        if let Some(shape) = self.read_caches.lookup_graph_shape(snap.generation) {
+            return shape;
+        }
+        let built = snap.graph.shape();
+        self.read_caches.store_graph_shape(
+            snap.generation,
+            || self.snapshot.load().generation,
+            &built,
+        );
+        built
+    }
+}
 
 /// Extract the first non-empty string field matching any key in `keys`.
 #[must_use]
