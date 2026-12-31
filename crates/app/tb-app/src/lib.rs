@@ -29,6 +29,7 @@ pub mod mutations;
 pub mod overlay;
 pub mod procedures;
 mod read_core;
+mod refresh;
 pub mod research;
 pub mod research_port;
 pub mod search_doc;
@@ -76,6 +77,7 @@ pub use procedures::{
     RunReceiptStorePort, TaskNextStepOptions, TaskScopeGuard, TaskStorePort,
     evaluate_task_next_step,
 };
+pub use refresh::{InFlightMutationGuard, SnapshotRefreshTiming};
 pub use research::{
     ResearchWritebackOptions, ResearchWritebackPlan, build_research_episode_observation,
     build_research_writeback_plan, collect_local_recall_witness, resolve_registry_writeback_config,
@@ -729,6 +731,9 @@ pub struct App<W: WorkspaceStore> {
     /// Serializes snapshot reloads and swaps so concurrent mutations and filesystem watcher
     /// incremental refreshes chain monotonically without lost updates (Rule #2/#14/#22/#45).
     pub(crate) refresh_lock: Mutex<()>,
+    /// Tracks active in-process mutations so filesystem watcher wakeups wait for the mutation's
+    /// own commit + incremental refresh instead of racing `refresh_lock` on uncommitted disk state.
+    pub(crate) in_flight_mutations: (Mutex<usize>, Condvar),
 }
 
 impl<W: WorkspaceStore> App<W> {
@@ -759,6 +764,7 @@ impl<W: WorkspaceStore> App<W> {
             watch_notify: (Mutex::new(gen0), Condvar::new()),
             on_generation_change: Mutex::new(Vec::new()),
             refresh_lock: Mutex::new(()),
+            in_flight_mutations: (Mutex::new(0), Condvar::new()),
         }
     }
 
@@ -908,19 +914,10 @@ impl<W: WorkspaceStore> App<W> {
     where
         F: FnOnce(&VaultSnapshot, Generation) -> Result<VaultSnapshot, E>,
     {
-        let _guard = self
-            .refresh_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let prev = self.snapshot();
-        let next_gen = prev.generation.next();
-        let fresh = build(&prev, next_gen)?;
-        if !force_swap && analytics::snapshot_content_unchanged(&prev, &fresh) {
-            return Ok((Arc::clone(&prev), prev, false));
-        }
-        let fresh_arc = Arc::new(fresh);
-        self.swap_snapshot_arc(Arc::clone(&fresh_arc));
-        Ok((prev, fresh_arc, true))
+        self.refresh_snapshot_if_changed_optional_timed(force_swap, |prev, next_gen| {
+            build(prev, next_gen).map(Some)
+        })
+        .map(|(prev, fresh, swapped, _)| (prev, fresh, swapped))
     }
 
     /// Run a full `WorkspaceStore::reload_snapshot` under `self.refresh_lock`.

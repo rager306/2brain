@@ -342,4 +342,46 @@ fn wave53_wakeup_matched_notes_reports_total_and_truncated_and_trace_ctx_and_coa
     assert!(!swapped, "unchanged snapshot echo must not swap");
     assert_eq!(after.generation, gen_before);
     assert_eq!(app.generation(), gen_before);
+
+    // Optional timed refresh short-circuits Ok(None) without cloning or bumping generation.
+    let (_, after_opt, swapped_opt, _timing) = app
+        .refresh_snapshot_if_changed_optional_timed(false, |_, _| -> Result<_, crate::StoreError> {
+            Ok(None)
+        })
+        .expect("optional unchanged short-circuit");
+    assert!(!swapped_opt);
+    assert_eq!(after_opt.generation, gen_before);
+    assert_eq!(app.generation(), gen_before);
+}
+
+#[test]
+fn wave54_in_flight_mutation_guard_coordinates_watcher_deterministically() {
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+
+    let app = Arc::new(build_fpa_fixture_app());
+    assert!(app.wait_for_in_flight_mutations(Duration::from_millis(50)));
+
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let app_t = Arc::clone(&app);
+    let entered_t = Arc::clone(&entered);
+    let release_t = Arc::clone(&release);
+
+    let handle = std::thread::spawn(move || {
+        let _outer = app_t.begin_in_flight_mutation();
+        let _nested = app_t.begin_in_flight_mutation();
+        entered_t.wait();
+        release_t.wait();
+        drop(_nested);
+        // Outer guard still active until thread exits.
+    });
+
+    entered.wait();
+    // Zero-duration wait times out cleanly while the guard is held.
+    assert!(!app.wait_for_in_flight_mutations(Duration::ZERO));
+    release.wait();
+    // Bounded wait drains cleanly once both nested guards drop.
+    assert!(app.wait_for_in_flight_mutations(Duration::from_secs(2)));
+    handle.join().expect("mutation guard thread");
 }

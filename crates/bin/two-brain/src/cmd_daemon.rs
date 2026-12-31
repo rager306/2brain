@@ -1666,6 +1666,46 @@ fn diff_changed_locators_from_digests(
 
 type LocatorNotifyCallback = Arc<dyn Fn(&tb_contracts::Locator) + Send + Sync>;
 
+const WATCHER_MUTATION_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const SLOW_COALESCED_WATCHER_MS: u64 = 250;
+
+struct WatcherLogContext {
+    force_full: bool,
+    did_full: bool,
+    search_compacted: bool,
+    elapsed_ms: u64,
+    mutation_wait_ms: u64,
+}
+
+fn log_watcher_reload_success(
+    prev: &tb_app::VaultSnapshot,
+    fresh: &tb_app::VaultSnapshot,
+    timing: tb_app::SnapshotRefreshTiming,
+    ctx: &WatcherLogContext,
+    worker_cb: Option<&LocatorNotifyCallback>,
+) {
+    let delta = diff_changed_locators(prev, fresh);
+    crate::daemon_log::emit_daemon_event(
+        "daemon.watcher.reload",
+        serde_json::json!({
+            "generation": fresh.generation.0,
+            "changed_count": delta.len(),
+            "force_full": ctx.force_full,
+            "did_full": ctx.did_full,
+            "search_compacted": ctx.search_compacted,
+            "elapsed_ms": ctx.elapsed_ms,
+            "mutation_wait_ms": ctx.mutation_wait_ms,
+            "lock_wait_ms": timing.lock_wait_ms,
+            "reload_ms": timing.reload_ms,
+        }),
+    );
+    if let Some(notify_cb) = worker_cb {
+        for loc in &delta {
+            notify_cb(loc);
+        }
+    }
+}
+
 fn run_watcher_reload_step(
     worker_app: &App<tb_fs_git::FsWorkspaceStore>,
     worker_cb: Option<&LocatorNotifyCallback>,
@@ -1673,36 +1713,54 @@ fn run_watcher_reload_step(
     force_full: bool,
 ) {
     let started = std::time::Instant::now();
-    let res = worker_app.refresh_snapshot_if_changed(force_full, |prev, next_gen| {
-        worker_app
-            .store()
-            .refresh_for_watcher(prev, changed, force_full, next_gen)
-    });
+    // Wait briefly for any in-flight daemon mutation (`atomic_write` -> `git commit` ->
+    // `refresh_after_mutation_for`) so self-originated `inotify` events do not race
+    // `refresh_lock` on uncommitted disk state or block `create_file`/`edit_file`.
+    let _drained = worker_app.wait_for_in_flight_mutations(WATCHER_MUTATION_WAIT_TIMEOUT);
+    let mutation_wait_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let mut did_full = force_full;
+    let mut search_compacted = false;
+    let res =
+        worker_app.refresh_snapshot_if_changed_optional_timed(force_full, |prev, next_gen| {
+            let out = worker_app
+                .store()
+                .refresh_for_watcher_detailed(prev, changed, force_full, next_gen)?;
+            did_full = out.did_full;
+            search_compacted = out.search_compacted;
+            Ok::<_, tb_fs_git::FsError>(out.snapshot)
+        });
+    let ctx = WatcherLogContext {
+        force_full,
+        did_full,
+        search_compacted,
+        elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        mutation_wait_ms,
+    };
     match res {
-        Ok((_, _, false)) => {}
-        Ok((prev, fresh, true)) => {
-            let delta = diff_changed_locators(&prev, &fresh);
+        Ok((_, _, false, timing)) if ctx.elapsed_ms >= SLOW_COALESCED_WATCHER_MS => {
             crate::daemon_log::emit_daemon_event(
-                "daemon.watcher.reload",
+                "daemon.watcher.coalesced",
                 serde_json::json!({
-                    "generation": fresh.generation.0,
-                    "changed_count": delta.len(),
-                    "force_full": force_full,
-                    "elapsed_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    "force_full": ctx.force_full,
+                    "elapsed_ms": ctx.elapsed_ms,
+                    "mutation_wait_ms": ctx.mutation_wait_ms,
+                    "lock_wait_ms": timing.lock_wait_ms,
+                    "reload_ms": timing.reload_ms,
                 }),
             );
-            if let Some(notify_cb) = worker_cb {
-                for loc in &delta {
-                    notify_cb(loc);
-                }
-            }
+        }
+        Ok((_, _, false, _)) => {}
+        Ok((prev, fresh, true, timing)) => {
+            log_watcher_reload_success(&prev, &fresh, timing, &ctx, worker_cb);
         }
         Err(err) => {
             crate::daemon_log::emit_daemon_event(
                 "daemon.watcher.error",
                 serde_json::json!({
-                    "force_full": force_full,
-                    "elapsed_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    "force_full": ctx.force_full,
+                    "did_full": ctx.did_full,
+                    "elapsed_ms": ctx.elapsed_ms,
+                    "mutation_wait_ms": ctx.mutation_wait_ms,
                     "error": err.to_string(),
                 }),
             );

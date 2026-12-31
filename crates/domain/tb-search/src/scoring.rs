@@ -115,14 +115,18 @@ impl<'a> DocMask<'a> {
     }
 }
 
+type StemBucket = Arc<[(Arc<str>, u32)]>;
+type StemIndex = Arc<HashMap<Arc<str>, StemBucket>>;
+
 #[derive(Debug, Clone)]
 pub struct Bm25Index<const N: usize> {
     weights: [f64; N],
-    term_ids: HashMap<Arc<str>, u32>,
+    term_ids: Arc<HashMap<Arc<str>, u32>>,
     /// Canonical-term-sorted `(term, term_id)` buckets per stem so sibling selection is
     /// strictly independent of document/incremental arrival order (Rule #15 / Rule #40).
-    /// Each `Arc<str>` term is shared with `term_ids` to avoid duplicate vocabulary allocations.
-    stem_to_terms: HashMap<Arc<str>, Vec<(Arc<str>, u32)>>,
+    /// Both the outer map and each stem bucket are `Arc`-shared for copy-on-write incremental
+    /// snapshot clones without per-stem heap allocations.
+    stem_to_terms: StemIndex,
     postings: Vec<Arc<PostingBlock<N>>>,
     docs: Vec<DocSlot<N>>,
     pub(crate) doc_terms: Vec<Arc<[u32]>>,
@@ -143,8 +147,8 @@ impl<const N: usize> Bm25Index<N> {
         });
         Self {
             weights: sanitized,
-            term_ids: HashMap::new(),
-            stem_to_terms: HashMap::new(),
+            term_ids: Arc::new(HashMap::new()),
+            stem_to_terms: Arc::new(HashMap::new()),
             postings: Vec::new(),
             docs: Vec::new(),
             doc_terms: Vec::new(),
@@ -185,7 +189,7 @@ impl<const N: usize> Bm25Index<N> {
         mut visit: impl FnMut(&'a str, &[T]),
     ) {
         let mut buf: Vec<T> = Vec::new();
-        for (term, &term_id) in &self.term_ids {
+        for (term, &term_id) in self.term_ids.iter() {
             buf.clear();
             let block = &self.postings[term_id as usize];
             buf.extend(
@@ -225,6 +229,12 @@ impl<const N: usize> Bm25Index<N> {
             .is_some_and(|(&a, &b)| {
                 Arc::ptr_eq(&self.postings[a as usize], &other.postings[b as usize])
             })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn vocab_arcs_shared(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.term_ids, &other.term_ids)
+            && Arc::ptr_eq(&self.stem_to_terms, &other.stem_to_terms)
     }
 
     pub fn add(&mut self, doc_id: usize, fields: [&str; N]) {
@@ -425,7 +435,7 @@ impl<const N: usize> Bm25Index<N> {
                         && let Some(siblings) = self.stem_to_terms.get(sk.as_str())
                     {
                         let mut taken = 0usize;
-                        for &(_, sib_id) in siblings {
+                        for &(_, sib_id) in siblings.iter() {
                             if Some(sib_id) == exact_id
                                 || !self.posting_block_admits_any(sib_id, mask)
                             {
@@ -501,7 +511,7 @@ impl<const N: usize> Bm25Index<N> {
                     if stemming && let Some(siblings) = self.stem_to_terms.get(*peer_stem) {
                         let stem_syn_weight = STEM_WEIGHT * syn_weight;
                         let mut taken = 0usize;
-                        for &(_, sib_id) in siblings {
+                        for &(_, sib_id) in siblings.iter() {
                             if Some(sib_id) == exact_id
                                 || !self.posting_block_admits_any(sib_id, mask)
                             {
@@ -749,10 +759,11 @@ impl<const N: usize> Bm25Index<N> {
         }
         let term_id = u32::try_from(self.postings.len()).expect("term id space exhausted");
         let term_arc: Arc<str> = Arc::from(term);
-        self.term_ids.insert(Arc::clone(&term_arc), term_id);
+        Arc::make_mut(&mut self.term_ids).insert(Arc::clone(&term_arc), term_id);
         self.postings.push(Arc::new(PostingBlock::new()));
         if let Some(sk) = stem::stem_key(term) {
-            let bucket = if let Some(existing) = self.stem_to_terms.get_mut(sk.as_str()) {
+            let stems = Arc::make_mut(&mut self.stem_to_terms);
+            let bucket_arc = if let Some(existing) = stems.get_mut(sk.as_str()) {
                 existing
             } else {
                 let stem_arc: Arc<str> = if sk.as_str() == term {
@@ -760,10 +771,16 @@ impl<const N: usize> Bm25Index<N> {
                 } else {
                     Arc::from(sk)
                 };
-                self.stem_to_terms.entry(stem_arc).or_default()
+                stems.entry(stem_arc).or_insert_with(|| Arc::from([]))
             };
-            if let Err(pos) = bucket.binary_search_by(|(existing, _)| existing.as_ref().cmp(term)) {
-                bucket.insert(pos, (term_arc, term_id));
+            if let Err(pos) =
+                bucket_arc.binary_search_by(|(existing, _)| existing.as_ref().cmp(term))
+            {
+                let mut next = Vec::with_capacity(bucket_arc.len() + 1);
+                next.extend_from_slice(&bucket_arc[..pos]);
+                next.push((term_arc, term_id));
+                next.extend_from_slice(&bucket_arc[pos..]);
+                *bucket_arc = Arc::from(next);
             }
         }
         term_id
@@ -928,6 +945,30 @@ pub struct GrepLineMatch {
     pub snippet: String,
 }
 
+fn find_ascii_case_insensitive(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
+    if needle_lower.is_empty() {
+        return None;
+    }
+    haystack
+        .windows(needle_lower.len())
+        .position(|w| w.eq_ignore_ascii_case(needle_lower))
+}
+
+fn find_line_match_column(
+    line: &str,
+    needle: &str,
+    needle_lower: &str,
+    case_sensitive: bool,
+) -> Option<usize> {
+    if case_sensitive {
+        return line.find(needle);
+    }
+    if needle_lower.is_ascii() && line.is_ascii() {
+        return find_ascii_case_insensitive(line.as_bytes(), needle_lower.as_bytes());
+    }
+    line.to_lowercase().find(needle_lower)
+}
+
 /// Literal substring search over a document's text (case-insensitive by default unless `case_sensitive`).
 #[must_use]
 pub fn grep_text(text: &str, needle: &str, case_sensitive: bool) -> Vec<GrepLineMatch> {
@@ -941,12 +982,7 @@ pub fn grep_text(text: &str, needle: &str, case_sensitive: bool) -> Vec<GrepLine
     };
     let mut out = Vec::new();
     for (idx, line) in text.lines().enumerate() {
-        let col = if case_sensitive {
-            line.find(needle)
-        } else {
-            line.to_lowercase().find(&needle_lower)
-        };
-        if let Some(column) = col {
+        if let Some(column) = find_line_match_column(line, needle, &needle_lower, case_sensitive) {
             out.push(GrepLineMatch {
                 line: idx + 1,
                 column: column + 1,

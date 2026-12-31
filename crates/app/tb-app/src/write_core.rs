@@ -49,7 +49,9 @@ impl<W: WorkspaceStore> App<W> {
     ///
     /// Delegates to [`WorkspaceStore::reload_snapshot_incremental`] under `self.refresh_lock` so
     /// untouched notes, schema registries, and posting blocks are shared via `Arc` without racing
-    /// concurrent mutations or watcher reloads (Rule #2/#14/#22/#45).
+    /// concurrent mutations or watcher reloads (Rule #2/#14/#22/#45). Coalesces unchanged
+    /// snapshots (e.g. if a watcher reload already indexed the exact disk bytes) without bumping
+    /// `Generation` or invalidating derived caches a second time.
     pub(crate) fn refresh_after_mutation_for(
         &self,
         changed: &[Locator],
@@ -64,6 +66,9 @@ impl<W: WorkspaceStore> App<W> {
             .store
             .reload_snapshot_incremental(&prev, changed, next_gen)
         {
+            if crate::analytics::snapshot_content_unchanged(&prev, &fresh) {
+                return Some(prev);
+            }
             let arc = Arc::new(fresh);
             self.swap_snapshot_arc(Arc::clone(&arc));
             return Some(arc);
@@ -91,6 +96,7 @@ impl<W: WorkspaceStore> App<W> {
     ) -> Result<IdempotentOutcome, AppError> {
         let commit_msg = format!("2brain: create {}", locator.path);
         let run = || {
+            let _in_flight = self.begin_in_flight_mutation();
             let receipt = self.store.create_file(locator, content, &commit_msg)?;
             let mut payload = json!({ "create_file": receipt });
             attach_post_write_diagnostics(
@@ -142,6 +148,7 @@ impl<W: WorkspaceStore> App<W> {
     ) -> Result<IdempotentOutcome, AppError> {
         let commit_msg = format!("2brain: write {}", locator.path);
         let run = || {
+            let _in_flight = self.begin_in_flight_mutation();
             let receipt =
                 self.store
                     .write_file_cas(locator, expected_hash, content, &commit_msg)?;
@@ -197,6 +204,7 @@ impl<W: WorkspaceStore> App<W> {
     ) -> Result<IdempotentOutcome, AppError> {
         let commit_msg = format!("2brain: edit {}", locator.path);
         let run = || {
+            let _in_flight = self.begin_in_flight_mutation();
             let receipt =
                 self.store
                     .edit_file_cas(locator, expected_hash, old_str, new_str, &commit_msg)?;
@@ -242,6 +250,7 @@ impl<W: WorkspaceStore> App<W> {
     ) -> Result<IdempotentOutcome, AppError> {
         let commit_msg = format!("2brain: delete {}", locator.path);
         let run = || {
+            let _in_flight = self.begin_in_flight_mutation();
             let commit = self
                 .store
                 .delete_file_cas(locator, expected_hash, &commit_msg)?;
@@ -284,6 +293,7 @@ impl<W: WorkspaceStore> App<W> {
     ) -> Result<IdempotentOutcome, AppError> {
         let commit_msg = format!("2brain: rename {} -> {}", from.path, to.path);
         let run = || {
+            let _in_flight = self.begin_in_flight_mutation();
             let receipt = self
                 .store
                 .rename_file_cas(from, to, expected_hash, &commit_msg)?;

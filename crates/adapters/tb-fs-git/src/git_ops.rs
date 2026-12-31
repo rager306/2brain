@@ -650,6 +650,10 @@ fn run_git_add_paths(
             canonical_root,
             &[
                 "--literal-pathspecs",
+                "-c",
+                "gc.auto=0",
+                "-c",
+                "maintenance.auto=false",
                 "add",
                 "-A",
                 "--pathspec-from-file=-",
@@ -660,9 +664,16 @@ fn run_git_add_paths(
         );
     }
     let mut add = Command::new("git");
-    add.arg("-C")
-        .arg(canonical_root)
-        .args(["--literal-pathspecs", "add", "-A", "--"]);
+    add.arg("-C").arg(canonical_root).args([
+        "--literal-pathspecs",
+        "-c",
+        "gc.auto=0",
+        "-c",
+        "maintenance.auto=false",
+        "add",
+        "-A",
+        "--",
+    ]);
     for p in rel_paths {
         add.arg(p);
     }
@@ -682,6 +693,10 @@ fn run_git_commit_staged(
             &[
                 "--literal-pathspecs",
                 "-c",
+                "gc.auto=0",
+                "-c",
+                "maintenance.auto=false",
+                "-c",
                 "user.name=2brain",
                 "-c",
                 "user.email=2brain@local",
@@ -699,6 +714,10 @@ fn run_git_commit_staged(
     let mut commit = Command::new("git");
     commit.arg("-C").arg(canonical_root).args([
         "--literal-pathspecs",
+        "-c",
+        "gc.auto=0",
+        "-c",
+        "maintenance.auto=false",
         "-c",
         "user.name=2brain",
         "-c",

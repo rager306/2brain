@@ -33,8 +33,8 @@ mod write_lock;
 
 pub use git_ops::load_snapshot_at_git_ref;
 pub use scanner::{
-    CheckSummary, check_workspace, check_workspace_with_descriptions, load_snapshot,
-    load_snapshot_with_generation, refresh_snapshot_incremental,
+    CheckSummary, WatcherRefreshResult, check_workspace, check_workspace_with_descriptions,
+    load_snapshot, load_snapshot_with_generation, refresh_snapshot_incremental,
 };
 pub use tb_app::ingest::IngestWriteOp;
 pub use write_lock::WorkspaceWriteLock;
@@ -207,18 +207,42 @@ impl FsWorkspaceStore {
         force_full: bool,
         next_generation: Generation,
     ) -> Result<VaultSnapshot, FsError> {
+        let res =
+            self.refresh_for_watcher_detailed(prev, changed_paths, force_full, next_generation)?;
+        Ok(res.snapshot.unwrap_or_else(|| {
+            let mut unchanged = prev.clone();
+            unchanged.generation = next_generation;
+            unchanged
+        }))
+    }
+
+    /// Detailed watcher reload entry point returning `snapshot: None` (zero `VaultSnapshot` clone)
+    /// when disk state already matches `prev`, plus `did_full` and `search_compacted` telemetry flags.
+    pub fn refresh_for_watcher_detailed(
+        &self,
+        prev: &VaultSnapshot,
+        changed_paths: &[PathBuf],
+        force_full: bool,
+        next_generation: Generation,
+    ) -> Result<WatcherRefreshResult, FsError> {
         if force_full {
             let (fresh_store, snap) = load_snapshot_inner(&self.workspace_root, next_generation)?;
             self.sync_members_from(&fresh_store);
-            return Ok(snap);
+            return Ok(WatcherRefreshResult {
+                snapshot: Some(snap),
+                did_full: true,
+                search_compacted: false,
+            });
         }
-        let (snap, did_full) = refresh_snapshot_incremental_with_flag(
+        let outcome = refresh_snapshot_incremental_with_flag(
             &self.workspace_root,
             prev,
             changed_paths,
             next_generation,
         )?;
-        if did_full {
+        if outcome.did_full
+            && let Some(ref snap) = outcome.snapshot
+        {
             let mut next_members = BTreeMap::new();
             for (repo, meta) in snap.members.iter() {
                 next_members.insert(repo.clone(), PathBuf::from(&meta.root));
@@ -232,7 +256,11 @@ impl FsWorkspaceStore {
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = (*snap.member_paths).clone();
         }
-        Ok(snap)
+        Ok(WatcherRefreshResult {
+            snapshot: outcome.snapshot,
+            did_full: outcome.did_full,
+            search_compacted: outcome.search_compacted,
+        })
     }
 
     pub(crate) fn root_for_dirfd(&self, repo: &str) -> Result<(PathBuf, OwnedFd), StoreError> {

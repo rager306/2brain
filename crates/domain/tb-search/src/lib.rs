@@ -16,6 +16,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tb_contracts::Locator;
@@ -255,10 +256,10 @@ pub struct SearchIndex {
     freshness_policy: FreshnessPolicy,
     stemming: bool,
     synonyms: SynonymTable,
-    locators: Vec<Locator>,
+    locators: Arc<[Locator]>,
     body_hashes: Vec<u64>,
     freshness: Vec<FreshnessMeta>,
-    locator_to_doc: HashMap<Locator, usize>,
+    locator_to_doc: Arc<HashMap<Locator, usize>>,
     default_reference_days: Option<i64>,
 }
 
@@ -440,10 +441,10 @@ impl SearchIndex {
             freshness_policy: clean.freshness,
             stemming: clean.stemming,
             synonyms: clean.synonyms,
-            locators,
+            locators: Arc::from(locators),
             body_hashes,
             freshness,
-            locator_to_doc,
+            locator_to_doc: Arc::new(locator_to_doc),
             default_reference_days,
         }
     }
@@ -573,8 +574,10 @@ impl SearchIndex {
         } else {
             let doc_id = self.locators.len();
             self.index.add(doc_id, fields);
-            self.locator_to_doc.insert(doc.locator.clone(), doc_id);
-            self.locators.push(doc.locator);
+            Arc::make_mut(&mut self.locator_to_doc).insert(doc.locator.clone(), doc_id);
+            let mut next_locators = self.locators.to_vec();
+            next_locators.push(doc.locator);
+            self.locators = Arc::from(next_locators);
             self.body_hashes.push(hash);
             self.freshness.push(doc.freshness);
         }

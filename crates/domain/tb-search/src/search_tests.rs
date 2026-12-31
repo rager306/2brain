@@ -1505,3 +1505,49 @@ fn w38_t3_cow_posting_blocks_and_shared_arc_str_vocab() {
     assert_eq!(new_hits.len(), 1);
     assert_eq!(new_hits[0].locator, loc_b);
 }
+
+#[test]
+fn wave54_cow_vocabulary_and_ascii_unicode_grep_parity() {
+    let loc_a = Locator::new("vault", "a.md").unwrap();
+    let loc_b = Locator::new("vault", "b.md").unwrap();
+    let idx1 = SearchIndex::build([
+        (loc_a, "quorum consensus raft", "distributed"),
+        (loc_b.clone(), "snapshot isolation lock", "storage"),
+    ]);
+
+    // In-place edit reusing existing vocabulary shares term_ids, stem_to_terms, locators, and locator_to_doc.
+    let mut idx2 = idx1.clone();
+    idx2.upsert_document(loc_b.clone(), "quorum lock storage", "distributed");
+    assert!(
+        idx1.index.vocab_arcs_shared(&idx2.index),
+        "editing an existing doc without new vocabulary must share term_ids and stem_to_terms Arcs"
+    );
+    assert!(Arc::ptr_eq(&idx1.locators, &idx2.locators));
+    assert!(Arc::ptr_eq(&idx1.locator_to_doc, &idx2.locator_to_doc));
+
+    // Adding a brand-new term diverges CoW cleanly without mutating idx1.
+    let mut idx3 = idx2.clone();
+    idx3.upsert_document(loc_b, "brandnewtoken quorum", "distributed");
+    assert!(!idx2.index.vocab_arcs_shared(&idx3.index));
+    assert!(idx2.query("brandnewtoken", false, None, None, 5).is_empty());
+    assert_eq!(idx3.query("brandnewtoken", false, None, None, 5).len(), 1);
+
+    // Zero-alloc ASCII case-insensitive grep matches exact column/line and Unicode/Cyrillic fallback.
+    let sample = "first ArcSwap line\nвторая Привет строка\nKelvin \u{212A}elvin\nno match\n";
+    let ci_ascii = grep_text(sample, "arcswap", false);
+    assert_eq!(ci_ascii.len(), 1);
+    assert_eq!((ci_ascii[0].line, ci_ascii[0].column), (1, 7));
+
+    assert!(grep_text(sample, "arcswap", true).is_empty());
+    let cs_ascii = grep_text(sample, "ArcSwap", true);
+    assert_eq!(cs_ascii.len(), 1);
+    assert_eq!((cs_ascii[0].line, cs_ascii[0].column), (1, 7));
+
+    let ci_cyr = grep_text(sample, "привет", false);
+    assert_eq!(ci_cyr.len(), 1);
+    assert_eq!(ci_cyr[0].line, 2);
+
+    let ci_kelvin = grep_text(sample, "kelvin", false);
+    assert_eq!(ci_kelvin.len(), 1);
+    assert_eq!(ci_kelvin[0].line, 3);
+}
