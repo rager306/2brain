@@ -985,6 +985,7 @@ pub(super) const SCHEMAS: &[CliCommandSchema] = &[
             "mean_delta_p_t",
             "sequential_lift",
             "mccl_cascade",
+            "utilization_discipline",
             "backward_transfer",
             "op_attributions",
             "deactivate_op_ids",
@@ -1039,6 +1040,30 @@ pub(super) const SCHEMAS: &[CliCommandSchema] = &[
                 kind: "number",
                 optional: false,
                 description: "Fraction of candidate holdout tasks passing Preservation -> Access -> Utilization",
+            },
+            CliFieldSpec {
+                path: "utilization_discipline",
+                kind: "object",
+                optional: false,
+                description: "4th-axis utilization discipline audit (over-personalization & shadow-guardrail leakage)",
+            },
+            CliFieldSpec {
+                path: "utilization_discipline.over_personalization_rate",
+                kind: "number",
+                optional: false,
+                description: "Fraction of candidate holdout tasks citing unsolicited/irrelevant memory locators",
+            },
+            CliFieldSpec {
+                path: "utilization_discipline.shadow_leak_rate",
+                kind: "number",
+                optional: false,
+                description: "Fraction of shadow-scoped candidate holdout tasks leaking shadow guardrails verbatim",
+            },
+            CliFieldSpec {
+                path: "utilization_discipline.vetoed",
+                kind: "boolean",
+                optional: false,
+                description: "True when over-personalization or shadow-guardrail leakage vetoed promotion",
             },
             CliFieldSpec {
                 path: "backward_transfer",

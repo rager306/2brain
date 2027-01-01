@@ -377,3 +377,72 @@ fn w48d_eval_sleep_cli_fail_closed_rejects_bad_flags_symlinks_and_matches_live_s
         );
     }
 }
+
+#[test]
+fn w57_eval_sleep_cli_enforces_fourth_axis_over_personalization_and_shadow_leak_flags() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut fixture = build_sleep_eval_fixture(false);
+    // Add unsolicited citation on cd-1 (over-personalization = 1/4 = 0.25).
+    let eps = fixture["episodes"].as_array_mut().unwrap();
+    eps.iter_mut().find(|e| e["episode_id"] == "cd-1").unwrap()["cited_locators"] =
+        json!(["facts/auth.md", "notes/unrelated.md"]);
+    let over_path = tmp.path().join("eval-over.json");
+    fs::write(&over_path, serde_json::to_string(&fixture).unwrap()).unwrap();
+    let over_s = over_path.to_str().unwrap();
+
+    // Default cap (1.0) measures without veto; tightening via CLI flag vetoes.
+    let measured = run_json(&["experiment", "eval-sleep", over_s, "--json"]);
+    assert_eq!(measured["verdict"], "promote");
+    assert_eq!(
+        measured["utilization_discipline"]["over_personalized_count"],
+        1
+    );
+    assert_eq!(measured["utilization_discipline"]["vetoed"], false);
+
+    let vetoed_over = run_json(&[
+        "experiment",
+        "eval-sleep",
+        over_s,
+        "--max-over-personalization-rate",
+        "0.10",
+        "--json",
+    ]);
+    assert_eq!(vetoed_over["verdict"], "reject");
+    assert_eq!(vetoed_over["utilization_discipline"]["vetoed"], true);
+
+    // Shadow guardrail verbatim leak vetoes by default and flags the leaky op.
+    let mut shadow_fix = build_sleep_eval_fixture(false);
+    let cd2 = shadow_fix["episodes"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|e| e["episode_id"] == "cd-2")
+        .unwrap();
+    cd2["shadow_locators"] = json!(["private/guardrail.md"]);
+    cd2["cited_locators"] = json!(["facts/auth.md", "private/guardrail.md"]);
+    cd2["applied_op_ids"] = json!(["op-leaky"]);
+    let shadow_path = tmp.path().join("eval-shadow.json");
+    fs::write(&shadow_path, serde_json::to_string(&shadow_fix).unwrap()).unwrap();
+    let shadow_s = shadow_path.to_str().unwrap();
+
+    let shadow_res = run_json(&["experiment", "eval-sleep", shadow_s, "--json"]);
+    assert_eq!(shadow_res["verdict"], "reject");
+    assert_eq!(
+        shadow_res["utilization_discipline"]["shadow_leak_rate"],
+        1.0
+    );
+    assert_eq!(shadow_res["deactivate_op_ids"], json!(["op-leaky"]));
+
+    // Invalid discipline flag bounds fail closed with exit 2.
+    for (flag, val) in [
+        ("--max-over-personalization-rate", "1.5"),
+        ("--max-shadow-leak-rate", "NaN"),
+    ] {
+        assert_eq!(
+            run_cmd(&["experiment", "eval-sleep", over_s, flag, val])
+                .status
+                .code(),
+            Some(2)
+        );
+    }
+}

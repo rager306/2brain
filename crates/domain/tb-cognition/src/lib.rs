@@ -44,6 +44,7 @@ pub mod mentions;
 pub mod reasoning;
 pub mod replay;
 pub mod sleep_eval;
+mod sleep_eval_discipline;
 mod sleep_eval_holdout;
 pub mod surprising;
 
@@ -123,9 +124,10 @@ pub use replay::{
     matches_replay_spec, mrr_at_k, ndcg_at_k,
 };
 pub use sleep_eval::{
-    BackwardTransferReport, DEFAULT_MAX_BACKWARD_REGRESSION, DEFAULT_MIN_COUNTERFACTUAL_SAMPLES,
-    McclRetentionCascade, OpAttribution, SLEEP_EVAL_SCHEMA_VERSION, SequentialLiftPoint,
-    SleepEvalEpisode, SleepEvalPolicy, SleepEvalReason, SleepEvalReport,
+    BackwardTransferReport, DEFAULT_MAX_BACKWARD_REGRESSION, DEFAULT_MAX_OVER_PERSONALIZATION_RATE,
+    DEFAULT_MAX_SHADOW_LEAK_RATE, DEFAULT_MIN_COUNTERFACTUAL_SAMPLES, McclRetentionCascade,
+    OpAttribution, SLEEP_EVAL_SCHEMA_VERSION, SequentialLiftPoint, SleepEvalEpisode,
+    SleepEvalPolicy, SleepEvalReason, SleepEvalReport, UtilizationDisciplineReport,
     evaluate_sleep_continual_learning,
 };
 pub use surprising::{

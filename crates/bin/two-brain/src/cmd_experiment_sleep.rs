@@ -29,6 +29,12 @@ pub(crate) struct EvalSleepArgs {
     /// Optional override for `max_backward_regression` in `[0.0, 1.0]`.
     #[arg(long = "max-backward-regression")]
     pub(crate) max_backward_regression: Option<f64>,
+    /// Optional override for `max_over_personalization_rate` in `[0.0, 1.0]`.
+    #[arg(long = "max-over-personalization-rate")]
+    pub(crate) max_over_personalization_rate: Option<f64>,
+    /// Optional override for `max_shadow_leak_rate` in `[0.0, 1.0]`.
+    #[arg(long = "max-shadow-leak-rate")]
+    pub(crate) max_shadow_leak_rate: Option<f64>,
     /// Emit machine-readable `2brain.sleep-eval/v1` JSON report.
     #[arg(long = "json")]
     pub(crate) json: bool,
@@ -164,6 +170,14 @@ fn emit_eval_sleep_report(report: &SleepEvalReport, as_json: bool) {
         report.mccl_cascade.behavioral_lift_count,
         report.mccl_cascade.total_candidate_tasks,
     );
+    println!(
+        "  discipline over_pers={}/{} shadow_leak={}/{} veto={}",
+        report.utilization_discipline.over_personalized_count,
+        report.utilization_discipline.total_candidate_tasks,
+        report.utilization_discipline.shadow_leaked_count,
+        report.utilization_discipline.shadow_scoped_tasks,
+        report.utilization_discipline.vetoed,
+    );
     if !report.deactivate_op_ids.is_empty() {
         println!("  deactivate_ops: {}", report.deactivate_op_ids.join(", "));
     }
@@ -181,6 +195,16 @@ fn validate_non_empty_cli_list(flag: &str, items: &[String]) -> Result<Vec<Strin
     Ok(out)
 }
 
+fn apply_unit_ratio_override(flag: &str, raw: Option<f64>, dst: &mut f64) -> Result<(), String> {
+    if let Some(val) = raw {
+        if !val.is_finite() || !(0.0..=1.0).contains(&val) {
+            return Err(format!("{flag} must be finite in [0.0, 1.0]"));
+        }
+        *dst = val;
+    }
+    Ok(())
+}
+
 fn validate_eval_sleep_overrides(
     args: &EvalSleepArgs,
     policy: &mut SleepEvalPolicy,
@@ -193,12 +217,21 @@ fn validate_eval_sleep_overrides(
         policy.promotion.allowed_scopes =
             validate_non_empty_cli_list("--allowed-scope", &args.allowed_scopes)?;
     }
-    if let Some(reg) = args.max_backward_regression {
-        if !reg.is_finite() || !(0.0..=1.0).contains(&reg) {
-            return Err("--max-backward-regression must be finite in [0.0, 1.0]".to_owned());
-        }
-        policy.max_backward_regression = reg;
-    }
+    apply_unit_ratio_override(
+        "--max-backward-regression",
+        args.max_backward_regression,
+        &mut policy.max_backward_regression,
+    )?;
+    apply_unit_ratio_override(
+        "--max-over-personalization-rate",
+        args.max_over_personalization_rate,
+        &mut policy.max_over_personalization_rate,
+    )?;
+    apply_unit_ratio_override(
+        "--max-shadow-leak-rate",
+        args.max_shadow_leak_rate,
+        &mut policy.max_shadow_leak_rate,
+    )?;
     Ok(())
 }
 
