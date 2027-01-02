@@ -16,7 +16,7 @@
    - `.2brain/engine/` — runtime-only state (journals, locks, caches, receipts, outcome registry), always excluded from note indexing and graph nodes.
 2. **Device-global `2BRAIN_HOME`:** Resolve device-level configuration (such as `engine/config/repos.yaml` for cross-repo `deps`) under `2BRAIN_HOME`, defaulting to `$HOME/.2brain` when unset.
 3. **Canonical `2brain` / `tb.*` identity:** Standardize external identifiers across crates, protocols, and schemas:
-   - Rust workspace crates use the `tb-*` prefix (`tb-contracts`, `tb-app`, `tb-mcp`, `tb-journal`, etc.) compiled into the single `2brain` binary.
+   - Rust library crates use the `tb-*` prefix (`tb-contracts`, `tb-app`, `tb-mcp`, `tb-journal`, etc.), wired together by the `two-brain` binary crate (`crates/bin/two-brain`) producing the single `2brain` executable.
    - MCP tools use the `tb_*` namespace (`tb_search`, `tb_content`, `tb_context`, etc.), protocol metadata uses `io.2brain/*` (`_meta["io.2brain/generation"]`), and versioned JSON envelopes use `2brain.<contract>/v<N>`.
 
 ## Consequences
